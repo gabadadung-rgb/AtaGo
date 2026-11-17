@@ -13,6 +13,12 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Uji vektor emas 001 (`crates/atago-core/tests/golden_vector_001.rs`).
 - Dokumen acuan: `CLAUDE.md`, `docs/SAD-v0.4.0.md`, `docs/vektor-emas-001.md`.
 - ADR-0001 sampai ADR-0003.
+- Kepala rantai perangkat `next_device_head` dan konstanta `DEVICE_HEAD_PREFIX`, `GENESIS_DEVICE_HEAD` (ADR-0004, K8 dan K14).
+- Uji Vektor Emas 002: kepala perangkat dan event kedua penuh (`golden_vector_002.rs`, `golden_vector_002_event.rs`), dicocokkan dengan `hitung_vektor_002.py`.
+- ADR-0004 sampai ADR-0008 (ADR-0005 sampai 0007 baru keputusan tertulis, belum diimplementasikan).
+
+### Changed
+- ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008. Kode `signature.rs` belum mengikuti.
 
 ### Catatan
 - Entri di atas baru dianggap sah setelah `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, dan `cargo test` lulus. Lihat `ROADMAP.md`.

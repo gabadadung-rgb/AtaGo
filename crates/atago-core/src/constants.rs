@@ -26,6 +26,9 @@ pub const KEY_TYPE: &str = "type";
 pub const KEY_BODY: &str = "body";
 pub const KEY_ACTOR_ID: &str = "actor_id";
 
+/// Exact set of root payload keys (ADR-0011). Any other root key is MALFORMED.
+pub const REQUIRED_ROOT_KEYS: &[&str] = &[KEY_SCHEMA, KEY_TYPE, KEY_BODY];
+
 /// Domain-separation prefix for the device chain head (ADR-0004, frozen contract, 21 bytes).
 pub const DEVICE_HEAD_PREFIX: &[u8] = b"ATAGO_DEVICE_HEAD_V1:";
 /// Device chain head before the first event (K8, ADR-0004): 32 zero bytes, no hash, no prefix.

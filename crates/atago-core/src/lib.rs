@@ -24,5 +24,6 @@ pub mod envelope;
 pub mod error;
 pub mod ids;
 pub mod payload;
+pub mod payload_shape;
 pub mod preimage;
 pub mod signature;

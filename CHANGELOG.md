@@ -33,3 +33,4 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ### Catatan
 - Entri di atas baru dianggap sah setelah `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, dan `cargo test` lulus. Lihat `ROADMAP.md`.
+- Modul `payload_shape.rs`: `check_required_keys`, admit() #2 bagian kunci wajib, akar tertutup. Implementasi ADR-0011.

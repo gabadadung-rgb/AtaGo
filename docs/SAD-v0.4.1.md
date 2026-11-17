@@ -165,7 +165,13 @@ Payload sertifikat adalah satu map CBOR deterministik (aturan bagian 4.1) dengan
 
 Tanda tangan owner tenant (Ed25519) dihitung atas: UTF-8 "ATAGO_CAP_CERT_V1:" || byte CBOR payload sertifikat.
 
-TODO(spec): tipe nilai tiap kunci, urutan elemen `actions`, dan nama aksi belum dikunci. Lihat bagian 14. (Asal: ADR-0006)
+Tipe nilai: `schema` integer, `tenant_id` dan `actor_id` bstr 16 byte, `actions` daftar teks, `not_before` dan `not_after` mikrodetik Unix UTC. Prefix `ATAGO_CAP_CERT_V1:` hanya berlaku pada tanda tangan sertifikat.
+
+Masa berlaku: `not_before <= occurred_at <= not_after`, kedua batas inklusif. Pembandingnya adalah `occurred_at` event, bukan `clock_now`, supaya event offline yang sah tidak ditolak karena telat diproses. Batas `occurred_at` dijaga oleh pemeriksaan drift (#9).
+
+Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku menghasilkan `FORBIDDEN_CAPABILITY`. Tidak ada kode baru.
+
+TODO(spec): urutan elemen `actions`, nama aksi, dan cara pencabutan sertifikat sebelum `not_after` sampai ke admit() belum dikunci. Lihat bagian 14. (Asal: ADR-0006)
 
 ### 4.8 Tanda tangan approver
 
@@ -175,7 +181,7 @@ approver_actor_id wajib berbeda dari actor_id. (Asal: ADR-0007)
 
 ### 4.9 Mode verifikasi Ed25519
 
-Semua tanda tangan Ed25519 diverifikasi dengan mode ketat (menolak kunci lemah dan tanda tangan malleable), bukan verifikasi standar. Mode verifikasi menentukan tanda tangan mana yang sah, jadi dua implementasi harus memakai mode yang sama. (Asal: ADR-0008)
+Semua tanda tangan Ed25519 (perangkat, aktor, approver, dan sertifikat) diverifikasi dengan mode ketat (`verify_strict` pada ed25519-dalek; menolak kunci lemah dan tanda tangan malleable), bukan verifikasi standar. Mode verifikasi menentukan tanda tangan mana yang sah, jadi dua implementasi harus memakai mode yang sama. (Asal: ADR-0008)
 
 ---
 
@@ -185,7 +191,7 @@ Murni. Tanpa SQL, tanpa jaringan, tanpa jam tersembunyi. Jam adalah argumen cloc
 
 Masukan: amplop, publik perangkat, publik aktor, sertifikat kapabilitas mentah (payload CBOR dan tanda tangan owner) beserta kunci publik owner tenant, status perangkat, kepala rantai perangkat, keberadaan induk reversal, clock_now. Untuk event step-up, masukan juga memuat kunci publik approver beserta sertifikat mentah approver. (Asal: ADR-0006; sertifikat dan kunci approver adalah konsekuensi logis ADR-0007, tanpa byte tambahan)
 
-Sertifikat kapabilitas bukan field yang boleh dikarang event. Ia diterbitkan jalur B, ditandatangani kunci owner tenant (bagian 4.7), dan berisi actor_id, daftar aksi yang diizinkan, dan masa berlaku. admit() memverifikasi sendiri tanda tangan owner pada sertifikat mentah dan menolak sertifikat yang tanda tangannya salah atau kedaluwarsa. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
+Sertifikat kapabilitas bukan field yang boleh dikarang event. Ia diterbitkan jalur B, ditandatangani kunci owner tenant (bagian 4.7), dan berisi actor_id, daftar aksi yang diizinkan, dan masa berlaku. admit() memverifikasi sendiri tanda tangan owner pada sertifikat mentah. Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku (`not_before <= occurred_at <= not_after`) menghasilkan REJECT/FORBIDDEN_CAPABILITY. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
 
 Hasil admit() adalah enum tertutup Decision: ADMIT_LEDGER, PENDING_CAUSAL, QUARANTINE, atau REJECT dengan satu kode. (Asal: ADR-0005)
 
@@ -201,15 +207,15 @@ Urutan, berhenti pada kegagalan pertama:
 | 6 | Ed25519 aktor sah atas preimage yang sama (mode ketat) | REJECT/BAD_ACTOR_SIG |
 | 7 | Perangkat terdaftar pada tenant | REJECT/UNKNOWN_DEVICE |
 | 8 | device_prev_hash menyambung (bagian 4.2 dan 4.6) | REJECT/DEVICE_CHAIN_GAP |
-| 9 | Drift > 15 menit, atau occurred_at negatif | REJECT/CLOCK_DRIFT |
+| 9 | Drift > 15 menit | REJECT/CLOCK_DRIFT |
 | 10 | Jurnal, jika ada, seimbang dan amount > 0 | REJECT/UNBALANCED |
-| 11 | Sertifikat aktor mencakup aksi tipe ini | REJECT/FORBIDDEN_CAPABILITY |
+| 11 | Sertifikat aktor sah (tanda tangan owner, tenant, masa berlaku) dan mencakup aksi tipe ini | REJECT/FORBIDDEN_CAPABILITY |
 | 12 | Tipe step-up tanpa tanda tangan approver yang berkapabilitas approve, atau approver sama dengan aktor | REJECT/STEP_UP_REQUIRED |
 | 13 | Reversal yang induknya belum ada | PENDING_CAUSAL |
 | 14 | Perangkat REVOKED atau STALE, kripto sudah lulus | QUARANTINE |
 | 15 | Lulus | ADMIT_LEDGER |
 
-Penanganan occurred_at negatif pada #9 berasal dari ADR-0008. Mode ketat pada #4 dan #6 berasal dari ADR-0008.
+Tidak ada aturan khusus untuk occurred_at negatif: nilai negatif selalu melampaui drift 15 menit terhadap clock_now sehingga #9 menolaknya sebagai CLOCK_DRIFT, dan pengodean preimage tidak memeriksanya. Mode ketat pada #4, #6, serta tanda tangan approver dan sertifikat berasal dari ADR-0008.
 
 REJECT tidak menulis ledger, karantina, maupun pending. Delta rusak dari perangkat cabut ditolak, bukan dikarantina.
 
@@ -374,8 +380,8 @@ atago-sim memakai seed deterministik untuk kombinasi di atas, termasuk dua peran
 | Vektor | Isi | Status |
 |---|---|---|
 | 001 | Satu event genesis (bagian 4.1 sampai 4.3, 4.5) | Dikunci. `docs/vektor-emas-001.md` |
-| 002 | Event kedua, memakai rumus kepala perangkat bagian 4.6 | Tercatat. Wajib dibuat dan dicocokkan sebelum Langkah 2 dianggap mengunci rumus. (Asal: 0004-device-chain-head-k14.md) |
-| 003 | Menyusul | Belum ditulis |
+| 002 | Event kedua, memakai rumus kepala perangkat bagian 4.6 | Tercatat. Wajib dibuat dan dicocokkan sebelum Langkah 2 dianggap mengunci rumus, dan wajib lolos mode ketat (ADR-0008). (Asal: 0004-device-chain-head-k14.md) |
+| 003 | Menyusul | Belum ditulis. Dua kebutuhan sudah tercatat, nomornya belum ditetapkan: byte sertifikat kapabilitas (ADR-0006, setelah encoder mendukung daftar teks) dan event step-up (ADR-0007). |
 | 004 | Menyusul | Belum ditulis |
 
 ---
@@ -425,10 +431,10 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0002-minimal-deterministic-cbor-encoder.md` | Encoder CBOR minimal buatan sendiri | 4.1 |
 | `0003-crypto-dependencies.md` | blake3 dan ed25519-dalek | 4.3, 4.9 |
 | `0004-device-chain-head-k14.md` | Kepala rantai perangkat dan peresmian K8 | 4.2, 4.6 |
-| `0005-*.md` | Enum Decision, 10 kode REJECT, string decision pada segel | 4.4, 5 |
-| `0006-*.md` | Byte sertifikat kapabilitas, sertifikat mentah masuk admit() | 4.7, 5 |
-| `0007-*.md` | Tanda tangan approver, approver berbeda dari aktor | 4.8, 5.2 |
-| `0008-*.md` | Ed25519 mode ketat, occurred_at negatif | 4.9, 5 |
+| `0005-admit-decision-enum.md` | Enum Decision, 10 kode REJECT, string decision pada segel | 4.4, 5 |
+| `0006-capability-certificate-bytes.md` | Byte sertifikat kapabilitas, sertifikat mentah masuk admit() | 4.7, 5 |
+| `0007-approver-signature-preimage.md` | Tanda tangan approver, approver berbeda dari aktor | 4.8, 5.2 |
+| `0008-close-todo-spec-negative-time-and-ed25519-mode.md` | Ed25519 mode ketat, occurred_at negatif | 4.9, 5 |
 
 ---
 
@@ -467,10 +473,9 @@ Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode
 
 | Butir | Keterangan |
 |---|---|
-| Tipe nilai kunci sertifikat | Tipe `tenant_id`, `actor_id`, `not_before`, `not_after` pada bagian 4.7 belum dikunci. |
 | Urutan elemen `actions` | Belum dikunci. Mempengaruhi byte sertifikat yang ditandatangani. |
 | Nama aksi | Nama string aksi (termasuk `approve`) belum dikunci. |
-| Batas masa berlaku | Apakah `not_before` dan `not_after` inklusif atau eksklusif belum ditulis. |
-| Pencabutan sertifikat | Mekanisme dan pengaruhnya pada event lama belum diputuskan. |
+| Pencabutan sertifikat | Cara pencabutan sebelum `not_after` sampai ke admit() belum diputuskan. (Asal: ADR-0006) |
+| Encoder CBOR untuk daftar teks | Encoder ADR-0002 belum mendukung array. Perlu perluasan dan ADR pelengkap sebelum sertifikat bisa dikodekan. (Asal: ADR-0006) |
 | Pemulihan perangkat setelah REJECT | Event berikutnya akan kena DEVICE_CHAIN_GAP. (Asal: 0004-device-chain-head-k14.md) |
 | Skema v0.3.2 | Teks skema bagian 7.5 belum tersedia penuh. Dibutuhkan untuk Langkah 5. |

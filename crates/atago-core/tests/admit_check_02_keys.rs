@@ -122,21 +122,6 @@ fn extra_body_keys_are_accepted() {
     );
 }
 
-/// ADR-0011 item 3 is enforced in step 3c. Until then this characterization test locks
-/// the current behaviour. Step 3c must delete it deliberately.
-#[test]
-fn forbidden_body_keys_are_not_enforced_before_step_3c() {
-    let body = CborValue::Map(vec![
-        (KEY_ACTOR_ID, CborValue::Bytes(&ACTOR_RAW)),
-        ("event_id", CborValue::Bytes(&ACTOR_RAW)),
-        ("sig_ed25519", CborValue::Bytes(&ACTOR_RAW)),
-    ]);
-    assert_eq!(
-        check_required_keys(&root_with_body(body)),
-        Ok(expected_view())
-    );
-}
-
 #[test]
 fn malformed_shapes_are_rejected() {
     assert_eq!(

@@ -24,3 +24,9 @@ Pembaca CBOR ketat sudah ada (ADR-0010); ADR ini hanya mengatur bentuk hasil dec
   (tambah ADR 0009 sampai 0011), dan Bagian 14 (butir 5 dan 6 di atas). Dibatch dengan revisi berikutnya.
 - Event dengan kunci akar tambahan tidak bisa diterima. Longgarkan hanya lewat revisi SAD.
 - Daftar kunci terlarang adalah kontrak beku baru. Menambah kunci terlarang lain butuh ADR baru.
+
+## Penegasan (sub-langkah 3c)
+- Larangan butir 3 berlaku pada kunci yang langsung berada di `body`. Peta bersarang di bawah `body`
+  adalah milik modul dan tidak diperiksa pondasi.
+- `approver_actor_id` tidak dilarang di `body`. Pemeriksaan #12 hanya boleh membaca approver dari
+  amplop (SAD 4.5), tidak pernah dari `body`. Uji untuk ini ditulis bersama #12.

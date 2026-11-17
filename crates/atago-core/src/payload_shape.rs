@@ -1,6 +1,12 @@
+//! admit() check #2, required-keys part (SAD 4.1, section 5; ADR-0011).
+//!
+//! Pure shape check on an already decoded payload. Bytes are read by
+//! `cbor::decode_deterministic`; every failure here is MALFORMED.
+
 use crate::cbor::CborValue;
 use crate::constants::{
-    KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE, MIN_SCHEMA_VERSION, REQUIRED_ROOT_KEYS,
+    FORBIDDEN_BODY_KEYS, FORBIDDEN_BODY_KEY_PREFIX, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
+    MIN_SCHEMA_VERSION, REQUIRED_ROOT_KEYS,
 };
 use crate::decision::RejectCode;
 use crate::ids::ActorId;
@@ -29,6 +35,8 @@ fn lookup<'v, 'a>(entries: Entries<'v, 'a>, key: &str) -> Option<&'v CborValue<'
         .map(|(_, value)| value)
 }
 
+/// Root holds exactly the required keys (ADR-0011 item 1). With exactly as many entries
+/// as required keys and every required key present, no other key can exist.
 fn has_exactly_required_keys(root: Entries<'_, '_>) -> bool {
     root.len() == REQUIRED_ROOT_KEYS.len()
         && REQUIRED_ROOT_KEYS
@@ -51,9 +59,24 @@ fn read_event_type<'a>(root: Entries<'_, 'a>) -> Result<&'a str, RejectCode> {
     }
 }
 
+/// Case-sensitive match, like every other payload key (ADR-0011 item 3).
+fn is_forbidden_body_key(key: &str) -> bool {
+    FORBIDDEN_BODY_KEYS.contains(&key) || key.starts_with(FORBIDDEN_BODY_KEY_PREFIX)
+}
+
+/// Only keys directly under `body` are checked; nested maps belong to modules.
+fn check_body_keys(body: Entries<'_, '_>) -> Result<(), RejectCode> {
+    if body.iter().any(|(name, _)| is_forbidden_body_key(name)) {
+        return Err(RejectCode::Malformed);
+    }
+    Ok(())
+}
+
 fn read_actor_id(root: Entries<'_, '_>) -> Result<ActorId, RejectCode> {
-    let body = lookup(root, KEY_BODY).ok_or(RejectCode::Malformed)?;
-    match lookup(as_map(body)?, KEY_ACTOR_ID) {
+    let body_value = lookup(root, KEY_BODY).ok_or(RejectCode::Malformed)?;
+    let body = as_map(body_value)?;
+    check_body_keys(body)?;
+    match lookup(body, KEY_ACTOR_ID) {
         Some(CborValue::Bytes(raw)) => {
             ActorId::try_from_slice(raw).map_err(|_| RejectCode::Malformed)
         }
@@ -61,6 +84,7 @@ fn read_actor_id(root: Entries<'_, '_>) -> Result<ActorId, RejectCode> {
     }
 }
 
+/// admit() check #2, required-keys part. Every failure is MALFORMED.
 pub fn check_required_keys<'a>(root: &CborValue<'a>) -> Result<PayloadView<'a>, RejectCode> {
     let entries = as_map(root)?;
     if !has_exactly_required_keys(entries) {

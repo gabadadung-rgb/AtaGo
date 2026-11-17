@@ -33,3 +33,8 @@ pub const REQUIRED_ROOT_KEYS: &[&str] = &[KEY_SCHEMA, KEY_TYPE, KEY_BODY];
 pub const DEVICE_HEAD_PREFIX: &[u8] = b"ATAGO_DEVICE_HEAD_V1:";
 /// Device chain head before the first event (K8, ADR-0004): 32 zero bytes, no hash, no prefix.
 pub const GENESIS_DEVICE_HEAD: [u8; HASH_LEN] = [0u8; HASH_LEN];
+
+/// Exact body keys that must not appear directly under `body` (ADR-0011 item 3).
+pub const FORBIDDEN_BODY_KEYS: &[&str] = &["event_id", "device_prev_hash"];
+/// Body keys starting with this prefix are signature fields and are forbidden (ADR-0011 item 3).
+pub const FORBIDDEN_BODY_KEY_PREFIX: &str = "sig_";

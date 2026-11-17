@@ -35,3 +35,4 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Entri di atas baru dianggap sah setelah `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, dan `cargo test` lulus. Lihat `ROADMAP.md`.
 - Modul `payload_shape.rs`: `check_required_keys`, admit() #2 bagian kunci wajib, akar tertutup. Implementasi ADR-0011.
 - `payload_shape.rs`: larangan kunci `event_id`, `device_prev_hash`, dan awalan `sig_` pada `body` tingkat atas (ADR-0011 butir 3, sub-langkah 3c). Tes karakterisasi 3b dihapus dan diganti `tests/admit_check_02_body_keys.rs`.
+- `payload_shape.rs`: `check_payload_bytes` (byte ke bentuk, admit() #2 lengkap). Pemetaan galat decoder eksplisit tanpa `_ =>` (ADR-0012). Uji `tests/admit_check_02_bytes.rs`.

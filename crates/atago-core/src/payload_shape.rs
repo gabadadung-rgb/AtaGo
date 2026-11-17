@@ -3,12 +3,13 @@
 //! Pure shape check on an already decoded payload. Bytes are read by
 //! `cbor::decode_deterministic`; every failure here is MALFORMED.
 
-use crate::cbor::CborValue;
+use crate::cbor::{decode_deterministic, CborValue};
 use crate::constants::{
     FORBIDDEN_BODY_KEYS, FORBIDDEN_BODY_KEY_PREFIX, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
     MIN_SCHEMA_VERSION, REQUIRED_ROOT_KEYS,
 };
 use crate::decision::RejectCode;
+use crate::error::DomainError;
 use crate::ids::ActorId;
 
 /// Payload shape that passed check #2 (required keys).
@@ -95,4 +96,26 @@ pub fn check_required_keys<'a>(root: &CborValue<'a>) -> Result<PayloadView<'a>, 
         event_type: read_event_type(entries)?,
         actor_id: read_actor_id(entries)?,
     })
+}
+
+/// Maps a decoder error to a reject code (ADR-0012). No wildcard arm: a new `DomainError`
+/// variant must break compilation here and force a decision.
+fn map_decode_error(error: DomainError) -> RejectCode {
+    match error {
+        DomainError::MalformedCbor
+        | DomainError::DuplicateMapKey
+        | DomainError::CborLengthOverflow => RejectCode::Malformed,
+        // Unreachable from `decode_deterministic`: its only call into the encoder wraps every
+        // error as `MalformedCbor` (cbor.rs). Mapped to MALFORMED per ADR-0012 option B+.
+        DomainError::InvalidLength { .. }
+        | DomainError::InvalidSchemaVersion
+        | DomainError::InvalidPublicKey
+        | DomainError::BadSignature => RejectCode::Malformed,
+    }
+}
+
+/// admit() check #2 from raw payload bytes: decode, then check shape. Every failure is MALFORMED.
+pub fn check_payload_bytes(bytes: &[u8]) -> Result<PayloadView<'_>, RejectCode> {
+    let root = decode_deterministic(bytes).map_err(map_decode_error)?;
+    check_required_keys(&root)
 }

@@ -118,6 +118,132 @@ fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainErr
     }
 }
 
+// TODO(spec): SAD does not define a maximum nesting depth. This is a safety bound only.
+const MAX_NESTING_DEPTH: usize = 16;
+const INFO_MASK: u8 = 0x1f;
+const WIDTH_UINT8: usize = 1;
+const WIDTH_UINT16: usize = 2;
+const WIDTH_UINT32: usize = 4;
+const WIDTH_UINT64: usize = 8;
+const BITS_PER_BYTE: u32 = 8;
+
+/// Decode bytes that must already be deterministic CBOR within the encoder's subset.
+///
+/// The bytes are read loosely, re-encoded with [`encode`], and compared with the
+/// input. Any difference (non-shortest head, unsorted keys, ...) is `MalformedCbor`.
+pub fn decode_deterministic(bytes: &[u8]) -> Result<CborValue<'_>, DomainError> {
+    let mut reader = Reader {
+        input: bytes,
+        pos: 0,
+    };
+    let value = reader.read_value(0)?;
+    if reader.pos != bytes.len() {
+        return Err(DomainError::MalformedCbor);
+    }
+    let canonical = encode(&value).map_err(|_| DomainError::MalformedCbor)?;
+    if canonical != bytes {
+        return Err(DomainError::MalformedCbor);
+    }
+    Ok(value)
+}
+
+struct Reader<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], DomainError> {
+        let input: &'a [u8] = self.input;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(DomainError::MalformedCbor)?;
+        let slice = input.get(self.pos..end).ok_or(DomainError::MalformedCbor)?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_byte(&mut self) -> Result<u8, DomainError> {
+        let slice = self.take(1)?;
+        slice.first().copied().ok_or(DomainError::MalformedCbor)
+    }
+
+    fn read_be(&mut self, width: usize) -> Result<u64, DomainError> {
+        let slice = self.take(width)?;
+        Ok(slice
+            .iter()
+            .fold(0u64, |acc, byte| (acc << BITS_PER_BYTE) | u64::from(*byte)))
+    }
+
+    /// Returns (major type, argument). Reserved and indefinite forms are malformed.
+    fn read_head(&mut self) -> Result<(u8, u64), DomainError> {
+        let first = self.read_byte()?;
+        let major = first >> MAJOR_SHIFT;
+        let info = first & INFO_MASK;
+        let argument = match info {
+            0..=INLINE_MAX => u64::from(info),
+            AI_UINT8 => self.read_be(WIDTH_UINT8)?,
+            AI_UINT16 => self.read_be(WIDTH_UINT16)?,
+            AI_UINT32 => self.read_be(WIDTH_UINT32)?,
+            AI_UINT64 => self.read_be(WIDTH_UINT64)?,
+            _ => return Err(DomainError::MalformedCbor),
+        };
+        Ok((major, argument))
+    }
+
+    fn read_sized(&mut self, len: u64) -> Result<&'a [u8], DomainError> {
+        let len = usize::try_from(len).map_err(|_| DomainError::MalformedCbor)?;
+        self.take(len)
+    }
+
+    fn read_text_body(&mut self, len: u64) -> Result<&'a str, DomainError> {
+        let bytes = self.read_sized(len)?;
+        std::str::from_utf8(bytes).map_err(|_| DomainError::MalformedCbor)
+    }
+
+    fn read_text(&mut self) -> Result<&'a str, DomainError> {
+        let (major, len) = self.read_head()?;
+        if major != MAJOR_TEXT {
+            return Err(DomainError::MalformedCbor);
+        }
+        self.read_text_body(len)
+    }
+
+    fn read_value(&mut self, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(DomainError::MalformedCbor);
+        }
+        let (major, argument) = self.read_head()?;
+        match major {
+            MAJOR_UINT => Ok(CborValue::Uint(argument)),
+            MAJOR_BYTES => Ok(CborValue::Bytes(self.read_sized(argument)?)),
+            MAJOR_TEXT => Ok(CborValue::Text(self.read_text_body(argument)?)),
+            MAJOR_ARRAY => self.read_text_list(argument),
+            MAJOR_MAP => self.read_map(argument, depth),
+            _ => Err(DomainError::MalformedCbor),
+        }
+    }
+
+    fn read_text_list(&mut self, count: u64) -> Result<CborValue<'a>, DomainError> {
+        let mut items = Vec::new();
+        for _ in 0..count {
+            items.push(self.read_text()?);
+        }
+        Ok(CborValue::TextList(items))
+    }
+
+    fn read_map(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let key = self.read_text()?;
+            let value = self.read_value(depth + 1)?;
+            entries.push((key, value));
+        }
+        Ok(CborValue::Map(entries))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

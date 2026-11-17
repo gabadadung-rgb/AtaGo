@@ -24,6 +24,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Uji `tests/decision.rs` (5 uji): jumlah dan nama kode REJECT, `ALREADY_APPLIED` bukan kode `admit()`, string segel.
 - Modul `envelope.rs`: `RawEnvelope` (field amplop sebagai byte mentah, SAD 4.5) dan `check_fixed_lengths`, pemeriksaan #1 `admit()` (panjang field salah = `MALFORMED`). Field step-up bersifat opsional, kewajibannya urusan pemeriksaan #12.
 - Uji `tests/admit_check_01.rs` (3 uji): amplop sah dengan dan tanpa approver, serta panjang salah (0, kurang 1, lebih 1) untuk setiap field.
+- `cbor::decode_deterministic` dan `DomainError::MalformedCbor`: pembaca CBOR ketat untuk pemeriksaan #2 `admit()`. Membaca longgar, mengodekan ulang dengan `encode`, lalu membandingkan dengan byte asli (ADR-0005).
+- Uji `tests/cbor_decode.rs` (17 uji) dan `tests/cbor_decode_golden.rs` (5 uji, memakai payload Vektor Emas 001).
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

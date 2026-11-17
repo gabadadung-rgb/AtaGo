@@ -20,6 +20,8 @@ pub enum DomainError {
     InvalidPublicKey,
     /// The Ed25519 signature does not match the message.
     BadSignature,
+    /// Bytes are not deterministic CBOR within the supported subset (SAD 4.1).
+    MalformedCbor,
 }
 
 impl fmt::Display for DomainError {
@@ -42,6 +44,9 @@ impl fmt::Display for DomainError {
             Self::CborLengthOverflow => write!(f, "Ukuran data terlalu besar untuk diproses."),
             Self::InvalidPublicKey => write!(f, "Kunci publik belum dapat dikenali."),
             Self::BadSignature => write!(f, "Tanda tangan belum cocok dengan data."),
+            Self::MalformedCbor => {
+                write!(f, "Data belum berupa CBOR deterministik yang sah.")
+            }
         }
     }
 }

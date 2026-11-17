@@ -1,4 +1,4 @@
-# ADR-0005: Pembaca CBOR ketat dengan cara kode ulang dan bandingkan
+# ADR-0010: Pembaca CBOR ketat dengan cara kode ulang dan bandingkan
 
 ## Konteks
 Pemeriksaan #2 `admit()` (SAD 5) harus menolak payload yang bukan CBOR deterministik (SAD 4.1, RFC 8949 §4.2.1). Aturan ini harus persis, karena dua implementasi yang berbeda soal bentuk sah akan berbeda soal event mana yang diterima.

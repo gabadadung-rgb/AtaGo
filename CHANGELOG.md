@@ -20,6 +20,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Varian `CborValue::TextList` dan fungsi `write_text_list` di `cbor.rs`: array CBOR definit berisi teks, urutan elemen dipertahankan (ADR-0009). Prasyarat Langkah 2 (sertifikat kapabilitas, ADR-0006).
 - 6 uji baru untuk `TextList` di `cbor.rs` (suite lib 7 menjadi 13).
 - ADR-0009: daftar teks pada encoder CBOR deterministik, dengan `TODO(spec)` soal daftar `actions` kosong dan batas panjang.
+- Modul `decision.rs`: enum `Decision` dan `RejectCode` (10 kode, urutan tabel SAD Bagian 5), `RejectCode::name()`, dan `Decision::seal_label()` (REJECT tidak disegel). Implementasi ADR-0005.
+- Uji `tests/decision.rs` (5 uji): jumlah dan nama kode REJECT, `ALREADY_APPLIED` bukan kode `admit()`, string segel.
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

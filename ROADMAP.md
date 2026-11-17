@@ -18,7 +18,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - `occurred_at` negatif: diputuskan ADR-0008 (tertangani pemeriksaan #9 `CLOCK_DRIFT`, tanpa aturan baru). `TODO(spec)` di `preimage.rs` dihapus saat Langkah 2.
 - Mode verifikasi Ed25519: **selesai**. ADR-0008 (`verify_strict`) sudah diimplementasikan di `signature.rs`, `TODO(spec)` dihapus, uji kunci lemah ditambahkan, Vektor Emas 001 dan 002 tetap hijau.
 - Skema v0.3.2 (Bagian 7.5) belum tersedia sebagai teks. Dibutuhkan untuk Langkah 5.
-- ADR-0005 (enum `Decision`, string segel), ADR-0006 (sertifikat kapabilitas), ADR-0007 (approver): diputuskan dan sudah masuk SAD v0.4.1 (Bagian 4.4, 4.7, 4.8, 5), belum diimplementasikan.
+- ADR-0005 (enum `Decision`, string segel): diimplementasikan di `decision.rs`. ADR-0006 (sertifikat kapabilitas) dan ADR-0007 (approver): diputuskan dan sudah masuk SAD v0.4.1 (Bagian 4.7, 4.8, 5), belum diimplementasikan.
 - ADR-0006 butuh perluasan encoder CBOR untuk daftar teks dan Vektor Emas sertifikat sebelum dipakai `admit()`. Urutan elemen `actions`, nama aksi, dan pencabutan sertifikat masih `TODO(spec)`.
 - ADR-0007 butuh Vektor Emas event step-up sebelum pemeriksaan #12.
 - Pemulihan perangkat setelah satu event di-REJECT dan arti "sudah diterima": `TODO(spec)` (ADR-0004).

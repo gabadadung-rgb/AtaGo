@@ -11,3 +11,6 @@ Langkah 1 membutuhkan BLAKE3 dan verifikasi Ed25519 murni (K1, K11). SAD tidak m
 ## Konsekuensi
 - Mode verifikasi ketat (penolakan input lemah atau malleable) belum ditentukan SAD dan ditandai `TODO(spec)` di `signature.rs`.
 - ML-DSA-65 belum dipakai pada Langkah 1.
+
+## Pembaruan
+Butir verifikasi Ed25519 di atas digantikan oleh ADR-0008: mode ketat (`verify_strict`).

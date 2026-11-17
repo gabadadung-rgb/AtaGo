@@ -25,3 +25,8 @@ pub const KEY_SCHEMA: &str = "schema";
 pub const KEY_TYPE: &str = "type";
 pub const KEY_BODY: &str = "body";
 pub const KEY_ACTOR_ID: &str = "actor_id";
+
+/// Domain-separation prefix for the device chain head (ADR-0004, frozen contract, 21 bytes).
+pub const DEVICE_HEAD_PREFIX: &[u8] = b"ATAGO_DEVICE_HEAD_V1:";
+/// Device chain head before the first event (K8, ADR-0004): 32 zero bytes, no hash, no prefix.
+pub const GENESIS_DEVICE_HEAD: [u8; HASH_LEN] = [0u8; HASH_LEN];

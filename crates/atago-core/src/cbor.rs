@@ -9,6 +9,7 @@ use crate::error::DomainError;
 const MAJOR_UINT: u8 = 0;
 const MAJOR_BYTES: u8 = 2;
 const MAJOR_TEXT: u8 = 3;
+const MAJOR_ARRAY: u8 = 4;
 const MAJOR_MAP: u8 = 5;
 const MAJOR_SHIFT: u8 = 5;
 const INLINE_MAX: u8 = 23;
@@ -23,6 +24,8 @@ pub enum CborValue<'a> {
     Uint(u64),
     Text(&'a str),
     Bytes(&'a [u8]),
+    /// Definite-length array of text strings. Order is kept as given.
+    TextList(Vec<&'a str>),
     Map(Vec<(&'a str, CborValue<'a>)>),
 }
 
@@ -70,6 +73,14 @@ fn write_bytes(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), DomainError> {
     Ok(())
 }
 
+fn write_text_list(items: &[&str], out: &mut Vec<u8>) -> Result<(), DomainError> {
+    write_head(MAJOR_ARRAY, len_to_u64(items.len())?, out);
+    for item in items {
+        write_text(item, out)?;
+    }
+    Ok(())
+}
+
 fn write_map(entries: &[(&str, CborValue<'_>)], out: &mut Vec<u8>) -> Result<(), DomainError> {
     let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
     for (key, value) in entries {
@@ -102,6 +113,7 @@ fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainErr
         }
         CborValue::Text(text) => write_text(text, out),
         CborValue::Bytes(bytes) => write_bytes(bytes, out),
+        CborValue::TextList(items) => write_text_list(items, out),
         CborValue::Map(entries) => write_map(entries, out),
     }
 }
@@ -161,5 +173,61 @@ mod tests {
     fn duplicate_map_key_is_rejected() {
         let map = CborValue::Map(vec![("a", CborValue::Uint(1)), ("a", CborValue::Uint(2))]);
         assert_eq!(encode(&map), Err(DomainError::DuplicateMapKey));
+    }
+
+    fn list_bytes(items: &[&str]) -> Result<Vec<u8>, DomainError> {
+        encode(&CborValue::TextList(items.to_vec()))
+    }
+
+    #[test]
+    fn empty_text_list_is_single_head_byte() -> Result<(), DomainError> {
+        assert_eq!(list_bytes(&[])?, vec![0x80]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_list_keeps_order_and_encodes_each_item() -> Result<(), DomainError> {
+        assert_eq!(
+            list_bytes(&["a", "bc"])?,
+            vec![0x82, 0x61, 0x61, 0x62, 0x62, 0x63]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_list_does_not_sort_or_deduplicate() -> Result<(), DomainError> {
+        assert_eq!(list_bytes(&["b", "a"])?, vec![0x82, 0x61, 0x62, 0x61, 0x61]);
+        assert_eq!(list_bytes(&["a", "a"])?, vec![0x82, 0x61, 0x61, 0x61, 0x61]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_list_item_length_is_counted_in_bytes() -> Result<(), DomainError> {
+        assert_eq!(list_bytes(&["\u{e9}"])?, vec![0x81, 0x62, 0xc3, 0xa9]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_list_head_uses_shortest_form_at_boundary() -> Result<(), DomainError> {
+        let mut expected_23 = vec![0x97];
+        for _ in 0..23 {
+            expected_23.extend_from_slice(&[0x61, 0x61]);
+        }
+        assert_eq!(list_bytes(&["a"; 23])?, expected_23);
+
+        let mut expected_24 = vec![0x98, 0x18];
+        for _ in 0..24 {
+            expected_24.extend_from_slice(&[0x61, 0x61]);
+        }
+        assert_eq!(list_bytes(&["a"; 24])?, expected_24);
+        Ok(())
+    }
+
+    #[test]
+    fn text_list_inside_map_follows_key_order() -> Result<(), DomainError> {
+        let map = CborValue::Map(vec![("actions", CborValue::TextList(vec!["a"]))]);
+        let expected = b"\xa1\x67actions\x81\x61a".to_vec();
+        assert_eq!(encode(&map)?, expected);
+        Ok(())
     }
 }

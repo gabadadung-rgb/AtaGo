@@ -17,6 +17,9 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Uji Vektor Emas 002: kepala perangkat dan event kedua penuh (`golden_vector_002.rs`, `golden_vector_002_event.rs`), dicocokkan dengan `hitung_vektor_002.py`.
 - ADR-0004 sampai ADR-0008 (ADR-0005 sampai 0007 baru keputusan tertulis, belum diimplementasikan).
 - Uji `signature.rs`: kunci publik lemah (titik identitas) dengan tanda tangan palsu ditolak, RFC 8032 tes 1 diterima, pesan berubah ditolak (ADR-0008).
+- Varian `CborValue::TextList` dan fungsi `write_text_list` di `cbor.rs`: array CBOR definit berisi teks, urutan elemen dipertahankan (ADR-0009). Prasyarat Langkah 2 (sertifikat kapabilitas, ADR-0006).
+- 6 uji baru untuk `TextList` di `cbor.rs` (suite lib 7 menjadi 13).
+- ADR-0009: daftar teks pada encoder CBOR deterministik, dengan `TODO(spec)` soal daftar `actions` kosong dan batas panjang.
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

@@ -25,7 +25,7 @@ Semua perubahan bersumber dari keputusan yang sudah dicatat di `docs/adr/`. Tida
 6. Bagian 4.9 (baru): Ed25519 diverifikasi dengan mode ketat. (Asal: ADR-0008)
 7. Bagian 5: masukan admit() memakai sertifikat mentah beserta kunci publik owner tenant, dan admit() memverifikasinya sendiri. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
 8. Bagian 5: enum tertutup Decision dan 10 kode REJECT. ALREADY_APPLIED adalah hasil worker, bukan hasil admit(). (Asal: ADR-0005)
-9. Bagian 9: Vektor Emas 002 tercatat. Vektor 003 dan 004 menyusul.
+9. Bagian 9: Vektor Emas 002 dikunci. Vektor 003 dan 004 menyusul.
 10. Bagian 14 (baru): daftar hal yang belum diputuskan.
 
 ### 0.2 Apa yang berubah dari v0.3.2 (teks v0.4.0, tidak diubah)
@@ -380,7 +380,7 @@ atago-sim memakai seed deterministik untuk kombinasi di atas, termasuk dua peran
 | Vektor | Isi | Status |
 |---|---|---|
 | 001 | Satu event genesis (bagian 4.1 sampai 4.3, 4.5) | Dikunci. `docs/vektor-emas-001.md` |
-| 002 | Event kedua, memakai rumus kepala perangkat bagian 4.6 | Tercatat. Wajib dibuat dan dicocokkan sebelum Langkah 2 dianggap mengunci rumus, dan wajib lolos mode ketat (ADR-0008). (Asal: 0004-device-chain-head-k14.md) |
+| 002 | Event kedua, memakai rumus kepala perangkat bagian 4.6 | Dikunci. Diuji oleh `crates/atago-core/tests/golden_vector_002.rs` dan `golden_vector_002_event.rs`. Wajib tetap lolos mode ketat (ADR-0008). (Asal: 0004-device-chain-head-k14.md) |
 | 003 | Menyusul | Belum ditulis. Dua kebutuhan sudah tercatat, nomornya belum ditetapkan: byte sertifikat kapabilitas (ADR-0006, setelah encoder mendukung daftar teks) dan event step-up (ADR-0007). |
 | 004 | Menyusul | Belum ditulis |
 

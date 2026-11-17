@@ -1,0 +1,13 @@
+# ADR-0003: Pustaka kriptografi Langkah 1
+
+## Konteks
+Langkah 1 membutuhkan BLAKE3 dan verifikasi Ed25519 murni (K1, K11). SAD tidak menyebut nama pustaka.
+
+## Keputusan
+- Hash: crate `blake3`.
+- Ed25519: crate `ed25519-dalek`. Produksi memakai verifikasi standar RFC 8032 (`verify`). Penandatanganan dipakai hanya pada uji, dengan seed publik RFC 8032.
+- Versi tepatnya dikunci oleh `Cargo.lock` yang di-commit.
+
+## Konsekuensi
+- Mode verifikasi ketat (penolakan input lemah atau malleable) belum ditentukan SAD dan ditandai `TODO(spec)` di `signature.rs`.
+- ML-DSA-65 belum dipakai pada Langkah 1.

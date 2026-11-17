@@ -1,0 +1,165 @@
+//! Minimal deterministic CBOR encoder (RFC 8949 section 4.2.1).
+//!
+//! Supported subset only: unsigned integer, byte string, text string, and map with
+//! text keys. No float, no indefinite length, no tags (SAD 4.1). Integers use the
+//! shortest form. Map keys are sorted by the bytewise order of their encodings.
+
+use crate::error::DomainError;
+
+const MAJOR_UINT: u8 = 0;
+const MAJOR_BYTES: u8 = 2;
+const MAJOR_TEXT: u8 = 3;
+const MAJOR_MAP: u8 = 5;
+const MAJOR_SHIFT: u8 = 5;
+const INLINE_MAX: u8 = 23;
+const AI_UINT8: u8 = 24;
+const AI_UINT16: u8 = 25;
+const AI_UINT32: u8 = 26;
+const AI_UINT64: u8 = 27;
+
+/// Value kinds accepted by the encoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CborValue<'a> {
+    Uint(u64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Map(Vec<(&'a str, CborValue<'a>)>),
+}
+
+/// Encode a value into deterministic CBOR bytes.
+pub fn encode(value: &CborValue<'_>) -> Result<Vec<u8>, DomainError> {
+    let mut out = Vec::new();
+    write_value(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_head(major: u8, value: u64, out: &mut Vec<u8>) {
+    let base = major << MAJOR_SHIFT;
+    if let Ok(small) = u8::try_from(value) {
+        if small <= INLINE_MAX {
+            out.push(base | small);
+        } else {
+            out.push(base | AI_UINT8);
+            out.push(small);
+        }
+    } else if let Ok(medium) = u16::try_from(value) {
+        out.push(base | AI_UINT16);
+        out.extend_from_slice(&medium.to_be_bytes());
+    } else if let Ok(large) = u32::try_from(value) {
+        out.push(base | AI_UINT32);
+        out.extend_from_slice(&large.to_be_bytes());
+    } else {
+        out.push(base | AI_UINT64);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn len_to_u64(len: usize) -> Result<u64, DomainError> {
+    u64::try_from(len).map_err(|_| DomainError::CborLengthOverflow)
+}
+
+fn write_text(text: &str, out: &mut Vec<u8>) -> Result<(), DomainError> {
+    write_head(MAJOR_TEXT, len_to_u64(text.len())?, out);
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn write_bytes(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), DomainError> {
+    write_head(MAJOR_BYTES, len_to_u64(bytes.len())?, out);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_map(entries: &[(&str, CborValue<'_>)], out: &mut Vec<u8>) -> Result<(), DomainError> {
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let mut key_bytes = Vec::new();
+        write_text(key, &mut key_bytes)?;
+        let mut value_bytes = Vec::new();
+        write_value(value, &mut value_bytes)?;
+        encoded.push((key_bytes, value_bytes));
+    }
+    encoded.sort_by(|left, right| left.0.cmp(&right.0));
+    if encoded
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+    {
+        return Err(DomainError::DuplicateMapKey);
+    }
+    write_head(MAJOR_MAP, len_to_u64(encoded.len())?, out);
+    for (key_bytes, value_bytes) in &encoded {
+        out.extend_from_slice(key_bytes);
+        out.extend_from_slice(value_bytes);
+    }
+    Ok(())
+}
+
+fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainError> {
+    match value {
+        CborValue::Uint(number) => {
+            write_head(MAJOR_UINT, *number, out);
+            Ok(())
+        }
+        CborValue::Text(text) => write_text(text, out),
+        CborValue::Bytes(bytes) => write_bytes(bytes, out),
+        CborValue::Map(entries) => write_map(entries, out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uint_bytes(n: u64) -> Result<Vec<u8>, DomainError> {
+        encode(&CborValue::Uint(n))
+    }
+
+    #[test]
+    fn uint_uses_shortest_form() -> Result<(), DomainError> {
+        assert_eq!(uint_bytes(1)?, vec![0x01]);
+        assert_eq!(uint_bytes(23)?, vec![0x17]);
+        assert_eq!(uint_bytes(24)?, vec![0x18, 0x18]);
+        assert_eq!(uint_bytes(255)?, vec![0x18, 0xff]);
+        assert_eq!(uint_bytes(256)?, vec![0x19, 0x01, 0x00]);
+        assert_eq!(uint_bytes(65_536)?, vec![0x1a, 0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            uint_bytes(4_294_967_296)?,
+            vec![0x1b, 0, 0, 0, 1, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_and_bytes_have_definite_length_heads() -> Result<(), DomainError> {
+        assert_eq!(encode(&CborValue::Text("sale"))?, b"\x64sale".to_vec());
+        let sixteen = [0xAAu8; 16];
+        let encoded = encode(&CborValue::Bytes(&sixteen))?;
+        assert_eq!(encoded.first(), Some(&0x50));
+        assert_eq!(encoded.len(), 17);
+        Ok(())
+    }
+
+    #[test]
+    fn map_keys_sorted_by_encoded_bytes_not_insertion_order() -> Result<(), DomainError> {
+        let forward = CborValue::Map(vec![
+            ("body", CborValue::Uint(0)),
+            ("type", CborValue::Uint(0)),
+            ("schema", CborValue::Uint(0)),
+        ]);
+        let reversed = CborValue::Map(vec![
+            ("schema", CborValue::Uint(0)),
+            ("type", CborValue::Uint(0)),
+            ("body", CborValue::Uint(0)),
+        ]);
+        assert_eq!(encode(&forward)?, encode(&reversed)?);
+        let expected = b"\xa3\x64body\x00\x64type\x00\x66schema\x00".to_vec();
+        assert_eq!(encode(&forward)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_map_key_is_rejected() {
+        let map = CborValue::Map(vec![("a", CborValue::Uint(1)), ("a", CborValue::Uint(2))]);
+        assert_eq!(encode(&map), Err(DomainError::DuplicateMapKey));
+    }
+}

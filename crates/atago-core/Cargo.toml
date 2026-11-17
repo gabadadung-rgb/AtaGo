@@ -1,0 +1,13 @@
+[package]
+name = "atago-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO core: frozen byte contract (SAD v0.4.0 section 4)"
+
+[dependencies]
+blake3 = "1.8.7"
+ed25519-dalek = "3.0.0"
+
+[dev-dependencies]
+hex = "0.4.3"

@@ -1,0 +1,25 @@
+//! atago-core: frozen byte contract of AtaGO (SAD v0.4.0, section 4).
+//!
+//! Step 1 scope: deterministic CBOR payload, device preimage, chain preimage,
+//! chain hash (BLAKE3) and pure Ed25519 verification. No SQL, no network, no clock.
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::fallible_impl_from
+)]
+
+pub mod cbor;
+pub mod chain_hash;
+pub mod constants;
+pub mod error;
+pub mod ids;
+pub mod payload;
+pub mod preimage;
+pub mod signature;

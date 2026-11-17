@@ -1,0 +1,43 @@
+//! The two preimages that must never be swapped (SAD 4.2 and 4.3).
+
+use crate::constants::{CHAIN_PREIMAGE_FIXED_LEN, DEVICE_PREIMAGE_FIXED_LEN};
+use crate::ids::{DeviceId, EventId, Hash32};
+
+// TODO(spec): SAD 4.1 does not say whether a negative occurred_at (before 1970) is valid.
+// The value is encoded as int64 big-endian two's complement without any check.
+
+/// Device preimage (signed by device and actor):
+/// device_id (16) || event_id (16) || device_prev_hash (32) || occurred_at (8) || payload.
+pub fn device_preimage(
+    device_id: &DeviceId,
+    event_id: &EventId,
+    device_prev_hash: &Hash32,
+    occurred_at_micros: i64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DEVICE_PREIMAGE_FIXED_LEN + payload.len());
+    out.extend_from_slice(device_id.as_bytes());
+    out.extend_from_slice(event_id.as_bytes());
+    out.extend_from_slice(device_prev_hash.as_bytes());
+    out.extend_from_slice(&occurred_at_micros.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Chain preimage (input of BLAKE3):
+/// prev_event_hash (32) || device_prev_hash (32) || event_id (16) || payload || occurred_at (8).
+pub fn chain_preimage(
+    prev_event_hash: &Hash32,
+    device_prev_hash: &Hash32,
+    event_id: &EventId,
+    payload: &[u8],
+    occurred_at_micros: i64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CHAIN_PREIMAGE_FIXED_LEN + payload.len());
+    out.extend_from_slice(prev_event_hash.as_bytes());
+    out.extend_from_slice(device_prev_hash.as_bytes());
+    out.extend_from_slice(event_id.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&occurred_at_micros.to_be_bytes());
+    out
+}

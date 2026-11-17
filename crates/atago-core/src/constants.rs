@@ -1,0 +1,27 @@
+//! Named constants. No magic numbers in logic (CLAUDE.md section 2).
+
+/// Raw UUID / ULID length in bytes (SAD 4.1).
+pub const UUID_LEN: usize = 16;
+/// Raw hash length in bytes (SAD 4.1).
+pub const HASH_LEN: usize = 32;
+/// `occurred_at` length in the preimage: int64 big-endian (SAD 4.1).
+pub const OCCURRED_AT_LEN: usize = 8;
+/// Ed25519 public key length in bytes.
+pub const ED25519_PUBKEY_LEN: usize = 32;
+/// Ed25519 signature length in bytes (SAD 4.5).
+pub const ED25519_SIG_LEN: usize = 64;
+/// ML-DSA-65 signature length in bytes (SAD 4.5). Not used in step 1.
+pub const MLDSA65_SIG_LEN: usize = 3309;
+/// Minimum payload `schema` value (SAD 4.1: integer >= 1).
+pub const MIN_SCHEMA_VERSION: u64 = 1;
+
+/// Fixed part of the device preimage: device_id || event_id || device_prev_hash || occurred_at.
+pub const DEVICE_PREIMAGE_FIXED_LEN: usize = UUID_LEN + UUID_LEN + HASH_LEN + OCCURRED_AT_LEN;
+/// Fixed part of the chain preimage: prev_event_hash || device_prev_hash || event_id || occurred_at.
+pub const CHAIN_PREIMAGE_FIXED_LEN: usize = HASH_LEN + HASH_LEN + UUID_LEN + OCCURRED_AT_LEN;
+
+/// Payload keys (SAD 4.1).
+pub const KEY_SCHEMA: &str = "schema";
+pub const KEY_TYPE: &str = "type";
+pub const KEY_BODY: &str = "body";
+pub const KEY_ACTOR_ID: &str = "actor_id";

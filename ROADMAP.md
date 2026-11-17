@@ -16,7 +16,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - K14: diputuskan ADR-0004 (prefix `ATAGO_DEVICE_HEAD_V1:`), dikunci Vektor Emas 002. Belum masuk SAD; revisi SAD v0.4.1 diperlukan sebelum Langkah 2.
 - K8: diresmikan ADR-0004. Belum masuk SAD; ikut revisi SAD v0.4.1.
 - `occurred_at` negatif: diputuskan ADR-0008 (tertangani pemeriksaan #9 `CLOCK_DRIFT`, tanpa aturan baru). `TODO(spec)` di `preimage.rs` dihapus saat Langkah 2.
-- Mode verifikasi Ed25519: diputuskan ADR-0008 (`verify_strict`). Kode `signature.rs` masih memakai `verify`; mengubahnya adalah tugas pertama sebelum `admit()`, lalu hapus `TODO(spec)`.
+- Mode verifikasi Ed25519: **selesai**. ADR-0008 (`verify_strict`) sudah diimplementasikan di `signature.rs`, `TODO(spec)` dihapus, uji kunci lemah ditambahkan, Vektor Emas 001 dan 002 tetap hijau.
 - Skema v0.3.2 (Bagian 7.5) belum tersedia sebagai teks. Dibutuhkan untuk Langkah 5.
 - ADR-0005 (enum `Decision`, string segel), ADR-0006 (sertifikat kapabilitas), ADR-0007 (approver): diputuskan, belum diimplementasikan.
 - ADR-0006 butuh perluasan encoder CBOR untuk daftar teks dan Vektor Emas sertifikat sebelum dipakai `admit()`. Urutan elemen `actions`, nama aksi, dan pencabutan sertifikat masih `TODO(spec)`.

@@ -16,9 +16,11 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Kepala rantai perangkat `next_device_head` dan konstanta `DEVICE_HEAD_PREFIX`, `GENESIS_DEVICE_HEAD` (ADR-0004, K8 dan K14).
 - Uji Vektor Emas 002: kepala perangkat dan event kedua penuh (`golden_vector_002.rs`, `golden_vector_002_event.rs`), dicocokkan dengan `hitung_vektor_002.py`.
 - ADR-0004 sampai ADR-0008 (ADR-0005 sampai 0007 baru keputusan tertulis, belum diimplementasikan).
+- Uji `signature.rs`: kunci publik lemah (titik identitas) dengan tanda tangan palsu ditolak, RFC 8032 tes 1 diterima, pesan berubah ditolak (ADR-0008).
 
 ### Changed
-- ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008. Kode `signature.rs` belum mengikuti.
+- ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.
+- `signature.rs` memakai `verify_strict` (ADR-0008). `TODO(spec)` mode verifikasi dihapus. Vektor Emas 001 dan 002 tetap hijau.
 
 ### Catatan
 - Entri di atas baru dianggap sah setelah `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, dan `cargo test` lulus. Lihat `ROADMAP.md`.

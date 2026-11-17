@@ -9,7 +9,7 @@ Langkah 1 membutuhkan BLAKE3 dan verifikasi Ed25519 murni (K1, K11). SAD tidak m
 - Versi tepatnya dikunci oleh `Cargo.lock` yang di-commit.
 
 ## Konsekuensi
-- Mode verifikasi ketat (penolakan input lemah atau malleable) belum ditentukan SAD dan ditandai `TODO(spec)` di `signature.rs`.
+- Mode verifikasi ketat (penolakan input lemah atau malleable) diputuskan oleh ADR-0008 dan sudah diimplementasikan di `signature.rs`. `TODO(spec)` terkait sudah dihapus.
 - ML-DSA-65 belum dipakai pada Langkah 1.
 
 ## Pembaruan

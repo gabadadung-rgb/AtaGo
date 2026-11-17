@@ -22,6 +22,8 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - ADR-0009: daftar teks pada encoder CBOR deterministik, dengan `TODO(spec)` soal daftar `actions` kosong dan batas panjang.
 - Modul `decision.rs`: enum `Decision` dan `RejectCode` (10 kode, urutan tabel SAD Bagian 5), `RejectCode::name()`, dan `Decision::seal_label()` (REJECT tidak disegel). Implementasi ADR-0005.
 - Uji `tests/decision.rs` (5 uji): jumlah dan nama kode REJECT, `ALREADY_APPLIED` bukan kode `admit()`, string segel.
+- Modul `envelope.rs`: `RawEnvelope` (field amplop sebagai byte mentah, SAD 4.5) dan `check_fixed_lengths`, pemeriksaan #1 `admit()` (panjang field salah = `MALFORMED`). Field step-up bersifat opsional, kewajibannya urusan pemeriksaan #12.
+- Uji `tests/admit_check_01.rs` (3 uji): amplop sah dengan dan tanpa approver, serta panjang salah (0, kurang 1, lebih 1) untuk setiap field.
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

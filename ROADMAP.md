@@ -103,3 +103,4 @@ Sebuah langkah tidak boleh ditandai Selesai selama skenario yang diserahkan kepa
 - Belum dikerjakan: `proptest` sebagai `dev-dependency` (butuh ADR sendiri dan uji kompilasi di laptop 4 GB), dan `cargo-fuzz` (syarat sebelum produksi, butuh Rust nightly dan mesin yang lebih kuat).
 - Revisi SAD yang menunggu: Bagian 9 mendapat kolom "dibuktikan pada langkah". Dibatch dengan revisi berikutnya.
 - Pemeriksaan #5 (ML-DSA-65) dan profil `production` masih `TODO(spec)`. Skenario Bagian 9 belum menguji profil `production`.
+- #5: 5b-1 dan 5b-2 selesai (fungsi `verify_mldsa65`, penjaga kunci degenerate, pemalsuan `t1 = 0`, Wycheproof dengan empat penyimpangan sadar terkunci per tcId; ADR-0034, ADR-0035; fmt, clippy, test hijau). 5c belum: `admit()` belum memanggil #5, jadi #5 belum Selesai.

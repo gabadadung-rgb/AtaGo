@@ -4,7 +4,7 @@
 Diterima (2026-11-18). Butir 1 sampai 3 (mode, konteks, ukuran), butir 7 (penjaga kunci degenerate)
 dan butir 11 (pembagian kerja) disetujui pemilik. Butir 1 sampai 3 menyentuh kontrak byte: setelah ada
 event bertanda tangan ML-DSA-65 yang tersimpan di perangkat offline, ketiganya tidak bisa diubah.
-Butir 8 sudah diisi hasil uji 5b-1.
+Butir 8 sudah diisi hasil uji 5b-1. Butir 10a sudah diisi hasil uji 5b-2.
 
 ## Konteks
 SAD v0.4.1 bagian 5 baris #5: "Produksi: ML-DSA-65 sah atas preimage yang sama", kode tolak
@@ -62,10 +62,24 @@ berpanjang benar, sehingga penolakannya baru terjadi saat verifikasi (ADR-0034).
    fitur diam-diam kehilangan pemeriksaan itu. Ini menggantikan butir 2 ADR-0034 (catatan ditambahkan di
    sana). Biaya terukur di ADR-0034: 9 paket dikompilasi, sekitar 9 detik, sekitar 200 MB.
 10. **Bukti tiga lapis (ADR-0034 butir 3).** Karena `ml-dsa` tidak diaudit independen:
-    a. Vektor Wycheproof `mldsa_65_verify_test.json` (210 kasus, 79 sah dan 131 tidak sah). Berkas JSON
-       asli disimpan apa adanya, dibaca dengan `serde_json` sebagai `dev-dependency`. Versi dan SHA-256
-       berkas dicatat di ADR ini saat 5b-2. Aturan penilaian: tanda tangan diterima hanya bila kasusnya sah
-       **dan** konteksnya kosong; kasus berkonteks wajib ditolak.
+    a. Vektor Wycheproof `mldsa_65_verify_test.json` (210 kasus, 79 sah dan 131 tidak sah), commit
+       `65ca494727a52944c204441c860b039e6786b99b` (diunduh 2026-11-18), SHA-256
+       `1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034`. Berkas asli disimpan apa
+       adanya di `tests/wycheproof/` bersama LICENSE (Apache-2.0) dan `SOURCE.md`; dibaca dengan
+       `serde_json` sebagai `dev-dependency` (tidak ada di graf produksi, diperiksa dengan
+       `cargo tree -e normal,build`).
+       Hasil (`tests/mldsa_wycheproof.rs`, 2026-11-18):
+       - `ml-dsa` mentah, tanpa penjaga, selaras dengan Wycheproof pada 205 dari 210 kasus (ketidakcocokan:
+         nol). Lima kasus dilewati karena konteksnya lebih dari 255 byte (flag `InvalidContext`),
+         dan kode kita tidak pernah meneruskan konteks.
+       - `verify_mldsa65` menolak seluruh 131 kasus tidak sah dan menerima 75 dari 79 kasus sah.
+       - Penyimpangan sadar tepat empat kasus, dikunci per tcId di uji:
+         * tcId 73 dan 161: kunci dengan `t1` semua nol (flag `ZeroPublicKey`, sah menurut Wycheproof),
+           ditolak penjaga butir 7. Wycheproof sendiri menyatakan kunci seperti itu memudahkan
+           pemalsuan dan bukan urusan algoritma verifikasi.
+         * tcId 3 dan 4: tanda tangan sah di bawah konteks tidak kosong, ditolak butir 2.
+       Aturan penilaian: tanda tangan diterima hanya bila kasusnya sah, konteksnya kosong, dan kuncinya
+       tidak degenerate. Penyimpangan kelima membuat uji gagal.
     b. Pembanding independen: tanda tangan buatan `dilithium-py` atas preimage perangkat yang dirakit dari
        field amplop, termasuk pemalsuan `t1 = 0` dan kunci nol.
     c. Masukan acak dan rusak tidak boleh panik (gaya ADR-0033, `SplitMix64`).
@@ -105,4 +119,6 @@ berpanjang benar, sehingga penolakannya baru terjadi saat verifikasi (ADR-0034).
 - Satu verifikasi sekitar 4,3 ms dan satu pemuatan kunci sekitar 18 ms pada profil debug (ADR-0034).
   Pemuatan kunci per event perlu dipertimbangkan oleh pemanggil `admit()` di Langkah 6.
 - Peringatan `unused dependency ml-dsa` dari 5a hilang begitu `src/` memakai pustaka itu.
+- Wycheproof menandai 51 kasus `ZeroPublicKey` (2 sah, 49 tidak sah). Hanya 2 yang sah menyimpang dari
+  aturan kita, keduanya disengaja (butir 7).
 - Di luar cakupan: `admit()` memanggil #5, profil, skema `mldsa65_pub` di database, dan keystore klien.

@@ -21,6 +21,8 @@ pub mod chain_hash;
 pub mod constants;
 pub mod decision;
 pub mod device_head;
+pub mod device_known_check;
+pub mod device_record;
 pub mod device_sig_check;
 pub mod envelope;
 pub mod error;

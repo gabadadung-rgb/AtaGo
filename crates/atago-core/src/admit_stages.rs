@@ -82,10 +82,17 @@ pub struct Shaped<'a> {
     view: PayloadView<'a>,
     payload: &'a [u8],
     occurred_at_micros: i64,
+    registry: &'a TypeRegistry,
     fields: TypedEnvelope,
 }
 
 impl<'a> Shaped<'a> {
+    /// The registry used by check #3. Check #12 reads it from here, so #3 and #12 cannot
+    /// use two different registries (ADR-0030).
+    pub fn registry(&self) -> &'a TypeRegistry {
+        self.registry
+    }
+
     pub fn root(&self) -> &CborValue<'a> {
         &self.root
     }
@@ -145,6 +152,7 @@ pub fn check_shape<'a>(input: &ShapeInput<'a>) -> Result<Shaped<'a>, RejectCode>
         view,
         payload: input.payload,
         occurred_at_micros: input.occurred_at_micros,
+        registry: input.registry,
         fields,
     })
 }

@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan.** Kode #1 sampai #15 lengkap, termasuk #5 ML-DSA-65 pada profil Production (ADR-0037, f57591f). Skenario Bagian 9 nomor 1 sampai 9 dan separuh nomor 17 hijau pada Foundation dan Production. Belum Selesai karena belum siap produksi (lihat "Syarat produksi `admit()`") |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan.** Kode #1 sampai #15 lengkap, termasuk #5 ML-DSA-65 pada profil Production (ADR-0037, f57591f). Skenario Bagian 9 nomor 1 sampai 9 dan separuh nomor 17 hijau pada Foundation dan Production. ADR-0041 butir 3 (`reversal_of == event_id` → `MALFORMED`) diimplementasikan (`9405f84`). Belum Selesai karena belum siap produksi (lihat "Syarat produksi `admit()`") |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -26,7 +26,8 @@ Semuanya `TODO(spec)`. Tidak ada yang boleh ditebak di kode.
 - Aktor tak dikenal: sementara `BAD_ACTOR_SIG` (ADR-0029). Kode tolak khusus dan `actors.status` belum diputuskan.
 - Nama aksi `approve` bertabrakan dengan nama tipe (ADR-0022). Putuskan sebelum tipe pertama didaftarkan, karena nama aksi masuk byte sertifikat yang ditandatangani.
 - Pencabutan sertifikat sebelum `not_after` (ADR-0006, 0021).
-- Reversal (ADR-0024, 0031, 0041): reversal ganda untuk satu induk membalik jurnal dua kali (risiko uang). **Diputuskan oleh ADR-0041, implementasi belum, belum masuk SAD:** reversal kedua dan seterusnya dikarantina dengan alasan `DUPLICATE_REVERSAL` (alasan karantina milik worker dan skema, bukan `RejectCode`), dan `reversal_of` yang sama dengan `event_id` sendiri adalah `MALFORMED`. Bentuk kolom, indeks, dan penyimpanan alasan karantina menunggu skema v0.3.2. Siapa memverifikasi pembalikan arah jurnal induk masih belum jelas.
+- Reversal ganda (ADR-0024, ADR-0031, ADR-0041 butir 1 dan 2): reversal kedua dan seterusnya untuk satu induk membalik jurnal dua kali (risiko uang). **Diputuskan oleh ADR-0041 butir 1, implementasi belum, belum masuk SAD:** reversal kedua dan seterusnya dikarantina dengan alasan `DUPLICATE_REVERSAL` (alasan karantina milik worker dan skema, bukan `RejectCode`). Bentuk kolom, indeks, dan penyimpanan alasan karantina menunggu skema v0.3.2 (Langkah 5) dan worker (Langkah 6). Siapa memverifikasi pembalikan arah jurnal induk masih belum jelas.
+- `reversal_of` sama dengan `event_id` sendiri (ADR-0041 butir 3): **diputuskan, diimplementasikan (`9405f84`), belum masuk SAD.** Pemeriksaan `check_reversal_not_self` di `reversal_check.rs`, dipanggil dari `decide_causal` setelah #14 sebelum #13. `reversal_of == event_id` → `MALFORMED`. Revisi SAD 5.1 dibatch ke v0.4.3. Pemulihan perangkat setelah `REJECT` masih menunggu ADR-0004.
 - Pending dan karantina (ADR-0024, 0025, 0027, 0031): batas jumlah event pending per tenant, ulangan `admit()` pada event pending bisa menolak event sah lewat #9 atau #8, pelepasan karantina saat perangkat kembali ACTIVE, status saat ini versus status saat `occurred_at`, dan batas horizon perangkat STALE.
 - `entry_id` ganda (ADR-0040): **diputuskan, implementasi belum, belum masuk SAD.** Ganda di dalam satu event ditolak #10 sebagai `UNBALANCED` (menggantikan ADR-0019 butir 10). Ganda antar-event dalam satu tenant dijaga skema (Langkah 5), dan galat uniknya tidak boleh memicu retry rantai (kontrak worker, Langkah 6). Terbuka: hasil akhir event yang bentrok antar-event (REJECT di worker atau karantina).
 - Batas ukuran payload, jumlah baris `entries`, ukuran sertifikat, jumlah aksi, panjang teks aksi, dan kedalaman sarang.
@@ -38,9 +39,10 @@ Semuanya `TODO(spec)`. Tidak ada yang boleh ditebak di kode.
 
 ## Implementasi tertunda dari ADR yang sudah diputuskan
 Hanya dokumen yang berubah. Kode belum disentuh.
-- ADR-0040 dan ADR-0041: belum diimplementasikan. Saat dikerjakan, uji `admit_reversal.rs:173` dan kasus `admit_check_10.rs:154` akan berubah.
-- Fixture `reversal_of_self` hanya dipakai `admit_reversal.rs` (grep di berkas sidik jari kosong), jadi sidik jari tampaknya tidak terdampak. Dipastikan lagi saat implementasi.
-- Keputusan ini belum diratifikasi ke SAD v0.4.2. Butir Bagian 14 tetap terbuka sampai SAD direvisi dan kodenya ada.
+- ADR-0040 (`entry_id` ganda → `UNBALANCED`): belum diimplementasikan. Saat dikerjakan, kasus `admit_check_10.rs:154` akan berubah.
+- ADR-0041 butir 1 dan 2 (`DUPLICATE_REVERSAL`, bentuk kolom karantina): belum diimplementasikan, menunggu skema v0.3.2 (Langkah 5) dan worker (Langkah 6).
+- ADR-0041 butir 3 (self-reversal `MALFORMED`): **sudah diimplementasikan (`9405f84`).** Uji `admit_reversal.rs:173` diganti menjadi `a_reversal_of_its_own_event_id_is_malformed`, ditambah uji presedensi #14 dan uji "evidence tidak mengubah hasil". Fixture `reversal_of_self` hanya dipakai `admit_reversal.rs` dan `hitung_vektor_tahap_d.py`; sidik jari tidak berubah (`admit_determinism` dan `admit_determinism_production` hijau tanpa menyentuh berkas terkunci).
+- Keputusan ADR-0040 dan ADR-0041 butir 1-2 belum diratifikasi ke SAD v0.4.2. ADR-0041 butir 3 juga belum; revisi SAD 5.1, 7.3/7.4, dan 14 dibatch ke v0.4.3. Butir Bagian 14 tetap terbuka untuk yang belum diratifikasi.
 
 ## Kontrak untuk Langkah 6 (SAD 5.5)
 - `None` pada rekaman aktor, sertifikat aktor, atau material approver berarti "sudah dicari dan memang tidak ada". Galat pencarian database wajib ditangani pemanggil tanpa memanggil `admit()`.
@@ -63,4 +65,5 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - #5 pada `admit()` lewat `AdmitProfile` (ADR-0036). Foundation digerbang fitur `foundation-ed25519`, Production selalu dikompilasi.
 - D2: tabel "kegagalan pertama menang" (75 pasangan), skenario Bagian 9, uji ketahanan (11 uji), dan determinisme dengan sidik jari keputusan (ADR-0033).
 - 5c-2 (ADR-0037): sidik jari Production `e33ea560...0f99` (532 keputusan) dikunci. Perubahan perilaku `admit()` yang disengaja mengubah sidik jari dan hanya boleh dikunci ulang lewat ADR baru.
+- D3 (`9405f84`): ADR-0041 butir 3 — `check_reversal_not_self` di `reversal_check.rs`, dipanggil dari `decide_causal` setelah #14 sebelum #13. `reversal_of == event_id` → `MALFORMED`. `admit_reversal` 7/7; sidik jari tidak berubah.
 - Fixture: `hitung_vektor_tahap_c.py` dan `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_c/mod.rs` dan `tests/vector_tahap_d/mod.rs`.

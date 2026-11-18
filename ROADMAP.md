@@ -22,7 +22,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - ADR-0006 butuh perluasan encoder CBOR untuk daftar teks dan Vektor Emas sertifikat sebelum dipakai `admit()`. Urutan elemen `actions`, nama aksi, dan pencabutan sertifikat masih `TODO(spec)`.
 - ADR-0007: Vektor Emas 004 (event step-up) dikunci dan dipakai #12. Selesai (ADR-0023).
 - Pemulihan perangkat setelah satu event di-REJECT dan arti "sudah diterima": `TODO(spec)` (ADR-0004).
-- Urutan #4 (tanda tangan perangkat) versus #7 (perangkat terdaftar): kunci publik #4 berasal dari rekaman yang menentukan #7. Diputuskan saat `admit()` dirakit (ADR-0016, opsi C); mungkin perlu revisi SAD.
+- Urutan #4 versus #7: **ditutup** ADR-0027 (rekaman perangkat dicari lebih dulu, `UNKNOWN_DEVICE` sebelum #4). SAD bagian 5 perlu catatan, dibatch dengan revisi berikutnya.
 
 ## Terbuka dari #9 (ADR-0018)
 - Perakitan `admit()`: pertimbangkan pembungkus tipe untuk mikrodetik Unix agar `occurred_at` dan `clock_now` tidak tertukar.
@@ -52,7 +52,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Vektor Emas bernomor untuk event ber-`reversal_of` ditunda sampai perakitan `admit()` (ADR-0024 butir 8).
 
 ## Terbuka dari #14 (ADR-0025)
-- Urutan #13 dan #14: reversal tanpa induk dari perangkat REVOKED lebih dulu menjadi PENDING_CAUSAL, bukan QUARANTINE, dan baru dikarantina setelah `admit()` diulang (SAD 7.4). Menyangkut keamanan uang; putuskan sebelum perakitan `admit()`, paling lambat sebelum Langkah 5 (`TODO(spec)`).
+- Urutan #13 dan #14: **ditutup** ADR-0027 (#14 berjalan sebelum #13, perangkat REVOKED atau STALE langsung QUARANTINE). SAD bagian 5 perlu penukaran baris 13 dan 14, dibatch dengan revisi berikutnya.
 - Status yang dipakai adalah status saat ini, bukan status pada `occurred_at`. Event sah yang dibuat sebelum pencabutan tetapi disinkronkan sesudahnya ikut dikarantina (`TODO(spec)`).
 - Perangkat STALE yang menyinkronkan event lama: batas "horizon" belum ada (SAD bagian 11, ADR 002).
 - Nasib event yang sudah dikarantina bila perangkat kembali ACTIVE lewat heartbeat (SAD 8.1) belum ditulis.
@@ -60,7 +60,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Revisi SAD yang menunggu: bagian 5 baris 14 dan bagian 8.1, dibatch dengan revisi berikutnya.
 
 ## Terbuka dari perakitan (ADR-0026)
-- Dua keputusan urutan menunggu pemilik SAD sebelum irisan B dan D: #4 versus #7 (ADR-0016, opsi C) dan #13 versus #14 (ADR-0025). Usulan dan rekomendasi ada di `usulan-urutan-admit.md`.
+- Dua keputusan urutan sudah diputuskan (ADR-0027). Irisan B memakai urutan #7, #4, #6, #8. Irisan D memakai #14 sebelum #13.
 - Syarat irisan D: tabel "kegagalan pertama menang" (dua cacat sekaligus untuk tiap pasangan bertetangga), uji bahwa `check_journal` dan `extract_reversal_parent` hanya dipanggil setelah #2 lolos, uji bahwa `approver_actor_id` dibaca dari amplop, dan 17 skenario Bagian 9.
 - Tidak ada fungsi publik `admit()` sampai irisan D. Tahap berikutnya menerima nilai bukti tahap sebelumnya (`Shaped`).
 - Profil `production` yang wajib menolak tanda tangan ML-DSA-65 bernilai nol dan profil uji `foundation-ed25519` belum diimplementasikan (bersama #5, `TODO(spec)`).

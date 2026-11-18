@@ -23,3 +23,6 @@ berubah apa pun keputusannya.
 ## Konsekuensi
 - Semua pemeriksaan tetap fungsi murni yang berdiri sendiri.
 - Pemeriksaan #14 harus membaca `DeviceStatus` dari rekaman yang sama.
+
+## Status
+Pertanyaan urutan #4 versus #7 ditutup oleh ADR-0027: rekaman perangkat dicari lebih dulu, `UNKNOWN_DEVICE` sebelum #4.

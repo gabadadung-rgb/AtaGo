@@ -32,3 +32,6 @@ dibuat), dan bagaimana #14 berinteraksi dengan #13.
   - Nasib event yang sudah dikarantina bila perangkat kembali ACTIVE lewat heartbeat (SAD 8.1).
 - SAD perlu direvisi: bagian 5 baris 14 (status saat ini) dan bagian 8.1. Dibatch dengan revisi berikutnya.
 - Di luar cakupan: job pembuat STALE, penulisan `quarantined_deltas` (Langkah 5 dan 6), perakitan `admit()`.
+
+## Status
+`TODO(spec)` urutan #13 dan #14 ditutup oleh ADR-0027: #14 berjalan sebelum #13, sehingga perangkat REVOKED atau STALE langsung `QUARANTINE`. Fungsi `check_device_status` tidak berubah.

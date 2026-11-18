@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #13 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #14 dan #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -39,3 +39,14 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Kunci publik approver sama dengan kunci aktor tidak dilarang SAD (Vektor Emas 004 A6). Uji hanya mencatat perilakunya.
 - Tabrakan nama aksi `approve` dengan nama tipe event (ADR-0022): perlu revisi SAD. Nama aksi dan nama tipe berisiko hanyalah fixture.
 - Perakitan `admit()`: uji bahwa `check_step_up` hanya dipanggil setelah #11 lolos, dan bahwa `approver_actor_id` dibaca dari amplop, bukan dari `body`.
+
+## Terbuka dari #13 (ADR-0024)
+- Reversal ganda untuk satu induk membalik jurnal dua kali. Risiko uang; penegakannya di skema. Putuskan sebelum Langkah 5 (`TODO(spec)`).
+- Arti "induk sudah masuk" (`ParentLookup::Found`): apakah induk berstatus QUARANTINE dihitung? SAD 5.1 belum menjawab. Kode #13 tidak terpengaruh, tetapi pemanggil (worker, Langkah 6) membutuhkannya.
+- `reversal_of` sama dengan `event_id` sendiri akan pending selamanya. #13 tidak menolaknya karena tidak tahu `event_id` (uji karakterisasi, `TODO(spec)`).
+- Ulangan `admit()` pada event pending (SAD 7.4) bisa menolak event sah lewat #9 (jam lewat 15 menit) atau #8 (kepala perangkat).
+- Batas jumlah event pending per tenant belum ditentukan.
+- Pembalikan arah jurnal induk (SAD 5.1): `admit()` tidak punya entri induk sebagai masukan, jadi belum jelas siapa yang memverifikasi.
+- Revisi SAD yang menunggu: 5.1 (tipe dan nama kunci `reversal_of`, bstr 16 byte) dan Bagian 14. Dibatch dengan revisi berikutnya.
+- Perakitan `admit()`: uji bahwa `extract_reversal_parent` hanya dipanggil setelah #2 lolos, dan bahwa `ParentMissing` dipetakan ke `Decision::PendingCausal`.
+- Vektor Emas bernomor untuk event ber-`reversal_of` ditunda sampai perakitan `admit()` (ADR-0024 butir 8).

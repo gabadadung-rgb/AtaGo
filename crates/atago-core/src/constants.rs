@@ -85,3 +85,7 @@ pub const KEY_NOT_AFTER: &str = "not_after";
 pub const APPROVE_ACTION: &str = "approve";
 /// Domain-separation prefix of the approver signature (SAD 4.8, ADR-0007, frozen contract, 17 bytes).
 pub const APPROVE_SIGNATURE_PREFIX: &[u8] = b"ATAGO_APPROVE_V1:";
+
+/// Payload body key naming the event that this event reverses (SAD 5.1, ADR-0024). Value is a
+/// byte string of `UUID_LEN` bytes: the parent `event_id`. Signed, so frozen.
+pub const KEY_REVERSAL_OF: &str = "reversal_of";

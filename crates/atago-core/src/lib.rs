@@ -34,6 +34,7 @@ pub mod journal_check;
 pub mod payload;
 pub mod payload_shape;
 pub mod preimage;
+pub mod reversal_check;
 pub mod signature;
 pub mod step_up_check;
 pub mod type_registry;

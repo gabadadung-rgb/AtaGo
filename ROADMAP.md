@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#4, #6, #7, #8), C (#9 sampai #12), D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12), D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -64,3 +64,9 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Syarat irisan D: tabel "kegagalan pertama menang" (dua cacat sekaligus untuk tiap pasangan bertetangga), uji bahwa `check_journal` dan `extract_reversal_parent` hanya dipanggil setelah #2 lolos, uji bahwa `approver_actor_id` dibaca dari amplop, dan 17 skenario Bagian 9.
 - Tidak ada fungsi publik `admit()` sampai irisan D. Tahap berikutnya menerima nilai bukti tahap sebelumnya (`Shaped`).
 - Profil `production` yang wajib menolak tanda tangan ML-DSA-65 bernilai nol dan profil uji `foundation-ed25519` belum diimplementasikan (bersama #5, `TODO(spec)`).
+
+## Terbuka dari irisan B (ADR-0028)
+- `occurred_at` belum bagian dari `Shaped`. Diusulkan masuk `ShapeInput` dan `Shaped` sebelum irisan C, agar #4, #6, dan #9 membacanya dari satu nilai bukti.
+- Kunci publik aktor dari pemanggil belum diikat ke `actor_id` di payload. Butuh `ActorRecord` dan kode tolak untuk aktor tak dikenal: `TODO(spec)`, SAD belum menyebutnya. Putuskan sebelum irisan C.
+- #5 (ML-DSA-65) tetap ditunda.
+- Urutan #7, #4, #6, #8 baru terbukti per tahap. Urutan keseluruhan terbukti di irisan D.

@@ -1,13 +1,24 @@
-//! admit() assembly stages (SAD section 5; ADR-0026).
+//! admit() assembly stages (SAD section 5; ADR-0026, ADR-0027, ADR-0028).
 //!
 //! Each stage runs a block of checks in SAD order and stops at the first failure. There is no
 //! partial `admit()`: a function that returned `ADMIT_LEDGER` before every check exists would
 //! admit unchecked events. A later stage takes the proof value of the earlier one, so running
 //! stages out of order does not compile.
+//!
+//! The proof values carry the event itself, typed once after check #1. A later stage reads the
+//! event from the proof and never from a second input, so a proof cannot be paired with the
+//! fields of another event.
 
+use crate::actor_sig_check::check_actor_signature;
 use crate::cbor::CborValue;
+use crate::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
 use crate::decision::RejectCode;
+use crate::device_chain_check::check_device_chain;
+use crate::device_known_check::check_device_registered;
+use crate::device_record::DeviceRecord;
+use crate::device_sig_check::check_device_signature;
 use crate::envelope::{check_fixed_lengths, RawEnvelope};
+use crate::ids::{ActorId, DeviceId, EventId, Hash32};
 use crate::payload_shape::{decode_payload, PayloadView};
 use crate::type_registry::{check_known_type, TypeRegistry};
 
@@ -19,12 +30,55 @@ pub struct ShapeInput<'a> {
     pub registry: &'a TypeRegistry,
 }
 
-/// Proof that checks #1 to #3 passed. Only `check_shape` can build it. It keeps the decoded
-/// payload tree, so later checks (#10, #13) do not decode again.
+/// Envelope fields converted to typed values. Built only after check #1 passed, so every
+/// conversion succeeds. A failure is mapped to MALFORMED and is unreachable in practice.
+#[derive(Debug)]
+struct TypedEnvelope {
+    event_id: EventId,
+    device_id: DeviceId,
+    device_prev_hash: Hash32,
+    sig_ed25519: [u8; ED25519_SIG_LEN],
+    sig_actor_ed25519: [u8; ED25519_SIG_LEN],
+    sig_approver_ed25519: Option<[u8; ED25519_SIG_LEN]>,
+    approver_actor_id: Option<ActorId>,
+}
+
+fn signature_array(bytes: &[u8]) -> Result<[u8; ED25519_SIG_LEN], RejectCode> {
+    <[u8; ED25519_SIG_LEN]>::try_from(bytes).map_err(|_| RejectCode::Malformed)
+}
+
+impl TypedEnvelope {
+    fn parse(envelope: &RawEnvelope<'_>) -> Result<Self, RejectCode> {
+        let malformed = |_| RejectCode::Malformed;
+        Ok(Self {
+            event_id: EventId::try_from_slice(envelope.event_id).map_err(malformed)?,
+            device_id: DeviceId::try_from_slice(envelope.device_id).map_err(malformed)?,
+            device_prev_hash: Hash32::try_from_slice(envelope.device_prev_hash)
+                .map_err(malformed)?,
+            sig_ed25519: signature_array(envelope.sig_ed25519)?,
+            sig_actor_ed25519: signature_array(envelope.sig_actor_ed25519)?,
+            sig_approver_ed25519: envelope
+                .sig_approver_ed25519
+                .map(signature_array)
+                .transpose()?,
+            approver_actor_id: envelope
+                .approver_actor_id
+                .map(ActorId::try_from_slice)
+                .transpose()
+                .map_err(malformed)?,
+        })
+    }
+}
+
+/// Proof that checks #1 to #3 passed. Only `check_shape` can build it. It keeps the payload
+/// bytes, the decoded payload tree (so #10 and #13 do not decode again) and the typed envelope
+/// fields (so #7, #4, #6, #8, #11 and #12 do not convert again).
 #[derive(Debug)]
 pub struct Shaped<'a> {
     root: CborValue<'a>,
     view: PayloadView<'a>,
+    payload: &'a [u8],
+    fields: TypedEnvelope,
 }
 
 impl<'a> Shaped<'a> {
@@ -35,6 +89,40 @@ impl<'a> Shaped<'a> {
     pub fn view(&self) -> &PayloadView<'a> {
         &self.view
     }
+
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    pub fn event_id(&self) -> &EventId {
+        &self.fields.event_id
+    }
+
+    pub fn device_id(&self) -> &DeviceId {
+        &self.fields.device_id
+    }
+
+    pub fn device_prev_hash(&self) -> &Hash32 {
+        &self.fields.device_prev_hash
+    }
+
+    pub fn sig_ed25519(&self) -> &[u8; ED25519_SIG_LEN] {
+        &self.fields.sig_ed25519
+    }
+
+    pub fn sig_actor_ed25519(&self) -> &[u8; ED25519_SIG_LEN] {
+        &self.fields.sig_actor_ed25519
+    }
+
+    /// Present only for step-up events (SAD 4.5). Read from the envelope, never from `body`.
+    pub fn sig_approver_ed25519(&self) -> Option<&[u8; ED25519_SIG_LEN]> {
+        self.fields.sig_approver_ed25519.as_ref()
+    }
+
+    /// Present only for step-up events (SAD 4.5). Read from the envelope, never from `body`.
+    pub fn approver_actor_id(&self) -> Option<&ActorId> {
+        self.fields.approver_actor_id.as_ref()
+    }
 }
 
 /// Checks #1 (fixed lengths), #2 (deterministic CBOR and required keys) and #3 (known type),
@@ -43,5 +131,75 @@ pub fn check_shape<'a>(input: &ShapeInput<'a>) -> Result<Shaped<'a>, RejectCode>
     check_fixed_lengths(&input.envelope)?;
     let (root, view) = decode_payload(input.payload)?;
     check_known_type(&view, input.registry)?;
-    Ok(Shaped { root, view })
+    let fields = TypedEnvelope::parse(&input.envelope)?;
+    Ok(Shaped {
+        root,
+        view,
+        payload: input.payload,
+        fields,
+    })
+}
+
+/// What checks #7, #4, #6 and #8 need besides the event. The caller supplies the registry
+/// record, the actor key and the device head (SAD section 5 inputs); `admit()` computes none
+/// of them. `occurred_at_micros` is signed, so a value that is not the event's own fails #4.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceStageInput<'a> {
+    pub device_record: Option<&'a DeviceRecord>,
+    pub actor_public_key: &'a [u8; ED25519_PUBKEY_LEN],
+    pub device_head: &'a Hash32,
+    pub occurred_at_micros: i64,
+}
+
+/// Proof that #7, #4, #6 and #8 passed. Only `check_device_stage` can build it. It borrows the
+/// `Shaped` proof of the same event, so the next stage reads the event and the registry
+/// record from one place.
+#[derive(Debug)]
+pub struct Authenticated<'s, 'a> {
+    shaped: &'s Shaped<'a>,
+    device_record: &'a DeviceRecord,
+}
+
+impl<'s, 'a> Authenticated<'s, 'a> {
+    pub fn shaped(&self) -> &'s Shaped<'a> {
+        self.shaped
+    }
+
+    pub fn device_record(&self) -> &'a DeviceRecord {
+        self.device_record
+    }
+}
+
+/// Checks #7, #4, #6 and #8 in ADR-0027 order. Runs after `check_shape`. The first failure
+/// wins. A REVOKED or STALE device with valid crypto passes: its status is check #14.
+/// Check #5 (ML-DSA-65) is not run here: `TODO(spec)` in ADR-0026.
+pub fn check_device_stage<'s, 'a>(
+    shaped: &'s Shaped<'a>,
+    input: &DeviceStageInput<'a>,
+) -> Result<Authenticated<'s, 'a>, RejectCode> {
+    check_device_registered(shaped.device_id(), input.device_record)?;
+    let record = input.device_record.ok_or(RejectCode::UnknownDevice)?;
+    check_device_signature(
+        &record.ed25519_pub,
+        shaped.device_id(),
+        shaped.event_id(),
+        shaped.device_prev_hash(),
+        input.occurred_at_micros,
+        shaped.payload(),
+        shaped.sig_ed25519(),
+    )?;
+    check_actor_signature(
+        input.actor_public_key,
+        shaped.device_id(),
+        shaped.event_id(),
+        shaped.device_prev_hash(),
+        input.occurred_at_micros,
+        shaped.payload(),
+        shaped.sig_actor_ed25519(),
+    )?;
+    check_device_chain(shaped.device_prev_hash(), input.device_head)?;
+    Ok(Authenticated {
+        shaped,
+        device_record: record,
+    })
 }

@@ -3,6 +3,7 @@
 //! are handled by check #14. Every rejection is paired with an accepted control, so an
 //! always-reject or always-accept stub fails.
 
+use atago_core::constants::ED25519_PUBKEY_LEN;
 use atago_core::decision::RejectCode;
 use atago_core::device_known_check::check_device_registered;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
@@ -20,6 +21,7 @@ fn record(raw: [u8; 16], status: DeviceStatus) -> DeviceRecord {
     DeviceRecord {
         device_id: DeviceId::from_bytes(raw),
         status,
+        ed25519_pub: [0u8; ED25519_PUBKEY_LEN],
     }
 }
 

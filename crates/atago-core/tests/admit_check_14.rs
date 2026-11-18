@@ -2,6 +2,7 @@
 //! ACTIVE is the accepted control, STALE and REVOKED are the quarantined cases, so an
 //! always-quarantine or always-clear stub fails. The result must not depend on the device id.
 
+use atago_core::constants::ED25519_PUBKEY_LEN;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
 use atago_core::device_status_check::{check_device_status, DeviceStanding};
 use atago_core::ids::DeviceId;
@@ -17,6 +18,7 @@ fn record(last: u8, status: DeviceStatus) -> DeviceRecord {
     DeviceRecord {
         device_id: DeviceId::from_bytes(device_raw(last)),
         status,
+        ed25519_pub: [0u8; ED25519_PUBKEY_LEN],
     }
 }
 

@@ -26,6 +26,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - Uji `tests/admit_check_01.rs` (3 uji): amplop sah dengan dan tanpa approver, serta panjang salah (0, kurang 1, lebih 1) untuk setiap field.
 - `cbor::decode_deterministic` dan `DomainError::MalformedCbor`: pembaca CBOR ketat untuk pemeriksaan #2 `admit()`. Membaca longgar, mengodekan ulang dengan `encode`, lalu membandingkan dengan byte asli (ADR-0010).
 - Uji `tests/cbor_decode.rs` (17 uji) dan `tests/cbor_decode_golden.rs` (5 uji, memakai payload Vektor Emas 001).
+- `admit_stages.rs`: `check_device_stage`, `DeviceStageInput` dan `Authenticated` (perakitan `admit()` irisan B: #7, #4, #6, #8 berurutan, berhenti pada kegagalan pertama). `Shaped` kini membawa byte payload dan field amplop bertipe (dikonversi sekali setelah #1), sehingga tahap perangkat membaca event hanya dari `Shaped`. `DeviceRecord` memuat `ed25519_pub` (ADR-0027, ADR-0028). Uji `tests/admit_stages_device.rs` (19 uji). `admit_check_07.rs` dan `admit_check_14.rs` hanya menyesuaikan fungsi `record(...)`.
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

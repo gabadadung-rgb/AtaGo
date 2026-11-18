@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12), D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12, `check_authorize_stage`, ADR-0030) selesai (fmt, clippy, test hijau). Irisan D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -25,7 +25,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Urutan #4 versus #7: **ditutup** ADR-0027 (rekaman perangkat dicari lebih dulu, `UNKNOWN_DEVICE` sebelum #4). SAD bagian 5 perlu catatan, dibatch dengan revisi berikutnya.
 
 ## Terbuka dari #9 (ADR-0018)
-- Perakitan `admit()`: pertimbangkan pembungkus tipe untuk mikrodetik Unix agar `occurred_at` dan `clock_now` tidak tertukar.
+- Pembungkus tipe untuk mikrodetik: **tidak dipakai**. `occurred_at` dibaca dari `Shaped`, `clock_now_micros` medan bernama di `AuthorizeInput` (ADR-0030 butir 5).
 - Perakitan `admit()` dan Langkah 6: uji Bagian 9 "Jam dimajukan 16 menit: ditolak, kepala tidak bergerak".
 
 ## Terbuka dari #10 (ADR-0019, ADR-0020)
@@ -70,3 +70,9 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Kode tolak khusus aktor tak dikenal dan status aktor: `TODO(spec)` (sementara `BAD_ACTOR_SIG`, ADR-0029).
 - #5 (ML-DSA-65) tetap ditunda.
 - Urutan #7, #4, #6, #8 baru terbukti per tahap. Urutan keseluruhan terbukti di irisan D.
+
+## Terbuka dari irisan C (ADR-0030)
+- Kontrak untuk Langkah 6 (`TODO(spec)`): `None` pada `actor_cert`, rekaman aktor, atau material approver berarti "sudah dicari dan memang tidak ada". Galat pencarian database wajib ditangani pemanggil tanpa memanggil `admit()`, karena `REJECT` mengisi `processed_at` dan event sah tidak diproses lagi (SAD 7.3).
+- Terbukti di irisan C: #9 sebelum #10 sebelum #11 sebelum #12, `check_journal` hanya setelah #2 lolos, dan `approver_actor_id` dibaca dari amplop. Urutan keseluruhan #1 sampai #14 tetap baru terbukti di irisan D.
+- Urutan #11 sebelum #12 dijamin oleh urutan dalam satu fungsi dan uji, bukan oleh tipe.
+- Fixture jurnal bertanda tangan: `hitung_vektor_tahap_c.py` menulis `tests/vector_tahap_c/mod.rs`.

@@ -15,6 +15,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod actor_sig_check;
 pub mod cbor;
 pub mod chain_hash;
 pub mod constants;

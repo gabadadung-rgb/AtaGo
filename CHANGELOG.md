@@ -38,3 +38,4 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - `payload_shape.rs`: `check_payload_bytes` (byte ke bentuk, admit() #2 lengkap). Pemetaan galat decoder eksplisit tanpa `_ =>` (ADR-0012). Uji `tests/admit_check_02_bytes.rs`.
 - `type_registry.rs`: `TypeRegistry` dan `check_known_type` (admit() #3, UNKNOWN_TYPE). Tiga varian `DomainError` baru. Schema tak didukung menjadi UNKNOWN_TYPE (ADR-0013). Uji `tests/admit_check_03.rs`.
 - `device_sig_check.rs`: `check_device_signature` (admit() #4, BAD_DEVICE_SIG). Kunci tidak valid dan tanda tangan salah sama-sama BAD_DEVICE_SIG (ADR-0014). Uji `tests/admit_check_04.rs`.
+- `actor_sig_check.rs`: `check_actor_signature` (admit() #6, BAD_ACTOR_SIG). Kunci tidak valid dan tanda tangan salah sama-sama BAD_ACTOR_SIG (ADR-0015). Uji `tests/admit_check_06.rs`.

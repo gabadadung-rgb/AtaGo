@@ -1,0 +1,170 @@
+//! admit() check #11, capability certificate (SAD 4.7, section 5 row 11; ADR-0021).
+//!
+//! Pure check. The owner signature is verified over the raw certificate bytes first, then the
+//! certificate is read, then bound to the tenant and actor, the validity window and the action.
+//! Every failure is FORBIDDEN_CAPABILITY (ADR-0021 item 7). Nothing in `body` is read except the
+//! actor id that check #2 already extracted: roles claimed in the payload are never trusted
+//! (SAD section 5, CLAUDE.md 5.3).
+
+use crate::cbor::{decode_deterministic, CborValue};
+use crate::constants::{
+    CAP_CERT_ROOT_KEY_COUNT, CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX,
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE,
+    KEY_SCHEMA, KEY_TENANT_ID, UUID_LEN,
+};
+use crate::decision::RejectCode;
+use crate::error::DomainError;
+use crate::payload_shape::{lookup, PayloadView};
+use crate::signature::verify_ed25519;
+
+const FORBIDDEN: RejectCode = RejectCode::ForbiddenCapability;
+
+type Entries<'v, 'a> = &'v [(&'a str, CborValue<'a>)];
+
+/// A certificate that passed the shape rules (SAD 4.7, ADR-0021 item 4).
+#[derive(Debug)]
+struct Cert {
+    tenant_id: [u8; UUID_LEN],
+    actor_id: [u8; UUID_LEN],
+    actions: Vec<String>,
+    not_before: i64,
+    not_after: i64,
+}
+
+/// Action an event type requires (ADR-0021 item 1): the type name itself. Kept as one function
+/// so a different mapping later changes a single place.
+pub fn required_action(event_type: &str) -> &str {
+    event_type
+}
+
+/// Every domain error from certificate bytes or keys is FORBIDDEN_CAPABILITY (ADR-0021 item 7).
+/// No wildcard arm: a new `DomainError` variant must break compilation here (ADR-0012 pattern).
+fn map_cert_error(error: DomainError) -> RejectCode {
+    match error {
+        DomainError::MalformedCbor
+        | DomainError::DuplicateMapKey
+        | DomainError::CborLengthOverflow
+        | DomainError::InvalidPublicKey
+        | DomainError::BadSignature
+        | DomainError::InvalidLength { .. }
+        | DomainError::InvalidSchemaVersion
+        | DomainError::DuplicateTypeRegistration
+        | DomainError::EmptySchemaVersions
+        | DomainError::EmptyEventType => FORBIDDEN,
+    }
+}
+
+/// Owner signature over UTF-8 prefix || raw certificate bytes, strict mode (SAD 4.7, 4.9).
+fn verify_signature(
+    cert_bytes: &[u8],
+    cert_sig: &[u8; ED25519_SIG_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+) -> Result<(), RejectCode> {
+    let message = [CAP_CERT_SIGNATURE_PREFIX, cert_bytes].concat();
+    verify_ed25519(owner_pub, &message, cert_sig).map_err(map_cert_error)
+}
+
+fn check_schema(entries: Entries<'_, '_>) -> Result<(), RejectCode> {
+    match lookup(entries, KEY_SCHEMA) {
+        Some(CborValue::Uint(version)) if *version == CAP_CERT_SCHEMA_VERSION => Ok(()),
+        _ => Err(FORBIDDEN),
+    }
+}
+
+fn read_id(entries: Entries<'_, '_>, key: &str) -> Result<[u8; UUID_LEN], RejectCode> {
+    match lookup(entries, key) {
+        Some(CborValue::Bytes(raw)) => <[u8; UUID_LEN]>::try_from(*raw).map_err(|_| FORBIDDEN),
+        _ => Err(FORBIDDEN),
+    }
+}
+
+/// Times are unsigned in CBOR and must fit `i64` (ADR-0021 item 4).
+fn read_time(entries: Entries<'_, '_>, key: &str) -> Result<i64, RejectCode> {
+    match lookup(entries, key) {
+        Some(CborValue::Uint(value)) => i64::try_from(*value).map_err(|_| FORBIDDEN),
+        _ => Err(FORBIDDEN),
+    }
+}
+
+/// An empty list is read as an empty text list (ADR-0020 item 3) and grants nothing.
+fn read_actions(entries: Entries<'_, '_>) -> Result<Vec<String>, RejectCode> {
+    match lookup(entries, KEY_ACTIONS) {
+        Some(CborValue::TextList(items)) => {
+            Ok(items.iter().map(|item| String::from(*item)).collect())
+        }
+        _ => Err(FORBIDDEN),
+    }
+}
+
+/// Root holds exactly six keys, all present (so no other key can exist), each of the right type.
+fn parse_cert(bytes: &[u8]) -> Result<Cert, RejectCode> {
+    let root = decode_deterministic(bytes).map_err(map_cert_error)?;
+    let entries = match &root {
+        CborValue::Map(entries) => entries.as_slice(),
+        _ => return Err(FORBIDDEN),
+    };
+    if entries.len() != CAP_CERT_ROOT_KEY_COUNT {
+        return Err(FORBIDDEN);
+    }
+    check_schema(entries)?;
+    let cert = Cert {
+        tenant_id: read_id(entries, KEY_TENANT_ID)?,
+        actor_id: read_id(entries, KEY_ACTOR_ID)?,
+        actions: read_actions(entries)?,
+        not_before: read_time(entries, KEY_NOT_BEFORE)?,
+        not_after: read_time(entries, KEY_NOT_AFTER)?,
+    };
+    if cert.not_before > cert.not_after {
+        return Err(FORBIDDEN);
+    }
+    Ok(cert)
+}
+
+fn check_binding(
+    cert: &Cert,
+    tenant_id: &[u8; UUID_LEN],
+    actor_id: &[u8; UUID_LEN],
+) -> Result<(), RejectCode> {
+    if cert.tenant_id == *tenant_id && cert.actor_id == *actor_id {
+        Ok(())
+    } else {
+        Err(FORBIDDEN)
+    }
+}
+
+/// `not_before <= occurred_at <= not_after`, both ends inclusive, compared with the event's
+/// `occurred_at` and not with `clock_now` (SAD 4.7).
+fn check_validity(cert: &Cert, occurred_at: i64) -> Result<(), RejectCode> {
+    if (cert.not_before..=cert.not_after).contains(&occurred_at) {
+        Ok(())
+    } else {
+        Err(FORBIDDEN)
+    }
+}
+
+/// Exact, case-sensitive match, no wildcard and no trimming (ADR-0021 item 1).
+fn check_action(cert: &Cert, event_type: &str) -> Result<(), RejectCode> {
+    let needed = required_action(event_type);
+    if cert.actions.iter().any(|action| action.as_str() == needed) {
+        Ok(())
+    } else {
+        Err(FORBIDDEN)
+    }
+}
+
+/// admit() check #11. Call after checks #1 to #10 have passed. `tenant_id` comes from the
+/// session, not from the payload (ADR-0021 item 2).
+pub fn check_capability(
+    cert_bytes: &[u8],
+    cert_sig: &[u8; ED25519_SIG_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    tenant_id: &[u8; UUID_LEN],
+    view: &PayloadView<'_>,
+    occurred_at: i64,
+) -> Result<(), RejectCode> {
+    verify_signature(cert_bytes, cert_sig, owner_pub)?;
+    let cert = parse_cert(cert_bytes)?;
+    check_binding(&cert, tenant_id, view.actor_id.as_bytes())?;
+    check_validity(&cert, occurred_at)?;
+    check_action(&cert, view.event_type)
+}

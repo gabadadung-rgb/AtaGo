@@ -66,3 +66,16 @@ pub const JOURNAL_MIN_ENTRIES: usize = 2;
 pub const ACCOUNT_CODE_MAX_LEN: usize = 32;
 /// Largest accepted `amount_minor`: money is i64 (SAD 1 item 4, ADR-0019 item 4).
 pub const MAX_AMOUNT_MINOR: u64 = i64::MAX.unsigned_abs();
+
+/// Domain-separation prefix of the owner signature on a capability certificate
+/// (SAD 4.7, ADR-0006, frozen contract, 18 bytes).
+pub const CAP_CERT_SIGNATURE_PREFIX: &[u8] = b"ATAGO_CAP_CERT_V1:";
+/// Certificate `schema` value: exactly 1 (ADR-0021 item 4).
+pub const CAP_CERT_SCHEMA_VERSION: u64 = 1;
+/// A certificate root holds exactly six keys (SAD 4.7, ADR-0021 item 4).
+pub const CAP_CERT_ROOT_KEY_COUNT: usize = 6;
+/// Certificate keys (SAD 4.7). `schema` and `actor_id` reuse `KEY_SCHEMA` and `KEY_ACTOR_ID`.
+pub const KEY_TENANT_ID: &str = "tenant_id";
+pub const KEY_ACTIONS: &str = "actions";
+pub const KEY_NOT_BEFORE: &str = "not_before";
+pub const KEY_NOT_AFTER: &str = "not_after";

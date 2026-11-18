@@ -16,6 +16,7 @@
 )]
 
 pub mod actor_sig_check;
+pub mod capability_check;
 pub mod cbor;
 pub mod chain_hash;
 pub mod clock_drift_check;

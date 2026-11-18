@@ -35,4 +35,5 @@ pub mod payload;
 pub mod payload_shape;
 pub mod preimage;
 pub mod signature;
+pub mod step_up_check;
 pub mod type_registry;

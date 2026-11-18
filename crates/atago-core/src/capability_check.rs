@@ -143,13 +143,30 @@ fn check_validity(cert: &Cert, occurred_at: i64) -> Result<(), RejectCode> {
 }
 
 /// Exact, case-sensitive match, no wildcard and no trimming (ADR-0021 item 1).
-fn check_action(cert: &Cert, event_type: &str) -> Result<(), RejectCode> {
-    let needed = required_action(event_type);
+fn check_action(cert: &Cert, needed: &str) -> Result<(), RejectCode> {
     if cert.actions.iter().any(|action| action.as_str() == needed) {
         Ok(())
     } else {
         Err(FORBIDDEN)
     }
+}
+
+/// Shared certificate check (ADR-0023 item 2): the certificate is genuine, bound to this tenant
+/// and actor, valid at `occurred_at`, and grants `action`. Used by #11 and #12.
+pub fn check_certificate(
+    cert_bytes: &[u8],
+    cert_sig: &[u8; ED25519_SIG_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    tenant_id: &[u8; UUID_LEN],
+    actor_id: &[u8; UUID_LEN],
+    action: &str,
+    occurred_at: i64,
+) -> Result<(), RejectCode> {
+    verify_signature(cert_bytes, cert_sig, owner_pub)?;
+    let cert = parse_cert(cert_bytes)?;
+    check_binding(&cert, tenant_id, actor_id)?;
+    check_validity(&cert, occurred_at)?;
+    check_action(&cert, action)
 }
 
 /// admit() check #11. Call after checks #1 to #10 have passed. `tenant_id` comes from the
@@ -162,9 +179,13 @@ pub fn check_capability(
     view: &PayloadView<'_>,
     occurred_at: i64,
 ) -> Result<(), RejectCode> {
-    verify_signature(cert_bytes, cert_sig, owner_pub)?;
-    let cert = parse_cert(cert_bytes)?;
-    check_binding(&cert, tenant_id, view.actor_id.as_bytes())?;
-    check_validity(&cert, occurred_at)?;
-    check_action(&cert, view.event_type)
+    check_certificate(
+        cert_bytes,
+        cert_sig,
+        owner_pub,
+        tenant_id,
+        view.actor_id.as_bytes(),
+        required_action(view.event_type),
+        occurred_at,
+    )
 }

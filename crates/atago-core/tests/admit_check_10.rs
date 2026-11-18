@@ -1,4 +1,4 @@
-//! admit() check #10, journal balance (SAD section 5 row 10, 5.3, section 9; ADR-0019).
+//! admit() check #10, journal balance (SAD section 5 row 10, 5.3, section 9; ADR-0019, ADR-0040).
 //! One valid journal is the base. Each rejected case changes exactly one thing from it, so a
 //! test fails for the reason it names. Every rejection class has an accepted control, so an
 //! always-reject or always-accept stub fails. Amount-rule cases change both rows so the
@@ -36,6 +36,12 @@ static ID_1: [u8; 16] = id_bytes(0xf1);
 static ID_2: [u8; 16] = id_bytes(0xf2);
 static ID_3: [u8; 16] = id_bytes(0xf3);
 static ID_4: [u8; 16] = id_bytes(0xf4);
+/// Byte-equal to `ID_1` but stored in a different array. A curated case that uses `&ID_1`
+/// twice would pass even if the implementation compared pointers; this one would not.
+static ID_1_ALIAS: [u8; 16] = id_bytes(0xf1);
+/// `ID_1` with one bit flipped (0xf1 ^ 0xf0 == 0x01). Guards against over-rejecting
+/// near-miss `entry_id`s.
+static ID_1_BITFLIP: [u8; 16] = id_bytes(0xf0);
 static SHORT_ID: [u8; 15] = [0xf1; 15];
 static LONG_ID: [u8; 17] = [0xf1; 17];
 
@@ -148,13 +154,6 @@ fn accepted_cases() -> Vec<(&'static str, Root)> {
             journal(vec![
                 replace(base_debit(), "account_code", CborValue::Text("0_9")),
                 base_credit(),
-            ]),
-        ),
-        (
-            "duplicate entry_id is not rejected (ADR-0019 item 10)",
-            journal(vec![
-                base_debit(),
-                replace(base_credit(), "entry_id", CborValue::Bytes(&ID_1)),
             ]),
         ),
     ]
@@ -310,6 +309,70 @@ fn rejected_cases() -> Vec<(&'static str, Root)> {
                 row(&ID_3, "ACC_B", "CREDIT", I64_MAX),
             ]),
         ),
+        // ADR-0040 item 1: a duplicate `entry_id` inside one event is UNBALANCED.
+        (
+            "two rows share entry_id (ADR-0040 item 1)",
+            journal(vec![
+                base_debit(),
+                replace(base_credit(), "entry_id", CborValue::Bytes(&ID_1)),
+            ]),
+        ),
+        (
+            "three rows, rows 1 and 3 share entry_id",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_2, "ACC_B", "CREDIT", 1000),
+                row(&ID_1, "ACC_B", "CREDIT", 500),
+            ]),
+        ),
+        (
+            "three rows, rows 2 and 3 share entry_id",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 1500),
+                row(&ID_2, "ACC_B", "CREDIT", 1000),
+                row(&ID_2, "ACC_B", "CREDIT", 500),
+            ]),
+        ),
+        (
+            "four rows, rows 1 and 4 share entry_id",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_2, "ACC_A", "DEBIT", 500),
+                row(&ID_3, "ACC_B", "CREDIT", 500),
+                row(&ID_1, "ACC_B", "CREDIT", 500),
+            ]),
+        ),
+        (
+            "four rows, two different duplicate pairs",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_2, "ACC_B", "CREDIT", 500),
+                row(&ID_2, "ACC_B", "CREDIT", 500),
+            ]),
+        ),
+        (
+            "two DEBIT rows share entry_id (same direction, balanced)",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 1000),
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_2, "ACC_B", "CREDIT", 1500),
+            ]),
+        ),
+        (
+            "two rows with byte-equal entry_id stored in different arrays",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 500),
+                row(&ID_1_ALIAS, "ACC_B", "CREDIT", 500),
+            ]),
+        ),
+        (
+            "two rows share entry_id but differ in code, direction, and amount",
+            journal(vec![
+                row(&ID_1, "ACC_A", "DEBIT", 300),
+                row(&ID_1, "ACC_B", "CREDIT", 700),
+            ]),
+        ),
     ]);
     cases
 }
@@ -334,6 +397,28 @@ fn malformed_cases() -> Vec<(&'static str, Root)> {
             ]),
         ),
     ]
+}
+
+/// Independent oracle for the duplicate rule. Uses a different algorithm (sort then
+/// adjacent compare) than the implementation (HashSet). If both agree across the
+/// exhaustive domain below, the implementation is correct on that domain.
+fn oracle_has_duplicate_by_value(ids: &[&[u8]]) -> bool {
+    let mut sorted: Vec<&[u8]> = ids.to_vec();
+    sorted.sort();
+    sorted.windows(2).any(|window| window[0] == window[1])
+}
+
+/// A balanced journal of `ids.len()` rows: row 0 is a single DEBIT equal to the sum of
+/// the CREDIT rows, so the balance rule cannot reject it. The only variable is the
+/// multiset of `entry_id`s, so any UNBALANCED result comes from the duplicate rule.
+fn journal_with_ids(ids: &[&'static [u8]]) -> Root {
+    let n = ids.len();
+    assert!(n >= 2, "journal_with_ids needs at least two rows");
+    let debit_amount = (n - 1) as u64 * 500;
+    let rows: Vec<Row> = std::iter::once(row(ids[0], "ACC_A", "DEBIT", debit_amount))
+        .chain(ids[1..].iter().map(|id| row(id, "ACC_B", "CREDIT", 500)))
+        .collect();
+    journal(rows)
 }
 
 #[test]
@@ -376,4 +461,79 @@ fn the_case_lists_are_not_empty() {
 fn account_code_fixtures_have_the_lengths_they_claim() {
     assert_eq!(CODE_32.len(), 32);
     assert_eq!(CODE_33.len(), 33);
+}
+
+// ADR-0040 item 1: exhaustive equivalence with an independent oracle. For n = 2..=5 rows
+// over the alphabet {ID_1, ID_2, ID_1_ALIAS}, every assignment of entry_ids is checked
+// against sort+adjacent. 3^2 + 3^3 + 3^4 + 3^5 = 360 cases. ID_1_ALIAS is byte-equal to
+// ID_1 but lives at a different address, so a pointer-identity comparison bug fails here
+// and nowhere else.
+#[test]
+fn duplicate_detection_matches_an_independent_oracle() {
+    let alphabet: [&'static [u8]; 3] = [&ID_1, &ID_2, &ID_1_ALIAS];
+    for n in 2usize..=5 {
+        let total = alphabet.len().pow(n as u32);
+        for mut code in 0..total {
+            let mut ids: Vec<&'static [u8]> = Vec::with_capacity(n);
+            for _ in 0..n {
+                ids.push(alphabet[code % alphabet.len()]);
+                code /= alphabet.len();
+            }
+            let expected = if oracle_has_duplicate_by_value(&ids) {
+                UNBALANCED
+            } else {
+                OK
+            };
+            let last_bytes: Vec<u8> = ids.iter().map(|id| (*id)[15]).collect();
+            assert_eq!(
+                check_journal(&journal_with_ids(&ids)),
+                expected,
+                "n={n}, entry_id last bytes={last_bytes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_detection_is_order_invariant() {
+    let forward = journal(vec![
+        row(&ID_1, "ACC_A", "DEBIT", 500),
+        row(&ID_1, "ACC_B", "CREDIT", 500),
+        row(&ID_2, "ACC_A", "DEBIT", 500),
+        row(&ID_2, "ACC_B", "CREDIT", 500),
+    ]);
+    let backward = journal(vec![
+        row(&ID_2, "ACC_B", "CREDIT", 500),
+        row(&ID_2, "ACC_A", "DEBIT", 500),
+        row(&ID_1, "ACC_B", "CREDIT", 500),
+        row(&ID_1, "ACC_A", "DEBIT", 500),
+    ]);
+    assert_eq!(check_journal(&forward), UNBALANCED, "forward order");
+    assert_eq!(check_journal(&backward), UNBALANCED, "backward order");
+}
+
+#[test]
+fn ids_differing_in_one_bit_are_distinct() {
+    let root = journal(vec![
+        row(&ID_1, "ACC_A", "DEBIT", 500),
+        row(&ID_1_BITFLIP, "ACC_B", "CREDIT", 500),
+    ]);
+    assert_eq!(check_journal(&root), OK);
+}
+
+#[test]
+fn duplicate_text_entry_ids_are_unbalanced_not_a_panic() {
+    let row_a = replace(base_debit(), "entry_id", CborValue::Text("same_text"));
+    let row_b = replace(base_credit(), "entry_id", CborValue::Text("same_text"));
+    assert_eq!(check_journal(&journal(vec![row_a, row_b])), UNBALANCED);
+}
+
+#[test]
+fn check_is_idempotent() {
+    let root = journal(vec![
+        row(&ID_1, "ACC_A", "DEBIT", 500),
+        row(&ID_1, "ACC_B", "CREDIT", 500),
+    ]);
+    assert_eq!(check_journal(&root), UNBALANCED);
+    assert_eq!(check_journal(&root), UNBALANCED);
 }

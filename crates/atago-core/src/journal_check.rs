@@ -1,8 +1,10 @@
-//! admit() check #10, journal balance (SAD section 5 row 10 and 5.3; ADR-0019, ADR-0020).
+//! admit() check #10, journal balance (SAD section 5 row 10 and 5.3; ADR-0019, ADR-0020, ADR-0040).
 //!
 //! Pure check on an already decoded payload. Without `body.entries` there is no journal and
 //! the check passes. Every defect of the journal itself is UNBALANCED (ADR-0019 item 6). A root
 //! or body that is not a map is a shape defect owned by check #2, so it is MALFORMED here.
+
+use std::collections::HashSet;
 
 use crate::cbor::CborValue;
 use crate::constants::{
@@ -65,11 +67,30 @@ fn read_row(row: &[(&str, CborValue<'_>)]) -> Result<(Side, u64), RejectCode> {
     Ok((read_side(row)?, read_amount(row)?))
 }
 
+/// ADR-0040 item 1: a duplicate `entry_id` inside one event is UNBALANCED, matching
+/// ADR-0019 item 6 (every journal defect uses the same code). Only 16-byte byte strings
+/// count as `entry_id`s; other shapes are rejected here as well, so this function is
+/// self-contained even if `read_row` is ever relaxed.
+fn check_unique_entry_ids(rows: &[Vec<(&str, CborValue<'_>)>]) -> Result<(), RejectCode> {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(rows.len());
+    for row in rows {
+        let id = match lookup(row, KEY_ENTRY_ID) {
+            Some(CborValue::Bytes(raw)) if raw.len() == UUID_LEN => *raw,
+            _ => return Err(RejectCode::Unbalanced),
+        };
+        if !seen.insert(id) {
+            return Err(RejectCode::Unbalanced);
+        }
+    }
+    Ok(())
+}
+
 /// Debit minus credit in i128, so the sum of i64 amounts cannot overflow.
 fn check_balance(rows: &[Vec<(&str, CborValue<'_>)>]) -> Result<(), RejectCode> {
     if rows.len() < JOURNAL_MIN_ENTRIES {
         return Err(RejectCode::Unbalanced);
     }
+    check_unique_entry_ids(rows)?;
     let mut balance: i128 = 0;
     for row in rows {
         let (side, amount) = read_row(row)?;

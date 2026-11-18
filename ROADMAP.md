@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #14 dan #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan), perakitan `admit()`, dan 17 skenario Bagian 9 belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -50,3 +50,11 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Revisi SAD yang menunggu: 5.1 (tipe dan nama kunci `reversal_of`, bstr 16 byte) dan Bagian 14. Dibatch dengan revisi berikutnya.
 - Perakitan `admit()`: uji bahwa `extract_reversal_parent` hanya dipanggil setelah #2 lolos, dan bahwa `ParentMissing` dipetakan ke `Decision::PendingCausal`.
 - Vektor Emas bernomor untuk event ber-`reversal_of` ditunda sampai perakitan `admit()` (ADR-0024 butir 8).
+
+## Terbuka dari #14 (ADR-0025)
+- Urutan #13 dan #14: reversal tanpa induk dari perangkat REVOKED lebih dulu menjadi PENDING_CAUSAL, bukan QUARANTINE, dan baru dikarantina setelah `admit()` diulang (SAD 7.4). Menyangkut keamanan uang; putuskan sebelum perakitan `admit()`, paling lambat sebelum Langkah 5 (`TODO(spec)`).
+- Status yang dipakai adalah status saat ini, bukan status pada `occurred_at`. Event sah yang dibuat sebelum pencabutan tetapi disinkronkan sesudahnya ikut dikarantina (`TODO(spec)`).
+- Perangkat STALE yang menyinkronkan event lama: batas "horizon" belum ada (SAD bagian 11, ADR 002).
+- Nasib event yang sudah dikarantina bila perangkat kembali ACTIVE lewat heartbeat (SAD 8.1) belum ditulis.
+- Perakitan `admit()`: uji bahwa REVOKED dengan kripto rusak menjadi REJECT, bukan QUARANTINE (SAD 9), dan bahwa `Quarantine` dipetakan ke `Decision::Quarantine`.
+- Revisi SAD yang menunggu: bagian 5 baris 14 dan bagian 8.1, dibatch dengan revisi berikutnya.

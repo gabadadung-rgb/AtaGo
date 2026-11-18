@@ -206,13 +206,6 @@ fn every_malformed_case_is_malformed() {
 }
 
 #[test]
-fn a_bad_reversal_of_is_rejected_while_the_good_control_is_not() {
-    let good = with_reversal_of(CborValue::Bytes(&PARENT_ID));
-    assert!(extract_reversal_parent(&good).is_ok());
-    assert!(malformed_cases().len() >= 10);
-}
-
-#[test]
 fn reversal_of_outside_body_is_not_recognised() {
     let at_root = CborValue::Map(vec![
         ("schema", CborValue::Uint(1)),

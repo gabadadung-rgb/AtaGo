@@ -27,6 +27,7 @@ pub mod device_head;
 pub mod device_known_check;
 pub mod device_record;
 pub mod device_sig_check;
+pub mod device_status_check;
 pub mod envelope;
 pub mod error;
 pub mod ids;

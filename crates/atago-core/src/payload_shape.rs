@@ -45,7 +45,7 @@ fn has_exactly_required_keys(root: Entries<'_, '_>) -> bool {
             .all(|key| lookup(root, key).is_some())
 }
 
-// TODO(spec): unsupported schema versions are decided at check #3 (ADR-0011 item 6).
+// Unsupported schema versions are decided at check #3 as UNKNOWN_TYPE (ADR-0013).
 fn read_schema(root: Entries<'_, '_>) -> Result<u64, RejectCode> {
     match lookup(root, KEY_SCHEMA) {
         Some(CborValue::Uint(version)) if *version >= MIN_SCHEMA_VERSION => Ok(*version),
@@ -110,7 +110,10 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         DomainError::InvalidLength { .. }
         | DomainError::InvalidSchemaVersion
         | DomainError::InvalidPublicKey
-        | DomainError::BadSignature => RejectCode::Malformed,
+        | DomainError::BadSignature
+        | DomainError::DuplicateTypeRegistration
+        | DomainError::EmptySchemaVersions
+        | DomainError::EmptyEventType => RejectCode::Malformed,
     }
 }
 

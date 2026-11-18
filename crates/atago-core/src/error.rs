@@ -22,6 +22,12 @@ pub enum DomainError {
     BadSignature,
     /// Bytes are not deterministic CBOR within the supported subset (SAD 4.1).
     MalformedCbor,
+    /// An event type is registered a second time.
+    DuplicateTypeRegistration,
+    /// A type is registered with no supported schema version.
+    EmptySchemaVersions,
+    /// An event type name is empty.
+    EmptyEventType,
 }
 
 impl fmt::Display for DomainError {
@@ -47,6 +53,15 @@ impl fmt::Display for DomainError {
             Self::MalformedCbor => {
                 write!(f, "Data belum berupa CBOR deterministik yang sah.")
             }
+            Self::DuplicateTypeRegistration => write!(
+                f,
+                "Tipe event ini sudah terdaftar sebelumnya, jadi pendaftaran kedua tidak dilakukan."
+            ),
+            Self::EmptySchemaVersions => write!(
+                f,
+                "Daftar versi skema untuk tipe ini masih kosong; isi setidaknya satu versi."
+            ),
+            Self::EmptyEventType => write!(f, "Nama tipe event belum diisi."),
         }
     }
 }

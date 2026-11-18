@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #12 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #13 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -20,7 +20,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Skema v0.3.2 (Bagian 7.5) belum tersedia sebagai teks. Dibutuhkan untuk Langkah 5.
 - ADR-0005 (enum `Decision`, string segel): diimplementasikan di `decision.rs`. ADR-0006 (sertifikat kapabilitas) dan ADR-0007 (approver): diputuskan dan sudah masuk SAD v0.4.1 (Bagian 4.7, 4.8, 5), belum diimplementasikan.
 - ADR-0006 butuh perluasan encoder CBOR untuk daftar teks dan Vektor Emas sertifikat sebelum dipakai `admit()`. Urutan elemen `actions`, nama aksi, dan pencabutan sertifikat masih `TODO(spec)`.
-- ADR-0007 butuh Vektor Emas event step-up sebelum pemeriksaan #12.
+- ADR-0007: Vektor Emas 004 (event step-up) dikunci dan dipakai #12. Selesai (ADR-0023).
 - Pemulihan perangkat setelah satu event di-REJECT dan arti "sudah diterima": `TODO(spec)` (ADR-0004).
 - Urutan #4 (tanda tangan perangkat) versus #7 (perangkat terdaftar): kunci publik #4 berasal dari rekaman yang menentukan #7. Diputuskan saat `admit()` dirakit (ADR-0016, opsi C); mungkin perlu revisi SAD.
 
@@ -33,3 +33,9 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Batas jumlah baris `entries` dan ukuran payload belum ditentukan SAD.
 - Revisi SAD yang menunggu: bagian 5.3 (kunci `direction`, `entry_id` 16 byte, baris tertutup empat kunci) dan Bagian 14.
 - Perakitan `admit()`: uji bahwa `check_journal` hanya dipanggil setelah #2 lolos.
+
+## Terbuka dari #12 (ADR-0022, ADR-0023)
+- Tipe non-step-up yang membawa field approver: sementara diabaikan (`TODO(spec)`). Field approver tidak ditandatangani perangkat, jadi menolaknya membuka celah DoS.
+- Kunci publik approver sama dengan kunci aktor tidak dilarang SAD (Vektor Emas 004 A6). Uji hanya mencatat perilakunya.
+- Tabrakan nama aksi `approve` dengan nama tipe event (ADR-0022): perlu revisi SAD. Nama aksi dan nama tipe berisiko hanyalah fixture.
+- Perakitan `admit()`: uji bahwa `check_step_up` hanya dipanggil setelah #11 lolos, dan bahwa `approver_actor_id` dibaca dari amplop, bukan dari `body`.

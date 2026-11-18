@@ -1,8 +1,13 @@
 # Changelog
 
-Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikuti SAD v0.4.0.
+Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikuti SAD v0.4.2.
 
 ## [Unreleased]
+
+### Changed (dokumen)
+- `docs/SAD-v0.4.2.md`: meratifikasi ADR 0009 sampai 0037 menjadi kalimat SAD, tanpa mengubah preimage, urutan field, panjang field, atau rumus hash. Butir yang mempersempit himpunan event sah dicatat di ADR-0038.
+- ADR-0038: rekonsiliasi SAD v0.4.2 dengan ADR 0009 sampai 0037. ADR-0018, 0022, dan 0029 ditahan di Bagian 14.
+- `ROADMAP.md`: ditulis ulang agar terbaca dan butir usang dihapus. Tidak ada status yang berubah menjadi Selesai.
 
 ### Added
 - Workspace Rust dengan crate `atago-core` (Langkah 1 SAD v0.4.0 Bagian 12).

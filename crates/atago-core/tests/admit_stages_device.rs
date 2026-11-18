@@ -84,6 +84,7 @@ fn record(
     status: DeviceStatus,
 ) -> Result<DeviceRecord, Box<dyn std::error::Error>> {
     Ok(DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_id),
         status,
         ed25519_pub: hex_array(DEVICE_PUB_HEX)?,
@@ -161,7 +162,12 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
         actor_record: scenario.actor_record.as_ref(),
         device_head: &head,
     };
-    check_device_stage(&shaped, &input).map(|_| ())
+    check_device_stage(
+        &shaped,
+        &input,
+        atago_core::admit_profile::AdmitProfile::Foundation,
+    )
+    .map(|_| ())
 }
 
 fn assert_rejected(scenario: &Scenario, expected: RejectCode, label: &str) {
@@ -197,7 +203,12 @@ fn the_base_event_passes_and_authenticated_carries_the_envelope_ids() -> TestRes
         actor_record: scenario.actor_record.as_ref(),
         device_head: &head,
     };
-    let proof = check_device_stage(&shaped, &input).map_err(|code| code.name())?;
+    let proof = check_device_stage(
+        &shaped,
+        &input,
+        atago_core::admit_profile::AdmitProfile::Foundation,
+    )
+    .map_err(|code| code.name())?;
     let carried = proof.shaped();
     assert_eq!(carried.event_id(), &EventId::from_bytes(EVENT_ID_001));
     assert_eq!(carried.device_id(), &DeviceId::from_bytes(DEVICE_ID));
@@ -411,6 +422,7 @@ fn a_weak_device_key_with_a_forged_signature_is_rejected() -> TestResult {
         *first = 1;
     }
     scenario.record = Some(DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(DEVICE_ID),
         status: DeviceStatus::Active,
         ed25519_pub: weak,

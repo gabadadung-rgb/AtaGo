@@ -104,3 +104,4 @@ Sebuah langkah tidak boleh ditandai Selesai selama skenario yang diserahkan kepa
 - Revisi SAD yang menunggu: Bagian 9 mendapat kolom "dibuktikan pada langkah". Dibatch dengan revisi berikutnya.
 - Pemeriksaan #5 (ML-DSA-65) dan profil `production` masih `TODO(spec)`. Skenario Bagian 9 belum menguji profil `production`.
 - #5: 5b-1 dan 5b-2 selesai (fungsi `verify_mldsa65`, penjaga kunci degenerate, pemalsuan `t1 = 0`, Wycheproof dengan empat penyimpangan sadar terkunci per tcId; ADR-0034, ADR-0035; fmt, clippy, test hijau). 5c belum: `admit()` belum memanggil #5, jadi #5 belum Selesai.
+- #5 5c-1 (ADR-0036): `admit()` memanggil #5 lewat `AdmitProfile`, `DeviceRecord.mldsa65_pub`, uji profil Production, skrip `scripts/check_no_foundation.sh`. Belum Selesai: sidik jari korpus Production dan skenario Bagian 9 pada Production menunggu 5c-2.

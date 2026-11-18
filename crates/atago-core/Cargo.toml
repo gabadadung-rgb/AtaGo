@@ -6,9 +6,9 @@ publish = false
 description = "AtaGO core: frozen byte contract (SAD v0.4.0 section 4)"
 
 [features]
-# Test profile (SAD section 0): ML-DSA-65 check #5 is not implemented yet, so admit()
-# must never be compiled into a production build. Never add this to `default`.
-# TODO(spec): remove the gate only when check #5 and the `production` profile exist.
+# Test profile (SAD section 0): enables `AdmitProfile::Foundation`, which skips check #5
+# (ML-DSA-65). Never add this to `default` and never enable it in a production build
+# (scripts/check_no_foundation.sh, ADR-0036).
 foundation-ed25519 = []
 
 [dependencies]

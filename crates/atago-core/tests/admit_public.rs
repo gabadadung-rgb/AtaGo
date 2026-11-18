@@ -90,6 +90,7 @@ const BASE: Knobs = Knobs {
 
 fn run(o: &Owned, knobs: Knobs) -> Decision {
     let device = DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(o.device_id),
         status: knobs.status,
         ed25519_pub: o.device_pub,
@@ -104,6 +105,7 @@ fn run(o: &Owned, knobs: Knobs) -> Decision {
     };
     let head = Hash32::from_bytes(o.prev);
     let input = AdmitInput {
+        profile: atago_core::admit_profile::AdmitProfile::Foundation,
         shape: ShapeInput {
             envelope: RawEnvelope {
                 event_id: &o.event_id,

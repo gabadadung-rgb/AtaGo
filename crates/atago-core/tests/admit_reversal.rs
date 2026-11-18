@@ -53,6 +53,7 @@ fn run(
     let mut registry = TypeRegistry::new();
     registry.register("sale", &[1]).map_err(|_| "registry")?;
     let device = DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_id),
         status,
         ed25519_pub: hex_array(vector_004::DEVICE_PUB_HEX)?,
@@ -67,6 +68,7 @@ fn run(
     let cert = hex::decode(common::CERT_HEX)?;
     let cert_sig: [u8; ED25519_SIG_LEN] = hex_array(common::SIG_HEX)?;
     let input = AdmitInput {
+        profile: atago_core::admit_profile::AdmitProfile::Foundation,
         shape: ShapeInput {
             envelope: RawEnvelope {
                 event_id: &event_id,

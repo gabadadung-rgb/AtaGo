@@ -35,3 +35,8 @@ pernah diperiksa. Profil `production` wajib menolak tanda tangan itu bila nol (C
 - Dari 17 skenario Bagian 9, irisan D menutup 1 sampai 9 dan separuh 17 (`REJECT/CLOCK_DRIFT`). Sisanya
   milik Langkah 4 sampai 6, dan baru penuh di Langkah 7.
 - Perilaku pelepasan karantina dan reversal ganda untuk satu induk tetap terbuka (ADR-0024, ADR-0027).
+
+## Pembaruan (ADR-0036)
+Butir 4 digantikan oleh ADR-0036 butir 3: `admit()` dan tahap D kini selalu dikompilasi karena #5
+sudah ada. Yang digerbang fitur hanya `AdmitProfile::Foundation`. Perintah gerbang butir 5 tetap
+berlaku untuk uji.

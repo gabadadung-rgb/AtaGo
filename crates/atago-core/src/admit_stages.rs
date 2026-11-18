@@ -11,11 +11,13 @@
 
 use crate::actor_record::ActorRecord;
 use crate::actor_sig_check::check_actor_signature;
+use crate::admit_profile::AdmitProfile;
 use crate::cbor::CborValue;
-use crate::constants::ED25519_SIG_LEN;
+use crate::constants::{ED25519_SIG_LEN, MLDSA65_SIG_LEN};
 use crate::decision::RejectCode;
 use crate::device_chain_check::check_device_chain;
 use crate::device_known_check::check_device_registered;
+use crate::device_mldsa_sig_check::check_device_mldsa_signature;
 use crate::device_record::DeviceRecord;
 use crate::device_sig_check::check_device_signature;
 use crate::envelope::{check_fixed_lengths, RawEnvelope};
@@ -41,6 +43,7 @@ struct TypedEnvelope {
     device_id: DeviceId,
     device_prev_hash: Hash32,
     sig_ed25519: [u8; ED25519_SIG_LEN],
+    sig_mldsa65: [u8; MLDSA65_SIG_LEN],
     sig_actor_ed25519: [u8; ED25519_SIG_LEN],
     sig_approver_ed25519: Option<[u8; ED25519_SIG_LEN]>,
     approver_actor_id: Option<ActorId>,
@@ -48,6 +51,10 @@ struct TypedEnvelope {
 
 fn signature_array(bytes: &[u8]) -> Result<[u8; ED25519_SIG_LEN], RejectCode> {
     <[u8; ED25519_SIG_LEN]>::try_from(bytes).map_err(|_| RejectCode::Malformed)
+}
+
+fn mldsa_signature_array(bytes: &[u8]) -> Result<[u8; MLDSA65_SIG_LEN], RejectCode> {
+    <[u8; MLDSA65_SIG_LEN]>::try_from(bytes).map_err(|_| RejectCode::Malformed)
 }
 
 impl TypedEnvelope {
@@ -59,6 +66,7 @@ impl TypedEnvelope {
             device_prev_hash: Hash32::try_from_slice(envelope.device_prev_hash)
                 .map_err(malformed)?,
             sig_ed25519: signature_array(envelope.sig_ed25519)?,
+            sig_mldsa65: mldsa_signature_array(envelope.sig_mldsa65)?,
             sig_actor_ed25519: signature_array(envelope.sig_actor_ed25519)?,
             sig_approver_ed25519: envelope
                 .sig_approver_ed25519
@@ -123,6 +131,10 @@ impl<'a> Shaped<'a> {
 
     pub fn sig_ed25519(&self) -> &[u8; ED25519_SIG_LEN] {
         &self.fields.sig_ed25519
+    }
+
+    pub fn sig_mldsa65(&self) -> &[u8; MLDSA65_SIG_LEN] {
+        &self.fields.sig_mldsa65
     }
 
     pub fn sig_actor_ed25519(&self) -> &[u8; ED25519_SIG_LEN] {
@@ -203,12 +215,33 @@ fn resolve_actor<'a>(
     }
 }
 
-/// Checks #7, #4, #6 and #8 in ADR-0027 order. Runs after `check_shape`. The first failure
+/// Check #5. Skipped only by a profile that does not verify ML-DSA-65 (`Foundation`).
+fn check_device_mldsa(
+    shaped: &Shaped<'_>,
+    device: &DeviceRecord,
+    profile: AdmitProfile,
+) -> Result<(), RejectCode> {
+    if !profile.verifies_mldsa65() {
+        return Ok(());
+    }
+    check_device_mldsa_signature(
+        &device.mldsa65_pub,
+        shaped.device_id(),
+        shaped.event_id(),
+        shaped.device_prev_hash(),
+        shaped.occurred_at_micros(),
+        shaped.payload(),
+        shaped.sig_mldsa65(),
+    )
+}
+
+/// Checks #7, #4, #5, #6 and #8 in ADR-0027 order. Runs after `check_shape`. The first failure
 /// wins. A REVOKED or STALE device with valid crypto passes: its status is check #14.
-/// Check #5 (ML-DSA-65) is not run here: `TODO(spec)` in ADR-0026.
+/// Check #5 (ML-DSA-65) runs between #4 and #6 when the profile verifies it (ADR-0036).
 pub fn check_device_stage<'s, 'a>(
     shaped: &'s Shaped<'a>,
     input: &DeviceStageInput<'a>,
+    profile: AdmitProfile,
 ) -> Result<Authenticated<'s, 'a>, RejectCode> {
     check_device_registered(shaped.device_id(), input.device_record)?;
     let device = input.device_record.ok_or(RejectCode::UnknownDevice)?;
@@ -221,6 +254,7 @@ pub fn check_device_stage<'s, 'a>(
         shaped.payload(),
         shaped.sig_ed25519(),
     )?;
+    check_device_mldsa(shaped, device, profile)?;
     let actor = resolve_actor(shaped, input.actor_record)?;
     check_actor_signature(
         &actor.ed25519_pub,

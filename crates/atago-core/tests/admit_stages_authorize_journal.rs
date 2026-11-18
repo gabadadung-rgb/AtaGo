@@ -91,6 +91,7 @@ fn execute(run: &Run) -> Result<(), RejectCode> {
     };
     let shaped = check_shape(&shape_input)?;
     let device = DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_id),
         status: DeviceStatus::Active,
         ed25519_pub: hex_array(vector_004::DEVICE_PUB_HEX).map_err(bad)?,
@@ -105,7 +106,11 @@ fn execute(run: &Run) -> Result<(), RejectCode> {
         actor_record: Some(&actor),
         device_head: &head,
     };
-    let authenticated = check_device_stage(&shaped, &device_input)?;
+    let authenticated = check_device_stage(
+        &shaped,
+        &device_input,
+        atago_core::admit_profile::AdmitProfile::Foundation,
+    )?;
     let tenant: [u8; UUID_LEN] = hex_array(common::TENANT_ID_HEX).map_err(bad)?;
     let owner: [u8; ED25519_PUBKEY_LEN] = hex_array(common::OWNER_PUB_HEX).map_err(bad)?;
     let input = AuthorizeInput {

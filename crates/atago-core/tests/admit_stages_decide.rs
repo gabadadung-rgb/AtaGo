@@ -66,6 +66,7 @@ fn decide(status: DeviceStatus, evidence: Option<&ParentEvidence>) -> Result<Dec
     };
     let shaped = check_shape(&shape_input).map_err(|c| format!("shape {c:?}"))?;
     let device = DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_id),
         status,
         ed25519_pub: hex_array(DEVICE_PUB_HEX)?,
@@ -77,8 +78,12 @@ fn decide(status: DeviceStatus, evidence: Option<&ParentEvidence>) -> Result<Dec
         actor_record: Some(&actor_rec),
         device_head: &head,
     };
-    let authenticated =
-        check_device_stage(&shaped, &device_input).map_err(|c| format!("device {c:?}"))?;
+    let authenticated = check_device_stage(
+        &shaped,
+        &device_input,
+        atago_core::admit_profile::AdmitProfile::Foundation,
+    )
+    .map_err(|c| format!("device {c:?}"))?;
     let tenant: [u8; UUID_LEN] = hex_array(TENANT_ID_HEX)?;
     let owner: [u8; 32] = hex_array(OWNER_PUB_HEX)?;
     let actor_cert = hex::decode(ACTOR_CERT_HEX)?;

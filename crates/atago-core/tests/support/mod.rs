@@ -13,9 +13,11 @@
 
 use atago_core::actor_record::ActorRecord;
 use atago_core::admit::{admit, AdmitInput};
+use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::{DecideInput, ParentEvidence};
+use atago_core::constants::MLDSA65_PUBKEY_LEN;
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
     UUID_LEN,
@@ -23,7 +25,8 @@ use atago_core::constants::{
 use atago_core::decision::Decision;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
 use atago_core::envelope::RawEnvelope;
-use atago_core::ids::{ActorId, DeviceId, Hash32};
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
+use atago_core::preimage::device_preimage;
 use atago_core::type_registry::{StepUpPolicy, TypeRegistry};
 
 type Boxed = Box<dyn std::error::Error>;
@@ -58,6 +61,8 @@ pub struct Scenario {
     sig_device: [u8; ED25519_SIG_LEN],
     sig_actor: [u8; ED25519_SIG_LEN],
     mldsa: Vec<u8>,
+    mldsa_pub: [u8; MLDSA65_PUBKEY_LEN],
+    profile: AdmitProfile,
     payload: Vec<u8>,
     occurred_at: i64,
     clock_now: i64,
@@ -150,6 +155,8 @@ fn build(case: &CaseHex, registry: TypeRegistry, cert: Certificate) -> Result<Sc
         sig_device: hex_array(case.sig_device)?,
         sig_actor: hex_array(case.sig_actor)?,
         mldsa: vec![0u8; MLDSA65_SIG_LEN],
+        mldsa_pub: [0u8; MLDSA65_PUBKEY_LEN],
+        profile: AdmitProfile::Foundation,
         payload: hex::decode(case.payload)?,
         occurred_at,
         clock_now: occurred_at,
@@ -267,6 +274,7 @@ pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -
         device_id: DeviceId::from_bytes(scenario.device_id),
         status: scenario.status,
         ed25519_pub: scenario.device_pub,
+        mldsa65_pub: scenario.mldsa_pub,
     };
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(scenario.actor_id),
@@ -274,6 +282,7 @@ pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -
     };
     let head = Hash32::from_bytes(scenario.device_head);
     let input = AdmitInput {
+        profile: scenario.profile,
         shape: ShapeInput {
             envelope: RawEnvelope {
                 event_id: &scenario.event_id,
@@ -414,4 +423,35 @@ pub fn set_mldsa_len(scenario: &mut Scenario, len: usize) {
 /// Replaces the `event_id` field by `len` zero bytes (any length other than 16 is wrong).
 pub fn set_event_id_len(scenario: &mut Scenario, len: usize) {
     scenario.event_id = vec![0u8; len];
+}
+
+/// Hex of the device preimage the scenario signs (SAD 4.2). Used to prove that signed fixture
+/// data (ADR-0036) belongs to the scenario and is not stale.
+pub fn device_preimage_hex(scenario: &Scenario) -> Result<String, Boxed> {
+    let device_id = DeviceId::from_bytes(scenario.device_id);
+    let event_id = EventId::try_from_slice(&scenario.event_id)?;
+    let prev = Hash32::from_bytes(scenario.device_prev_hash);
+    let built = device_preimage(
+        &device_id,
+        &event_id,
+        &prev,
+        scenario.occurred_at,
+        &scenario.payload,
+    );
+    Ok(hex::encode(built.as_slice()))
+}
+
+/// Selects the admission profile. Scenarios start on `Foundation` (ADR-0036).
+pub fn set_profile(scenario: &mut Scenario, profile: AdmitProfile) {
+    scenario.profile = profile;
+}
+
+/// Replaces the device ML-DSA-65 public key the caller hands to `admit()`.
+pub fn set_mldsa_pub(scenario: &mut Scenario, key: [u8; MLDSA65_PUBKEY_LEN]) {
+    scenario.mldsa_pub = key;
+}
+
+/// Replaces the ML-DSA-65 signature field (any length other than the fixed one is check #1).
+pub fn set_mldsa(scenario: &mut Scenario, signature: Vec<u8>) {
+    scenario.mldsa = signature;
 }

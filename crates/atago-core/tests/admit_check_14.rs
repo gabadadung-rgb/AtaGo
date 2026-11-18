@@ -16,6 +16,7 @@ const fn device_raw(last: u8) -> [u8; 16] {
 
 fn record(last: u8, status: DeviceStatus) -> DeviceRecord {
     DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_raw(last)),
         status,
         ed25519_pub: [0u8; ED25519_PUBKEY_LEN],

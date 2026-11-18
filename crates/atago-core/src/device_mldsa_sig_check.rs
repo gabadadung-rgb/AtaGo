@@ -1,7 +1,7 @@
 //! admit() check #5, device ML-DSA-65 signature (SAD section 5; ADR-0035).
 //!
 //! The signed message is the same full device preimage as check #4 (SAD 4.5). Pure function:
-//! no SQL, no network, no clock. Not yet called by `admit()` (sub-step 5c).
+//! no SQL, no network, no clock. Called by `check_device_stage` (ADR-0036).
 
 use crate::constants::{MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN};
 use crate::decision::RejectCode;

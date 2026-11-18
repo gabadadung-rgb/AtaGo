@@ -125,6 +125,7 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
     };
     let shaped = check_shape(&shape_input)?;
     let device_record = DeviceRecord {
+        mldsa65_pub: [0u8; atago_core::constants::MLDSA65_PUBKEY_LEN],
         device_id: DeviceId::from_bytes(device_id),
         status: DeviceStatus::Active,
         ed25519_pub: hex_array(vector_004::DEVICE_PUB_HEX).map_err(to_malformed)?,
@@ -136,7 +137,11 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
         actor_record: Some(&actor),
         device_head: &head,
     };
-    let authenticated = check_device_stage(&shaped, &device_input)?;
+    let authenticated = check_device_stage(
+        &shaped,
+        &device_input,
+        atago_core::admit_profile::AdmitProfile::Foundation,
+    )?;
     let approver = scenario
         .approver_record
         .as_ref()

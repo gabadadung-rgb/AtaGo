@@ -41,3 +41,4 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - `actor_sig_check.rs`: `check_actor_signature` (admit() #6, BAD_ACTOR_SIG). Kunci tidak valid dan tanda tangan salah sama-sama BAD_ACTOR_SIG (ADR-0015). Uji `tests/admit_check_06.rs`.
 - `device_record.rs`, `device_known_check.rs`: `DeviceStatus`, `DeviceRecord`, `check_device_registered` (admit() #7, UNKNOWN_DEVICE). Urutan #4 versus #7 dicatat sebagai pertanyaan terbuka (ADR-0016). Uji `tests/admit_check_07.rs`.
 - `device_chain_check.rs`: `check_device_chain` (admit() #8, DEVICE_CHAIN_GAP), perbandingan murni terhadap kepala perangkat dari pemanggil (ADR-0017). Uji `tests/admit_check_08.rs`.
+- `clock_drift_check.rs`: `check_clock_drift` (admit() #9, CLOCK_DRIFT), drift dua arah dengan batas inklusif 15 menit, `occurred_at` negatif selalu ditolak (ADR-0018). Uji `tests/admit_check_09.rs`.

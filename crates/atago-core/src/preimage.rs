@@ -3,8 +3,8 @@
 use crate::constants::{CHAIN_PREIMAGE_FIXED_LEN, DEVICE_PREIMAGE_FIXED_LEN};
 use crate::ids::{DeviceId, EventId, Hash32};
 
-// TODO(spec): SAD 4.1 does not say whether a negative occurred_at (before 1970) is valid.
-// The value is encoded as int64 big-endian two's complement without any check.
+// A negative occurred_at (before 1970) is not checked here. It is encoded as int64 big-endian
+// two's complement. admit() check #9 rejects it as CLOCK_DRIFT (SAD section 5, ADR-0008, ADR-0018).
 
 /// Device preimage (signed by device and actor):
 /// device_id (16) || event_id (16) || device_prev_hash (32) || occurred_at (8) || payload.

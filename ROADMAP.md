@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #9 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #10 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -23,3 +23,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - ADR-0007 butuh Vektor Emas event step-up sebelum pemeriksaan #12.
 - Pemulihan perangkat setelah satu event di-REJECT dan arti "sudah diterima": `TODO(spec)` (ADR-0004).
 - Urutan #4 (tanda tangan perangkat) versus #7 (perangkat terdaftar): kunci publik #4 berasal dari rekaman yang menentukan #7. Diputuskan saat `admit()` dirakit (ADR-0016, opsi C); mungkin perlu revisi SAD.
+
+## Terbuka dari #9 (ADR-0018)
+- Perakitan `admit()`: pertimbangkan pembungkus tipe untuk mikrodetik Unix agar `occurred_at` dan `clock_now` tidak tertukar.
+- Perakitan `admit()` dan Langkah 6: uji Bagian 9 "Jam dimajukan 16 menit: ditolak, kepala tidak bergerak".

@@ -38,3 +38,12 @@ pub const GENESIS_DEVICE_HEAD: [u8; HASH_LEN] = [0u8; HASH_LEN];
 pub const FORBIDDEN_BODY_KEYS: &[&str] = &["event_id", "device_prev_hash"];
 /// Body keys starting with this prefix are signature fields and are forbidden (ADR-0011 item 3).
 pub const FORBIDDEN_BODY_KEY_PREFIX: &str = "sig_";
+
+/// Maximum accepted distance between `occurred_at` and `clock_now`, in minutes (SAD section 5 row 9).
+pub const MAX_CLOCK_DRIFT_MINUTES: u64 = 15;
+/// Seconds per minute.
+pub const SECS_PER_MINUTE: u64 = 60;
+/// Microseconds per second.
+pub const MICROS_PER_SEC: u64 = 1_000_000;
+/// Maximum clock drift in microseconds, inclusive (SAD section 5 row 9, ADR-0018).
+pub const MAX_CLOCK_DRIFT_MICROS: u64 = MAX_CLOCK_DRIFT_MINUTES * SECS_PER_MINUTE * MICROS_PER_SEC;

@@ -215,7 +215,7 @@ Urutan, berhenti pada kegagalan pertama:
 | 14 | Perangkat REVOKED atau STALE, kripto sudah lulus | QUARANTINE |
 | 15 | Lulus | ADMIT_LEDGER |
 
-Tidak ada aturan khusus untuk occurred_at negatif: nilai negatif selalu melampaui drift 15 menit terhadap clock_now sehingga #9 menolaknya sebagai CLOCK_DRIFT, dan pengodean preimage tidak memeriksanya. Mode ketat pada #4, #6, serta tanda tangan approver dan sertifikat berasal dari ADR-0008.
+occurred_at negatif ditolak oleh #9 sebagai CLOCK_DRIFT, apa pun nilai clock_now. Pengodean preimage tidak memeriksanya. (Asal: ADR-0008, diperjelas oleh ADR-0018) Mode ketat pada #4, #6, serta tanda tangan approver dan sertifikat berasal dari ADR-0008.
 
 REJECT tidak menulis ledger, karantina, maupun pending. Delta rusak dari perangkat cabut ditolak, bukan dikarantina.
 

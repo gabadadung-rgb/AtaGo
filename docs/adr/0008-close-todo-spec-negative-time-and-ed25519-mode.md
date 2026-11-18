@@ -10,3 +10,5 @@
 ## Konsekuensi
 - Vektor Emas 001 dan 002 memakai vektor RFC 8032 dan wajib tetap lolos pada mode ketat (diperiksa saat implementasi).
 - `TODO(spec)` di `preimage.rs` dan `signature.rs` dihapus hanya setelah kode dan uji mengikuti keputusan ini.
+
+Diperjelas oleh ADR-0018: penolakan `occurred_at` negatif oleh #9 berlaku apa pun nilai `clock_now`, tidak hanya karena selisih drift.

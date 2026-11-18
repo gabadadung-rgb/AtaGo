@@ -30,11 +30,14 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - `occurred_at_micros` masuk `ShapeInput` dan `Shaped`, sehingga #4, #6, dan #9 membaca waktu bertanda tangan dari satu nilai bukti. `actor_record.rs`: `ActorRecord` menggantikan kunci aktor mentah pada `DeviceStageInput`. Rekaman aktor yang tidak ada atau milik `actor_id` lain menjadi `BAD_ACTOR_SIG` (ADR-0029, `TODO(spec)`: kode tolak khusus dan status aktor). `Authenticated` membawa `ActorRecord`. Uji tambahan di `tests/admit_stages_shape.rs` dan `tests/admit_stages_device.rs` (23 uji).
 
 - `admit_stages_authorize.rs`: `check_authorize_stage`, `AuthorizeInput`, `CertificateInput`, `ApproverMaterial` dan `Authorized` (perakitan `admit()` irisan C: #9, #10, #11, #12 berurutan, berhenti pada kegagalan pertama). `Shaped` kini membawa `&TypeRegistry` agar #3 dan #12 memakai registry yang sama. Masukan yang tidak ada gagal tertutup (ADR-0030). Uji `tests/admit_stages_authorize.rs` (7 uji) dan `tests/admit_stages_authorize_journal.rs` (4 uji, fixture dari `hitung_vektor_tahap_c.py`).
+- Cargo feature `foundation-ed25519` (bukan default) dan `admit_stages_decide.rs`: `check_decide_stage`, `DecideInput`, `ParentEvidence` (irisan D1: #14 lalu #13 lalu #15). `admit.rs`: `AdmitInput` dan `admit()` publik yang merangkai empat tahap (ADR-0031). Keduanya hanya dikompilasi dengan fitur itu karena #5 (ML-DSA-65) belum ada. Uji `tests/foundation_profile_guard.rs`, `tests/admit_stages_decide.rs` (5 uji), `tests/admit_public.rs` (6 uji), `tests/admit_reversal.rs` (6 uji, fixture dari `hitung_vektor_tahap_d.py`).
+
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.
 - `signature.rs` memakai `verify_strict` (ADR-0008). `TODO(spec)` mode verifikasi dihapus. Vektor Emas 001 dan 002 tetap hijau.
 
 ### Catatan
+- Sejak ADR-0031, gerbang mesin: `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings` dan `cargo test -p atago-core --features foundation-ed25519`.
 - Entri di atas baru dianggap sah setelah `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, dan `cargo test` lulus. Lihat `ROADMAP.md`.
 - Modul `payload_shape.rs`: `check_required_keys`, admit() #2 bagian kunci wajib, akar tertutup. Implementasi ADR-0011.
 - `payload_shape.rs`: larangan kunci `event_id`, `device_prev_hash`, dan awalan `sig_` pada `body` tingkat atas (ADR-0011 butir 3, sub-langkah 3c). Tes karakterisasi 3b dihapus dan diganti `tests/admit_check_02_body_keys.rs`.

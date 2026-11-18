@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12, `check_authorize_stage`, ADR-0030) selesai (fmt, clippy, test hijau). Irisan D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (`ADMIT_LEDGER` dari perakitan) selesai di irisan D1. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12, `check_authorize_stage`, ADR-0030) selesai (fmt, clippy, test hijau). Irisan D1 (`check_decide_stage` #14 lalu #13 lalu #15, `admit()` publik, ADR-0031, gerbang fitur `foundation-ed25519`) selesai (fmt, clippy, test hijau dengan fitur). Irisan D2 (tabel dua cacat, skenario Bagian 9, uji ketahanan dan determinisme) belum. `admit()` belum boleh dipakai di produksi sebelum #5 |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -76,3 +76,13 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Terbukti di irisan C: #9 sebelum #10 sebelum #11 sebelum #12, `check_journal` hanya setelah #2 lolos, dan `approver_actor_id` dibaca dari amplop. Urutan keseluruhan #1 sampai #14 tetap baru terbukti di irisan D.
 - Urutan #11 sebelum #12 dijamin oleh urutan dalam satu fungsi dan uji, bukan oleh tipe.
 - Fixture jurnal bertanda tangan: `hitung_vektor_tahap_c.py` menulis `tests/vector_tahap_c/mod.rs`.
+
+## Terbuka dari irisan D1 (ADR-0031)
+- Perintah gerbang mesin kini memakai `--features foundation-ed25519` (clippy dan test). Tanpa fitur, `cargo test` sengaja gagal dikompilasi (`foundation_profile_guard.rs`).
+- Kontrak untuk Langkah 6 (`TODO(spec)`): `ParentLookup::Found` berarti induk sudah APPLIED di ledger, bukan sekadar ada atau dikarantina. `admit()` mempercayai bukti dan tidak dapat memaksakannya.
+- Syarat Langkah 6: batas jumlah dan alarm untuk event `PENDING_CAUSAL` yang menggantung. Bukti induk yang keliru dihitung `NotFound`, jadi event bisa tertahan tanpa batas.
+- Terbukti di D1: #14 sebelum #13 (karantina menang atas induk hilang dan atas `reversal_of` cacat), `PENDING_CAUSAL` lalu `ADMIT_LEDGER` setelah bukti `Found`, bukti untuk id lain tidak membuka event, dan tanda tangan rusak dari perangkat REVOKED menjadi REJECT. Uji reversal diperiksa dengan mutasi satu baris (empat uji gagal, lalu kembali hijau).
+- Belum di D1 (milik D2): tabel "kegagalan pertama menang" untuk pasangan bertetangga, uji `price_change` dengan `role = Owner` (skenario 3), `void` dengan `approver_actor_id` di `body` (skenario 4), uji ketahanan (prefiks dan byte acak seed tetap), uji determinisme.
+- Fuzzing sungguhan (`cargo-fuzz` atau `proptest`) dicatat sebagai syarat sebelum produksi. Tidak dikerjakan sekarang karena dependensi baru dan laptop 4 GB.
+- 17 skenario Bagian 9: 1 sampai 9 dan separuh 17 milik `admit()`. Sisanya (10 sampai 16 dan separuh 17) ditunda ke Langkah 4 sampai 6.
+- Fixture irisan D: `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_d/mod.rs`.

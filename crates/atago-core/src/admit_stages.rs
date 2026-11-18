@@ -9,9 +9,10 @@
 //! event from the proof and never from a second input, so a proof cannot be paired with the
 //! fields of another event.
 
+use crate::actor_record::ActorRecord;
 use crate::actor_sig_check::check_actor_signature;
 use crate::cbor::CborValue;
-use crate::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
+use crate::constants::ED25519_SIG_LEN;
 use crate::decision::RejectCode;
 use crate::device_chain_check::check_device_chain;
 use crate::device_known_check::check_device_registered;
@@ -27,6 +28,8 @@ use crate::type_registry::{check_known_type, TypeRegistry};
 pub struct ShapeInput<'a> {
     pub envelope: RawEnvelope<'a>,
     pub payload: &'a [u8],
+    /// Signed with the event (SAD 4.2). Not checked here: a negative value is check #9.
+    pub occurred_at_micros: i64,
     pub registry: &'a TypeRegistry,
 }
 
@@ -78,6 +81,7 @@ pub struct Shaped<'a> {
     root: CborValue<'a>,
     view: PayloadView<'a>,
     payload: &'a [u8],
+    occurred_at_micros: i64,
     fields: TypedEnvelope,
 }
 
@@ -92,6 +96,10 @@ impl<'a> Shaped<'a> {
 
     pub fn payload(&self) -> &'a [u8] {
         self.payload
+    }
+
+    pub fn occurred_at_micros(&self) -> i64 {
+        self.occurred_at_micros
     }
 
     pub fn event_id(&self) -> &EventId {
@@ -136,19 +144,19 @@ pub fn check_shape<'a>(input: &ShapeInput<'a>) -> Result<Shaped<'a>, RejectCode>
         root,
         view,
         payload: input.payload,
+        occurred_at_micros: input.occurred_at_micros,
         fields,
     })
 }
 
-/// What checks #7, #4, #6 and #8 need besides the event. The caller supplies the registry
-/// record, the actor key and the device head (SAD section 5 inputs); `admit()` computes none
-/// of them. `occurred_at_micros` is signed, so a value that is not the event's own fails #4.
+/// What checks #7, #4, #6 and #8 need besides the event. The caller supplies the device record,
+/// the actor record and the device head (SAD section 5 inputs); `admit()` computes none of
+/// them. The signed time comes from `Shaped`, not from here.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceStageInput<'a> {
     pub device_record: Option<&'a DeviceRecord>,
-    pub actor_public_key: &'a [u8; ED25519_PUBKEY_LEN],
+    pub actor_record: Option<&'a ActorRecord>,
     pub device_head: &'a Hash32,
-    pub occurred_at_micros: i64,
 }
 
 /// Proof that #7, #4, #6 and #8 passed. Only `check_device_stage` can build it. It borrows the
@@ -158,6 +166,7 @@ pub struct DeviceStageInput<'a> {
 pub struct Authenticated<'s, 'a> {
     shaped: &'s Shaped<'a>,
     device_record: &'a DeviceRecord,
+    actor_record: &'a ActorRecord,
 }
 
 impl<'s, 'a> Authenticated<'s, 'a> {
@@ -167,6 +176,22 @@ impl<'s, 'a> Authenticated<'s, 'a> {
 
     pub fn device_record(&self) -> &'a DeviceRecord {
         self.device_record
+    }
+
+    pub fn actor_record(&self) -> &'a ActorRecord {
+        self.actor_record
+    }
+}
+
+/// The actor record must exist and belong to the `actor_id` of the payload. Otherwise no
+/// registered key can have signed for that actor: fail closed as `BAD_ACTOR_SIG` (ADR-0029).
+fn resolve_actor<'a>(
+    shaped: &Shaped<'_>,
+    record: Option<&'a ActorRecord>,
+) -> Result<&'a ActorRecord, RejectCode> {
+    match record {
+        Some(found) if found.actor_id == shaped.view().actor_id => Ok(found),
+        _ => Err(RejectCode::BadActorSig),
     }
 }
 
@@ -178,28 +203,30 @@ pub fn check_device_stage<'s, 'a>(
     input: &DeviceStageInput<'a>,
 ) -> Result<Authenticated<'s, 'a>, RejectCode> {
     check_device_registered(shaped.device_id(), input.device_record)?;
-    let record = input.device_record.ok_or(RejectCode::UnknownDevice)?;
+    let device = input.device_record.ok_or(RejectCode::UnknownDevice)?;
     check_device_signature(
-        &record.ed25519_pub,
+        &device.ed25519_pub,
         shaped.device_id(),
         shaped.event_id(),
         shaped.device_prev_hash(),
-        input.occurred_at_micros,
+        shaped.occurred_at_micros(),
         shaped.payload(),
         shaped.sig_ed25519(),
     )?;
+    let actor = resolve_actor(shaped, input.actor_record)?;
     check_actor_signature(
-        input.actor_public_key,
+        &actor.ed25519_pub,
         shaped.device_id(),
         shaped.event_id(),
         shaped.device_prev_hash(),
-        input.occurred_at_micros,
+        shaped.occurred_at_micros(),
         shaped.payload(),
         shaped.sig_actor_ed25519(),
     )?;
     check_device_chain(shaped.device_prev_hash(), input.device_head)?;
     Ok(Authenticated {
         shaped,
-        device_record: record,
+        device_record: device,
+        actor_record: actor,
     })
 }

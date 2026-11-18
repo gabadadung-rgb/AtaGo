@@ -66,7 +66,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Profil `production` yang wajib menolak tanda tangan ML-DSA-65 bernilai nol dan profil uji `foundation-ed25519` belum diimplementasikan (bersama #5, `TODO(spec)`).
 
 ## Terbuka dari irisan B (ADR-0028)
-- `occurred_at` belum bagian dari `Shaped`. Diusulkan masuk `ShapeInput` dan `Shaped` sebelum irisan C, agar #4, #6, dan #9 membacanya dari satu nilai bukti.
-- Kunci publik aktor dari pemanggil belum diikat ke `actor_id` di payload. Butuh `ActorRecord` dan kode tolak untuk aktor tak dikenal: `TODO(spec)`, SAD belum menyebutnya. Putuskan sebelum irisan C.
+- `occurred_at` dibawa `Shaped` dan rekaman aktor mengikat kunci ke `actor_id`: **selesai** (ADR-0029; fmt, clippy, test hijau).
+- Kode tolak khusus aktor tak dikenal dan status aktor: `TODO(spec)` (sementara `BAD_ACTOR_SIG`, ADR-0029).
 - #5 (ML-DSA-65) tetap ditunda.
 - Urutan #7, #4, #6, #8 baru terbukti per tahap. Urutan keseluruhan terbukti di irisan D.

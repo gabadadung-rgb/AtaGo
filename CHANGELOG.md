@@ -27,6 +27,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - `cbor::decode_deterministic` dan `DomainError::MalformedCbor`: pembaca CBOR ketat untuk pemeriksaan #2 `admit()`. Membaca longgar, mengodekan ulang dengan `encode`, lalu membandingkan dengan byte asli (ADR-0010).
 - Uji `tests/cbor_decode.rs` (17 uji) dan `tests/cbor_decode_golden.rs` (5 uji, memakai payload Vektor Emas 001).
 - `admit_stages.rs`: `check_device_stage`, `DeviceStageInput` dan `Authenticated` (perakitan `admit()` irisan B: #7, #4, #6, #8 berurutan, berhenti pada kegagalan pertama). `Shaped` kini membawa byte payload dan field amplop bertipe (dikonversi sekali setelah #1), sehingga tahap perangkat membaca event hanya dari `Shaped`. `DeviceRecord` memuat `ed25519_pub` (ADR-0027, ADR-0028). Uji `tests/admit_stages_device.rs` (19 uji). `admit_check_07.rs` dan `admit_check_14.rs` hanya menyesuaikan fungsi `record(...)`.
+- `occurred_at_micros` masuk `ShapeInput` dan `Shaped`, sehingga #4, #6, dan #9 membaca waktu bertanda tangan dari satu nilai bukti. `actor_record.rs`: `ActorRecord` menggantikan kunci aktor mentah pada `DeviceStageInput`. Rekaman aktor yang tidak ada atau milik `actor_id` lain menjadi `BAD_ACTOR_SIG` (ADR-0029, `TODO(spec)`: kode tolak khusus dan status aktor). `Authenticated` membawa `ActorRecord`. Uji tambahan di `tests/admit_stages_shape.rs` dan `tests/admit_stages_device.rs` (23 uji).
 
 ### Changed
 - ADR-0003 diperbarui: mode verifikasi Ed25519 menjadi `verify_strict` menurut ADR-0008.

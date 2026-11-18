@@ -12,6 +12,8 @@ use atago_core::type_registry::TypeRegistry;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Any value passes the shape stage: negative time is check #9, not a shape matter.
+const OCCURRED_AT_MICROS: i64 = 1_793_491_200_000_000;
 const MALFORMED: RejectCode = RejectCode::Malformed;
 const UNKNOWN_TYPE: RejectCode = RejectCode::UnknownType;
 
@@ -83,6 +85,7 @@ fn run(parts: &Parts, payload: &[u8], registry: &TypeRegistry) -> Result<(), Rej
     let input = ShapeInput {
         envelope: parts.envelope(),
         payload,
+        occurred_at_micros: OCCURRED_AT_MICROS,
         registry,
     };
     check_shape(&input).map(|_| ())
@@ -96,6 +99,7 @@ fn the_base_event_passes_and_carries_the_decoded_tree() -> TestResult {
     let input = ShapeInput {
         envelope: parts.envelope(),
         payload: &bytes,
+        occurred_at_micros: OCCURRED_AT_MICROS,
         registry: &registry,
     };
     let shaped = check_shape(&input).map_err(|code| code.name())?;
@@ -103,6 +107,25 @@ fn the_base_event_passes_and_carries_the_decoded_tree() -> TestResult {
     assert_eq!(shaped.root(), &expected_root);
     let expected_view = check_required_keys(&expected_root).map_err(|code| code.name())?;
     assert_eq!(shaped.view(), &expected_view);
+    assert_eq!(shaped.occurred_at_micros(), OCCURRED_AT_MICROS);
+    Ok(())
+}
+
+#[test]
+fn any_occurred_at_passes_the_shape_stage_and_is_carried_unchanged() -> TestResult {
+    let bytes = hex(GOLDEN_001_HEX)?;
+    let registry = registry()?;
+    let parts = Parts::valid();
+    for value in [i64::MIN, -1, 0, OCCURRED_AT_MICROS, i64::MAX] {
+        let input = ShapeInput {
+            envelope: parts.envelope(),
+            payload: &bytes,
+            occurred_at_micros: value,
+            registry: &registry,
+        };
+        let shaped = check_shape(&input).map_err(|code| code.name())?;
+        assert_eq!(shaped.occurred_at_micros(), value);
+    }
     Ok(())
 }
 

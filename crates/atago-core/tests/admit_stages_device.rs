@@ -4,6 +4,7 @@
 //! the two-defect cases that test priority. Every rejection class has an accepted control, so
 //! an always-reject or always-accept stub fails.
 
+use atago_core::actor_record::ActorRecord;
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN,
@@ -11,7 +12,7 @@ use atago_core::constants::{
 use atago_core::decision::RejectCode;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
 use atago_core::envelope::RawEnvelope;
-use atago_core::ids::{DeviceId, EventId, Hash32};
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::type_registry::TypeRegistry;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -24,6 +25,9 @@ const EVENT_ID_001: [u8; UUID_LEN] = [
 ];
 const EVENT_ID_002: [u8; UUID_LEN] = [
     0x01, 0x9a, 0x11, 0x01, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe2,
+];
+const ACTOR_ID: [u8; UUID_LEN] = [
+    0x01, 0x9a, 0x11, 0x01, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa1,
 ];
 const OCCURRED_AT_001: i64 = 1_793_491_200_000_000;
 const OCCURRED_AT_002: i64 = 1_793_491_201_000_000;
@@ -71,7 +75,7 @@ struct Scenario {
     occurred_at: i64,
     payload: Vec<u8>,
     record: Option<DeviceRecord>,
-    actor_key: [u8; ED25519_PUBKEY_LEN],
+    actor_record: Option<ActorRecord>,
     device_head: [u8; HASH_LEN],
 }
 
@@ -86,6 +90,16 @@ fn record(
     })
 }
 
+fn actor_record(
+    actor_id: [u8; UUID_LEN],
+    public_hex: &str,
+) -> Result<ActorRecord, Box<dyn std::error::Error>> {
+    Ok(ActorRecord {
+        actor_id: ActorId::from_bytes(actor_id),
+        ed25519_pub: hex_array(public_hex)?,
+    })
+}
+
 fn base() -> Result<Scenario, Box<dyn std::error::Error>> {
     Ok(Scenario {
         event_id: EVENT_ID_001,
@@ -96,7 +110,7 @@ fn base() -> Result<Scenario, Box<dyn std::error::Error>> {
         occurred_at: OCCURRED_AT_001,
         payload: hex::decode(PAYLOAD_HEX)?,
         record: Some(record(DEVICE_ID, DeviceStatus::Active)?),
-        actor_key: hex_array(ACTOR_PUB_HEX)?,
+        actor_record: Some(actor_record(ACTOR_ID, ACTOR_PUB_HEX)?),
         device_head: [0u8; HASH_LEN],
     })
 }
@@ -137,15 +151,15 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
     let shape_input = ShapeInput {
         envelope,
         payload: &scenario.payload,
+        occurred_at_micros: scenario.occurred_at,
         registry: &registry,
     };
     let shaped = check_shape(&shape_input)?;
     let head = Hash32::from_bytes(scenario.device_head);
     let input = DeviceStageInput {
         device_record: scenario.record.as_ref(),
-        actor_public_key: &scenario.actor_key,
+        actor_record: scenario.actor_record.as_ref(),
         device_head: &head,
-        occurred_at_micros: scenario.occurred_at,
     };
     check_device_stage(&shaped, &input).map(|_| ())
 }
@@ -173,15 +187,15 @@ fn the_base_event_passes_and_authenticated_carries_the_envelope_ids() -> TestRes
             approver_actor_id: None,
         },
         payload: &scenario.payload,
+        occurred_at_micros: scenario.occurred_at,
         registry: &registry,
     };
     let shaped = check_shape(&shape_input).map_err(|code| code.name())?;
     let head = Hash32::ZERO;
     let input = DeviceStageInput {
         device_record: scenario.record.as_ref(),
-        actor_public_key: &scenario.actor_key,
+        actor_record: scenario.actor_record.as_ref(),
         device_head: &head,
-        occurred_at_micros: scenario.occurred_at,
     };
     let proof = check_device_stage(&shaped, &input).map_err(|code| code.name())?;
     let carried = proof.shaped();
@@ -189,7 +203,9 @@ fn the_base_event_passes_and_authenticated_carries_the_envelope_ids() -> TestRes
     assert_eq!(carried.device_id(), &DeviceId::from_bytes(DEVICE_ID));
     assert_eq!(carried.device_prev_hash(), &Hash32::ZERO);
     assert_eq!(carried.payload(), scenario.payload.as_slice());
+    assert_eq!(carried.occurred_at_micros(), OCCURRED_AT_001);
     assert_eq!(proof.device_record().status, DeviceStatus::Active);
+    assert_eq!(proof.actor_record().actor_id, ActorId::from_bytes(ACTOR_ID));
     Ok(())
 }
 
@@ -373,7 +389,7 @@ fn the_two_signatures_are_not_interchangeable() -> TestResult {
 #[test]
 fn the_device_key_is_not_accepted_as_the_actor_key() -> TestResult {
     let mut scenario = base()?;
-    scenario.actor_key = hex_array(DEVICE_PUB_HEX)?;
+    scenario.actor_record = Some(actor_record(ACTOR_ID, DEVICE_PUB_HEX)?);
     assert_rejected(
         &scenario,
         RejectCode::BadActorSig,
@@ -409,6 +425,51 @@ fn a_changed_occurred_at_breaks_both_signatures_in_device_order() -> TestResult 
     let mut scenario = base()?;
     scenario.occurred_at += 1;
     assert_rejected(&scenario, RejectCode::BadDeviceSig, "occurred_at + 1 us");
+    Ok(())
+}
+
+#[test]
+fn a_missing_actor_record_is_bad_actor_sig() -> TestResult {
+    let mut scenario = base()?;
+    scenario.actor_record = None;
+    assert_rejected(&scenario, RejectCode::BadActorSig, "no actor record");
+    Ok(())
+}
+
+#[test]
+fn the_record_of_another_actor_is_bad_actor_sig_even_with_the_right_key() -> TestResult {
+    // The key is the one that really signed, but the record belongs to another actor id.
+    for index in 0..UUID_LEN {
+        let mut scenario = base()?;
+        scenario.actor_record = Some(actor_record(flip_bit(ACTOR_ID, index), ACTOR_PUB_HEX)?);
+        assert_rejected(
+            &scenario,
+            RejectCode::BadActorSig,
+            &format!("actor id byte {index}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn check_4_runs_before_the_actor_record_is_resolved() -> TestResult {
+    let mut scenario = base()?;
+    scenario.sig_device = flip_bit(scenario.sig_device, 0);
+    scenario.actor_record = None;
+    assert_rejected(
+        &scenario,
+        RejectCode::BadDeviceSig,
+        "bad device sig + no actor",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_actor_record_wins_over_a_chain_gap() -> TestResult {
+    let mut scenario = base()?;
+    scenario.actor_record = None;
+    scenario.device_head = flip_bit(scenario.device_head, 0);
+    assert_rejected(&scenario, RejectCode::BadActorSig, "no actor + gap");
     Ok(())
 }
 

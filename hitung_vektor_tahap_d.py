@@ -165,6 +165,15 @@ def sale_entries():
     ]
 
 
+def unbalanced_entries():
+    rows = sale_entries()
+    rows[1] = {**rows[1], "amount_minor": 1400}
+    debit = sum(r["amount_minor"] for r in rows if r["direction"] == "DEBIT")
+    credit = sum(r["amount_minor"] for r in rows if r["direction"] == "CREDIT")
+    assert debit != credit, "jurnal harus tak seimbang"
+    return rows
+
+
 def case_specs():
     """(nama, event_id, tipe, body). Tiap kasus hanya berbeda satu hal dari dasar."""
     base = {"actor_id": ACTOR_ID}
@@ -177,6 +186,8 @@ def case_specs():
         ("reversal_of_self", own, "sale", {**base, "reversal_of": own}),
         ("price_change_owner_role", uid("95"), "price_change", {**base, "role": "Owner"}),
         ("void_approver_in_body", uid("96"), "void", {**base, "approver_actor_id": APPROVER_ID}),
+        ("reversal_unbalanced", uid("97"), "sale",
+         {**base, "entries": unbalanced_entries(), "reversal_of": PARENT}),
     ]
 
 

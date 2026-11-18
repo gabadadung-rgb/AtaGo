@@ -1,0 +1,276 @@
+//! Support for `admit_first_failure_wins.rs` (ADR-0026 item 6, ADR-0027).
+//!
+//! A `Scenario` owns the raw bytes of one event and everything `admit()` reads. The base event is
+//! a valid sale. `scenario_with` first picks the payload variant (balanced or not, reversal or
+//! not) from the whole set of defects, then applies the other defects, which do not depend on each
+//! other. So the order in which defects are listed cannot hide one of them.
+//!
+//! The test declares `common`, `vector_004`, `vector_tahap_c` and `vector_tahap_d` at its root;
+//! this module reads them through `crate::`.
+
+#![allow(dead_code)]
+
+use atago_core::actor_record::ActorRecord;
+use atago_core::admit::{admit, AdmitInput};
+use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
+use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
+use atago_core::admit_stages_decide::DecideInput;
+use atago_core::constants::{
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
+    UUID_LEN,
+};
+use atago_core::decision::Decision;
+use atago_core::device_record::{DeviceRecord, DeviceStatus};
+use atago_core::envelope::RawEnvelope;
+use atago_core::ids::{ActorId, DeviceId, Hash32};
+use atago_core::type_registry::{StepUpPolicy, TypeRegistry};
+
+type Boxed = Box<dyn std::error::Error>;
+
+/// One kind of defect. Each is injected alone or in pairs by the test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Defect {
+    BadLength,
+    TrailingByte,
+    UnknownType,
+    NoDevice,
+    BadDeviceSig,
+    BadActorSig,
+    ChainGap,
+    ClockDrift,
+    Unbalanced,
+    NoCertificate,
+    StepUpMissing,
+    DeviceRevoked,
+    ReversalNoParent,
+}
+
+/// The bytes and lookups of one event, ready for `admit()`.
+pub struct Scenario {
+    event_id: Vec<u8>,
+    device_id: [u8; UUID_LEN],
+    device_prev_hash: [u8; HASH_LEN],
+    device_head: [u8; HASH_LEN],
+    sig_device: [u8; ED25519_SIG_LEN],
+    sig_actor: [u8; ED25519_SIG_LEN],
+    mldsa: Vec<u8>,
+    payload: Vec<u8>,
+    occurred_at: i64,
+    clock_now: i64,
+    registry: TypeRegistry,
+    status: DeviceStatus,
+    known_device: bool,
+    cert: Option<(Vec<u8>, [u8; ED25519_SIG_LEN])>,
+    tenant: [u8; UUID_LEN],
+    owner: [u8; ED25519_PUBKEY_LEN],
+    device_pub: [u8; ED25519_PUBKEY_LEN],
+    actor_pub: [u8; ED25519_PUBKEY_LEN],
+    actor_id: [u8; UUID_LEN],
+}
+
+/// Hex of one fixture case: event id, payload, device signature, actor signature.
+struct CaseHex {
+    event_id: &'static str,
+    payload: &'static str,
+    sig_device: &'static str,
+    sig_actor: &'static str,
+}
+
+fn hex_array<const N: usize>(text: &str) -> Result<[u8; N], Boxed> {
+    Ok(<[u8; N]>::try_from(hex::decode(text)?.as_slice())?)
+}
+
+/// Picks the fixture for the payload variant. All four are `sale` events of the same device.
+fn case_hex(unbalanced: bool, reversal: bool) -> Result<CaseHex, Boxed> {
+    if reversal {
+        let name = if unbalanced {
+            "reversal_unbalanced"
+        } else {
+            "reversal_valid"
+        };
+        let c = crate::vector_tahap_d::CASES
+            .iter()
+            .find(|c| c.0 == name)
+            .ok_or("missing tahap D case")?;
+        return Ok(CaseHex {
+            event_id: c.1,
+            payload: c.2,
+            sig_device: c.3,
+            sig_actor: c.4,
+        });
+    }
+    let name = if unbalanced {
+        "debit_not_equal_credit"
+    } else {
+        "balanced"
+    };
+    let c = crate::vector_tahap_c::CASES
+        .iter()
+        .find(|c| c.0 == name)
+        .ok_or("missing tahap C case")?;
+    Ok(CaseHex {
+        event_id: c.2,
+        payload: c.3,
+        sig_device: c.4,
+        sig_actor: c.5,
+    })
+}
+
+/// Registry with one type at schema 1.
+fn registry_with(type_name: &str, policy: StepUpPolicy) -> Result<TypeRegistry, Boxed> {
+    let mut registry = TypeRegistry::new();
+    registry
+        .register_with_policy(type_name, &[1], policy)
+        .map_err(|_| "registry")?;
+    Ok(registry)
+}
+
+/// Valid scenario for one fixture case, one type and one actor certificate.
+fn build(
+    case: &CaseHex,
+    registry: TypeRegistry,
+    cert: (Vec<u8>, [u8; ED25519_SIG_LEN]),
+) -> Result<Scenario, Boxed> {
+    let occurred_at = crate::vector_tahap_d::OCCURRED_AT_US;
+    Ok(Scenario {
+        event_id: hex::decode(case.event_id)?,
+        device_id: hex_array(crate::vector_tahap_d::DEVICE_ID_HEX)?,
+        device_prev_hash: [0u8; HASH_LEN],
+        device_head: [0u8; HASH_LEN],
+        sig_device: hex_array(case.sig_device)?,
+        sig_actor: hex_array(case.sig_actor)?,
+        mldsa: vec![0u8; MLDSA65_SIG_LEN],
+        payload: hex::decode(case.payload)?,
+        occurred_at,
+        clock_now: occurred_at,
+        registry,
+        status: DeviceStatus::Active,
+        known_device: true,
+        cert: Some(cert),
+        tenant: hex_array(crate::common::TENANT_ID_HEX)?,
+        owner: hex_array(crate::common::OWNER_PUB_HEX)?,
+        device_pub: hex_array(crate::vector_004::DEVICE_PUB_HEX)?,
+        actor_pub: hex_array(crate::vector_004::ACTOR_PUB_HEX)?,
+        actor_id: hex_array(crate::vector_004::ACTOR_ID_HEX)?,
+    })
+}
+
+fn flip_first_bit(signature: &mut [u8; ED25519_SIG_LEN]) {
+    if let Some(byte) = signature.get_mut(0) {
+        *byte ^= 1;
+    }
+}
+
+/// Applies one defect that does not change the payload variant or the registry policy.
+fn apply(scenario: &mut Scenario, defect: Defect) -> Result<(), Boxed> {
+    match defect {
+        Defect::BadLength => {
+            scenario.event_id.pop();
+        }
+        Defect::TrailingByte => scenario.payload.push(0),
+        Defect::UnknownType => scenario.registry = TypeRegistry::new(),
+        Defect::NoDevice => scenario.known_device = false,
+        Defect::BadDeviceSig => flip_first_bit(&mut scenario.sig_device),
+        Defect::BadActorSig => flip_first_bit(&mut scenario.sig_actor),
+        Defect::ChainGap => scenario.device_head = [1u8; HASH_LEN],
+        Defect::ClockDrift => {
+            let drift = i64::try_from(MAX_CLOCK_DRIFT_MICROS)?;
+            scenario.clock_now = scenario.occurred_at + drift + 1;
+        }
+        Defect::NoCertificate => scenario.cert = None,
+        Defect::DeviceRevoked => scenario.status = DeviceStatus::Revoked,
+        // Chosen before the build: they decide the payload variant or the registry policy.
+        Defect::Unbalanced | Defect::StepUpMissing | Defect::ReversalNoParent => {}
+    }
+    Ok(())
+}
+
+/// A valid `sale` event with the given defects. The list order does not matter.
+pub fn scenario_with(defects: &[Defect]) -> Result<Scenario, Boxed> {
+    let has = |defect: Defect| defects.contains(&defect);
+    let case = case_hex(has(Defect::Unbalanced), has(Defect::ReversalNoParent))?;
+    let policy = if has(Defect::StepUpMissing) {
+        StepUpPolicy::Required
+    } else {
+        StepUpPolicy::NotRequired
+    };
+    let cert = (
+        hex::decode(crate::common::CERT_HEX)?,
+        hex_array(crate::common::SIG_HEX)?,
+    );
+    let mut scenario = build(&case, registry_with("sale", policy)?, cert)?;
+    for defect in defects {
+        apply(&mut scenario, *defect)?;
+    }
+    Ok(scenario)
+}
+
+/// A `void` event (step-up type). The signed payload names an approver inside `body`, but the
+/// envelope carries no approver, so the answer must be STEP_UP_REQUIRED.
+pub fn void_scenario_approver_only_in_body() -> Result<Scenario, Boxed> {
+    let c = crate::vector_tahap_d::CASES
+        .iter()
+        .find(|c| c.0 == "void_approver_in_body")
+        .ok_or("missing tahap D case")?;
+    let case = CaseHex {
+        event_id: c.1,
+        payload: c.2,
+        sig_device: c.3,
+        sig_actor: c.4,
+    };
+    let cert = (
+        hex::decode(crate::vector_004::ACTOR_CERT_HEX)?,
+        hex_array(crate::vector_004::ACTOR_CERT_SIG_HEX)?,
+    );
+    build(&case, registry_with("void", StepUpPolicy::Required)?, cert)
+}
+
+/// Runs the public `admit()` on the scenario. No parent evidence is given.
+pub fn run(scenario: &Scenario) -> Decision {
+    let device = DeviceRecord {
+        device_id: DeviceId::from_bytes(scenario.device_id),
+        status: scenario.status,
+        ed25519_pub: scenario.device_pub,
+    };
+    let actor = ActorRecord {
+        actor_id: ActorId::from_bytes(scenario.actor_id),
+        ed25519_pub: scenario.actor_pub,
+    };
+    let head = Hash32::from_bytes(scenario.device_head);
+    let input = AdmitInput {
+        shape: ShapeInput {
+            envelope: RawEnvelope {
+                event_id: &scenario.event_id,
+                device_id: &scenario.device_id,
+                device_prev_hash: &scenario.device_prev_hash,
+                sig_ed25519: &scenario.sig_device,
+                sig_mldsa65: &scenario.mldsa,
+                sig_actor_ed25519: &scenario.sig_actor,
+                sig_approver_ed25519: None,
+                approver_actor_id: None,
+            },
+            payload: &scenario.payload,
+            occurred_at_micros: scenario.occurred_at,
+            registry: &scenario.registry,
+        },
+        device: DeviceStageInput {
+            device_record: scenario.known_device.then_some(&device),
+            actor_record: Some(&actor),
+            device_head: &head,
+        },
+        authorize: AuthorizeInput {
+            tenant_id: &scenario.tenant,
+            owner_pub: &scenario.owner,
+            clock_now_micros: scenario.clock_now,
+            actor_cert: scenario.cert.as_ref().map(|(bytes, sig)| CertificateInput {
+                bytes,
+                owner_sig: sig,
+            }),
+            approver: None,
+        },
+        decide: DecideInput {
+            parent_evidence: None,
+        },
+    };
+    admit(&input)
+}

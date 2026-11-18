@@ -22,19 +22,25 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 
 ## Keputusan terbuka (SAD v0.4.2 Bagian 14)
 Semuanya `TODO(spec)`. Tidak ada yang boleh ditebak di kode.
-- Event offline lama dan #9: #9 menolak `occurred_at` yang berjarak lebih dari 15 menit dari `clock_now` ke dua arah (ADR-0018), sedangkan REJECT permanen (SAD 7.3). Perlu diputuskan sebelum Langkah 6. Mengubah #9 mengubah sidik jari korpus dan butuh ADR baru.
+- Event offline lama dan #9: #9 menolak `occurred_at` yang berjarak lebih dari 15 menit dari `clock_now` ke dua arah (ADR-0018), sedangkan REJECT permanen (SAD 7.3). Perlu diputuskan sebelum Langkah 6. Mengubah #9 mengubah sidik jari korpus dan butuh ADR baru. **Ditahan:** nomor ADR-0039 dicadangkan, ADR-nya belum ditulis, dan pilihan opsi A atau opsi B belum diputuskan. Opsi B melonggarkan skenario 17, sehingga menuntut revisi SAD Bagian 9 baris 17 dan ADR-0032 butir 4.
 - Aktor tak dikenal: sementara `BAD_ACTOR_SIG` (ADR-0029). Kode tolak khusus dan `actors.status` belum diputuskan.
 - Nama aksi `approve` bertabrakan dengan nama tipe (ADR-0022). Putuskan sebelum tipe pertama didaftarkan, karena nama aksi masuk byte sertifikat yang ditandatangani.
 - Pencabutan sertifikat sebelum `not_after` (ADR-0006, 0021).
-- Reversal (ADR-0024, 0031): reversal ganda untuk satu induk membalik jurnal dua kali (risiko uang, penegakan di skema, putuskan sebelum Langkah 5). `reversal_of` sama dengan `event_id` sendiri pending selamanya. Siapa memverifikasi pembalikan arah jurnal induk belum jelas.
+- Reversal (ADR-0024, 0031, 0041): reversal ganda untuk satu induk membalik jurnal dua kali (risiko uang). **Diputuskan oleh ADR-0041, implementasi belum, belum masuk SAD:** reversal kedua dan seterusnya dikarantina dengan alasan `DUPLICATE_REVERSAL` (alasan karantina milik worker dan skema, bukan `RejectCode`), dan `reversal_of` yang sama dengan `event_id` sendiri adalah `MALFORMED`. Bentuk kolom, indeks, dan penyimpanan alasan karantina menunggu skema v0.3.2. Siapa memverifikasi pembalikan arah jurnal induk masih belum jelas.
 - Pending dan karantina (ADR-0024, 0025, 0027, 0031): batas jumlah event pending per tenant, ulangan `admit()` pada event pending bisa menolak event sah lewat #9 atau #8, pelepasan karantina saat perangkat kembali ACTIVE, status saat ini versus status saat `occurred_at`, dan batas horizon perangkat STALE.
-- `entry_id` ganda dalam satu event lolos `admit()`. Putuskan sebelum Langkah 5 dan 6 (unik di `ledger_entries`? perilaku worker untuk galat unik selain tabrakan rantai?).
+- `entry_id` ganda (ADR-0040): **diputuskan, implementasi belum, belum masuk SAD.** Ganda di dalam satu event ditolak #10 sebagai `UNBALANCED` (menggantikan ADR-0019 butir 10). Ganda antar-event dalam satu tenant dijaga skema (Langkah 5), dan galat uniknya tidak boleh memicu retry rantai (kontrak worker, Langkah 6). Terbuka: hasil akhir event yang bentrok antar-event (REJECT di worker atau karantina).
 - Batas ukuran payload, jumlah baris `entries`, ukuran sertifikat, jumlah aksi, panjang teks aksi, dan kedalaman sarang.
 - Tipe non-step-up yang membawa field approver: sementara diabaikan (ADR-0023). Kunci publik approver sama dengan kunci aktor tidak dilarang.
 - Pemulihan perangkat setelah satu event di-REJECT (ADR-0004).
 - Perlindungan kunci ML-DSA-65 di klien (ADR-0034).
 - Skema v0.3.2 (Bagian 7.5) belum tersedia sebagai teks. Dibutuhkan untuk Langkah 5.
 - Vektor Emas 002 tidak punya berkas `docs/`. Menulisnya opsional dan harus disalin dari skrip dan uji yang ada.
+
+## Implementasi tertunda dari ADR yang sudah diputuskan
+Hanya dokumen yang berubah. Kode belum disentuh.
+- ADR-0040 dan ADR-0041: belum diimplementasikan. Saat dikerjakan, uji `admit_reversal.rs:173` dan kasus `admit_check_10.rs:154` akan berubah.
+- Fixture `reversal_of_self` hanya dipakai `admit_reversal.rs` (grep di berkas sidik jari kosong), jadi sidik jari tampaknya tidak terdampak. Dipastikan lagi saat implementasi.
+- Keputusan ini belum diratifikasi ke SAD v0.4.2. Butir Bagian 14 tetap terbuka sampai SAD direvisi dan kodenya ada.
 
 ## Kontrak untuk Langkah 6 (SAD 5.5)
 - `None` pada rekaman aktor, sertifikat aktor, atau material approver berarti "sudah dicari dan memang tidak ada". Galat pencarian database wajib ditangani pemanggil tanpa memanggil `admit()`.

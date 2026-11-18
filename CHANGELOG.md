@@ -7,6 +7,10 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 ### Changed (dokumen)
 - `docs/SAD-v0.4.2.md`: meratifikasi ADR 0009 sampai 0037 menjadi kalimat SAD, tanpa mengubah preimage, urutan field, panjang field, atau rumus hash. Butir yang mempersempit himpunan event sah dicatat di ADR-0038.
 - ADR-0038: rekonsiliasi SAD v0.4.2 dengan ADR 0009 sampai 0037. ADR-0018, 0022, dan 0029 ditahan di Bagian 14.
+- ADR-0039: nomor dicadangkan untuk keputusan event offline lama versus #9. ADR-nya belum ditulis dan keputusan opsi A atau B ditahan.
+- ADR-0040: `entry_id` ganda dalam satu event ditolak #10 sebagai `UNBALANCED`, dan `entry_id` ganda antar-event dijaga skema. Diputuskan, implementasi belum, belum diratifikasi ke SAD.
+- ADR-0041: reversal ganda untuk satu induk dikarantina dengan alasan `DUPLICATE_REVERSAL`, dan `reversal_of` sama dengan `event_id` sendiri adalah `MALFORMED`. Diputuskan, implementasi belum, belum diratifikasi ke SAD.
+- `ROADMAP.md`: butir terbuka untuk ADR-0039, 0040, dan 0041 diperbarui dan ditambah bagian implementasi tertunda. Tidak ada status yang berubah menjadi Selesai. Tidak ada perubahan di `src/`, `tests/`, maupun vektor emas.
 - `ROADMAP.md`: ditulis ulang agar terbaca dan butir usang dihapus. Tidak ada status yang berubah menjadi Selesai.
 
 ### Added

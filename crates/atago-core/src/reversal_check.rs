@@ -38,8 +38,9 @@ fn read_parent(value: &CborValue<'_>) -> Result<EventId, RejectCode> {
 
 /// Reads `body.reversal_of`. Call after check #2 has passed. No key means the event is not a
 /// reversal (`Ok(None)`). A root or body that is not a map is a shape defect owned by check
-/// #2, so it is MALFORMED here, as in `check_journal`. The id is not compared with the
-/// event's own id: the extractor does not know it (ADR-0024 item 5).
+/// #2, so it is MALFORMED here, as in `check_journal`. The comparison with the event's own
+/// id is `check_reversal_not_self` (ADR-0041 item 3), which the caller runs after this
+/// function and after check #14.
 pub fn extract_reversal_parent(root: &CborValue<'_>) -> Result<Option<EventId>, RejectCode> {
     let root_entries = as_map(root)?;
     let body_value = lookup(root_entries, KEY_BODY).ok_or(RejectCode::Malformed)?;
@@ -57,5 +58,21 @@ pub fn check_reversal_parent(parent: Option<EventId>, parent_lookup: ParentLooku
         (None, _) => CausalCheck::NotReversal,
         (Some(_), ParentLookup::Found) => CausalCheck::ParentPresent,
         (Some(_), ParentLookup::NotFound) => CausalCheck::ParentMissing,
+    }
+}
+
+/// Rejects a reversal that names its own event as the parent (ADR-0041 item 3). Call after
+/// check #14 has cleared the device, in the same position as `extract_reversal_parent`. A
+/// REVOKED or STALE device is quarantined by #14 before this check runs (ADR-0027 item 2,
+/// ADR-0031 item 2). A shape defect of `reversal_of` is not this function's concern: it is
+/// MALFORMED in `read_parent`, which runs before this function in the decide
+/// stage (ADR-0024 item 2).
+pub fn check_reversal_not_self(
+    parent: Option<EventId>,
+    event_id: &EventId,
+) -> Result<(), RejectCode> {
+    match parent {
+        Some(found) if found == *event_id => Err(RejectCode::Malformed),
+        _ => Ok(()),
     }
 }

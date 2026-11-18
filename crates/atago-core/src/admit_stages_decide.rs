@@ -14,7 +14,8 @@ use crate::decision::Decision;
 use crate::device_status_check::{check_device_status, DeviceStanding};
 use crate::ids::EventId;
 use crate::reversal_check::{
-    check_reversal_parent, extract_reversal_parent, CausalCheck, ParentLookup,
+    check_reversal_not_self, check_reversal_parent, extract_reversal_parent, CausalCheck,
+    ParentLookup,
 };
 
 /// The caller's answer about one parent id. It carries the id it was looked up for, so an
@@ -46,6 +47,9 @@ fn decide_causal(proof: &Authorized<'_, '_>, input: &DecideInput<'_>) -> Decisio
         Ok(found) => found,
         Err(code) => return Decision::Reject(code),
     };
+    if let Err(code) = check_reversal_not_self(parent, proof.shaped().event_id()) {
+        return Decision::Reject(code);
+    }
     let lookup = parent.as_ref().map_or(ParentLookup::NotFound, |id| {
         lookup_for(id, input.parent_evidence)
     });

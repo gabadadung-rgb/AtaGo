@@ -156,9 +156,21 @@ fn a_malformed_reversal_of_is_rejected_for_an_active_device() -> Result<(), Boxe
 }
 
 #[test]
+fn a_self_reversal_with_parent_evidence_is_still_malformed() -> Result<(), Boxed> {
+    // The self check runs before the parent lookup (ADR-0041 item 3), so parent evidence
+    // cannot change the result. This test pins that order.
+    let found = evidence_for(PARENT_ID_HEX, ParentLookup::Found)?;
+    assert_eq!(
+        run("reversal_of_self", ACTIVE, Some(&found))?,
+        Decision::Reject(RejectCode::Malformed)
+    );
+    Ok(())
+}
+
+#[test]
 fn quarantine_wins_over_a_missing_parent_and_over_a_malformed_reversal_of() -> Result<(), Boxed> {
     for status in [DeviceStatus::Stale, DeviceStatus::Revoked] {
-        for name in ["reversal_valid", "reversal_of_text"] {
+        for name in ["reversal_valid", "reversal_of_text", "reversal_of_self"] {
             assert_eq!(
                 run(name, status, None)?,
                 Decision::Quarantine,
@@ -170,12 +182,12 @@ fn quarantine_wins_over_a_missing_parent_and_over_a_malformed_reversal_of() -> R
 }
 
 #[test]
-fn a_reversal_of_its_own_event_id_is_not_rejected_and_stays_pending() -> Result<(), Boxed> {
-    // Characterization only (ADR-0024 item 5, TODO(spec)): the extractor does not know the
-    // event's own id, so the event is not rejected and waits for a parent that never comes.
+fn a_reversal_of_its_own_event_id_is_malformed() -> Result<(), Boxed> {
+    // ADR-0041 item 3: `Shaped` now carries `event_id`, so the self-reversal is caught
+    // after check #14 and before check #13. This replaces ADR-0024 item 5 (pending forever).
     assert_eq!(
         run("reversal_of_self", ACTIVE, None)?,
-        Decision::PendingCausal
+        Decision::Reject(RejectCode::Malformed)
     );
     Ok(())
 }

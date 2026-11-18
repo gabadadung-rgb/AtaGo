@@ -13,7 +13,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | 7 | `atago-sim` hijau | Belum mulai |
 
 ## Syarat produksi `admit()` (menahan Langkah 2)
-- Audit independen pustaka `ml-dsa` (ADR-0034).
+- Pembanding independen `ml-dsa` pada korpus lebih luas: **terpenuhi untuk kondisi sekarang** (ADR-0043: Wycheproof, `dilithium-py`, uji acak). Audit pihak ketiga tidak dilakukan; pemicu tinjauan ulang ada di ADR-0043 butir 5.
 - `cargo-deny`.
 - `cargo-fuzz` (butuh Rust nightly dan mesin yang lebih kuat dari laptop 4 GB). `proptest` sebagai dev-dependency butuh ADR sendiri.
 - Penolakan kunci ML-DSA-65 degenerate saat enrollment jalur B (SAD 8.1, ADR-0035). Implementasinya di Langkah 5.

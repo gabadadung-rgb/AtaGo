@@ -1,7 +1,7 @@
 # ADR-0034: Pustaka ML-DSA-65 untuk pemeriksaan #5
 
 ## Status
-Diterima (2026-11-18). Uji coba 5a hijau dan hasil ukur dicatat di bawah. Bentuk akhir fitur
+Diterima (2026-11-18). Syarat produksi terkait dipenuhi lewat pembanding independen, rincian di ADR-0043. Uji coba 5a hijau dan hasil ukur dicatat di bawah. Bentuk akhir fitur
 cargo (`mldsa65` bersifat sementara) dan byte kontrak ML-DSA diputuskan di ADR-0035.
 
 ## Konteks
@@ -56,7 +56,7 @@ Diperiksa pada 2026-11-18 lewat indeks dan API crates.io, bukan dari ingatan:
 
 ## Konsekuensi
 - Risiko terbesar: `ml-dsa` tidak diaudit independen. Syarat sebelum produksi (`TODO(spec)`): audit
-  pihak ketiga atau pembanding independen yang lulus pada korpus yang lebih luas.
+  pihak ketiga atau pembanding independen yang lulus pada korpus yang lebih luas. Jalur pembanding independen dipilih dan terpenuhi (ADR-0043).
 - Dependensi transitif baru masuk `Cargo.lock`. Syarat sebelum produksi: `cargo-deny` (lisensi,
   advisory, sumber). Tidak dikerjakan sesi ini.
 - Fuzzing sungguhan (`cargo-fuzz`) tetap syarat sebelum produksi (ADR-0033).
@@ -109,7 +109,7 @@ Yang dibuktikan uji coba:
 - Ditolak tanpa panik: tanda tangan semua nol, kunci semua nol, satu bit berubah pada tanda tangan
   (sekitar 55 posisi) dan pada pesan (setiap byte ke-7), panjang tanda tangan dan kunci yang salah,
   dan 100 tanda tangan acak (seed tetap).
-- Pembanding independen belum mencakup vektor resmi Wycheproof (210 kasus). Itu dikerjakan di
+- Pembanding independen sudah mencakup vektor resmi Wycheproof (210 kasus, ADR-0035 butir 10a). Dikerjakan di
   sub-langkah 5b.
 
 Temuan yang memengaruhi desain: kunci publik semua nol **tidak gagal saat didekode**. `pkDecode`

@@ -1,11 +1,12 @@
-//! Support for `admit_first_failure_wins.rs` (ADR-0026 item 6, ADR-0027).
+//! Support for `admit_first_failure_wins.rs` and `admit_section9.rs` (ADR-0026 item 6,
+//! ADR-0027, ADR-0032).
 //!
 //! A `Scenario` owns the raw bytes of one event and everything `admit()` reads. The base event is
 //! a valid sale. `scenario_with` first picks the payload variant (balanced or not, reversal or
 //! not) from the whole set of defects, then applies the other defects, which do not depend on each
 //! other. So the order in which defects are listed cannot hide one of them.
 //!
-//! The test declares `common`, `vector_004`, `vector_tahap_c` and `vector_tahap_d` at its root;
+//! The tests declare `common`, `vector_004`, `vector_tahap_c` and `vector_tahap_d` at their root;
 //! this module reads them through `crate::`.
 
 #![allow(dead_code)]
@@ -14,7 +15,7 @@ use atago_core::actor_record::ActorRecord;
 use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
-use atago_core::admit_stages_decide::DecideInput;
+use atago_core::admit_stages_decide::{DecideInput, ParentEvidence};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
     UUID_LEN,
@@ -27,7 +28,7 @@ use atago_core::type_registry::{StepUpPolicy, TypeRegistry};
 
 type Boxed = Box<dyn std::error::Error>;
 
-/// One kind of defect. Each is injected alone or in pairs by the test.
+/// One kind of defect. Each is injected alone or in pairs by the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Defect {
     BadLength,
@@ -45,6 +46,9 @@ pub enum Defect {
     ReversalNoParent,
 }
 
+/// An actor certificate and its owner signature.
+type Certificate = (Vec<u8>, [u8; ED25519_SIG_LEN]);
+
 /// The bytes and lookups of one event, ready for `admit()`.
 pub struct Scenario {
     event_id: Vec<u8>,
@@ -60,7 +64,7 @@ pub struct Scenario {
     registry: TypeRegistry,
     status: DeviceStatus,
     known_device: bool,
-    cert: Option<(Vec<u8>, [u8; ED25519_SIG_LEN])>,
+    cert: Option<Certificate>,
     tenant: [u8; UUID_LEN],
     owner: [u8; ED25519_PUBKEY_LEN],
     device_pub: [u8; ED25519_PUBKEY_LEN],
@@ -80,30 +84,8 @@ fn hex_array<const N: usize>(text: &str) -> Result<[u8; N], Boxed> {
     Ok(<[u8; N]>::try_from(hex::decode(text)?.as_slice())?)
 }
 
-/// Picks the fixture for the payload variant. All four are `sale` events of the same device.
-fn case_hex(unbalanced: bool, reversal: bool) -> Result<CaseHex, Boxed> {
-    if reversal {
-        let name = if unbalanced {
-            "reversal_unbalanced"
-        } else {
-            "reversal_valid"
-        };
-        let c = crate::vector_tahap_d::CASES
-            .iter()
-            .find(|c| c.0 == name)
-            .ok_or("missing tahap D case")?;
-        return Ok(CaseHex {
-            event_id: c.1,
-            payload: c.2,
-            sig_device: c.3,
-            sig_actor: c.4,
-        });
-    }
-    let name = if unbalanced {
-        "debit_not_equal_credit"
-    } else {
-        "balanced"
-    };
+/// A case of `vector_tahap_c` (journal fixtures), found by name.
+fn tahap_c_case(name: &str) -> Result<CaseHex, Boxed> {
     let c = crate::vector_tahap_c::CASES
         .iter()
         .find(|c| c.0 == name)
@@ -116,6 +98,30 @@ fn case_hex(unbalanced: bool, reversal: bool) -> Result<CaseHex, Boxed> {
     })
 }
 
+/// A case of `vector_tahap_d` (reversal, fake role, approver in body), found by name.
+fn tahap_d_case(name: &str) -> Result<CaseHex, Boxed> {
+    let c = crate::vector_tahap_d::CASES
+        .iter()
+        .find(|c| c.0 == name)
+        .ok_or("missing tahap D case")?;
+    Ok(CaseHex {
+        event_id: c.1,
+        payload: c.2,
+        sig_device: c.3,
+        sig_actor: c.4,
+    })
+}
+
+/// Picks the fixture for the payload variant. All four are `sale` events of the same device.
+fn case_hex(unbalanced: bool, reversal: bool) -> Result<CaseHex, Boxed> {
+    match (reversal, unbalanced) {
+        (true, true) => tahap_d_case("reversal_unbalanced"),
+        (true, false) => tahap_d_case("reversal_valid"),
+        (false, true) => tahap_c_case("debit_not_equal_credit"),
+        (false, false) => tahap_c_case("balanced"),
+    }
+}
+
 /// Registry with one type at schema 1.
 fn registry_with(type_name: &str, policy: StepUpPolicy) -> Result<TypeRegistry, Boxed> {
     let mut registry = TypeRegistry::new();
@@ -125,12 +131,16 @@ fn registry_with(type_name: &str, policy: StepUpPolicy) -> Result<TypeRegistry, 
     Ok(registry)
 }
 
-/// Valid scenario for one fixture case, one type and one actor certificate.
-fn build(
-    case: &CaseHex,
-    registry: TypeRegistry,
-    cert: (Vec<u8>, [u8; ED25519_SIG_LEN]),
-) -> Result<Scenario, Boxed> {
+/// The certificate of Vektor Emas 003: allows the `sale` action only.
+fn sale_cert() -> Result<Certificate, Boxed> {
+    Ok((
+        hex::decode(crate::common::CERT_HEX)?,
+        hex_array(crate::common::SIG_HEX)?,
+    ))
+}
+
+/// Valid scenario for one fixture case, one registry and one actor certificate.
+fn build(case: &CaseHex, registry: TypeRegistry, cert: Certificate) -> Result<Scenario, Boxed> {
     let occurred_at = crate::vector_tahap_d::OCCURRED_AT_US;
     Ok(Scenario {
         event_id: hex::decode(case.event_id)?,
@@ -194,39 +204,65 @@ pub fn scenario_with(defects: &[Defect]) -> Result<Scenario, Boxed> {
     } else {
         StepUpPolicy::NotRequired
     };
-    let cert = (
-        hex::decode(crate::common::CERT_HEX)?,
-        hex_array(crate::common::SIG_HEX)?,
-    );
-    let mut scenario = build(&case, registry_with("sale", policy)?, cert)?;
+    let mut scenario = build(&case, registry_with("sale", policy)?, sale_cert()?)?;
     for defect in defects {
         apply(&mut scenario, *defect)?;
     }
     Ok(scenario)
 }
 
+/// A `sale` event of one named journal fixture of `vector_tahap_c`, with no other defect.
+pub fn sale_scenario_named(name: &str) -> Result<Scenario, Boxed> {
+    build(
+        &tahap_c_case(name)?,
+        registry_with("sale", StepUpPolicy::NotRequired)?,
+        sale_cert()?,
+    )
+}
+
+/// A `price_change` event whose signed body says `role = Owner`. The certificate is still the
+/// sale certificate, so the answer must be FORBIDDEN_CAPABILITY (SAD section 9).
+pub fn owner_role_scenario() -> Result<Scenario, Boxed> {
+    build(
+        &tahap_d_case("price_change_owner_role")?,
+        registry_with("price_change", StepUpPolicy::NotRequired)?,
+        sale_cert()?,
+    )
+}
+
 /// A `void` event (step-up type). The signed payload names an approver inside `body`, but the
 /// envelope carries no approver, so the answer must be STEP_UP_REQUIRED.
 pub fn void_scenario_approver_only_in_body() -> Result<Scenario, Boxed> {
-    let c = crate::vector_tahap_d::CASES
-        .iter()
-        .find(|c| c.0 == "void_approver_in_body")
-        .ok_or("missing tahap D case")?;
-    let case = CaseHex {
-        event_id: c.1,
-        payload: c.2,
-        sig_device: c.3,
-        sig_actor: c.4,
-    };
     let cert = (
         hex::decode(crate::vector_004::ACTOR_CERT_HEX)?,
         hex_array(crate::vector_004::ACTOR_CERT_SIG_HEX)?,
     );
-    build(&case, registry_with("void", StepUpPolicy::Required)?, cert)
+    build(
+        &tahap_d_case("void_approver_in_body")?,
+        registry_with("void", StepUpPolicy::Required)?,
+        cert,
+    )
 }
 
-/// Runs the public `admit()` on the scenario. No parent evidence is given.
+/// Sets the caller's clock to `occurred_at` plus `offset_micros` (negative = clock behind).
+pub fn with_clock_offset(scenario: &mut Scenario, offset_micros: i64) {
+    scenario.clock_now = scenario.occurred_at + offset_micros;
+}
+
+/// Flips one bit of the payload byte at `index`. Does nothing if `index` is out of range.
+pub fn flip_payload_bit(scenario: &mut Scenario, index: usize) {
+    if let Some(byte) = scenario.payload.get_mut(index) {
+        *byte ^= 1;
+    }
+}
+
+/// Runs the public `admit()` with no parent evidence.
 pub fn run(scenario: &Scenario) -> Decision {
+    run_with_parent(scenario, None)
+}
+
+/// Runs the public `admit()` with the caller's answer about the reversal parent.
+pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -> Decision {
     let device = DeviceRecord {
         device_id: DeviceId::from_bytes(scenario.device_id),
         status: scenario.status,
@@ -269,7 +305,7 @@ pub fn run(scenario: &Scenario) -> Decision {
             approver: None,
         },
         decide: DecideInput {
-            parent_evidence: None,
+            parent_evidence: evidence,
         },
     };
     admit(&input)

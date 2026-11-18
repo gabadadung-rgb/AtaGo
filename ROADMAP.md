@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (`ADMIT_LEDGER` dari perakitan) selesai di irisan D1. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12, `check_authorize_stage`, ADR-0030) selesai (fmt, clippy, test hijau). Irisan D1 (`check_decide_stage` #14 lalu #13 lalu #15, `admit()` publik, ADR-0031, gerbang fitur `foundation-ed25519`) selesai (fmt, clippy, test hijau dengan fitur). Irisan D2 (tabel dua cacat, skenario Bagian 9, uji ketahanan dan determinisme) belum. `admit()` belum boleh dipakai di produksi sebelum #5 |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (`ADMIT_LEDGER` dari perakitan) selesai di irisan D1. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#7, #4, #6, #8, `check_device_stage`, ADR-0028) selesai (fmt, clippy, test hijau). Irisan C (#9 sampai #12, `check_authorize_stage`, ADR-0030) selesai (fmt, clippy, test hijau). Irisan D1 (`check_decide_stage` #14 lalu #13 lalu #15, `admit()` publik, ADR-0031, gerbang fitur `foundation-ed25519`) selesai (fmt, clippy, test hijau dengan fitur). Irisan D2 sebagian selesai (fmt, clippy, test hijau dengan fitur): tabel dua cacat (75 pasangan, `tests/admit_first_failure_wins.rs`) dan skenario Bagian 9 nomor 1 sampai 9 serta separuh "ditolak" nomor 17 (`tests/admit_section9.rs`, ADR-0032). Belum: uji ketahanan dan determinisme, dan skenario Bagian 9 lain yang diserahkan ke Langkah 4 sampai 7 (lihat bagian di bawah). `admit()` belum boleh dipakai di produksi sebelum #5 |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -86,3 +86,17 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Fuzzing sungguhan (`cargo-fuzz` atau `proptest`) dicatat sebagai syarat sebelum produksi. Tidak dikerjakan sekarang karena dependensi baru dan laptop 4 GB.
 - 17 skenario Bagian 9: 1 sampai 9 dan separuh 17 milik `admit()`. Sisanya (10 sampai 16 dan separuh 17) ditunda ke Langkah 4 sampai 6.
 - Fixture irisan D: `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_d/mod.rs`.
+
+## Kewajiban skenario Bagian 9 per langkah (ADR-0032)
+Sebuah langkah tidak boleh ditandai Selesai selama skenario yang diserahkan kepadanya belum hijau.
+- Langkah 2 (admit): skenario 1 sampai 9 dan separuh "ditolak" nomor 17. Hijau.
+- Langkah 4 (vault): skenario 15, idle 5 menit membuat `record` gagal sampai buka kunci.
+- Langkah 5 (skema, role): skenario 12 (insert mentah ke ledger ditolak), 13 (segel salah, nol baris), 14 (sesi kasir tidak membaca harga pokok), dan sisi skema dari skenario 10 (dua genesis, dua anak untuk satu induk).
+- Langkah 6 (worker): skenario 10 (retry tidak membuat fork), 11 (`ALREADY_APPLIED`), 16 (dua worker, satu rantai), dan separuh "kepala tidak bergerak" nomor 17.
+- Langkah 7 (`atago-sim`): skenario 16 dalam simulasi deterministik, dan seluruh 17 skenario dijalankan ulang.
+- Skenario 3 sebelumnya belum punya uji (fixture `price_change_owner_role` tidak dipakai). Sudah ditutup di `tests/admit_section9.rs`.
+
+## Terbuka dari irisan D2 (ADR-0032)
+- Uji ketahanan dan determinisme `admit()` (masukan acak, hasil sama pada dua kali jalan) belum ditulis.
+- Revisi SAD yang menunggu: Bagian 9 mendapat kolom "dibuktikan pada langkah". Dibatch dengan revisi berikutnya.
+- Pemeriksaan #5 (ML-DSA-65) dan profil `production` masih `TODO(spec)`. Skenario Bagian 9 belum menguji profil `production`.

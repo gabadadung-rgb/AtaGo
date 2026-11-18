@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan), perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10, #11, #12, #13, #14 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #15 (hasil dari perakitan) belum. Perakitan `admit()` bertahap (ADR-0026): irisan A (#1 sampai #3, `check_shape`) selesai (fmt, clippy, test hijau). Irisan B (#4, #6, #7, #8), C (#9 sampai #12), D (#13, #14, `ADMIT_LEDGER`, 17 skenario Bagian 9) belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -58,3 +58,9 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 - Nasib event yang sudah dikarantina bila perangkat kembali ACTIVE lewat heartbeat (SAD 8.1) belum ditulis.
 - Perakitan `admit()`: uji bahwa REVOKED dengan kripto rusak menjadi REJECT, bukan QUARANTINE (SAD 9), dan bahwa `Quarantine` dipetakan ke `Decision::Quarantine`.
 - Revisi SAD yang menunggu: bagian 5 baris 14 dan bagian 8.1, dibatch dengan revisi berikutnya.
+
+## Terbuka dari perakitan (ADR-0026)
+- Dua keputusan urutan menunggu pemilik SAD sebelum irisan B dan D: #4 versus #7 (ADR-0016, opsi C) dan #13 versus #14 (ADR-0025). Usulan dan rekomendasi ada di `usulan-urutan-admit.md`.
+- Syarat irisan D: tabel "kegagalan pertama menang" (dua cacat sekaligus untuk tiap pasangan bertetangga), uji bahwa `check_journal` dan `extract_reversal_parent` hanya dipanggil setelah #2 lolos, uji bahwa `approver_actor_id` dibaca dari amplop, dan 17 skenario Bagian 9.
+- Tidak ada fungsi publik `admit()` sampai irisan D. Tahap berikutnya menerima nilai bukti tahap sebelumnya (`Shaped`).
+- Profil `production` yang wajib menolak tanda tangan ML-DSA-65 bernilai nol dan profil uji `foundation-ed25519` belum diimplementasikan (bersama #5, `TODO(spec)`).

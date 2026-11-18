@@ -1,7 +1,8 @@
 # ADR-0040: `entry_id` ganda
 
 ## Status
-Diputuskan, implementasi belum. Tidak mengubah `src/`, `tests/`, maupun Vektor Emas 001 sampai 004.
+Diputuskan dan diimplementasikan (`3a13339`). Rincian implementasi dicatat di ADR-0042. Tidak
+mengubah kontrak byte dan tidak mengubah Vektor Emas 001 sampai 004.
 Nomor 0039 dicadangkan untuk keputusan event offline lama versus #9, yang masih diusulkan.
 
 ## Konteks
@@ -33,10 +34,11 @@ tidak menolak event sah yang sudah ada (alasan sama dengan ADR-0011, ADR-0019 bu
 ## Konsekuensi
 - Himpunan event sah menyempit: event dengan `entry_id` ganda dalam satu event tidak lagi lolos #10.
 - Uji karakterisasi `admit_check_10.rs` ("duplicate entry_id is not rejected", ADR-0019 butir 10)
-  menjadi usang. Mengubahnya dikerjakan di ADR implementasi tersendiri.
-- Sidik jari ADR-0033 dan ADR-0037 hanya berubah bila korpus memuat `entry_id` ganda. Hal itu belum
-  diperiksa dan wajib diperiksa sebelum implementasi. Penguncian ulang hanya lewat ADR baru
-  (ADR-0033 butir 6).
+  sudah diubah: kasus itu dipindah ke `rejected_cases()` dan uji duplikat lain ditambahkan. Rincian
+  di ADR-0042.
+- Sidik jari ADR-0033 dan ADR-0037 hanya berubah bila korpus memuat `entry_id` ganda. Keduanya
+  tetap setelah implementasi `3a13339` (Foundation `06e89a20...2b92`, Production
+  `e33ea560...0f99`). Penguncian ulang hanya lewat ADR baru (ADR-0033 butir 6).
 - Byte kontrak Bagian 4 tidak berubah.
 
 ## Teks usulan revisi SAD (dibatch ke v0.4.3)

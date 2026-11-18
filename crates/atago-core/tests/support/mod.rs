@@ -310,3 +310,108 @@ pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -
     };
     admit(&input)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Helpers for `admit_robustness.rs` and `admit_determinism.rs` (Step 2, slice D2).
+// They only change what the caller of `admit()` would hand over; no rule is written here.
+// ---------------------------------------------------------------------------------------------
+
+/// Constants of the SplitMix64 generator (Steele, Lea, Flood). Not secret, not for crypto:
+/// only a fixed-seed source of test bytes, so every run sees the same inputs.
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_MUL_1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_MUL_2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
+/// Small deterministic random generator with a fixed seed.
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
+        let mut z = self.state;
+        z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+        z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+        z ^ (z >> SPLITMIX_SHIFT_3)
+    }
+
+    /// `len` pseudo-random bytes.
+    pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            for byte in self.next_u64().to_le_bytes() {
+                if out.len() < len {
+                    out.push(byte);
+                }
+            }
+        }
+        out
+    }
+
+    /// A value in `0..bound`. Returns 0 when `bound` is 0.
+    pub fn below(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            0
+        } else {
+            self.next_u64() % bound
+        }
+    }
+}
+
+/// Replaces the signed payload bytes (the signatures are NOT recomputed).
+pub fn set_payload(scenario: &mut Scenario, payload: Vec<u8>) {
+    scenario.payload = payload;
+}
+
+/// A copy of the payload bytes of the scenario.
+pub fn payload_of(scenario: &Scenario) -> Vec<u8> {
+    scenario.payload.clone()
+}
+
+/// Replaces both Ed25519 signatures.
+pub fn set_signatures(
+    scenario: &mut Scenario,
+    device: [u8; ED25519_SIG_LEN],
+    actor: [u8; ED25519_SIG_LEN],
+) {
+    scenario.sig_device = device;
+    scenario.sig_actor = actor;
+}
+
+/// Replaces the device, actor and owner public keys the caller hands to `admit()`.
+pub fn set_public_keys(
+    scenario: &mut Scenario,
+    device: [u8; ED25519_PUBKEY_LEN],
+    actor: [u8; ED25519_PUBKEY_LEN],
+    owner: [u8; ED25519_PUBKEY_LEN],
+) {
+    scenario.device_pub = device;
+    scenario.actor_pub = actor;
+    scenario.owner = owner;
+}
+
+/// Sets `occurred_at` and the caller's clock to any values. Changing `occurred_at` breaks the
+/// signatures on purpose: the signed preimage contains it.
+pub fn set_times(scenario: &mut Scenario, occurred_at: i64, clock_now: i64) {
+    scenario.occurred_at = occurred_at;
+    scenario.clock_now = clock_now;
+}
+
+/// Replaces the ML-DSA-65 field by `len` zero bytes (any length other than the fixed one is
+/// wrong, check #1).
+pub fn set_mldsa_len(scenario: &mut Scenario, len: usize) {
+    scenario.mldsa = vec![0u8; len];
+}
+
+/// Replaces the `event_id` field by `len` zero bytes (any length other than 16 is wrong).
+pub fn set_event_id_len(scenario: &mut Scenario, len: usize) {
+    scenario.event_id = vec![0u8; len];
+}

@@ -29,6 +29,7 @@ pub mod device_sig_check;
 pub mod envelope;
 pub mod error;
 pub mod ids;
+pub mod journal_check;
 pub mod payload;
 pub mod payload_shape;
 pub mod preimage;

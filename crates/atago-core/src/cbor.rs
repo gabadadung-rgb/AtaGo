@@ -26,6 +26,8 @@ pub enum CborValue<'a> {
     Bytes(&'a [u8]),
     /// Definite-length array of text strings. Order is kept as given.
     TextList(Vec<&'a str>),
+    /// Definite-length array whose elements are all maps (ADR-0020). Order is kept as given.
+    MapList(Vec<Vec<(&'a str, CborValue<'a>)>>),
     Map(Vec<(&'a str, CborValue<'a>)>),
 }
 
@@ -105,6 +107,17 @@ fn write_map(entries: &[(&str, CborValue<'_>)], out: &mut Vec<u8>) -> Result<(),
     Ok(())
 }
 
+fn write_map_list(
+    rows: &[Vec<(&str, CborValue<'_>)>],
+    out: &mut Vec<u8>,
+) -> Result<(), DomainError> {
+    write_head(MAJOR_ARRAY, len_to_u64(rows.len())?, out);
+    for row in rows {
+        write_map(row, out)?;
+    }
+    Ok(())
+}
+
 fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainError> {
     match value {
         CborValue::Uint(number) => {
@@ -114,6 +127,7 @@ fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainErr
         CborValue::Text(text) => write_text(text, out),
         CborValue::Bytes(bytes) => write_bytes(bytes, out),
         CborValue::TextList(items) => write_text_list(items, out),
+        CborValue::MapList(rows) => write_map_list(rows, out),
         CborValue::Map(entries) => write_map(entries, out),
     }
 }
@@ -219,10 +233,43 @@ impl<'a> Reader<'a> {
             MAJOR_UINT => Ok(CborValue::Uint(argument)),
             MAJOR_BYTES => Ok(CborValue::Bytes(self.read_sized(argument)?)),
             MAJOR_TEXT => Ok(CborValue::Text(self.read_text_body(argument)?)),
-            MAJOR_ARRAY => self.read_text_list(argument),
+            MAJOR_ARRAY => self.read_array(argument, depth),
             MAJOR_MAP => self.read_map(argument, depth),
             _ => Err(DomainError::MalformedCbor),
         }
+    }
+
+    /// Major type of the next byte, without consuming it.
+    fn peek_major(&self) -> Result<u8, DomainError> {
+        self.input
+            .get(self.pos)
+            .map(|byte| byte >> MAJOR_SHIFT)
+            .ok_or(DomainError::MalformedCbor)
+    }
+
+    /// An empty array is a `TextList` (same byte as an empty `MapList`, ADR-0020).
+    /// Otherwise the first element decides: text gives `TextList`, map gives `MapList`.
+    fn read_array(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        if count == 0 {
+            return Ok(CborValue::TextList(Vec::new()));
+        }
+        match self.peek_major()? {
+            MAJOR_TEXT => self.read_text_list(count),
+            MAJOR_MAP => self.read_map_list(count, depth),
+            _ => Err(DomainError::MalformedCbor),
+        }
+    }
+
+    /// Every element must be a map. Rows are one level deeper than their array.
+    fn read_map_list(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            match self.read_value(depth + 1)? {
+                CborValue::Map(entries) => rows.push(entries),
+                _ => return Err(DomainError::MalformedCbor),
+            }
+        }
+        Ok(CborValue::MapList(rows))
     }
 
     fn read_text_list(&mut self, count: u64) -> Result<CborValue<'a>, DomainError> {

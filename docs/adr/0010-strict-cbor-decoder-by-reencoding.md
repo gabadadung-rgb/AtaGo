@@ -13,3 +13,5 @@ Pemeriksaan #2 `admit()` (SAD 5) harus menolak payload yang bukan CBOR determini
 - Pembaca belum mendukung `body.entries` (SAD 5.3): baris jurnal bertipe map dan jumlah uang yang bisa negatif. Perlu keputusan spesifikasi sebelum pemeriksaan #10.
 - Pemeriksaan kunci wajib (`schema` ≥ 1, `type` teks, `body` map, `body.actor_id` 16 byte) dikerjakan di Sub-langkah 3b memakai pembaca ini.
 - Mengubah encoder otomatis mengubah apa yang dianggap sah oleh pembaca. Uji Vektor Emas 001 menjaga keduanya.
+
+Diselesaikan oleh ADR-0020: pembaca kini membaca array berisi map (`MapList`), sehingga `body.entries` (ADR-0019) dapat didecode. Aturan jurnalnya sendiri tetap di pemeriksaan #10.

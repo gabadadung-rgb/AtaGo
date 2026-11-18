@@ -42,3 +42,5 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - `device_record.rs`, `device_known_check.rs`: `DeviceStatus`, `DeviceRecord`, `check_device_registered` (admit() #7, UNKNOWN_DEVICE). Urutan #4 versus #7 dicatat sebagai pertanyaan terbuka (ADR-0016). Uji `tests/admit_check_07.rs`.
 - `device_chain_check.rs`: `check_device_chain` (admit() #8, DEVICE_CHAIN_GAP), perbandingan murni terhadap kepala perangkat dari pemanggil (ADR-0017). Uji `tests/admit_check_08.rs`.
 - `clock_drift_check.rs`: `check_clock_drift` (admit() #9, CLOCK_DRIFT), drift dua arah dengan batas inklusif 15 menit, `occurred_at` negatif selalu ditolak (ADR-0018). Uji `tests/admit_check_09.rs`.
+- `cbor.rs`: varian `CborValue::MapList` (array berisi map), penulisan dan pembacaan deterministik, untuk `body.entries` (ADR-0020). Uji `tests/cbor_map_list.rs`, byte dari `hitung_vektor_jurnal_001.py`.
+- `journal_check.rs`: `check_journal` (admit() #10, UNBALANCED), bentuk baris tertutup empat kunci, saldo dihitung dengan i128, `amount_minor` 1 sampai i64::MAX, kode akun [A-Z0-9_]{1,32} (ADR-0019). Uji `tests/admit_check_10.rs`.

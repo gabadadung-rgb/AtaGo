@@ -22,14 +22,14 @@ pub struct PayloadView<'a> {
 
 type Entries<'v, 'a> = &'v [(&'a str, CborValue<'a>)];
 
-fn as_map<'v, 'a>(value: &'v CborValue<'a>) -> Result<Entries<'v, 'a>, RejectCode> {
+pub(crate) fn as_map<'v, 'a>(value: &'v CborValue<'a>) -> Result<Entries<'v, 'a>, RejectCode> {
     match value {
         CborValue::Map(entries) => Ok(entries.as_slice()),
         _ => Err(RejectCode::Malformed),
     }
 }
 
-fn lookup<'v, 'a>(entries: Entries<'v, 'a>, key: &str) -> Option<&'v CborValue<'a>> {
+pub(crate) fn lookup<'v, 'a>(entries: Entries<'v, 'a>, key: &str) -> Option<&'v CborValue<'a>> {
     entries
         .iter()
         .find(|(name, _)| *name == key)

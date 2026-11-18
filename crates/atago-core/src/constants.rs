@@ -47,3 +47,22 @@ pub const SECS_PER_MINUTE: u64 = 60;
 pub const MICROS_PER_SEC: u64 = 1_000_000;
 /// Maximum clock drift in microseconds, inclusive (SAD section 5 row 9, ADR-0018).
 pub const MAX_CLOCK_DRIFT_MICROS: u64 = MAX_CLOCK_DRIFT_MINUTES * SECS_PER_MINUTE * MICROS_PER_SEC;
+
+/// Payload body key holding the journal rows (SAD 5.3, ADR-0019).
+pub const KEY_ENTRIES: &str = "entries";
+/// Journal row keys (ADR-0019). A row has exactly these four keys.
+pub const KEY_ENTRY_ID: &str = "entry_id";
+pub const KEY_ACCOUNT_CODE: &str = "account_code";
+pub const KEY_DIRECTION: &str = "direction";
+pub const KEY_AMOUNT_MINOR: &str = "amount_minor";
+/// Number of keys in a journal row (ADR-0019 item 7).
+pub const JOURNAL_ROW_KEY_COUNT: usize = 4;
+/// Journal row direction values, exact and upper case (SAD 5.3, ADR-0019 item 1).
+pub const DIRECTION_DEBIT: &str = "DEBIT";
+pub const DIRECTION_CREDIT: &str = "CREDIT";
+/// Minimum number of rows when `entries` is present (SAD 5.3).
+pub const JOURNAL_MIN_ENTRIES: usize = 2;
+/// Maximum length of an account code in bytes (SAD 5.3: [A-Z0-9_]{1,32}).
+pub const ACCOUNT_CODE_MAX_LEN: usize = 32;
+/// Largest accepted `amount_minor`: money is i64 (SAD 1 item 4, ADR-0019 item 4).
+pub const MAX_AMOUNT_MINOR: u64 = i64::MAX.unsigned_abs();

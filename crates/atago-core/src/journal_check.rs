@@ -1,0 +1,106 @@
+//! admit() check #10, journal balance (SAD section 5 row 10 and 5.3; ADR-0019, ADR-0020).
+//!
+//! Pure check on an already decoded payload. Without `body.entries` there is no journal and
+//! the check passes. Every defect of the journal itself is UNBALANCED (ADR-0019 item 6). A root
+//! or body that is not a map is a shape defect owned by check #2, so it is MALFORMED here.
+
+use crate::cbor::CborValue;
+use crate::constants::{
+    ACCOUNT_CODE_MAX_LEN, DIRECTION_CREDIT, DIRECTION_DEBIT, JOURNAL_MIN_ENTRIES,
+    JOURNAL_ROW_KEY_COUNT, KEY_ACCOUNT_CODE, KEY_AMOUNT_MINOR, KEY_BODY, KEY_DIRECTION,
+    KEY_ENTRIES, KEY_ENTRY_ID, MAX_AMOUNT_MINOR, UUID_LEN,
+};
+use crate::decision::RejectCode;
+use crate::payload_shape::{as_map, lookup};
+
+enum Side {
+    Debit,
+    Credit,
+}
+
+fn check_entry_id(row: &[(&str, CborValue<'_>)]) -> Result<(), RejectCode> {
+    match lookup(row, KEY_ENTRY_ID) {
+        Some(CborValue::Bytes(raw)) if raw.len() == UUID_LEN => Ok(()),
+        _ => Err(RejectCode::Unbalanced),
+    }
+}
+
+/// Only A-Z, 0-9 and `_`, 1 to 32 bytes. Any non-ASCII byte fails the byte test.
+fn is_valid_account_code(code: &str) -> bool {
+    (1..=ACCOUNT_CODE_MAX_LEN).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn check_account_code(row: &[(&str, CborValue<'_>)]) -> Result<(), RejectCode> {
+    match lookup(row, KEY_ACCOUNT_CODE) {
+        Some(CborValue::Text(code)) if is_valid_account_code(code) => Ok(()),
+        _ => Err(RejectCode::Unbalanced),
+    }
+}
+
+fn read_side(row: &[(&str, CborValue<'_>)]) -> Result<Side, RejectCode> {
+    match lookup(row, KEY_DIRECTION) {
+        Some(CborValue::Text(text)) if *text == DIRECTION_DEBIT => Ok(Side::Debit),
+        Some(CborValue::Text(text)) if *text == DIRECTION_CREDIT => Ok(Side::Credit),
+        _ => Err(RejectCode::Unbalanced),
+    }
+}
+
+fn read_amount(row: &[(&str, CborValue<'_>)]) -> Result<u64, RejectCode> {
+    match lookup(row, KEY_AMOUNT_MINOR) {
+        Some(CborValue::Uint(amount)) if *amount > 0 && *amount <= MAX_AMOUNT_MINOR => Ok(*amount),
+        _ => Err(RejectCode::Unbalanced),
+    }
+}
+
+/// A row has exactly four keys, all four present and well formed (ADR-0019 items 1, 3, 4, 7).
+fn read_row(row: &[(&str, CborValue<'_>)]) -> Result<(Side, u64), RejectCode> {
+    if row.len() != JOURNAL_ROW_KEY_COUNT {
+        return Err(RejectCode::Unbalanced);
+    }
+    check_entry_id(row)?;
+    check_account_code(row)?;
+    Ok((read_side(row)?, read_amount(row)?))
+}
+
+/// Debit minus credit in i128, so the sum of i64 amounts cannot overflow.
+fn check_balance(rows: &[Vec<(&str, CborValue<'_>)>]) -> Result<(), RejectCode> {
+    if rows.len() < JOURNAL_MIN_ENTRIES {
+        return Err(RejectCode::Unbalanced);
+    }
+    let mut balance: i128 = 0;
+    for row in rows {
+        let (side, amount) = read_row(row)?;
+        match side {
+            Side::Debit => balance += i128::from(amount),
+            Side::Credit => balance -= i128::from(amount),
+        }
+    }
+    if balance == 0 {
+        Ok(())
+    } else {
+        Err(RejectCode::Unbalanced)
+    }
+}
+
+/// `entries` must be a list of rows. An empty list (read as an empty text list, ADR-0020
+/// item 3) or a list of anything else is not a journal.
+fn check_entries(entries: &CborValue<'_>) -> Result<(), RejectCode> {
+    match entries {
+        CborValue::MapList(rows) => check_balance(rows),
+        _ => Err(RejectCode::Unbalanced),
+    }
+}
+
+/// admit() check #10. Call after check #2 has passed.
+pub fn check_journal(root: &CborValue<'_>) -> Result<(), RejectCode> {
+    let root_entries = as_map(root)?;
+    let body_value = lookup(root_entries, KEY_BODY).ok_or(RejectCode::Malformed)?;
+    let body = as_map(body_value)?;
+    match lookup(body, KEY_ENTRIES) {
+        None => Ok(()),
+        Some(entries) => check_entries(entries),
+    }
+}

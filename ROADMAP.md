@@ -5,7 +5,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #10 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan**: pemeriksaan #1, #2, #3, #4, #6, #7, #8, #9, #10 selesai (fmt, clippy, test hijau). #5 ditunda (pustaka ML-DSA-65). #11 sampai #15, perakitan `admit()`, dan 17 skenario Bagian 9 belum |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
@@ -27,3 +27,9 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 ## Terbuka dari #9 (ADR-0018)
 - Perakitan `admit()`: pertimbangkan pembungkus tipe untuk mikrodetik Unix agar `occurred_at` dan `clock_now` tidak tertukar.
 - Perakitan `admit()` dan Langkah 6: uji Bagian 9 "Jam dimajukan 16 menit: ditolak, kepala tidak bergerak".
+
+## Terbuka dari #10 (ADR-0019, ADR-0020)
+- `entry_id` ganda dalam satu event lolos `admit()`. Putuskan sebelum Langkah 5 dan 6 (unik di `ledger_entries`? perilaku worker untuk galat unik selain tabrakan rantai?).
+- Batas jumlah baris `entries` dan ukuran payload belum ditentukan SAD.
+- Revisi SAD yang menunggu: bagian 5.3 (kunci `direction`, `entry_id` 16 byte, baris tertutup empat kunci) dan Bagian 14.
+- Perakitan `admit()`: uji bahwa `check_journal` hanya dipanggil setelah #2 lolos.

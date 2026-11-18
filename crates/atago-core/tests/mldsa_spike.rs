@@ -1,10 +1,8 @@
 //! ADR-0034 compile spike: `ml-dsa` must accept what an independent implementation signed.
 //!
 //! Data: `hitung_vektor_mldsa_spike.py` (dilithium-py 1.5.1, pure Python). Not part of the
-//! frozen byte contract. Compiled only with the `mldsa65` feature. Run with:
-//! `cargo test -p atago-core --features foundation-ed25519,mldsa65 --test mldsa_spike`
-
-#![cfg(feature = "mldsa65")]
+//! frozen byte contract. Run with:
+//! `cargo test -p atago-core --features foundation-ed25519 --test mldsa_spike`
 
 mod mldsa_spike_data;
 

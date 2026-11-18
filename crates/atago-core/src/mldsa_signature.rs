@@ -1,0 +1,56 @@
+//! Pure ML-DSA-65 verification (FIPS 204, ML-DSA.Verify), ADR-0034 and ADR-0035.
+//!
+//! Pure ML-DSA, not HashML-DSA. The context string is empty (`Verifier::verify` uses it, and
+//! the tests pin that). The message is the full device preimage, like Ed25519 (K1).
+//! Two cheap guards run before any cryptography (ADR-0035 item 7): FIPS 204 `pkDecode`
+//! accepts a key whose `t1` is all zero, so the library alone does not refuse it.
+//! Verification only: no signing, no randomness.
+
+use crate::constants::{MLDSA65_PUBKEY_LEN, MLDSA65_RHO_LEN, MLDSA65_SIG_LEN};
+use crate::error::DomainError;
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey};
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == 0)
+}
+
+/// True when the `t1` part of the key (everything after `rho`) is all zero (ADR-0035 item 7a).
+fn has_degenerate_t1(public_key: &[u8; MLDSA65_PUBKEY_LEN]) -> bool {
+    match public_key.get(MLDSA65_RHO_LEN..) {
+        Some(t1) => is_all_zero(t1),
+        None => true,
+    }
+}
+
+fn decode_key(public_key: &[u8; MLDSA65_PUBKEY_LEN]) -> Result<VerifyingKey<MlDsa65>, DomainError> {
+    let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(public_key.as_slice())
+        .map_err(|_| DomainError::InvalidPublicKey)?;
+    Ok(VerifyingKey::<MlDsa65>::decode(&encoded))
+}
+
+/// A signature that does not decode (FIPS 204 sigDecode) cannot be valid.
+fn decode_signature(signature: &[u8; MLDSA65_SIG_LEN]) -> Result<Signature<MlDsa65>, DomainError> {
+    let encoded = EncodedSignature::<MlDsa65>::try_from(signature.as_slice())
+        .map_err(|_| DomainError::BadSignature)?;
+    Signature::<MlDsa65>::decode(&encoded).ok_or(DomainError::BadSignature)
+}
+
+/// Verifies an ML-DSA-65 signature with the empty context.
+/// `InvalidPublicKey`: degenerate key (`t1` all zero) or a key that does not decode.
+/// `BadSignature`: all-zero signature, a signature that does not decode, or a mismatch.
+pub fn verify_mldsa65(
+    public_key: &[u8; MLDSA65_PUBKEY_LEN],
+    message: &[u8],
+    signature: &[u8; MLDSA65_SIG_LEN],
+) -> Result<(), DomainError> {
+    if has_degenerate_t1(public_key) {
+        return Err(DomainError::InvalidPublicKey);
+    }
+    if is_all_zero(signature) {
+        return Err(DomainError::BadSignature);
+    }
+    let key = decode_key(public_key)?;
+    let parsed = decode_signature(signature)?;
+    key.verify(message, &parsed)
+        .map_err(|_| DomainError::BadSignature)
+}

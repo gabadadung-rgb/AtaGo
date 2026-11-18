@@ -10,8 +10,12 @@ pub const OCCURRED_AT_LEN: usize = 8;
 pub const ED25519_PUBKEY_LEN: usize = 32;
 /// Ed25519 signature length in bytes (SAD 4.5).
 pub const ED25519_SIG_LEN: usize = 64;
-/// ML-DSA-65 signature length in bytes (SAD 4.5). Not used in step 1.
+/// ML-DSA-65 signature length in bytes (SAD 4.5).
 pub const MLDSA65_SIG_LEN: usize = 3309;
+/// ML-DSA-65 public key length in bytes (FIPS 204, ADR-0035): rho (32) || t1 (1920).
+pub const MLDSA65_PUBKEY_LEN: usize = 1952;
+/// Length of the `rho` seed at the start of an ML-DSA-65 public key (FIPS 204, ADR-0035).
+pub const MLDSA65_RHO_LEN: usize = 32;
 /// Minimum payload `schema` value (SAD 4.1: integer >= 1).
 pub const MIN_SCHEMA_VERSION: u64 = 1;
 

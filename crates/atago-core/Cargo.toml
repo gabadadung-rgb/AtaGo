@@ -10,15 +10,14 @@ description = "AtaGO core: frozen byte contract (SAD v0.4.0 section 4)"
 # must never be compiled into a production build. Never add this to `default`.
 # TODO(spec): remove the gate only when check #5 and the `production` profile exist.
 foundation-ed25519 = []
-# Provisional (ADR-0034): pulls in the ML-DSA-65 verifier for the compile spike only.
-# TODO(spec): the final feature and profile shape is decided in ADR-0035.
-mldsa65 = ["dep:ml-dsa"]
 
 [dependencies]
 blake3 = "1.8.7"
 ed25519-dalek = "3.0.0"
-# ADR-0034: verification only. No getrandom, no pkcs8, no signing in production code.
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"], optional = true }
+# ADR-0034, ADR-0035: verification only, pinned exactly (pre-1.0, not independently audited).
+# No getrandom, no pkcs8, no signing in production code. Not optional: the production
+# profile must always have check #5 (ADR-0035 item 9).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 hex = "0.4.3"

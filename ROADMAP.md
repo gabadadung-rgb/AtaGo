@@ -36,6 +36,7 @@ Semuanya `TODO(spec)`. Tidak ada yang boleh ditebak di kode.
 - Pemulihan perangkat setelah satu event di-REJECT (ADR-0004).
 - Perlindungan kunci ML-DSA-65 di klien (ADR-0034).
 - Skema v0.3.2 (Bagian 7.5) belum tersedia sebagai teks. Dibutuhkan untuk Langkah 5.
+- **`atago-server` dan `atago-auditor` tidak ditugaskan ke langkah mana pun di SAD §12.** Belum ada sebagai crate. Keputusan penugasan (Langkah 5, Langkah 6, atau di luar 1–7) diperlukan sebelum Langkah 5 dimulai, karena `sync_inbox` (SAD §7.1) dan role `atago_api_user` membutuhkan proses HTTP yang mengisinya. Bukti sesi ini: `grep -rln "atago-server\|atago_server" docs/adr/` kosong; `grep -rln "atago-auditor\|atago_auditor" docs/adr/` kosong; `grep -rn -iE "(langkah|step) ?[0-9].*(server|auditor|http|api|handler)" docs/adr/` kosong; `ls crates/` hanya `atago-core`. Belum diputuskan.
 - Vektor Emas 002 tidak punya berkas `docs/`. Menulisnya opsional dan harus disalin dari skrip dan uji yang ada.
 
 ## Implementasi tertunda dari ADR yang sudah diputuskan

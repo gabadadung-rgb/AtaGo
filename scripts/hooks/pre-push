@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# pre-push hook (ADR-0049): refuse to push unless the machine gates pass on a clean tree.
+# Bypass knowingly with: git push --no-verify
+set -euo pipefail
+unset GATE_CMD_FMT GATE_CMD_PROD GATE_CMD_PROD_FAST GATE_CMD_CLIPPY GATE_CMD_TEST
+
+cd "$(git rev-parse --show-toplevel)"
+if [[ -n $(git status --porcelain) ]]; then
+  echo "GAGAL: ada perubahan yang belum di-commit. Gerbang menguji pohon kerja, bukan commit yang di-push." >&2
+  echo "Commit atau simpan (stash) perubahan dulu." >&2
+  exit 1
+fi
+exec scripts/gates.sh

@@ -52,4 +52,4 @@ dengan hook pre-push agar gerbang berjalan otomatis sebelum `git push`.
   hook, tidak dinyatakan setara; hanya belum diuji.
 - Uji memakai `cargo` tiruan, jadi tidak membuktikan bahwa `cargo` sungguhan lulus. Itu tugas gerbang penuh.
 - `shellcheck` tidak dipakai.
-- Pemasangan hook di repo asli baru terbukti setelah push pertama dengan hook aktif.
+- Pemasangan hook di repo asli terbukti pada push `ee6737b..17c999c`: gerbang penuh berjalan otomatis dan push diterima. Pada clone baru, mode eksekusi (`100755`) harus ada di indeks git; ini diperbaiki setelah commit awal mencatat `100644`.

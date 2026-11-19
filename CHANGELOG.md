@@ -5,6 +5,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 ## [Unreleased]
 
 ### Changed (dokumen)
+- ADR-0045: gerbang build produksi diperluas ke seluruh workspace. `scripts/check_no_foundation.sh` memakai graf `--workspace --edges normal,build --locked`, pencocokan token persis, dan gagal tertutup. Skrip tes baru `scripts/test_check_no_foundation.sh` (32 kasus). Tidak ada perubahan di `crates/`.
 - `docs/SAD-v0.4.2.md`: meratifikasi ADR 0009 sampai 0037 menjadi kalimat SAD, tanpa mengubah preimage, urutan field, panjang field, atau rumus hash. Butir yang mempersempit himpunan event sah dicatat di ADR-0038.
 - ADR-0038: rekonsiliasi SAD v0.4.2 dengan ADR 0009 sampai 0037. ADR-0018, 0022, dan 0029 ditahan di Bagian 14.
 - ADR-0039: nomor dicadangkan untuk keputusan event offline lama versus #9. ADR-nya belum ditulis dan keputusan opsi A atau B ditahan.

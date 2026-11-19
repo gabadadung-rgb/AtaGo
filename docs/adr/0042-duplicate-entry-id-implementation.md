@@ -73,3 +73,6 @@ tidak mengubah perilaku.
 - Utang dokumentasi terpisah: ADR-0041 butir 3 juga diimplementasikan (`9405f84`) tanpa ADR
   implementasi tersendiri, padahal ADR-0041 Konsekuensi mensyaratkannya. Tidak dikerjakan di ADR ini
   (satu sesi satu langkah, CLAUDE.md Bagian 6); dicatat sebagai temuan.
+
+## Pembaruan (ADR-0044)
+Utang dokumentasi pada butir terakhir Konsekuensi di atas ditutup oleh ADR-0044, yang mencatat implementasi ADR-0041 butir 3 (`9405f84`).

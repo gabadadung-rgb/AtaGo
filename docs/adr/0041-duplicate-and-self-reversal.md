@@ -1,7 +1,7 @@
 # ADR-0041: Reversal ganda dan reversal ke diri sendiri
 
 ## Status
-Diputuskan, implementasi belum. Tidak mengubah `src/`, `tests/`, maupun Vektor Emas 001 sampai 004.
+Butir 3 diputuskan dan diimplementasikan (`9405f84`); rincian di ADR-0044. Butir 1 dan 2 diputuskan, implementasi belum. Dokumen ini sendiri tidak mengubah `src/`, `tests/`, maupun Vektor Emas 001 sampai 004.
 
 ## Konteks
 ADR-0024 mencatat dua hal yang belum diputuskan. Pertama, dua event yang membalik induk yang sama

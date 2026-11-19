@@ -12,6 +12,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - ADR-0041: reversal ganda untuk satu induk dikarantina dengan alasan `DUPLICATE_REVERSAL`, dan `reversal_of` sama dengan `event_id` sendiri adalah `MALFORMED`. Diputuskan, implementasi belum, belum diratifikasi ke SAD.
 - `ROADMAP.md`: butir terbuka untuk ADR-0039, 0040, dan 0041 diperbarui dan ditambah bagian implementasi tertunda. Tidak ada status yang berubah menjadi Selesai. Tidak ada perubahan di `src/`, `tests/`, maupun vektor emas.
 - `ROADMAP.md`: ditulis ulang agar terbaca dan butir usang dihapus. Tidak ada status yang berubah menjadi Selesai.
+- ADR-0044: mencatat implementasi ADR-0041 butir 3 (`reversal_of` sama dengan `event_id` sendiri menjadi `MALFORMED`, `9405f84`) dan menutup utang dokumentasi di ADR-0042. Memuat teks usulan revisi SAD 5.1 dan Bagian 14 untuk v0.4.3. Status ADR-0041 dan ADR-0042 diperbarui, dan `ROADMAP.md` memuat rujukan ke ADR-0044. Tidak ada perubahan di `src/`, `tests/`, maupun vektor emas.
 
 ### Added
 - Workspace Rust dengan crate `atago-core` (Langkah 1 SAD v0.4.0 Bagian 12).

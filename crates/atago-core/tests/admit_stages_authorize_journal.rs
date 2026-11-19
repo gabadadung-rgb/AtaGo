@@ -2,6 +2,7 @@
 //! Fixtures come from `hitung_vektor_tahap_c.py`: five `sale` events with `body.entries`, each
 //! with valid device and actor signatures, so the shape and device stages pass and only the
 //! journal can reject. The accepted case is the control for every rejected one.
+#![cfg(feature = "foundation-ed25519")]
 
 mod common;
 mod vector_004;

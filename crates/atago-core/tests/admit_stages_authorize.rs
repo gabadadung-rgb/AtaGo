@@ -3,6 +3,7 @@
 //! certificates. Each case changes exactly one thing from the base, except the two-defect
 //! cases that test priority. Every rejection class has an accepted control.
 //! Check #10 needs a signed payload with `entries`; see the fixture note at the end.
+#![cfg(feature = "foundation-ed25519")]
 
 mod vector_004;
 

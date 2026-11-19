@@ -3,6 +3,7 @@
 //! record and a zero device head. Each case changes exactly one thing from the base, except
 //! the two-defect cases that test priority. Every rejection class has an accepted control, so
 //! an always-reject or always-accept stub fails.
+#![cfg(feature = "foundation-ed25519")]
 
 use atago_core::actor_record::ActorRecord;
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};

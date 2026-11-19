@@ -51,7 +51,7 @@ Setiap *crate* Rust di dalam workspace (`atago-core`, `atago-server`, `atago-adm
 ```
 
 - Pengecualian untuk `unwrap_used`, `expect_used`, dan `indexing_slicing` hanya diizinkan di dalam modul pengujian (`#[cfg(test)]`).
-- Setiap *build* wajib lolos dua gerbang: gerbang produksi (`scripts/check_no_foundation.sh`) dan gerbang pengembangan (`cargo fmt --check`, `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`, dan `cargo test -p atago-core --features foundation-ed25519`), dengan **0 peringatan** (ADR-0047).
+- Setiap *build* wajib lolos dua gerbang: gerbang produksi (`scripts/check_no_foundation.sh`) dan gerbang pengembangan (`cargo fmt --check`, `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`, dan `cargo test -p atago-core --features foundation-ed25519`), dengan **0 peringatan** (ADR-0047). Keduanya dijalankan sekaligus lewat `scripts/gates.sh` (ADR-0049).
 
 ---
 

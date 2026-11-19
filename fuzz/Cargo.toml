@@ -1,0 +1,28 @@
+[package]
+name = "atago-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atago-core = { path = "../crates/atago-core" }
+
+[workspace]
+
+[[bin]]
+name = "cbor_payload"
+path = "fuzz_targets/cbor_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shape"
+path = "fuzz_targets/shape.rs"
+test = false
+doc = false
+bench = false

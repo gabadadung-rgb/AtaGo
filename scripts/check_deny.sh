@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Supply-chain gate (ADR-0046): cargo-deny plus an independent license audit.
+#
+# Usage: scripts/check_deny.sh
+# Exit codes: 0 passed, 1 gate failed, 2 wrong usage.
+#
+# Steps, first failure wins: tool version, deny.toml present, independent license audit of EVERY
+# package (cargo-deny skips dev-only crates for licenses), advisory database fetch (must succeed),
+# cargo deny check --offline (reuses the database just fetched; its own fetch is not covered by our retries)
+# with warnings as errors and the full summary line required.
+# Known limits (ADR-0046): only CI (SAD step 7) can enforce it. Needs network for the advisory database.
+set -euo pipefail
+export LC_ALL=C
+
+readonly REQUIRED_DENY_VERSION="0.21.0"
+readonly DENY_CONFIG="deny.toml"
+readonly EXPECTED_SUMMARY="advisories ok, bans ok, licenses ok, sources ok"
+readonly EXIT_GATE_FAILED=1
+readonly EXIT_USAGE=2
+readonly MAX_FETCH_ATTEMPTS=3
+readonly FETCH_RETRY_DELAY_SECS=2
+readonly FETCH_TIMEOUT_SECS=60
+readonly FETCH_KILL_GRACE_SECS=3
+readonly EXIT_FETCH_TIMEOUT=124
+
+# Exact license expressions seen in Cargo.lock (all packages, dev included). A new expression needs review.
+# Local crates (no source) may lack a license only if they are listed here.
+readonly LICENSE_AUDIT_PY='
+import json
+import sys
+
+ALLOWED_EXPRESSIONS = {
+    "(MIT OR Apache-2.0) AND Unicode-3.0",
+    "Apache-2.0 OR MIT",
+    "BSD-3-Clause",
+    "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
+    "CC0-1.0 OR MIT-0 OR Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "MIT OR Apache-2.0 OR BSD-1-Clause",
+    "MIT/Apache-2.0",
+    "Unlicense OR MIT",
+}
+LOCAL_UNLICENSED = {"atago-core"}
+
+try:
+    packages = json.load(sys.stdin)["packages"]
+except (ValueError, KeyError, TypeError):
+    print("cargo metadata tidak dapat dibaca.")
+    sys.exit(2)
+if not isinstance(packages, list) or not packages:
+    print("daftar paket kosong.")
+    sys.exit(2)
+
+problems = []
+for pkg in packages:
+    name = pkg.get("name")
+    version = pkg.get("version")
+    if pkg.get("source") is None:
+        if name not in LOCAL_UNLICENSED:
+            problems.append(f"{name} {version}: crate lokal belum terdaftar di audit lisensi")
+        continue
+    lic = pkg.get("license")
+    if lic not in ALLOWED_EXPRESSIONS:
+        problems.append(f"{name} {version}: lisensi {lic!r} tidak ada di daftar yang dikunci")
+for line in problems:
+    print(line)
+sys.exit(1 if problems else 0)
+'
+
+usage() {
+  echo "Pemakaian: scripts/check_deny.sh (tanpa argumen)" >&2
+}
+
+fail() {
+  echo "GAGAL: $*" >&2
+}
+
+deny_version_ok() {
+  [[ $1 == "cargo-deny ${REQUIRED_DENY_VERSION}" ]]
+}
+
+summary_ok() {
+  grep -qxF -- "$EXPECTED_SUMMARY" <<<"$1"
+}
+
+license_audit() { # reads cargo metadata JSON on stdin
+  python3 -c "$LICENSE_AUDIT_PY"
+}
+
+check_tool_version() {
+  local text
+  echo "== versi cargo-deny"
+  if ! text=$(cargo deny --version 2>&1); then
+    fail "cargo-deny tidak dapat dijalankan."
+    return "$EXIT_GATE_FAILED"
+  fi
+  if ! deny_version_ok "$text"; then
+    fail "cargo-deny harus versi persis ${REQUIRED_DENY_VERSION} (didapat: '$text')."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+check_config_present() {
+  echo "== ${DENY_CONFIG}"
+  if [[ ! -s $DENY_CONFIG ]]; then
+    fail "${DENY_CONFIG} tidak ada atau kosong."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+check_licenses_independently() {
+  local meta
+  echo "== audit lisensi independen (seluruh paket, termasuk dev)"
+  if ! meta=$(cargo metadata --format-version 1 --locked); then
+    fail "cargo metadata gagal. Periksa Cargo.toml dan Cargo.lock."
+    return "$EXIT_GATE_FAILED"
+  fi
+  if ! license_audit <<<"$meta"; then
+    fail "audit lisensi independen menolak satu paket atau lebih."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+fetch_advisory_db() {
+  local out status reason attempt=1
+  echo "== unduh basis data advisory (wajib berhasil, maksimal ${MAX_FETCH_ATTEMPTS} percobaan, ${FETCH_TIMEOUT_SECS} detik per percobaan)"
+  while true; do
+    status=0
+    out=$(timeout -k "$FETCH_KILL_GRACE_SECS" "$FETCH_TIMEOUT_SECS" cargo deny --config "$DENY_CONFIG" fetch db 2>&1) || status=$?
+    if ((status == 0)); then
+      return 0
+    fi
+    reason=""
+    if ((status == EXIT_FETCH_TIMEOUT)); then
+      reason=": waktu habis setelah ${FETCH_TIMEOUT_SECS} detik"
+    fi
+    echo "percobaan ${attempt} dari ${MAX_FETCH_ATTEMPTS} gagal${reason}." >&2
+    if ((attempt >= MAX_FETCH_ATTEMPTS)); then
+      echo "$out" >&2
+      fail "basis data advisory tidak dapat diunduh. Gerbang gagal tertutup."
+      return "$EXIT_GATE_FAILED"
+    fi
+    attempt=$((attempt + 1))
+    sleep "$FETCH_RETRY_DELAY_SECS"
+  done
+}
+
+run_deny_check() {
+  local out status=0
+  echo "== cargo deny check (peringatan dianggap galat, memakai basis data hasil unduhan)"
+  out=$(cargo deny --locked --workspace --offline --config "$DENY_CONFIG" check -D warnings 2>&1) || status=$?
+  echo "$out"
+  if ((status != 0)); then
+    fail "cargo deny check gagal (kode $status)."
+    return "$EXIT_GATE_FAILED"
+  fi
+  if ! summary_ok "$out"; then
+    fail "ringkasan cargo deny tidak lengkap ('$EXPECTED_SUMMARY' tidak ditemukan). Ada pemeriksaan yang tidak berjalan."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+main() {
+  if (($# > 0)); then
+    usage
+    return "$EXIT_USAGE"
+  fi
+  cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  check_tool_version || return "$EXIT_GATE_FAILED"
+  check_config_present || return "$EXIT_GATE_FAILED"
+  check_licenses_independently || return "$EXIT_GATE_FAILED"
+  fetch_advisory_db || return "$EXIT_GATE_FAILED"
+  run_deny_check || return "$EXIT_GATE_FAILED"
+  echo "OK check_deny"
+}
+
+# Run only when executed; sourcing (the tests do this) just defines the functions.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

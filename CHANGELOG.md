@@ -4,6 +4,10 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (gerbang rantai pasok)
+- `deny.toml` terkunci, `scripts/check_deny.sh` (cargo-deny 0.21.0 persis, `--locked --workspace --offline -D warnings`, unduhan basis data advisory wajib berhasil: maksimal 3 percobaan, 60 detik per percobaan), `scripts/test_check_deny.sh` (56 kasus), dan `scripts/mutation_check_deny.sh` (22 mutan, 22 terbunuh). Tidak ada perubahan `src/`, uji kripto, atau Vektor Emas 001 sampai 004 (ADR-0046).
+- ADR-0046: gerbang rantai pasok `cargo-deny` dan audit lisensi independen. Menutup syarat produksi `cargo-deny` untuk kondisi sekarang; penegakan resmi tetap CI Langkah 7.
+
 ### Changed (dokumen)
 - ADR-0045: gerbang build produksi diperluas ke seluruh workspace. `scripts/check_no_foundation.sh` memakai graf `--workspace --edges normal,build --locked`, pencocokan token persis, dan gagal tertutup. Skrip tes baru `scripts/test_check_no_foundation.sh` (32 kasus). Tidak ada perubahan di `crates/`.
 - `docs/SAD-v0.4.2.md`: meratifikasi ADR 0009 sampai 0037 menjadi kalimat SAD, tanpa mengubah preimage, urutan field, panjang field, atau rumus hash. Butir yang mempersempit himpunan event sah dicatat di ADR-0038.

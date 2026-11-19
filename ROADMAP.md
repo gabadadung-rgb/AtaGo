@@ -14,7 +14,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 
 ## Syarat produksi `admit()` (menahan Langkah 2)
 - Pembanding independen `ml-dsa` pada korpus lebih luas: **terpenuhi untuk kondisi sekarang** (ADR-0043: Wycheproof, `dilithium-py`, uji acak). Audit pihak ketiga tidak dilakukan; pemicu tinjauan ulang ada di ADR-0043 butir 5.
-- `cargo-deny`.
+- `cargo-deny`: **terpenuhi untuk kondisi sekarang** (ADR-0046: `deny.toml` terkunci, `scripts/check_deny.sh`, 56 kasus tes, 22 mutan terbunuh). Penegakan resminya tetap CI Langkah 7. Butuh jaringan dan `git`. Perilaku `multiple-versions`, `wildcards`, dan `unknown-git` belum diuji, hanya isi `deny.toml` yang dikunci.
 - `cargo-fuzz` (butuh Rust nightly dan mesin yang lebih kuat dari laptop 4 GB). `proptest` sebagai dev-dependency butuh ADR sendiri.
 - Penolakan kunci ML-DSA-65 degenerate saat enrollment jalur B (SAD 8.1, ADR-0035). Implementasinya di Langkah 5.
 - Perluasan `scripts/check_no_foundation.sh` ke seluruh workspace (SAD 5.4, ADR-0036): **terpenuhi untuk kondisi sekarang** (ADR-0045: graf normal dan build seluruh workspace, gagal tertutup, 32 kasus tes, 9 mutan terbunuh). Penegakan resminya tetap CI Langkah 7. `--all-features` dan `RUSTFLAGS` tidak tertutup.

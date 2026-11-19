@@ -4,6 +4,10 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Changed (kriteria Selesai Langkah 2)
+- `ROADMAP.md`: Langkah 2 menjadi **Selesai** menurut kriteria ADR-0051 butir 2 (tanpa keterangan dalam kurung). Baris baru 2-P "Kesiapan produksi `admit()`" berstatus Berjalan. Judul "Syarat produksi `admit()`" menjadi "(ditegakkan di Langkah 7)", dan kalimat "Langkah 2 tetap Berjalan" pada pengerasan #10 dihapus. Klausul pembuka-kembali: perubahan perilaku `admit()` (misalnya implementasi ADR-0039) mengembalikan Langkah 2 ke Berjalan. Tidak ada perubahan `src/`, `tests/`, `fuzz/`, SAD, sidik jari, atau Vektor Emas (ADR-0051).
+- ADR-0051: kriteria "Selesai" Langkah 2 dan pemisahan kesiapan produksi `admit()`.
+
 ### Added (fuzzing)
 - `fuzz/` (crate `atago-fuzz` di luar workspace): dua target `cargo-fuzz`, `cbor_payload` (`decode_deterministic` dan `decode_payload`) dan `shape` (`check_shape`, #1 sampai #3), dengan benih dari Vektor Emas 001 dan `fuzz/Cargo.lock`. Nightly `2026-11-18`, `cargo-fuzz 0.13.2`, `libfuzzer-sys 0.4.13`. Lari 300 detik per target bersih (10.397.472 dan 8.516.436 eksekusi). Alat terbukti mendeteksi lewat benih rusak, kanari, dan probe luapan. Lari panjang ditunda. Tidak ada perubahan `src/`, `tests/`, `deny.toml`, atau Vektor Emas (ADR-0050).
 - ADR-0050: fuzzing `cargo-fuzz` untuk #1 sampai #3, dengan batas yang dicatat (hanya #1 sampai #3, di luar `check_deny.sh` dan `gates.sh`, pin nightly belum mekanis, cakupan `shape` belum mendatar).

@@ -5,14 +5,15 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | Langkah | Isi | Status |
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
-| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Berjalan.** Kode #1 sampai #15 lengkap, termasuk #5 ML-DSA-65 pada profil Production (ADR-0037, f57591f). Skenario Bagian 9 nomor 1 sampai 9 dan separuh nomor 17 hijau pada Foundation dan Production. ADR-0041 butir 3 (`reversal_of == event_id` → `MALFORMED`) diimplementasikan (`9405f84`). Belum Selesai karena belum siap produksi (lihat "Syarat produksi `admit()`") |
+| 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Selesai** (kriteria ADR-0051 butir 2; `scripts/gates.sh` hijau). Kode #1 sampai #15 lengkap, termasuk #5 pada profil Production (ADR-0037). Skenario Bagian 9 nomor 1 sampai 9 dan separuh nomor 17 hijau pada Foundation dan Production. ADR-0041 butir 3 diimplementasikan (`9405f84`). Dibuka kembali bila perilaku `admit()` berubah, misalnya implementasi ADR-0039 (ADR-0051 butir 4) |
+| 2-P | Kesiapan produksi `admit()` | **Berjalan.** Bukan bagian definisi SAD Bagian 12. Butir dan status di "Syarat produksi `admit()`". Penegak resminya CI Langkah 7 (ADR-0051) |
 | 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
 | 6 | Worker, KMS (atau kunci uji), retry, pending | Belum mulai |
 | 7 | `atago-sim` hijau | Belum mulai |
 
-## Syarat produksi `admit()` (menahan Langkah 2)
+## Syarat produksi `admit()` (ditegakkan di Langkah 7)
 - Pembanding independen `ml-dsa` pada korpus lebih luas: **terpenuhi untuk kondisi sekarang** (ADR-0043: Wycheproof, `dilithium-py`, uji acak). Audit pihak ketiga tidak dilakukan; pemicu tinjauan ulang ada di ADR-0043 butir 5.
 - `cargo-deny`: **terpenuhi untuk kondisi sekarang** (ADR-0046: `deny.toml` terkunci, `scripts/check_deny.sh`, 56 kasus tes, 22 mutan terbunuh). Penegakan resminya tetap CI Langkah 7. Butuh jaringan dan `git`. Perilaku `multiple-versions`, `wildcards`, dan `unknown-git` belum diuji, hanya isi `deny.toml` yang dikunci.
 - `cargo-fuzz`: **dimulai, belum terpenuhi** (ADR-0050). Dua target di `fuzz/` untuk #1 sampai #3 berjalan di mesin baru (Rust nightly `2026-11-18`, `cargo-fuzz 0.13.2`). Lari 300 detik per target bersih, dan alatnya terbukti mendeteksi (benih rusak, kanari, luapan). Terbuka: lari panjang, cakupan `shape` belum terbukti mendatar, target dalam untuk #4 sampai #15 (ADR sendiri), dan penegakan di CI Langkah 7. `proptest` sebagai dev-dependency butuh ADR sendiri.
@@ -67,5 +68,5 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - 5c-2 (ADR-0037): sidik jari Production `e33ea560...0f99` (532 keputusan) dikunci. Perubahan perilaku `admit()` yang disengaja mengubah sidik jari dan hanya boleh dikunci ulang lewat ADR baru.
 - D3 (`9405f84`, ADR-0044): ADR-0041 butir 3 — `check_reversal_not_self` di `reversal_check.rs`, dipanggil dari `decide_causal` setelah #14 sebelum #13. `reversal_of == event_id` → `MALFORMED`. `admit_reversal` 7/7; sidik jari tidak berubah.
 - Fixture: `hitung_vektor_tahap_c.py` dan `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_c/mod.rs` dan `tests/vector_tahap_d/mod.rs`.
-- Pengerasan #10 (`32f6057`, `e3f8191`, ADR-0048): `admit_check_10_balance.rs` (5 uji), mutasi 42 mutan (36 terbunuh, 5 dinilai setara lewat penalaran, V33 ditutup, W1 sampai W6 terbunuh). Gerbang pengembangan: 48 biner, 384 lulus, 3 diabaikan, dua putaran. #10 Selesai untuk cakupan mutan ini; Langkah 2 tetap Berjalan.
+- Pengerasan #10 (`32f6057`, `e3f8191`, ADR-0048): `admit_check_10_balance.rs` (5 uji), mutasi 42 mutan (36 terbunuh, 5 dinilai setara lewat penalaran, V33 ditutup, W1 sampai W6 terbunuh). Gerbang pengembangan: 48 biner, 384 lulus, 3 diabaikan, dua putaran. #10 Selesai untuk cakupan mutan ini.
 - ADR-0047: dua gerbang mesin. Skrip masuk tunggal `scripts/gates.sh` dan hook pre-push dibuat di ADR-0049; penegak resminya tetap CI Langkah 7.

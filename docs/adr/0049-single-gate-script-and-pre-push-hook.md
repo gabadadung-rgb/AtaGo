@@ -52,4 +52,5 @@ dengan hook pre-push agar gerbang berjalan otomatis sebelum `git push`.
   hook, tidak dinyatakan setara; hanya belum diuji.
 - Uji memakai `cargo` tiruan, jadi tidak membuktikan bahwa `cargo` sungguhan lulus. Itu tugas gerbang penuh.
 - `shellcheck` tidak dipakai.
+- `scripts/gates.sh` memanggil `scripts/check_no_foundation.sh` langsung, bukan lewat `bash`, sehingga bergantung pada mode `100755` di indeks git. Mode `100644` pada skrip itu baru ketahuan di clone baru (`Permission denied`, kode 126) dan diperbaiki sesudahnya. Uji memakai tiruan skrip itu, jadi tidak menangkap cacat mode.
 - Pemasangan hook di repo asli terbukti pada push `ee6737b..17c999c`: gerbang penuh berjalan otomatis dan push diterima. Pada clone baru, mode eksekusi (`100755`) harus ada di indeks git; ini diperbaiki setelah commit awal mencatat `100644`.

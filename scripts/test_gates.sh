@@ -144,11 +144,16 @@ new_repo() {
   d=$(mktemp -d "$WORK_DIR/repo.XXXXXX")
   mkdir -p "$d/scripts/hooks"
   cp "$REPO_ROOT/scripts/install_hooks.sh" "$d/scripts/"
+  cp "$REPO_ROOT/scripts/check_exec_modes.sh" "$d/scripts/"
   cp "$REPO_ROOT/scripts/hooks/pre-push" "$d/scripts/hooks/"
   git -C "$d" init -q
   printf '%s\n' "$d"
 }
-commit_all() { git -C "$1" add -A && git -C "$1" -c user.name=t -c user.email=t@t commit -qm init; }
+commit_all() { # forces 100755 in the index for every tracked script, independent of the filesystem
+  git -C "$1" add -A
+  git -C "$1" ls-files -z scripts | xargs -0 git -C "$1" update-index --chmod=+x
+  git -C "$1" -c user.name=t -c user.email=t@t commit -qm init
+}
 set_stub_gates() { # set_stub_gates <repo> <exit-code>; the stub fails with 9 if GATE_CMD_FMT leaked in
   cat >"$1/scripts/gates.sh" <<STUB
 #!/usr/bin/env bash
@@ -213,6 +218,41 @@ rm -f "$repo/untracked.txt"
 git -C "$repo" rm -q -f scripts/gates.sh; commit_all "$repo"
 run_hook "$repo"
 assert "gates.sh hilang: push dibatalkan (keluar bukan 0)" [ "$CODE" != 0 ]
+
+echo "== hooks/pre-push: pemeriksa mode eksekusi"
+mark_not_executable() { # mark_not_executable <repo> <path>: 100644 di indeks dan di disk, lalu commit
+  git -C "$1" update-index --chmod=-x -- "$2"
+  chmod -x "$1/$2"
+  git -C "$1" -c user.name=t -c user.email=t@t commit -qm "mode 644"
+}
+repo=$(new_repo); set_stub_gates "$repo" 0; commit_all "$repo"
+run_hook "$repo"
+assert "semua skrip 100755: hook keluar 0" code_is 0
+assert "semua skrip 100755: gerbang dijalankan" ran
+mark_not_executable "$repo" scripts/gates.sh
+run_hook "$repo"
+assert "gates.sh 100644 di indeks: hook keluar 1 (bukan 126)" code_is 1
+assert "gates.sh 100644: gerbang tidak dijalankan" not_ran
+repo=$(new_repo); set_stub_gates "$repo" 0; commit_all "$repo"
+mark_not_executable "$repo" scripts/install_hooks.sh
+run_hook "$repo"
+assert "install_hooks.sh 100644: hook keluar 1" code_is 1
+assert "install_hooks.sh 100644: gerbang tidak dijalankan" not_ran
+repo=$(new_repo); set_stub_gates "$repo" 0; commit_all "$repo"
+git -C "$repo" rm -q -f scripts/check_exec_modes.sh; commit_all "$repo"
+run_hook "$repo"
+assert "pemeriksa hilang: push dibatalkan (keluar bukan 0)" [ "$CODE" != 0 ]
+assert "pemeriksa hilang: gerbang tidak dijalankan" not_ran
+repo=$(new_repo); remote=$(mktemp -d "$WORK_DIR/remote.XXXXXX"); git init -q --bare "$remote"
+git -C "$repo" remote add origin "$remote"
+set_stub_gates "$repo" 0; commit_all "$repo"
+(cd "$repo" && bash scripts/install_hooks.sh >/dev/null)
+mark_not_executable "$repo" scripts/install_hooks.sh
+rm -f "$RAN"
+CODE=0; git -C "$repo" push -q origin HEAD:refs/heads/modebad >/dev/null 2>&1 || CODE=$?
+assert "push dengan skrip 100644: ditolak" [ "$CODE" != 0 ]
+assert "push ditolak karena mode: gerbang tidak dijalankan" not_ran
+assert "push ditolak karena mode: ref tidak sampai ke remote" ref_missing "$remote" refs/heads/modebad
 
 echo "== pemasangan hook lewat git push sungguhan"
 repo=$(new_repo); remote=$(mktemp -d "$WORK_DIR/remote.XXXXXX"); git init -q --bare "$remote"

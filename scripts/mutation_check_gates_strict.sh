@@ -32,6 +32,9 @@ MUTANTS=(
 'S17|scripts/install_hooks.sh|Periksa dulu secara manual." >&2|Periksa dulu secara manual."'
 'S18|scripts/install_hooks.sh|echo "Pemakaian: scripts/install_hooks.sh" >&2|echo "Pemakaian: scripts/install_hooks.sh"'
 'S19|scripts/hooks/pre-push|perubahan dulu." >&2|perubahan dulu."'
+'S20|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|:'
+'S21|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|bash scripts/check_exec_modes.sh \|\| true'
+'S22|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|bash scripts/check_exec_modes.sh >/dev/null \|\| true'
 )
 
 fresh_copy() { rm -rf "$WORK/c"; mkdir -p "$WORK/c"; cp -a "$REPO_ROOT/scripts" "$WORK/c/scripts"; }

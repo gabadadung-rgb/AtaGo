@@ -64,6 +64,7 @@ out_has() { grep -qF -- "$1" "$OUT"; }
 out_lacks() { ! grep -qF -- "$1" "$OUT"; }
 err_is() { [[ $(cat "$ERR") == "$1" ]]; }
 err_has() { grep -qF -- "$1" "$ERR"; }
+err_lacks() { ! grep -qF -- "$1" "$ERR"; }
 out_empty() { [[ ! -s $OUT ]]; }
 err_empty() { [[ ! -s $ERR ]]; }
 out_count() { [[ $(grep -cF -- "$1" "$OUT" || true) == "$2" ]]; }
@@ -93,8 +94,10 @@ new_repo() {
   cp -p "$REPO_ROOT/scripts/gates.sh" "$REPO_ROOT/scripts/install_hooks.sh" "$d/scripts/"
   cp -p "$REPO_ROOT/scripts/hooks/pre-push" "$d/scripts/hooks/"
   cp -p "$FAKE_PROD" "$d/scripts/check_no_foundation.sh"
+  cp -p "$REPO_ROOT/scripts/check_exec_modes.sh" "$d/scripts/"
   git -C "$d" init -q
   git -C "$d" add -A
+  git -C "$d" ls-files -z scripts | xargs -0 git -C "$d" update-index --chmod=+x
   git -C "$d" -c user.name=t -c user.email=t@t commit -qm init
   printf '%s\n' "$d"
 }
@@ -170,6 +173,7 @@ assert "bersih dan lulus: keluar 0" code_is 0
 assert "bersih dan lulus: urutan dan argumen persis" log_is "$EXP_FULL"
 assert "bersih dan lulus: stderr kosong" err_empty
 assert "bersih dan lulus: OK gates di stdout" out_has "OK gates"
+assert "bersih dan lulus: pemeriksa mode berjalan (5 skrip)" out_has "OK check_exec_modes (5 skrip)"
 
 LEAK=1 run_in "$Rh" bash scripts/hooks/pre-push
 assert "lima GATE_CMD_* bocor: hook tetap keluar 0" code_is 0
@@ -199,6 +203,40 @@ assert "pohon kotor: stdout kosong" out_empty
 assert "pohon kotor: stderr menjelaskan belum di-commit" err_has "ada perubahan yang belum di-commit"
 assert "pohon kotor: stderr menyuruh commit atau stash" err_has "Commit atau simpan (stash) perubahan dulu."
 rm -f "$Rh/dirty.txt"
+
+echo "== hooks/pre-push: pemeriksa mode eksekusi"
+mark_not_executable() { # mark_not_executable <repo> <path>: 100644 di indeks dan di disk, lalu commit
+  git -C "$1" update-index --chmod=-x -- "$2"
+  chmod -x "$1/$2"
+  git -C "$1" -c user.name=t -c user.email=t@t commit -qm "mode 644"
+}
+Rm=$(new_repo)
+mark_not_executable "$Rm" scripts/install_hooks.sh
+run_in "$Rm" bash scripts/hooks/pre-push
+assert "skrip 100644 di indeks: hook keluar 1" code_is 1
+assert "skrip 100644: gates.sh tidak dijalankan" log_empty
+assert "skrip 100644: stdout kosong" out_empty
+assert "skrip 100644: stderr menyebut berkas" err_has "scripts/install_hooks.sh bermode 100644 di indeks git, harus 100755."
+assert "skrip 100644: stderr memuat ringkasan" err_has "GAGAL: 1 skrip tidak bermode 100755."
+echo x >"$Rm/dirty.txt"
+run_in "$Rm" bash scripts/hooks/pre-push
+assert "kotor dan 100644: pohon kotor didahulukan, keluar 1" code_is 1
+assert "kotor dan 100644: pesan belum di-commit" err_has "ada perubahan yang belum di-commit"
+assert "kotor dan 100644: pemeriksa mode belum dijalankan" err_lacks "bermode"
+rm -f "$Rm/dirty.txt"
+
+Rq=$(new_repo)
+remote=$(mktemp -d "$WORK_DIR/remote.XXXXXX")
+git init -q --bare "$remote"
+git -C "$Rq" remote add origin "$remote"
+(cd "$Rq" && bash scripts/install_hooks.sh >/dev/null)
+mark_not_executable "$Rq" scripts/check_no_foundation.sh
+: >"$LOG"; CODE=0
+env PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="" FAKE_PROD_FAIL="" \
+  git -C "$Rq" push -q origin HEAD:refs/heads/modebad >/dev/null 2>&1 || CODE=$?
+assert "push dengan skrip 100644: ditolak" [ "$CODE" != 0 ]
+assert "push ditolak karena mode: gerbang tidak jalan" log_empty
+assert "push ditolak karena mode: ref tidak sampai ke remote" bash -c '! git -C "$1" rev-parse -q --verify refs/heads/modebad >/dev/null' _ "$remote"
 
 echo "== git push sungguhan dengan gates.sh asli"
 Rp=$(new_repo)

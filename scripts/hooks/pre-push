@@ -10,4 +10,5 @@ if [[ -n $(git status --porcelain) ]]; then
   echo "Commit atau simpan (stash) perubahan dulu." >&2
   exit 1
 fi
+bash scripts/check_exec_modes.sh
 exec scripts/gates.sh

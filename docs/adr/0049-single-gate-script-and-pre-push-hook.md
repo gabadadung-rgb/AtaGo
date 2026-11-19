@@ -26,6 +26,13 @@ dengan hook pre-push agar gerbang berjalan otomatis sebelum `git push`.
 5. Variabel `GATE_CMD_*` hanya ada agar uji bisa menyuntik perintah tiruan.
 6. Pemicu tinjauan ulang: bila `git push --no-verify` mulai dipakai rutin karena hook terasa lambat, cakupan hook
    dipersempit lewat ADR baru.
+7. `scripts/check_exec_modes.sh` memeriksa indeks git (bukan berkas lokal): setiap berkas terlacak di `scripts/` yang
+   diawali `#!` harus bermode `100755`. Pemeriksa gagal bila tidak ada satu pun skrip ber-shebang (bukan lulus diam-diam).
+   Kode keluar: 0 semua benar, 1 ada pelanggar, 2 salah pakai atau bukan repositori git. Hook memanggilnya lewat
+   `bash scripts/check_exec_modes.sh` (agar mode `100644` pada pemeriksanya sendiri tidak menggagalkan pemanggilan),
+   sesudah pengecekan pohon kotor dan sebelum `exec scripts/gates.sh`. `gates.sh` tidak diubah.
+8. Pelajaran: mode di indeks harus diverifikasi dengan `git ls-files -s` sebelum commit skrip baru, bukan diasumsikan
+   dari `chmod` di disk.
 
 ## Konsekuensi
 - Gerbang ADR-0047 punya satu pintu masuk untuk dijalankan manual, oleh hook, dan nanti oleh CI Langkah 7.
@@ -41,6 +48,17 @@ dengan hook pre-push agar gerbang berjalan otomatis sebelum `git push`.
   (`mutation_check_gates_strict.sh`, kedua suite): 19 mutan, 19 terbunuh. Total 56 terbunuh, 0 selamat, 0 rusak.
   `PATTERN_ERROR` dan `SYNTAX_ERROR` dihitung rusak, bukan terbunuh.
 - Gerbang penuh `scripts/gates.sh` di repo asli: keempat gerbang LULUS, `OK gates`, `exit=0`.
+- Pemeriksa mode: `scripts/test_check_exec_modes.sh` 32 kasus lulus (putaran 1, putaran 2, dan `env -i`, semuanya
+  `exit=0`); `scripts/mutation_check_exec_modes.sh` 17 mutan, 17 terbunuh.
+- Setelah pemasangan ke hook: `test_gates.sh` 63 kasus dan `test_gates_strict.sh` 88 kasus lulus (dua putaran dan
+  `env -i`, semuanya `exit=0`). Mutasi putaran 1 tetap 37 dari 37; putaran 2 menjadi 22 dari 22 (S20 sampai S22
+  ditambahkan: pemeriksa dihapus, hasil diabaikan, keluaran dibuang dan hasil diabaikan). Total 76 mutan terbunuh,
+  0 selamat, 0 rusak.
+- Pemasangan hook terbukti pada push `bfb5410..460f305` di repo asli: `OK check_exec_modes (15 skrip)` muncul lebih
+  dulu dari gerbang penuh.
+- Kronologi: commit `be8b7f7` mencatat tiga skrip pemeriksa baru sebagai `100644` karena mode tidak diverifikasi di
+  indeks; pemeriksa yang baru dibuat menangkapnya, dan `bfb5410` memperbaikinya (hanya perubahan mode). Commit lama
+  tetap di riwayat.
 
 ## Batas bukti
 - Hook bisa dilewati: `git push --no-verify`, atau belum menjalankan `install_hooks.sh`. Keduanya diuji dan
@@ -52,5 +70,12 @@ dengan hook pre-push agar gerbang berjalan otomatis sebelum `git push`.
   hook, tidak dinyatakan setara; hanya belum diuji.
 - Uji memakai `cargo` tiruan, jadi tidak membuktikan bahwa `cargo` sungguhan lulus. Itu tugas gerbang penuh.
 - `shellcheck` tidak dipakai.
-- `scripts/gates.sh` memanggil `scripts/check_no_foundation.sh` langsung, bukan lewat `bash`, sehingga bergantung pada mode `100755` di indeks git. Mode `100644` pada skrip itu baru ketahuan di clone baru (`Permission denied`, kode 126) dan diperbaiki sesudahnya. Uji memakai tiruan skrip itu, jadi tidak menangkap cacat mode.
+- `scripts/gates.sh` memanggil `scripts/check_no_foundation.sh` langsung, bukan lewat `bash`, sehingga bergantung pada mode `100755` di indeks git. Mode `100644` pada skrip itu dulu baru ketahuan di clone baru (`Permission denied`, kode 126). Sejak keputusan 7, hook menangkapnya sebelum gerbang berjalan; uji `gates.sh` sendiri tetap memakai tiruan.
+- Pemeriksa mode hanya mencakup `scripts/`, hanya mengenali `#!` di dua byte pertama, dan hanya memeriksa indeks, bukan
+  clone nyata. Skrip ber-shebang di luar `scripts/` tidak diperiksa. Skrip yang selalu dipanggil lewat `bash` juga
+  ditandai, sehingga sedikit lebih ketat dari kebutuhan.
+- `git push --no-verify` dan hook yang belum dipasang tetap melewati pemeriksa mode. Penegak resminya CI Langkah 7.
+- Mutan "pemeriksa dipindah ke sesudah `exec`" tidak diuji (alat mutasi hanya mendukung pola satu baris). Urutan itu
+  hanya tertangkap tidak langsung oleh kasus `gates.sh` 100644 yang harus keluar 1, bukan 126. Ini belum diuji,
+  bukan dinyatakan setara.
 - Pemasangan hook di repo asli terbukti pada push `ee6737b..17c999c`: gerbang penuh berjalan otomatis dan push diterima. Pada clone baru, mode eksekusi (`100755`) harus ada di indeks git; ini diperbaiki setelah commit awal mencatat `100644`.

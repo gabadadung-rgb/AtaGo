@@ -4,6 +4,9 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (pemeriksa mode eksekusi)
+- `scripts/check_exec_modes.sh` (indeks git: setiap skrip ber-shebang di `scripts/` harus `100755`), `scripts/test_check_exec_modes.sh` (32 kasus) dan `scripts/mutation_check_exec_modes.sh` (17 mutan, 17 terbunuh). Dipanggil `scripts/hooks/pre-push` lewat `bash` sebelum `gates.sh`. `test_gates.sh` menjadi 63 kasus, `test_gates_strict.sh` 88 kasus, mutan putaran 2 menjadi 22. Empat skrip lama dan tiga skrip baru dibetulkan ke `100755` (`fbf7399`, `bfb5410`). Tidak ada perubahan `src/`, `tests/`, atau Vektor Emas (ADR-0049).
+
 ### Added (gerbang masuk tunggal)
 - `scripts/gates.sh` (fmt, produksi, clippy, test; lanjut semua lalu ringkasan; `--fast` bukan gerbang lengkap), `scripts/hooks/pre-push` (menolak pohon kerja kotor, lalu menjalankan gerbang penuh), dan `scripts/install_hooks.sh` (`core.hooksPath`, idempoten, menolak menimpa path lain). Tidak ada perubahan `src/`, `tests/`, atau Vektor Emas (ADR-0049).
 - `scripts/test_gates.sh` (52 kasus), `scripts/test_gates_strict.sh` (76 kasus, `cargo` tiruan, stdout dan stderr terpisah, `git push` sungguhan), `scripts/mutation_check_gates.sh` (37 mutan) dan `scripts/mutation_check_gates_strict.sh` (19 mutan). 56 dari 56 mutan terbunuh.

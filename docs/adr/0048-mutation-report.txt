@@ -1,0 +1,118 @@
+=== mutate2_report.txt (42 mutan, V01-V33 tanpa V11, K1-K10)
+=== baseline
+exit=0 binaries=48 passed=383 failed=0 ignored=3
+V01: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V02: KILLED exit=101 red=4 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V03: KILLED exit=101 red=4 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V04: KILLED exit=101 red=2 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V05: KILLED exit=101 red=6 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_production_data.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V06: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V07: KILLED exit=101 red=3 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs 
+V08: KILLED exit=101 red=6 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_production_data.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V09: KILLED exit=101 red=4 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs 
+V10: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V12: KILLED exit=101 red=4 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs 
+V13: KILLED exit=101 red=14 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V14: KILLED exit=101 red=24 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_public.rs tests/admit_reversal.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize.rs tests/admit_stages_decide.rs 
+V15: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V16: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V17: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V18: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V19: KILLED exit=101 red=6 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_production_data.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V20: KILLED exit=101 red=2 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs 
+V21: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+V22: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V23: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+V24: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V25: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+V26: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V27: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V28: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V29: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V30: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+V31: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V32: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+V33: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+K1: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+K2: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+K3: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+K4: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+K5: KILLED exit=101 red=42 new_file=yes restore=clean
+    binaries: tests/admit_check_05_stage.rs tests/admit_check_10.rs tests/admit_check_10_balance.rs tests/admit_determinism.rs tests/admit_determinism_production.rs tests/admit_first_failure_wins.rs tests/admit_production_data.rs tests/admit_reversal.rs tests/admit_robustness.rs tests/admit_section9.rs tests/admit_section9_production.rs tests/admit_stages_authorize_journal.rs 
+K6: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+K7: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+K8: SURVIVED exit=0 red=0 new_file=no restore=clean
+    binaries: 
+K9: KILLED exit=101 red=3 new_file=yes restore=clean
+    binaries: tests/admit_check_10.rs tests/admit_check_10_balance.rs 
+K10: KILLED exit=101 red=1 new_file=no restore=clean
+    binaries: tests/admit_check_10.rs 
+=== baseline akhir
+exit=0
+binaries=48 passed=383 failed=0 ignored=3
+src=clean
+?? crates/atago-core/tests/admit_check_10_balance.rs
+
+=== mutate3_report.txt (W1-W6)
+W1: KILLED exit=101 red=2 restore=clean
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+W2: KILLED exit=101 red=2 restore=clean
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+W3: KILLED exit=101 red=2 restore=clean
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+W4: KILLED exit=101 red=4 restore=clean
+    test every_rejected_case_is_unbalanced ... FAILED
+    test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+W5: KILLED exit=101 red=4 restore=clean
+    test every_rejected_case_is_unbalanced ... FAILED
+    test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+W6: KILLED exit=101 red=2 restore=clean
+    test direction_must_match_exactly_on_both_sides ... FAILED
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+src=clean
+?? crates/atago-core/tests/admit_check_10_balance.rs

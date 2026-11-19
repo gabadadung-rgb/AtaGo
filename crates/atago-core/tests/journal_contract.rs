@@ -16,6 +16,10 @@ use atago_core::journal_check::check_journal;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Row = Vec<(&'static str, CborValue<'static>)>;
 
+/// A curated balance case: (rows as (amount, is_debit), debit_sum, credit_sum).
+/// Named so clippy::type_complexity does not fire on the literal below.
+type CuratedBalanceCase<'a> = (&'a [(u64, bool)], u64, u64);
+
 const OK: Result<(), RejectCode> = Ok(());
 const UNBALANCED: Result<(), RejectCode> = Err(RejectCode::Unbalanced);
 const MALFORMED: Result<(), RejectCode> = Err(RejectCode::Malformed);
@@ -45,6 +49,7 @@ static ENTRY_ID_DUP: [u8; 16] = id_bytes(0xf1);
 static ENTRY_ID_CR: [u8; 16] = id_bytes(0xf2);
 /// `ENTRY_ID_DR` with one bit flipped. Guards against over-rejecting near misses.
 static ENTRY_ID_NEAR: [u8; 16] = id_bytes(0xf0);
+static ENTRY_ID_F3: [u8; 16] = id_bytes(0xf3);
 static ACTOR_ID: [u8; 16] = id_bytes(0xa1);
 
 fn hex(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -106,6 +111,22 @@ fn oracle_account_code_ok(code: &str) -> bool {
 
 fn oracle_direction_ok(d: &str) -> bool {
     d == "DEBIT" || d == "CREDIT"
+}
+
+fn oracle_balance(rows: &[(u64, bool)]) -> bool {
+    // Independent from journal_check's i128 accumulator: uses two u128 accumulators.
+    // Callers must only pass amounts whose sum fits u128 (amounts are <= i64::MAX
+    // and row counts in curated cases are small).
+    let mut debit: u128 = 0;
+    let mut credit: u128 = 0;
+    for &(amt, is_debit) in rows {
+        if is_debit {
+            debit += u128::from(amt);
+        } else {
+            credit += u128::from(amt);
+        }
+    }
+    debit == credit
 }
 
 // ---------- Tests ----------
@@ -329,6 +350,128 @@ fn without_entries_the_check_passes() {
         ),
     ]);
     assert_eq!(check_journal(&root), OK);
+}
+
+#[test]
+fn balance_off_by_one_at_large_scale_is_unbalanced_in_both_directions() {
+    // SAD 5.3: debit - credit = 0. Off by one at i64::MAX is rejected whether the
+    // excess is on the debit side or the credit side (symmetry), and the control
+    // at i64::MAX on both sides is accepted.
+    let debit_excess = journal(vec![
+        row(&ENTRY_ID_DR, "ACC_A", "DEBIT", I64_MAX),
+        row(&ENTRY_ID_CR, "ACC_B", "CREDIT", I64_MAX - 1),
+    ]);
+    assert_eq!(check_journal(&debit_excess), UNBALANCED);
+
+    let credit_excess = journal(vec![
+        row(&ENTRY_ID_DR, "ACC_A", "DEBIT", I64_MAX - 1),
+        row(&ENTRY_ID_CR, "ACC_B", "CREDIT", I64_MAX),
+    ]);
+    assert_eq!(check_journal(&credit_excess), UNBALANCED);
+
+    let balanced = journal(vec![
+        row(&ENTRY_ID_DR, "ACC_A", "DEBIT", I64_MAX),
+        row(&ENTRY_ID_CR, "ACC_B", "CREDIT", I64_MAX),
+    ]);
+    assert_eq!(check_journal(&balanced), OK);
+}
+
+#[test]
+fn lowercase_account_code_without_underscore_is_unbalanced() {
+    // "acc_a" contains "_", so a mutant that weakens is_ascii_uppercase to
+    // is_ascii_alphanumeric still rejects it. "abc" does not: every byte is ASCII
+    // alphanumeric. The uppercase-only rule must reject it.
+    let lower = journal(vec![
+        replace(
+            row(&ENTRY_ID_DR, "ACC_A", "DEBIT", 1000),
+            "account_code",
+            CborValue::Text("abc"),
+        ),
+        row(&ENTRY_ID_CR, "ACC_B", "CREDIT", 1000),
+    ]);
+    assert_eq!(check_journal(&lower), UNBALANCED);
+}
+
+#[test]
+fn two_max_debits_and_two_max_credits_balance_via_i128() {
+    // Debit sum = 2*i64::MAX, which overflows i64 but not i128. If the accumulator
+    // were i64, this would panic or report nonzero. It must be accepted.
+    let huge = journal(vec![
+        row(&ENTRY_ID_DR, "ACC_A", "DEBIT", I64_MAX),
+        row(&ENTRY_ID_NEAR, "ACC_A", "DEBIT", I64_MAX),
+        row(&ENTRY_ID_CR, "ACC_B", "CREDIT", I64_MAX),
+        row(&ENTRY_ID_F3, "ACC_B", "CREDIT", I64_MAX),
+    ]);
+    assert_eq!(check_journal(&huge), OK);
+    assert!(oracle_balance(&[
+        (I64_MAX, true),
+        (I64_MAX, true),
+        (I64_MAX, false),
+        (I64_MAX, false),
+    ]));
+}
+
+#[test]
+fn oracle_balance_cross_checks_check_journal_on_curated_cases() {
+    // Independent u128-based balance oracle. If oracle and check_journal disagree,
+    // one of them has a bug.
+    let cases: &[CuratedBalanceCase<'_>] = &[
+        (&[(I64_MAX, true), (I64_MAX, false)], I64_MAX, I64_MAX),
+        (
+            &[(I64_MAX, true), (I64_MAX - 1, false)],
+            I64_MAX,
+            I64_MAX - 1,
+        ),
+        (
+            &[(I64_MAX - 1, true), (I64_MAX, false)],
+            I64_MAX - 1,
+            I64_MAX,
+        ),
+        (&[(1, true), (1, false)], 1, 1),
+        (&[(2, true), (1, false)], 2, 1),
+    ];
+    for &(rows, debit_amount, credit_amount) in cases {
+        let expected_oracle = oracle_balance(rows);
+        let root = journal(vec![
+            row(&ENTRY_ID_DR, "ACC_A", "DEBIT", debit_amount),
+            row(&ENTRY_ID_CR, "ACC_B", "CREDIT", credit_amount),
+        ]);
+        let expected_check = if expected_oracle { OK } else { UNBALANCED };
+        assert_eq!(
+            check_journal(&root),
+            expected_check,
+            "oracle and check_journal disagree on {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn single_row_is_unbalanced_regardless_of_amount() {
+    // SAD 5.3: if entries exist, there must be at least two rows. A single row is
+    // rejected even with a valid amount. This documents the contract for modules.
+    let single = journal(vec![row(&ENTRY_ID_DR, "ACC_A", "DEBIT", 1000)]);
+    assert_eq!(check_journal(&single), UNBALANCED);
+}
+
+#[test]
+fn empty_map_list_entries_are_unbalanced() {
+    // SAD 5.3: if entries exist, at least two rows. The CBOR decoder maps 0x80
+    // to TextList([]), not MapList([]), so an empty MapList can only come from
+    // direct construction. check_journal must still reject it: without this
+    // test, a mutant that removes the minimum-rows check (M08 in ADR-0053)
+    // lets a zero-row journal through.
+    let root = CborValue::Map(vec![
+        ("schema", CborValue::Uint(1)),
+        ("type", CborValue::Text("sale")),
+        (
+            "body",
+            CborValue::Map(vec![
+                ("actor_id", CborValue::Bytes(&ACTOR_ID)),
+                ("entries", CborValue::MapList(Vec::new())),
+            ]),
+        ),
+    ]);
+    assert_eq!(check_journal(&root), UNBALANCED);
 }
 
 #[test]

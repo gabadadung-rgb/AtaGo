@@ -116,6 +116,40 @@ fn check_entries(entries: &CborValue<'_>) -> Result<(), RejectCode> {
 }
 
 /// admit() check #10. Call after check #2 has passed.
+///
+/// A module that builds `body.entries` must produce bytes that pass this function.
+/// See ADR-0052 for the contract between modules and the foundation. Example:
+///
+/// ```
+/// use atago_core::cbor::CborValue;
+/// use atago_core::journal_check::check_journal;
+///
+/// let actor = [0xa1u8; 16];
+/// let id_dr = [0xf1u8; 16];
+/// let id_cr = [0xf2u8; 16];
+/// let root = CborValue::Map(vec![
+///     ("schema", CborValue::Uint(1)),
+///     ("type", CborValue::Text("sale")),
+///     ("body", CborValue::Map(vec![
+///         ("actor_id", CborValue::Bytes(&actor)),
+///         ("entries", CborValue::MapList(vec![
+///             vec![
+///                 ("entry_id", CborValue::Bytes(&id_dr)),
+///                 ("account_code", CborValue::Text("ACC_A")),
+///                 ("direction", CborValue::Text("DEBIT")),
+///                 ("amount_minor", CborValue::Uint(1000)),
+///             ],
+///             vec![
+///                 ("entry_id", CborValue::Bytes(&id_cr)),
+///                 ("account_code", CborValue::Text("ACC_B")),
+///                 ("direction", CborValue::Text("CREDIT")),
+///                 ("amount_minor", CborValue::Uint(1000)),
+///             ],
+///         ])),
+///     ])),
+/// ]);
+/// assert_eq!(check_journal(&root), Ok(()));
+/// ```
 pub fn check_journal(root: &CborValue<'_>) -> Result<(), RejectCode> {
     let root_entries = as_map(root)?;
     let body_value = lookup(root_entries, KEY_BODY).ok_or(RejectCode::Malformed)?;

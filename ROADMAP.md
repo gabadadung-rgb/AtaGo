@@ -7,7 +7,7 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (fmt, clippy, test hijau) |
 | 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Selesai** (kriteria ADR-0051 butir 2; `scripts/gates.sh` hijau). Kode #1 sampai #15 lengkap, termasuk #5 pada profil Production (ADR-0037). Skenario Bagian 9 nomor 1 sampai 9 dan separuh nomor 17 hijau pada Foundation dan Production. ADR-0041 butir 3 diimplementasikan (`9405f84`). Dibuka kembali bila perilaku `admit()` berubah, misalnya implementasi ADR-0039 (ADR-0051 butir 4) |
 | 2-P | Kesiapan produksi `admit()` | **Berjalan.** Dipisahkan dari Langkah 2 (SAD v0.4.3 Bagian 12, ADR-0051). Butir dan status di "Syarat produksi `admit()`". Penegak resminya CI Langkah 7 |
-| 3 | Mesin jurnal tanpa bagan akun | Belum mulai |
+| 3 | Mesin jurnal tanpa bagan akun | **Selesai** (ADR-0052: kontrak + fixture referensi + doctest; tanpa kode produksi baru). Mesin jurnal pondasi = pemeriksaan #10 (ADR-0019/0040/0042/0048) + konvensi modul (ADR-0019). Yang ditunda eksplisit: trigger SQL (Langkah 5), keunikan `entry_id` antar-event (Langkah 5), kontrak retry worker (Langkah 6), pemeriksa arah jurnal reversal (TODO(spec)) |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | Belum mulai |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | Belum mulai |
 | 6 | Worker, KMS (atau kunci uji), retry, pending | Belum mulai |

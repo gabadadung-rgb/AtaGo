@@ -67,3 +67,5 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - 5c-2 (ADR-0037): sidik jari Production `e33ea560...0f99` (532 keputusan) dikunci. Perubahan perilaku `admit()` yang disengaja mengubah sidik jari dan hanya boleh dikunci ulang lewat ADR baru.
 - D3 (`9405f84`, ADR-0044): ADR-0041 butir 3 — `check_reversal_not_self` di `reversal_check.rs`, dipanggil dari `decide_causal` setelah #14 sebelum #13. `reversal_of == event_id` → `MALFORMED`. `admit_reversal` 7/7; sidik jari tidak berubah.
 - Fixture: `hitung_vektor_tahap_c.py` dan `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_c/mod.rs` dan `tests/vector_tahap_d/mod.rs`.
+- Pengerasan #10 (`32f6057`, `e3f8191`, ADR-0048): `admit_check_10_balance.rs` (5 uji), mutasi 42 mutan (36 terbunuh, 5 dinilai setara lewat penalaran, V33 ditutup, W1 sampai W6 terbunuh). Gerbang pengembangan: 48 biner, 384 lulus, 3 diabaikan, dua putaran. #10 Selesai untuk cakupan mutan ini; Langkah 2 tetap Berjalan.
+- ADR-0047: dua gerbang mesin. Tindak lanjut terbuka: satu skrip masuk yang menjalankan kedua gerbang; penegak resminya CI Langkah 7.

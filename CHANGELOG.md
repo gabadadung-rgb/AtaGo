@@ -4,6 +4,13 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (pengerasan #10)
+- `crates/atago-core/tests/admit_check_10_balance.rs` (5 uji: oracle ekshaustif, oracle acak, selisih satu skala besar, nama kunci salah, teks arah persis di kedua sisi). Gerbang fitur `foundation-ed25519` pada tiga berkas uji tahap (`32f6057`, `e3f8191`). Mutasi 42 mutan: 36 terbunuh, 5 dinilai setara berdasarkan penalaran kode, V33 (celah sisi CREDIT) ditutup, W1 sampai W6 terbunuh. Dengan fitur: 48 biner, 384 lulus, 3 diabaikan. Tidak ada perubahan `src/` atau Vektor Emas (ADR-0048).
+- ADR-0048: pengerasan pemeriksaan #10 dengan uji oracle dan mutasi, beserta `docs/adr/0048-mutation-report.txt`.
+
+### Changed (gerbang)
+- ADR-0047: dua gerbang mesin (produksi tanpa fitur, pengembangan dengan fitur). Kalimat `CLAUDE.md` Bagian 3 direvisi. Skrip masuk tunggal untuk kedua gerbang dicatat sebagai tindak lanjut, belum dibuat.
+
 ### Added (gerbang rantai pasok)
 - `deny.toml` terkunci, `scripts/check_deny.sh` (cargo-deny 0.21.0 persis, `--locked --workspace --offline -D warnings`, unduhan basis data advisory wajib berhasil: maksimal 3 percobaan, 60 detik per percobaan), `scripts/test_check_deny.sh` (56 kasus), dan `scripts/mutation_check_deny.sh` (22 mutan, 22 terbunuh). Tidak ada perubahan `src/`, uji kripto, atau Vektor Emas 001 sampai 004 (ADR-0046).
 - ADR-0046: gerbang rantai pasok `cargo-deny` dan audit lisensi independen. Menutup syarat produksi `cargo-deny` untuk kondisi sekarang; penegakan resmi tetap CI Langkah 7.

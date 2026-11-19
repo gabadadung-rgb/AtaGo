@@ -4,6 +4,11 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (fuzzing)
+- `fuzz/` (crate `atago-fuzz` di luar workspace): dua target `cargo-fuzz`, `cbor_payload` (`decode_deterministic` dan `decode_payload`) dan `shape` (`check_shape`, #1 sampai #3), dengan benih dari Vektor Emas 001 dan `fuzz/Cargo.lock`. Nightly `2026-11-18`, `cargo-fuzz 0.13.2`, `libfuzzer-sys 0.4.13`. Lari 300 detik per target bersih (10.397.472 dan 8.516.436 eksekusi). Alat terbukti mendeteksi lewat benih rusak, kanari, dan probe luapan. Lari panjang ditunda. Tidak ada perubahan `src/`, `tests/`, `deny.toml`, atau Vektor Emas (ADR-0050).
+- ADR-0050: fuzzing `cargo-fuzz` untuk #1 sampai #3, dengan batas yang dicatat (hanya #1 sampai #3, di luar `check_deny.sh` dan `gates.sh`, pin nightly belum mekanis, cakupan `shape` belum mendatar).
+- `ROADMAP.md`: butir `cargo-fuzz` di syarat produksi `admit()` dikoreksi dari "butuh mesin lebih kuat" menjadi "dimulai, belum terpenuhi" dengan rujukan ADR-0050. Tidak ada status yang berubah menjadi Selesai.
+
 ### Added (pemeriksa mode eksekusi)
 - `scripts/check_exec_modes.sh` (indeks git: setiap skrip ber-shebang di `scripts/` harus `100755`), `scripts/test_check_exec_modes.sh` (32 kasus) dan `scripts/mutation_check_exec_modes.sh` (17 mutan, 17 terbunuh). Dipanggil `scripts/hooks/pre-push` lewat `bash` sebelum `gates.sh`. `test_gates.sh` menjadi 63 kasus, `test_gates_strict.sh` 88 kasus, mutan putaran 2 menjadi 22. Empat skrip lama dan tiga skrip baru dibetulkan ke `100755` (`fbf7399`, `bfb5410`). Tidak ada perubahan `src/`, `tests/`, atau Vektor Emas (ADR-0049).
 

@@ -59,7 +59,11 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::PinStoreUnavailable
         // KDF errors (ADR-0062) never come from certificate checks either.
         | DomainError::InvalidKdfParams
-        | DomainError::KdfFailed => FORBIDDEN,
+        | DomainError::KdfFailed
+        | DomainError::InvalidVaultBlob
+        | DomainError::DeviceSecretUnavailable
+        | DomainError::EntropyUnavailable
+        | DomainError::VaultSealFailed => FORBIDDEN,
     }
 }
 

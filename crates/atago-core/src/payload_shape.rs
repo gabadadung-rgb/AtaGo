@@ -122,7 +122,11 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::PinStoreUnavailable
         // KDF errors (ADR-0062) never come from the decoder either.
         | DomainError::InvalidKdfParams
-        | DomainError::KdfFailed => RejectCode::Malformed,
+        | DomainError::KdfFailed
+        | DomainError::InvalidVaultBlob
+        | DomainError::DeviceSecretUnavailable
+        | DomainError::EntropyUnavailable
+        | DomainError::VaultSealFailed => RejectCode::Malformed,
     }
 }
 

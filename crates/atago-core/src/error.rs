@@ -42,6 +42,14 @@ pub enum DomainError {
     /// The Argon2id library rejected the derivation (ADR-0062; practically unreachable
     /// with typed inputs).
     KdfFailed,
+    /// The vault blob is malformed: wrong length, unknown version or algorithm (ADR-0063).
+    InvalidVaultBlob,
+    /// The platform could not provide the device secret (ADR-0063 K1-A).
+    DeviceSecretUnavailable,
+    /// The platform could not provide random bytes (ADR-0063).
+    EntropyUnavailable,
+    /// Sealing the vault key failed (ADR-0063; practically unreachable with typed inputs).
+    VaultSealFailed,
 }
 
 impl fmt::Display for DomainError {
@@ -99,6 +107,22 @@ impl fmt::Display for DomainError {
             Self::KdfFailed => write!(
                 f,
                 "Kunci vault belum dapat diturunkan, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::InvalidVaultBlob => write!(
+                f,
+                "Data penyimpanan kunci vault belum sesuai formatnya, sehingga belum dapat dibuka."
+            ),
+            Self::DeviceSecretUnavailable => write!(
+                f,
+                "Rahasia perangkat belum dapat diambil dari penyimpanan aman, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::EntropyUnavailable => write!(
+                f,
+                "Data acak belum dapat disediakan oleh perangkat, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::VaultSealFailed => write!(
+                f,
+                "Kunci vault belum dapat disimpan dengan aman, sehingga proses belum dilanjutkan. Silakan coba lagi."
             ),
         }
     }

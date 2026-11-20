@@ -85,6 +85,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - ADR-0044: mencatat implementasi ADR-0041 butir 3 (`reversal_of` sama dengan `event_id` sendiri menjadi `MALFORMED`, `9405f84`) dan menutup utang dokumentasi di ADR-0042. Memuat teks usulan revisi SAD 5.1 dan Bagian 14 untuk v0.4.3. Status ADR-0041 dan ADR-0042 diperbarui, dan `ROADMAP.md` memuat rujukan ke ADR-0044. Tidak ada perubahan di `src/`, `tests/`, maupun vektor emas.
 
 ### Added
+- ADR-0063: `ports.rs` (`DeviceSecretPort`, `EntropyPort`), `vault_blob.rs` (`seal_vault`, `open_vault`, `VaultBlob`, `OpenOutcome`), konstanta `VAULT_*`, empat varian `DomainError` (`InvalidVaultBlob`, `DeviceSecretUnavailable`, `EntropyUnavailable`, `VaultSealFailed`), dependensi `chacha20poly1305 =0.11.0` (fitur `alloc`, `zeroize`). Vektor Emas 005 (`hitung_vektor_005.py`, `tests/vault_blob_data/mod.rs`) dan `tests/vault_blob_golden.rs` (9 uji). `admit()`, Vektor Emas 001 sampai 004, dan sidik jari korpus tidak berubah.
 - Workspace Rust dengan crate `atago-core` (Langkah 1 SAD v0.4.0 Bagian 12).
 - Encoder CBOR deterministik minimal (RFC 8949 §4.2.1), lihat ADR-0002.
 - Penyusun payload `{schema, type, body{actor_id}}`.

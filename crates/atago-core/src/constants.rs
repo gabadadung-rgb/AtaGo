@@ -122,3 +122,26 @@ pub const KDF_MIN_T_COST: u32 = 2;
 pub const KDF_MAX_T_COST: u32 = 10;
 pub const KDF_MIN_P_COST: u32 = 1;
 pub const KDF_MAX_P_COST: u32 = 8;
+
+/// Wrapped-DEK blob (ADR-0063, ADR-0060 K3-A).
+pub const VAULT_BLOB_LEN: usize = 102;
+pub const VAULT_BLOB_VERSION: u8 = 1;
+/// 1 = Argon2id v0x13 + XChaCha20-Poly1305.
+pub const VAULT_ALG_ARGON2ID_XCHACHA20: u8 = 1;
+/// AAD domain prefix (15 bytes), frozen contract.
+pub const VAULT_AAD_PREFIX: &[u8] = b"ATAGO_VAULT_V1:";
+pub const VAULT_HEADER_LEN: usize = 30;
+pub const VAULT_SALT_LEN: usize = 16;
+pub const VAULT_NONCE_LEN: usize = 24;
+pub const VAULT_DEK_LEN: usize = 32;
+pub const VAULT_TAG_LEN: usize = 16;
+pub const VAULT_ID_LEN: usize = 16;
+pub const VAULT_OFF_VERSION: usize = 0;
+pub const VAULT_OFF_ALG: usize = 1;
+pub const VAULT_OFF_M: usize = 2;
+pub const VAULT_OFF_T: usize = 6;
+pub const VAULT_OFF_P: usize = 10;
+pub const VAULT_SALT_OFF: usize = 14;
+pub const VAULT_NONCE_OFF: usize = 30;
+pub const VAULT_CT_OFF: usize = 54;
+pub const VAULT_TAG_OFF: usize = 86;

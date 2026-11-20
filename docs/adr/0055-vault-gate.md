@@ -1,8 +1,9 @@
 # ADR-0055: Gerbang vault (VaultGate): PIN wajib lewat satu pintu, dan sinyal hapus kunci dari RAM
 
 ## Status
-Diterima sebagian (2026-11-20). Butir 1 sampai 7 (gerbang PIN, commit A) terbukti oleh gerbang
-mesin dan mutasi. Butir 8 sampai 10 (sinyal hapus kunci dari RAM, commit B) belum ada kodenya.
+Diterima (2026-11-20). Butir 1 sampai 7 (gerbang PIN, commit A) dan butir 8 sampai 10 (sinyal hapus
+kunci dari RAM, commit B) terbukti oleh gerbang mesin dan mutasi. Penghapusan kunci sungguhan
+(zeroize) belum ada.
 Tidak mengubah kontrak byte, `admit()`, sidik jari korpus, maupun Vektor Emas 001 sampai 004.
 
 ## Konteks
@@ -108,3 +109,32 @@ Commit B (sinyal hapus kunci dari RAM):
 - Modul belum dipakai vault sungguhan. Skenario Bagian 9 nomor 15 baru terbukti di tingkat logika.
 - Sinyal hapus kunci dari RAM (butir 8 sampai 10) belum ada. Sampai commit B, pemanggil hanya
   tahu vault terkunci lewat `state` atau `require_unlocked`, tanpa penanda perpindahan.
+
+## Commit B: sinyal hapus kunci dari RAM (butir 8 sampai 10)
+Keputusan implementasi (tidak mengubah butir 8 sampai 10):
+- Penanda `key_wipe_pending` disimpan di `IdleLock`, bukan dibungkus di lima metode `VaultGate`,
+  supaya aturan "terbuka lalu terkunci" hidup di satu modul. `force_lock` menyalakannya hanya bila
+  vault sebelumnya terbuka. `state()` memanggil `force_lock` saat idle atau jam mundur.
+- `VaultGate::take_key_wipe_request()` (`#[must_use]`) meneruskan ke `IdleLock`. `unlock` tidak
+  menghapus penanda, jadi perintah hapus tidak hilang.
+- `submit_pin` memanggil `state(now)` lebih dulu (butir 10).
+- `TODO(spec)`: idle hanya terdeteksi saat metode gerbang dipanggil, vault sungguhan wajib
+  memanggil `state(now)` berkala. Membuka ulang vault sebelum sinyal diambil dibiarkan; memblokirnya
+  adalah aturan baru yang belum ada di SAD.
+
+Bukti (mesin):
+- `tests/vault_key_wipe.rs`: 15 uji lulus. Tiga biner vault lama tetap hijau (22, 16, 10).
+- `scripts/gates.sh`: fmt, produksi, clippy, dan test lulus.
+- Mutasi `scripts/mutation_check_vault.sh`: 38 mutan (B01 sampai B08 baru, pola I04, I08, dan I09
+  ditulis ulang). Hasil: 37 terbunuh, 1 selamat (P02, setara), 0 tidak terduga, semua `restore=clean`.
+  Laporan di `docs/adr/0055-mutation-report.txt`.
+
+Batas bukti (jujur), commit B:
+- Urutan test-first tidak terbukti: berkas uji dibuat setelah implementasi (blok fase merah tidak
+  dijalankan), sehingga fase merah tidak pernah terlihat. Bukti penggantinya adalah mutasi B01 sampai
+  B08 yang semuanya terbunuh oleh uji ini.
+- Himpunan mutan berubah (30 menjadi 38), bukan perbandingan satu-satu dengan commit A.
+- Sinyal hanya sinyal. Zeroize sungguhan, vault SQLCipher, Argon2id, kunci aktor di keystore, dan
+  `record_*` belum ada. Skenario Bagian 9 nomor 15 baru terbukti di tingkat logika.
+- Terbuka (`TODO(spec)`): penghitung PIN tahan restart.
+- Satu mesin, satu build.

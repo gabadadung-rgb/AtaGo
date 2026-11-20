@@ -4,6 +4,11 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (vault, sinyal hapus kunci dari RAM, ADR-0055 commit B)
+- `VaultGate::take_key_wipe_request()` (`#[must_use]`): true sekali per perpindahan terbuka ke terkunci (idle, jam mundur, ganti shift, batas PIN). Penanda di `IdleLock`, tidak dihapus oleh `unlock`. `submit_pin` mengevaluasi waktu lebih dulu.
+- `tests/vault_key_wipe.rs` (15 uji). `scripts/mutation_check_vault.sh`: 38 mutan (37 terbunuh, 1 setara).
+- Terbuka: zeroize sungguhan, penghitung PIN tahan restart, deteksi idle berkala oleh vault sungguhan.
+
 ### Fixed (fixture uji hook, ADR-0057)
 - `test_gates.sh` dan `test_gates_strict.sh`: `new_repo` menyalin `pre-commit` dan `check_secrets.sh` tiruan. Sebelumnya `install_hooks.sh` gagal di repo sementara dan kedua suite berhenti sebelum ringkasan.
 - Kasus baru untuk `pre-commit` hilang dan pemanggilan `check_secrets.sh --staged`. Mutan I08 dan I09 ditambahkan.

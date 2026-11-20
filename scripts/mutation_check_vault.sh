@@ -19,7 +19,7 @@ PIN = "crates/atago-core/src/pin_guard.rs"
 EXPECTED_SURVIVORS = {"P02"}
 
 BASE = ["cargo", "test", "-p", "atago-core", "--features", "foundation-ed25519", "--no-fail-fast"]
-TEST_CMD = BASE + ["--test", "vault_gate", "--test", "vault_idle_lock", "--test", "vault_pin_guard"]
+TEST_CMD = BASE + ["--test", "vault_gate", "--test", "vault_idle_lock", "--test", "vault_pin_guard", "--test", "vault_key_wipe"]
 DOC_CMD = BASE + ["--doc"]
 
 LOCK_TOUCH = "        self.require_unlocked(now)?;\n        self.last_activity = Some(now.0);\n"
@@ -44,15 +44,15 @@ MUTANTS = [
     ("I02", IDLE, "timeout_secs == 0 || ", ""),
     ("I03", IDLE, "timeout_secs > IDLE_LOCK_TIMEOUT_SECS", "timeout_secs > IDLE_LOCK_TIMEOUT_SECS + 1"),
     ("I04", IDLE,
-     "            _ => {\n                self.last_activity = None;\n                LockState::Locked\n            }",
+     "            _ => {\n                self.force_lock();\n                LockState::Locked\n            }",
      "            _ => LockState::Locked,"),
     ("I05", IDLE, LOCK_TOUCH, "        self.last_activity = Some(now.0);\n"),
     ("I06", IDLE, LOCK_TOUCH, "        self.require_unlocked(now)?;\n"),
     ("I07", IDLE, "            LockState::Unlocked => Ok(()),\n",
      "            LockState::Unlocked => {\n                self.last_activity = Some(now.0);\n                Ok(())\n            }\n"),
-    ("I08", IDLE, "    pub(crate) fn force_lock(&mut self) {\n        self.last_activity = None;\n    }",
+    ("I08", IDLE, "    pub(crate) fn force_lock(&mut self) {\n        if self.last_activity.take().is_some() {\n            self.key_wipe_pending = true;\n        }\n    }",
      "    pub(crate) fn force_lock(&mut self) {}"),
-    ("I09", IDLE, "        self.force_lock();\n", ""),
+    ("I09", IDLE, "    pub fn lock_on_shift_change(&mut self) {\n        self.force_lock();\n    }", "    pub fn lock_on_shift_change(&mut self) {}"),
     ("I10", IDLE, UNLOCK_SIG, "    pub(crate) fn unlock(&mut self, now: MonotonicMicros) {\n        let _ = now;\n    }"),
     ("I11", IDLE, UNLOCK_SIG,
      "    pub(crate) fn unlock(&mut self, now: MonotonicMicros) {\n        self.last_activity = Some(now.0.saturating_add(1));\n    }"),
@@ -65,6 +65,17 @@ MUTANTS = [
     ("P04", PIN, "        if self.is_wipe_required() {\n            return Err(DomainError::PinWipeRequired);\n        }\n", ""),
     ("P05", PIN, ".saturating_add(1)", ".saturating_add(2)"),
     ("P06", PIN, "Some(remaining) if remaining > 0", "Some(remaining) if remaining > 1"),
+    ("B01", IDLE, "            self.key_wipe_pending = true;\n", ""),
+    ("B02", IDLE, "self.last_activity.take().is_some()", "self.last_activity.take().is_some() || true"),
+    ("B03", IDLE, "core::mem::take(&mut self.key_wipe_pending)", "self.key_wipe_pending"),
+    ("B04", IDLE, "core::mem::take(&mut self.key_wipe_pending)", "true"),
+    ("B05", IDLE, UNLOCK_SIG,
+     "    pub(crate) fn unlock(&mut self, now: MonotonicMicros) {\n        self.last_activity = Some(now.0);\n        self.key_wipe_pending = false;\n    }"),
+    ("B06", GATE, "        let _ = self.idle.state(now);\n", ""),
+    ("B07", GATE, "self.idle.take_key_wipe_request()", "false"),
+    ("B08", IDLE,
+     "            _ => {\n                self.force_lock();\n                LockState::Locked\n            }",
+     "            _ => {\n                self.last_activity = None;\n                LockState::Locked\n            }"),
 ]
 
 
@@ -113,7 +124,7 @@ if rc1 != 0 or rc2 != 0:
     print("BERHENTI: baseline tidak hijau.", file=sys.stderr)
     sys.exit(2)
 
-lines = [f"=== mutation_check_vault.sh ({len(MUTANTS)} mutan: G01-G10, I01-I14, P01-P06)",
+lines = [f"=== mutation_check_vault.sh ({len(MUTANTS)} mutan: G01-G10, I01-I14, P01-P06, B01-B08)",
          "=== baseline", f"exit=0 passed={base_passed} failed=0"]
 unexpected, killed, survived_expected = [], 0, 0
 try:

@@ -75,6 +75,8 @@ impl VaultGate {
         attempt: PinAttempt,
         now: MonotonicMicros,
     ) -> Result<SubmitPinOutcome, DomainError> {
+        // Evaluate time first so an idle expiry that nobody checked yet is not missed (item 10).
+        let _ = self.idle.state(now);
         match attempt {
             PinAttempt::Wrong => Ok(self.reject_pin()),
             PinAttempt::Correct => self.accept_pin(now),
@@ -120,5 +122,16 @@ impl VaultGate {
     /// True once five consecutive wrong PINs were entered. Final.
     pub fn is_wipe_required(&self) -> bool {
         self.pin.is_wipe_required()
+    }
+
+    /// True once per open -> locked transition (idle, backwards clock, shift change, PIN limit):
+    /// the open DEK and the actor key must now be wiped from RAM. Not the same signal as
+    /// `PinOutcome::WipeRequired`, which concerns the stored wrapped DEK (ADR-0055 item 8).
+    /// Idle is only noticed when a method of the gate is called (TODO(spec): the real vault must
+    /// call `state(now)` periodically). Opening again does not clear a pending signal
+    /// (TODO(spec): blocking the open until the signal is taken would be a new rule).
+    #[must_use]
+    pub fn take_key_wipe_request(&mut self) -> bool {
+        self.idle.take_key_wipe_request()
     }
 }

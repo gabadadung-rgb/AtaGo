@@ -25,6 +25,8 @@ pub enum LockState {
 pub struct IdleLock {
     timeout_micros: u64,
     last_activity: Option<u64>,
+    /// Raised once per open -> locked transition, kept until taken (ADR-0055 item 9).
+    key_wipe_pending: bool,
 }
 
 impl IdleLock {
@@ -40,6 +42,7 @@ impl IdleLock {
         Ok(Self {
             timeout_micros,
             last_activity: None,
+            key_wipe_pending: false,
         })
     }
 
@@ -55,8 +58,19 @@ impl IdleLock {
     }
 
     /// Locks the vault now, for example when the PIN limit is reached (ADR-0055).
+    ///
+    /// The only place where the key-wipe signal is raised, and only when the vault was open:
+    /// a locked vault holds no open DEK, so there is nothing to wipe (ADR-0055 item 9).
     pub(crate) fn force_lock(&mut self) {
-        self.last_activity = None;
+        if self.last_activity.take().is_some() {
+            self.key_wipe_pending = true;
+        }
+    }
+
+    /// Returns true once per open -> locked transition and clears the flag. `unlock` never
+    /// clears it, so a wipe request is never lost (ADR-0055 item 9).
+    pub(crate) fn take_key_wipe_request(&mut self) -> bool {
+        core::mem::take(&mut self.key_wipe_pending)
     }
 
     /// Effective state. Latches the lock when idle time reaches the limit or the clock went
@@ -68,7 +82,7 @@ impl IdleLock {
         match now.0.checked_sub(last) {
             Some(idle) if idle < self.timeout_micros => LockState::Unlocked,
             _ => {
-                self.last_activity = None;
+                self.force_lock();
                 LockState::Locked
             }
         }

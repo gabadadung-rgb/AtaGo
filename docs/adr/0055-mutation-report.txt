@@ -1,0 +1,64 @@
+=== mutation_check_vault.sh (30 mutan: G01-G10, I01-I14, P01-P06)
+=== baseline
+exit=0 passed=51 failed=0
+G01: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_gate.rs
+G02: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs
+G03: KILLED exit=101 red=16 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs doctest
+G04: KILLED exit=101 red=31 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs doctest
+G05: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_gate.rs
+G06: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+G07: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+G08: KILLED exit=101 red=20 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+G09: KILLED exit=101 red=7 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+G10: KILLED exit=101 red=4 restore=clean
+    binaries: tests/vault_gate.rs
+I01: KILLED exit=101 red=7 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I02: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I03: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I04: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I05: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I06: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I07: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I08: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I09: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I10: KILLED exit=101 red=16 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs doctest
+I11: KILLED exit=101 red=9 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs doctest
+I12: KILLED exit=101 red=7 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I13: KILLED exit=101 red=4 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I14: KILLED exit=101 red=1 restore=clean
+    binaries: doctest
+P01: KILLED exit=101 red=8 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+P02: SURVIVED (setara, diharapkan) exit=0 red=0 restore=clean
+    binaries: 
+P03: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+P04: KILLED exit=101 red=6 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+P05: KILLED exit=101 red=11 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+P06: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+=== ringkasan: 29 terbunuh, 1 selamat (setara), 0 tidak terduga dari 30 mutan

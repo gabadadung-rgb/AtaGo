@@ -11,6 +11,14 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 - 26 uji baru (`vault_idle_lock` 16, `vault_pin_guard` 10), 22 mutan (21 terbunuh, 1 setara). Skenario Bagian 9 nomor 15 terbukti di tingkat logika saja.
 - Langkah 4 berstatus Berjalan, bukan Selesai: vault SQLCipher, Argon2id, zeroize, kunci aktor, `record_*`, dan penghitung PIN tahan restart belum ada.
 
+### Added (vault gate, ADR-0055 commit A)
+- `vault_gate.rs`: `VaultGate` memegang `IdleLock` dan `PinGuard`. `submit_pin(PinAttempt, now)` adalah satu-satunya jalan membuka vault. Lima PIN salah berarti `WipeRequired`, vault terkunci, dan PIN benar sesudahnya ditolak (`PinWipeRequired`). PIN salah bukan aktivitas. Ganti shift dan idle tidak mereset hitungan PIN.
+- `IdleLock::unlock` menjadi `pub(crate)`, dan `force_lock` ditambahkan (`pub(crate)`). Doctest berpasangan (valid dan `compile_fail`) membuktikan `unlock` tidak bisa dipanggil dari luar crate.
+- `tests/vault_gate.rs` (22 uji, baru) dan `tests/vault_idle_lock.rs` (16 uji, dialihkan lewat `VaultGate`, asersi tidak berubah).
+- `scripts/mutation_check_vault.sh` (30 mutan, 29 terbunuh, 1 setara P02) dan laporan `docs/adr/0055-mutation-report.txt`.
+- Koreksi ADR-0054 butir 9: varian `ClockOverflow` tidak ada. Tidak ada perubahan `admit()`, sidik jari korpus, atau Vektor Emas.
+- Terbuka: sinyal hapus kunci dari RAM (commit B), penghitung PIN tahan restart (`TODO(spec)`), dan letak kode vault.
+
 ### Changed (kriteria Selesai Langkah 2)
 - `ROADMAP.md`: Langkah 2 menjadi **Selesai** menurut kriteria ADR-0051 butir 2 (tanpa keterangan dalam kurung). Baris baru 2-P "Kesiapan produksi `admit()`" berstatus Berjalan. Judul "Syarat produksi `admit()`" menjadi "(ditegakkan di Langkah 7)", dan kalimat "Langkah 2 tetap Berjalan" pada pengerasan #10 dihapus. Klausul pembuka-kembali: perubahan perilaku `admit()` (misalnya implementasi ADR-0039) mengembalikan Langkah 2 ke Berjalan. Tidak ada perubahan `src/`, `tests/`, `fuzz/`, SAD, sidik jari, atau Vektor Emas (ADR-0051).
 - ADR-0051: kriteria "Selesai" Langkah 2 dan pemisahan kesiapan produksi `admit()`.

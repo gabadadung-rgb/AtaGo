@@ -43,13 +43,19 @@ impl IdleLock {
         })
     }
 
-    /// Opens the vault. Call only after a correct PIN.
-    pub fn unlock(&mut self, now: MonotonicMicros) {
+    /// Opens the vault. `pub(crate)` since ADR-0055: outside the crate the only way to open
+    /// the vault is `VaultGate::submit_pin`.
+    pub(crate) fn unlock(&mut self, now: MonotonicMicros) {
         self.last_activity = Some(now.0);
     }
 
     /// Locks the vault on a shift change (SAD 6).
     pub fn lock_on_shift_change(&mut self) {
+        self.force_lock();
+    }
+
+    /// Locks the vault now, for example when the PIN limit is reached (ADR-0055).
+    pub(crate) fn force_lock(&mut self) {
         self.last_activity = None;
     }
 

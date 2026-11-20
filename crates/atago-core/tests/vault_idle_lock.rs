@@ -1,21 +1,31 @@
 //! Idle lock logic (ADR-0054, SAD section 6, section 9 scenario 15). Pure: the clock is an argument.
+//! Since ADR-0055 the vault is opened only through `VaultGate::submit_pin`; `IdleLock::unlock` is
+//! `pub(crate)`, so these tests go through the gate. The assertions are unchanged from ADR-0054.
 #![allow(clippy::expect_used)]
 
 use atago_core::constants::{IDLE_LOCK_TIMEOUT_SECS, MICROS_PER_SEC};
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{IdleLock, LockState, MonotonicMicros};
+use atago_core::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 
 fn secs(n: u64) -> MonotonicMicros {
     MonotonicMicros(n * MICROS_PER_SEC)
 }
 
-fn new_lock(timeout_secs: u64) -> IdleLock {
-    IdleLock::new(timeout_secs).expect("valid timeout")
+fn new_lock(timeout_secs: u64) -> VaultGate {
+    VaultGate::new(timeout_secs).expect("valid timeout")
 }
 
-fn unlocked_at_zero() -> IdleLock {
+fn open(lock: &mut VaultGate, now: MonotonicMicros) {
+    assert_eq!(
+        lock.submit_pin(PinAttempt::Correct, now),
+        Ok(SubmitPinOutcome::Unlocked)
+    );
+}
+
+fn unlocked_at_zero() -> VaultGate {
     let mut lock = new_lock(IDLE_LOCK_TIMEOUT_SECS);
-    lock.unlock(secs(0));
+    open(&mut lock, secs(0));
     lock
 }
 
@@ -84,7 +94,7 @@ fn exactly_at_the_limit_is_locked() {
 #[test]
 fn a_shorter_tenant_timeout_is_respected() {
     let mut lock = new_lock(60);
-    lock.unlock(secs(0));
+    open(&mut lock, secs(0));
     assert_eq!(lock.require_unlocked(secs(59)), Ok(()));
     assert_eq!(
         lock.require_unlocked(secs(60)),
@@ -124,7 +134,7 @@ fn once_locked_by_idle_it_stays_locked_even_if_the_clock_goes_back() {
 #[test]
 fn a_clock_that_goes_backwards_locks_and_stays_locked() {
     let mut lock = new_lock(IDLE_LOCK_TIMEOUT_SECS);
-    lock.unlock(secs(100));
+    open(&mut lock, secs(100));
     assert_eq!(
         lock.require_unlocked(secs(50)),
         Err(DomainError::VaultLocked)
@@ -147,7 +157,7 @@ fn a_shift_change_locks_the_vault_until_the_next_unlock() {
         lock.require_unlocked(secs(1)),
         Err(DomainError::VaultLocked)
     );
-    lock.unlock(secs(2));
+    open(&mut lock, secs(2));
     assert_eq!(lock.require_unlocked(secs(3)), Ok(()));
 }
 
@@ -158,7 +168,7 @@ fn extreme_clock_values_do_not_panic_and_fail_closed() {
         lock.require_unlocked(MonotonicMicros(u64::MAX)),
         Err(DomainError::VaultLocked)
     );
-    lock.unlock(MonotonicMicros(u64::MAX));
+    open(&mut lock, MonotonicMicros(u64::MAX));
     assert_eq!(lock.require_unlocked(MonotonicMicros(u64::MAX)), Ok(()));
     assert_eq!(
         lock.require_unlocked(MonotonicMicros(0)),
@@ -179,6 +189,6 @@ fn section9_scenario_15_idle_five_minutes_blocks_record_until_unlock() {
         lock.require_unlocked(after_idle),
         Err(DomainError::VaultLocked)
     );
-    lock.unlock(after_idle);
+    open(&mut lock, after_idle);
     assert_eq!(lock.require_unlocked(after_idle), Ok(()));
 }

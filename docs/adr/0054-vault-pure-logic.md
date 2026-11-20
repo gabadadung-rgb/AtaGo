@@ -72,3 +72,10 @@ sebagai argumen (pola sama dengan `clock_now` pada `admit()`).
 - `atago-sim` belum ada, jadi syarat CLAUDE.md bagian 4 tertunda, bukan dilewati.
 - Modul ini belum terhubung ke apa pun: tidak ada `record_*`, vault, atau penyimpanan.
   Skenario Bagian 9 nomor 15 baru terbukti di tingkat logika.
+
+## Pembaruan (ADR-0055)
+Butir 6 dan 7 tetap berlaku, tetapi `IdleLock::unlock` tidak lagi `pub`: ADR-0055 menjadikannya
+`pub(crate)` dan menyediakan `VaultGate::submit_pin` sebagai satu-satunya pintu membuka vault.
+Butir 8 tidak berubah (`record_success` tetap `Result<(), DomainError>`).
+Koreksi butir 9: varian `ClockOverflow` tidak ada di `error.rs`. Kegagalan `checked_mul` pada
+`IdleLock::new` memakai `InvalidIdleTimeout`.

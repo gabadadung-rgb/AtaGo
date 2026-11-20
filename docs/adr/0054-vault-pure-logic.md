@@ -1,7 +1,7 @@
 # ADR-0054: Logika murni vault (idle lock dan penghitung PIN), Langkah 4 bagian pertama
 
 ## Status
-Diusulkan. Hanya menambah modul murni di `atago-core`. Tidak mengubah kontrak byte,
+Diterima. Hanya menambah modul murni di `atago-core`. Tidak mengubah kontrak byte,
 sidik jari korpus, maupun Vektor Emas 001 sampai 004.
 
 ## Konteks
@@ -52,3 +52,23 @@ sebagai argumen (pola sama dengan `clock_now` pada `admit()`).
 - Aturan CLAUDE.md bahwa perubahan `atago-core` wajib lolos `atago-sim` belum bisa dipenuhi
   karena crate itu belum ada (Langkah 7). Tertunda, bukan dilewati.
 - Penutup: mutasi seperti pola ADR-0048 dan ADR-0053, lalu `scripts/gates.sh`.
+
+## Bukti (mesin)
+- `tests/vault_idle_lock.rs`: 16 uji. `tests/vault_pin_guard.rs`: 10 uji. Keduanya ditulis lebih
+  dulu dan terbukti merah (galat kompilasi karena modul dan varian belum ada), lalu hijau.
+- `scripts/gates.sh`: fmt, produksi, clippy, dan test lulus.
+- Mutasi: 22 mutan (14 pada `idle_lock.rs`, 8 pada `pin_guard.rs`), tiap mutan hanya diuji
+  terhadap berkas ujinya sendiri. Hasil: 21 terbunuh, 1 selamat (P02). Berkas `src/` pulih
+  (sha256 sama, `git status` kosong).
+- P02 (`.min(MAX_PIN_ATTEMPTS)` dihapus) setara menurut penalaran: `saturating_add` pada `u8`
+  sudah berhenti di 255, dan hitungan di atas batas tetap `WipeRequired`. Penjaga `.min` dibiarkan
+  sebagai pertahanan berlapis.
+
+## Batas bukti (jujur)
+- Mutasi hanya sekuat mutan yang dipilih. Mutan yang tidak terpikirkan masih bisa lolos.
+- Status setara P02 adalah hasil penalaran, bukan pembuktian formal.
+- Uji ditulis sebelum kode, tetapi riwayat git baru memuat satu commit gabungan.
+- Hanya satu mesin dan satu build. Keseragaman antar mesin menunggu CI (Langkah 7).
+- `atago-sim` belum ada, jadi syarat CLAUDE.md bagian 4 tertunda, bukan dilewati.
+- Modul ini belum terhubung ke apa pun: tidak ada `record_*`, vault, atau penyimpanan.
+  Skenario Bagian 9 nomor 15 baru terbukti di tingkat logika.

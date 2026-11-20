@@ -1,8 +1,15 @@
 # Changelog
 
-Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikuti SAD v0.4.2.
+Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikuti SAD v0.4.3.
 
 ## [Unreleased]
+
+### Added (vault, logika murni)
+- ADR-0054: `idle_lock.rs` (kunci otomatis 5 menit, ganti shift, jam mundur gagal tertutup, kunci tertahan sampai `unlock`) dan `pin_guard.rs` (lima PIN salah berturut-turut berarti `WipeRequired`, status final). Jam diberikan pemanggil, tanpa I/O dan tanpa dependensi baru.
+- `DomainError` mendapat tiga varian: `VaultLocked`, `InvalidIdleTimeout`, `PinWipeRequired`. Dua `match` pemetaan (`payload_shape.rs`, `capability_check.rs`) diperbarui.
+- Konstanta baru: `IDLE_LOCK_TIMEOUT_SECS` dan `MAX_PIN_ATTEMPTS`.
+- 26 uji baru (`vault_idle_lock` 16, `vault_pin_guard` 10), 22 mutan (21 terbunuh, 1 setara). Skenario Bagian 9 nomor 15 terbukti di tingkat logika saja.
+- Langkah 4 berstatus Berjalan, bukan Selesai: vault SQLCipher, Argon2id, zeroize, kunci aktor, `record_*`, dan penghitung PIN tahan restart belum ada.
 
 ### Changed (kriteria Selesai Langkah 2)
 - `ROADMAP.md`: Langkah 2 menjadi **Selesai** menurut kriteria ADR-0051 butir 2 (tanpa keterangan dalam kurung). Baris baru 2-P "Kesiapan produksi `admit()`" berstatus Berjalan. Judul "Syarat produksi `admit()`" menjadi "(ditegakkan di Langkah 7)", dan kalimat "Langkah 2 tetap Berjalan" pada pengerasan #10 dihapus. Klausul pembuka-kembali: perubahan perilaku `admit()` (misalnya implementasi ADR-0039) mengembalikan Langkah 2 ke Berjalan. Tidak ada perubahan `src/`, `tests/`, `fuzz/`, SAD, sidik jari, atau Vektor Emas (ADR-0051).

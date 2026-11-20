@@ -19,6 +19,17 @@ ed25519-dalek = "3.0.0"
 # profile must always have check #5 (ADR-0035 item 9).
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 
+# ADR-0060 P1-B, ADR-0061: Argon2id derivation (K4-A). No getrandom,
+# no signing. Verification path (admit()) unchanged. zeroize feature
+# only affects memory hygiene, not output bytes.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+
+[lints.cargo]
+# TODO(ADR-0061): argon2 is only used by tests/argon2_dependency.rs.
+# Remove this allow when the Argon2id implementation lands in src/.
+unused_dependencies = "allow"
+
+
 [dev-dependencies]
 hex = "0.4.3"
 serde_json = "1.0.154"

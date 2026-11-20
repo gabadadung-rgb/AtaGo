@@ -1,0 +1,171 @@
+# ADR-0060: Spesifikasi kunci vault (Argon2id, DEK terbungkus, rahasia terikat perangkat)
+
+## Status
+**Diusulkan** (2026-11-20). Belum diterima. Dokumen ini hanya memuat opsi, bukti, dan pertanyaan terbuka.
+Tidak ada kode, kontrak byte, sidik jari korpus, atau Vektor Emas yang berubah. Pemilihan opsi adalah
+keputusan pemilik SAD. Penyusun tidak memilihkan.
+
+Syarat sebelum status boleh menjadi Diterima (ditulis di bagian "Syarat penutup"): pembuktian di perangkat
+nyata untuk tiap platform, tinjauan kripto oleh orang lain, dan vektor byte independen.
+
+## Konteks
+SAD v0.4.3 Bagian 6 menulis: "Satu berkas SQLCipher per perangkat. DEK 256-bit terbungkus.
+KEK = Argon2id(PIN || secret keystore perangkat). Lima PIN gagal berturut-turut menghapus bungkus DEK."
+Tabel ADR arsitektur nomor 003 menulis: "DEK terbungkus keystore + Argon2id, wipe 5 PIN".
+Bagian 14 tidak memuat butir tentang vault, parameter Argon2id, format DEK terbungkus, arti "secret keystore",
+atau daftar platform. Semuanya `TODO(spec)` baru.
+
+Titik sambung ke kode yang sudah ada: `VaultGate::submit_pin` menerima verifier
+`FnOnce() -> Result<PinAttempt, DomainError>` (ADR-0055, ADR-0059). Verifier itulah yang membuka DEK.
+Hitungan PIN ditulis sebelum verifikasi (write-ahead), dan `Err` dari verifier tetap menghabiskan satu
+percobaan (ADR-0059 butir 6). Pemetaan kegagalan pembukaan DEK ke `Wrong` atau `Err` karena itu punya
+akibat nyata bagi kasir yang sah.
+
+## Pertanyaan untuk pemilik SAD (tidak dijawab di sini)
+- **P1. Dua rumusan.** Apakah acuan Bagian 6 (`KEK = Argon2id(PIN || secret keystore)`, satu gembok gabungan)
+  atau tabel 003 ("DEK terbungkus keystore + Argon2id", bisa dibaca sebagai dua lapis)?
+- **P2. Daftar platform.** SAD hanya menyebut "Flutter UI" dan "tablet". Android, iOS, dan Windows tidak
+  disebut. Pemilik menyatakan di sesi pengerjaan bahwa target adalah semua perangkat, termasuk aplikasi
+  Windows. Itu perlu menjadi kalimat SAD sebelum ADR ini Diterima.
+- **P3. Perangkat tanpa penyimpanan kunci perangkat keras.** Ditolak, atau diterima dalam keadaan
+  "terdegradasi" yang tercatat? Kebijakan ini milik pemilik.
+- **P4. Passcode perangkat.** Wajib (iOS dan Windows), atau tidak? Lihat bagian platform.
+- **P5. Kegagalan platform dan hitungan PIN.** Bila keystore perangkat gagal merespons, apakah percobaan
+  tetap dihitung (sesuai ADR-0059 butir 6) atau dikecualikan? Mengecualikan berarti mengubah urutan
+  write-ahead. Tidak diputuskan di sini.
+
+## Model ancaman
+| Skenario | Yang harus dijawab opsi |
+|---|---|
+| Tablet dicuri, vault terkunci | Apakah rahasia perangkat bisa diekstrak? Bila tidak, PIN pendek masih terlindungi. |
+| Berkas vault disalin tanpa perangkat | Tanpa rahasia perangkat, PIN saja tidak boleh cukup untuk tebak-semua-kombinasi. |
+| Berkas vault dan rahasia perangkat sama-sama diperoleh | Keamanan sepenuhnya bergantung pada kekuatan PIN dan biaya Argon2id. Harus diterima secara eksplisit. |
+| Tablet dipinjam saat vault terbuka | Sudah ditangani idle lock (SAD 6). |
+Batas lima PIN hanya melindungi serangan langsung di perangkat. PIN pendek (4 sampai 6 digit) bisa dicoba
+semua kombinasinya oleh penyerang offline yang memegang berkas dan rahasia. Ini risiko sisa, bukan
+sesuatu yang disamarkan.
+
+## Bukti yang sudah ada (2026-11-20)
+Tingkat bukti: **T** = terbukti di mesin pengembang; **D** = dokumentasi primer atau kode sumber crate;
+**S** = sumber sekunder atau klaim vendor; **B** = belum terbukti.
+
+| Hal | Tingkat | Catatan |
+|---|---|---|
+| `argon2` 0.6.0 (`default-features = false`, fitur `alloc`) dan `chacha20poly1305` 0.11.0 (`default-features = false`, fitur `alloc`) tidak menimbulkan versi ganda | T | `cargo tree -d` kosong. |
+| `scripts/check_deny.sh` lulus dengan kedua crate | T | advisories, bans, licenses, sources ok. |
+| `argon2` tanpa `getrandom` (sesuai ADR-0034) | T | Fitur `getrandom` tidak aktif pada percobaan. Salt dan nonce harus masuk lewat port. |
+| `Argon2::new_with_secret(secret, algorithm, version, params)` ada | D | docs.rs. Versi 0.6.0 tepat tidak dibaca langsung. |
+| Pada argon2 0.4.0, panjang secret ikut di-encode ke hash awal | D | Kode sumber 0.4.0. Perlu dikonfirmasi untuk 0.6.0. |
+| `atago-core` lolos `cargo check` untuk `aarch64-apple-ios` dengan `blake3/pure` | T | Hanya pemeriksaan kode, belum ditautkan atau dijalankan. |
+| `blake3` tanpa `pure` gagal di iOS dan Android di mesin ini | T | Butuh `xcrun` atau Android NDK `clang`. Android dengan `pure` belum dicoba. |
+| Kecepatan `blake3/pure` | B | Belum diukur. Hash tetap sama, tetapi Vektor Emas dengan fitur itu belum dijalankan. |
+| Android Keystore: kunci AES dan HMAC-SHA256 sejak API 23 | S | Dari sesi pengerjaan sebelumnya. Verifikasi ulang ke dokumentasi Android sebelum Diterima. |
+| Android 7.1 pada Sunmi V2 Pro punya keystore berbasis perangkat keras | B | Tidak boleh diasumsikan. |
+| Secure Enclave: hanya P-256, tidak bisa impor kunci, kunci hanya dipakai di perangkat pembuatnya | D | developer.apple.com, "Protecting keys with the Secure Enclave". |
+| Secure Enclave mendukung `eciesEncryptionCofactorX963SHA256AESGCM` | D | Halaman Apple yang sama. |
+| `SecKeyCreateEncryptedData` dan `SecKeyCreateDecryptedData` tersedia di iOS | D | Binding `security-framework-sys`. |
+| Contoh aturan akses `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` dengan `privateKeyUsage` | S | Forum pengembang Apple (staf DTS). |
+| Perilaku iPhone tanpa passcode, setelah restore, atau pindah perangkat | B | Lihat "Syarat penutup". |
+| Windows: CNG dengan "Microsoft Platform Crypto Provider" menyimpan kunci di TPM, tidak bisa diekspor | S | Tutorial vendor dan dokumentasi pihak ketiga. |
+| Windows tanpa TPM: Microsoft Software Key Storage Provider, tidak bisa diekspor tetapi tidak berbasis perangkat keras | S | Dokumentasi pihak ketiga. |
+| Kunci Windows non-portabel antar mesin | S | Jawaban di Microsoft Q&A. |
+| Dekripsi RSA dengan kunci TPM lewat CNG | B | Hanya muncul di slide konferensi. Belum dibaca di dokumentasi Microsoft. |
+| `atago-core` dikompilasi untuk target Windows | B | Belum dicoba. |
+
+## Keputusan yang dibutuhkan, dengan opsi
+
+### K1. Titik sambung ke platform
+Inti Rust tidak menyentuh Secure Enclave, Keystore, atau TPM. Platform memberi inti byte lewat port.
+- **K1-A. Satu port "rahasia perangkat 32 byte".** Platform menghasilkan 32 byte terikat perangkat. Inti
+  memakainya sebagai "secret keystore". Plus: satu bentuk untuk semua platform. Minus: rahasia berada di RAM
+  inti selama dipakai (perlu zeroize), dan kegagalan platform hanya terlihat sebagai galat generik.
+- **K1-B. Port "buka DEK terbungkus".** Platform sendiri yang membungkus dan membuka DEK. Plus: DEK tidak
+  melewati batas. Minus: logika pembungkus berbeda di tiap platform, sulit dibuktikan dengan satu vektor.
+
+Gambaran per platform untuk K1-A (semuanya bergantung pada bukti B di atas):
+- **Android:** HMAC-SHA256 dengan kunci Keystore yang tidak bisa diekspor, atas konstanta tetap.
+- **iOS:** kunci P-256 di Secure Enclave. 32 byte acak dienkripsi dengan kunci publiknya (ECIES, algoritma
+  yang disebut dokumen Apple), ciphertext disimpan, dan dekripsi lewat Secure Enclave menghasilkan 32 byte.
+- **Windows:** kunci CNG di Microsoft Platform Crypto Provider (TPM) bila ada, cadangan Software KSP bila
+  tidak. Cara menurunkan 32 byte dari kunci itu belum terverifikasi (lihat tabel bukti).
+Platform wajib melaporkan tingkat perlindungan yang didapat (perangkat keras atau perangkat lunak). Cara
+inti memakai laporan itu bergantung pada P3.
+
+### K2. Parameter Argon2id
+- **K2-A.** Mengikuti batas bawah panduan OWASP (dilaporkan sesi sebelumnya 19 MiB, 2 iterasi, 1 lane).
+- **K2-B.** Mengikuti opsi RFC 9106 dengan memori 64 MiB (nilai iterasi dan paralelisme belum diverifikasi
+  di sesi ini, tidak ditulis).
+Angka OWASP dan RFC harus diverifikasi ulang ke sumber aslinya sebelum Diterima. Perangkat terlemah yang
+diasumsikan adalah kelas Android 7.1 dengan RAM 2 GB. Parameter produksi dan parameter uji dipisahkan
+secara eksplisit, karena WSL pengembang hanya melihat sekitar 1,8 GB RAM. Parameter yang dipakai ditulis di
+kepala blob (K3), supaya vault lama tetap terbuka bila parameter dinaikkan kelak. Pengukuran waktu di
+perangkat nyata belum ada.
+
+### K3. Format DEK terbungkus
+Bentuk di bawah hanya usulan, belum dikunci. Byte baru dikunci setelah ada vektor independen.
+- Kepala berversi (byte versi, penanda algoritma, parameter Argon2id, salt), lalu nonce, lalu ciphertext dan tag.
+- Data terasosiasi AEAD mengikat konteks (awalan domain `ATAGO_VAULT_V1:`, `device_id`, `tenant_id`, versi),
+  mengikuti pola awalan domain yang sudah dipakai di SAD.
+- **K3-A. ChaCha20-Poly1305 / XChaCha20-Poly1305** (`chacha20poly1305` 0.11.0, terbukti lolos gerbang).
+  Minus: nonce 24 byte untuk varian X harus datang lewat port (tanpa `getrandom` di inti).
+- **K3-B. AES-256-GCM.** Crate-nya belum diperiksa terhadap `Cargo.lock` dan `deny.toml`. Tidak ada bukti.
+KEK hanya membungkus DEK dan tidak dipakai untuk fungsi lain.
+
+### K4. Penggabungan PIN dengan rahasia perangkat
+- **K4-A.** PIN sebagai `password`, rahasia perangkat sebagai input rahasia Argon2 (`new_with_secret`).
+  Plus: tidak ada penggabungan buatan sendiri, dan panjang input sudah di-encode oleh Argon2 (dikonfirmasi
+  pada kode 0.4.0, belum pada 0.6.0). Minus: bergantung pada fitur yang dipakai sedikit orang, perlu uji
+  vektor RFC 9106 untuk input rahasia.
+- **K4-B.** Dua tahap: Argon2id(PIN) lalu digabung dengan rahasia perangkat lewat fungsi turunan kunci
+  berawalan domain (BLAKE3 sudah ada di proyek). Plus: terpisah jelas. Minus: konstruksi buatan sendiri,
+  butuh tinjauan.
+- **K4-C.** `PIN || rahasia` dengan awalan panjang dan pemisah domain, seperti rumusan literal Bagian 6.
+  Minus: paling rawan ambigu bila panjang tidak dikunci.
+
+### K5. Pemetaan hasil pembukaan DEK
+Usulan awal untuk diputuskan (bergantung pada P5):
+- Tag AEAD tidak cocok (PIN salah atau data diubah) menjadi `Wrong`.
+- Blob rusak, versi tidak dikenal, atau platform gagal menjadi `Err`, yang tetap menghabiskan satu percobaan
+  (ADR-0059 butir 6).
+Akibat yang perlu disadari: kegagalan platform bisa menghabiskan percobaan kasir yang sah. `TODO(spec)`.
+
+## Dependensi yang dibutuhkan
+`argon2` 0.6.0 beserta `password-hash` 0.6.1, `phc` 0.6.1, dan `blake2` 0.11.0 (BLAKE2b adalah bagian internal
+Argon2, tidak mengubah kontrak byte yang memakai BLAKE3). `chacha20poly1305` 0.11.0 beserta `aead` 0.6.1,
+`chacha20` 0.10.2, `cipher` 0.5.2, `inout` 0.2.6, `poly1305` 0.9.1, dan `universal-hash` 0.6.1.
+Fitur `zeroize` belum diaktifkan pada percobaan dan belum diputuskan. `blake3/pure` hanya dipakai pada
+percobaan target iOS dan belum ada di `Cargo.toml`. Memasukkan salah satunya menjadi perubahan terpisah.
+
+## Syarat penutup (sebelum status boleh Diterima)
+1. **iOS: belum terbukti, wajib dibuktikan.** Berkas uji lepas `SecureEnclaveSpike.swift` ada, belum pernah
+   dikompilasi atau dijalankan. Jalur yang sedang dikaji: bangun `.ipa` di GitHub Actions (runner macOS),
+   jalankan di iPhone nyata (milik orang lain atau layanan cloud iPhone). Tiga hal wajib terjawab: kunci
+   Secure Enclave bisa dibuat dan dipakai, perilaku tanpa passcode, dan perilaku setelah restore atau pindah
+   perangkat. Hasil belum ada.
+2. **Android: belum terbukti.** Ukur di perangkat kelas Sunmi V2 Pro: apakah kunci Keystore berbasis
+   perangkat keras, dan waktu Argon2id pada parameter K2.
+3. **Windows: belum terbukti.** Buktikan bahwa `atago-core` dikompilasi untuk Windows, dan cara menurunkan
+   rahasia terikat perangkat dari kunci TPM atau cadangannya. Jalur CNG tidak bisa diuji di WSL.
+4. Vektor byte independen (skrip Python gaya `hitung_vektor_*.py`) dan vektor RFC 9106 untuk Argon2id.
+5. Uji negatif: ubah satu bit pada blob, versi, konteks, atau PIN, hasilnya harus gagal buka. Uji lima PIN
+   salah menghapus bungkus DEK dan tahan restart (ADR-0059). Mutasi seperti ADR-0054 sampai ADR-0059.
+6. Tinjauan kripto oleh orang lain. Tanpa itu, risiko diterima secara sadar oleh pemilik dan dicatat di sini.
+
+## Terbuka (`TODO(spec)`)
+- P1 sampai P5 di atas.
+- Perlindungan kunci ML-DSA-65 dan Ed25519 di klien (SAD 4.10, ADR-0034): kunci Ed25519 aktor dan perangkat
+  diasumsikan berupa kunci perangkat lunak yang dibungkus DEK, karena Secure Enclave hanya P-256.
+- Pemulihan setelah penggantian atau restore perangkat: kunci terikat satu perangkat, sehingga vault tidak
+  dapat dipulihkan di perangkat pengganti. Selaras dengan ADR-0059 butir 9 (event belum ACKED hilang setelah
+  wipe), tetapi harus tertulis di SAD.
+- Zeroize sungguhan untuk DEK dan kunci aktor di RAM (SAD 6, ADR-0055).
+- Letak kode vault: tetap di `atago-core` atau crate terpisah. SQLCipher adalah pustaka C, sehingga
+  `#![forbid(unsafe_code)]` hanya aman bila bagian itu berada di crate tersendiri.
+- Revisi SAD yang dibutuhkan bila disetujui: Bagian 6, Bagian 8.1 ("Privat tetap di keystore" tidak berlaku
+  apa adanya di iOS), dan Bagian 14.
+
+## Konsekuensi
+- Menerima ADR ini membekukan kontrak byte vault. Mengubahnya setelah ada vault di perangkat membuat vault
+  lama tidak terbuka tanpa migrasi, itulah alasan byte versi di K3.
+- Tidak ada perubahan pada `admit()`, Vektor Emas 001 sampai 004, atau sidik jari korpus Foundation dan Production.
+- Langkah 4 tetap Berjalan. Tidak ada butir ROADMAP yang berubah menjadi Selesai karena ADR ini.

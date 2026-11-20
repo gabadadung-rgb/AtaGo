@@ -4,6 +4,13 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Added (pagar rahasia, ADR-0056)
+- `scripts/check_secrets.sh`: menolak blok kunci privat, nama berkas berisiko (`.env`, `.env.*`, `*.key`, `*.pem`, `*.p12`, `*.keystore`, `*.jks`), dan untai hex 64 karakter yang tidak ada di `scripts/secrets_allowlist.txt`. Mode penuh dan `--staged`. Gagal tertutup, nilai temuan tidak dicetak.
+- Hook `scripts/hooks/pre-commit` (dipasang lewat `scripts/install_hooks.sh`).
+- `scripts/test_check_secrets.sh` (31 uji) dan `scripts/mutation_check_secrets.sh` (24 mutan, 24 terbunuh), laporan `docs/adr/0056-mutation-report.txt`.
+- Uji menemukan dua cacat di skrip sendiri (pola PEM dibaca `grep` sebagai opsi, galat `grep` ditelan). Keduanya diperbaiki.
+- Terbuka: gerbang `secrets` di `gates.sh`, `gitleaks` (ditunda sampai ada token layanan), dan penegakan di CI Langkah 7. Hook bisa dilewati dengan `--no-verify`.
+
 ### Added (vault, logika murni)
 - ADR-0054: `idle_lock.rs` (kunci otomatis 5 menit, ganti shift, jam mundur gagal tertutup, kunci tertahan sampai `unlock`) dan `pin_guard.rs` (lima PIN salah berturut-turut berarti `WipeRequired`, status final). Jam diberikan pemanggil, tanpa I/O dan tanpa dependensi baru.
 - `DomainError` mendapat tiga varian: `VaultLocked`, `InvalidIdleTimeout`, `PinWipeRequired`. Dua `match` pemetaan (`payload_shape.rs`, `capability_check.rs`) diperbarui.

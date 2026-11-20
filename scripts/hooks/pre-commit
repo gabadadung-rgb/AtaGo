@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# pre-commit hook (ADR-0056): refuse to commit staged content that looks like a secret.
+# Bypass knowingly with: git commit --no-verify
+set -euo pipefail
+unset SECRETS_ROOT SECRETS_ALLOWLIST
+
+cd "$(git rev-parse --show-toplevel)"
+exec bash scripts/check_secrets.sh --staged

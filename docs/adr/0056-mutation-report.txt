@@ -1,0 +1,28 @@
+=== mutation_check_secrets.sh (24 mutan: S01-S24)
+=== baseline
+exit=0 red=0
+S01: KILLED exit=1 red=23 restore=clean
+S02: KILLED exit=1 red=1 restore=clean
+S03: KILLED exit=1 red=1 restore=clean
+S04: KILLED exit=1 red=6 restore=clean
+S05: KILLED exit=1 red=8 restore=clean
+S06: KILLED exit=1 red=1 restore=clean
+S07: KILLED exit=1 red=1 restore=clean
+S08: KILLED exit=1 red=1 restore=clean
+S09: KILLED exit=1 red=1 restore=clean
+S10: KILLED exit=1 red=2 restore=clean
+S11: KILLED exit=1 red=8 restore=clean
+S12: KILLED exit=1 red=6 restore=clean
+S13: KILLED exit=1 red=2 restore=clean
+S14: KILLED exit=1 red=1 restore=clean
+S15: KILLED exit=1 red=1 restore=clean
+S16: KILLED exit=1 red=17 restore=clean
+S17: KILLED exit=1 red=3 restore=clean
+S18: KILLED exit=1 red=7 restore=clean
+S19: KILLED exit=1 red=1 restore=clean
+S20: KILLED exit=1 red=17 restore=clean
+S21: KILLED exit=1 red=1 restore=clean
+S22: KILLED exit=1 red=1 restore=clean
+S23: KILLED exit=1 red=2 restore=clean
+S24: KILLED exit=1 red=1 restore=clean
+=== ringkasan: 24 terbunuh, 0 selamat atau tidak terduga dari 24 mutan

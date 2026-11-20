@@ -20,6 +20,6 @@ if [[ -n $current && $current != "$HOOKS_DIR" ]]; then
   echo "GAGAL: core.hooksPath sudah diset ke '$current'. Tidak ditimpa. Periksa dulu secara manual." >&2
   exit "$EXIT_REFUSED"
 fi
-chmod +x "$HOOKS_DIR/pre-push"
+chmod +x "$HOOKS_DIR/pre-push" "$HOOKS_DIR/pre-commit"
 git config --local core.hooksPath "$HOOKS_DIR"
 echo "OK hooks terpasang: core.hooksPath=$HOOKS_DIR"

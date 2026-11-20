@@ -23,6 +23,12 @@ Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan peng
 
 ## Keputusan terbuka (SAD v0.4.3 Bagian 14)
 Semuanya `TODO(spec)`. Tidak ada yang boleh ditebak di kode.
+- **Vault (ADR-0060).** P1-B, P2-D, P3, P4, K2 per tingkat perlindungan, K3-A diputuskan dan masuk
+  SAD §6/§8.1/§14 (**diputuskan, belum diimplementasikan**). P5 terbuka (menunggu bentuk K1; P5-B/C/D
+  menuntut amandemen ADR-0059). Butir `TODO(spec)` baru tercantum di SAD §14: nilai enum tingkat
+  perlindungan, tempat dan waktu penyimpanan laporan, pemicu fallback Windows, ambang RAM, bentuk label
+  terlihat oleh owner, panjang PIN, zeroize, dan tenant bernilai tinggi. Tidak ada kode yang boleh
+  menyentuhnya sampai Langkah 4 mencapai titik yang membutuhkannya.
 - Event offline lama dan #9: #9 menolak `occurred_at` yang berjarak lebih dari 15 menit dari `clock_now` ke dua arah (ADR-0018), sedangkan REJECT permanen (SAD 7.3). **Arah kebijakan sudah masuk SAD v0.4.3 (Bagian 4.7, 5 #9, 9, 14), implementasi belum siap dan belum boleh dimulai:** mode normal #9 tidak berubah (15 menit, dua arah, inklusif) dan `clock_now` hanya berasal dari waktu server; event lama yang kriptografinya sah tidak di-REJECT permanen hanya karena usianya; event yang melewati jendela offline normal diarahkan ke karantina, yang tidak berarti sah dan tidak berarti masuk buku besar; `occurred_at` lebih dari 15 menit di masa depan tetap `REJECT/CLOCK_DRIFT`; kegagalan tanda tangan, rantai perangkat, perangkat tak dikenal, atau validasi lain tetap mengikuti aturan yang berlaku. Target desain offline sampai 7 hari dicatat sebagai target, bukan batas penerimaan normal. `TODO(spec)`: angka jendela offline normal dan perilaku tepat di batasnya, alasan dan bentuk karantina karena usia, pelepasan karantina, pencabutan sertifikat sebelum `not_after`, bukti waktu offline dan jam tablet yang dimundurkan, status saat ini versus status saat `occurred_at`, arti "sudah diterima" untuk kepala rantai perangkat, posisi karantina karena usia dalam urutan pemeriksaan, pemulihan rantai setelah REJECT, dan cara `admit()` menerima data lease. Implementasi mengubah sidik jari korpus dan hanya boleh lewat ADR baru (ADR-0033 butir 6, ADR-0037).
 - Aktor tak dikenal: sementara `BAD_ACTOR_SIG` (ADR-0029). Kode tolak khusus dan `actors.status` belum diputuskan.
 - Nama aksi `approve` bertabrakan dengan nama tipe (ADR-0022). Putuskan sebelum tipe pertama didaftarkan, karena nama aksi masuk byte sertifikat yang ditandatangani.

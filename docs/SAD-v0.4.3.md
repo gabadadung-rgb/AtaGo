@@ -26,6 +26,7 @@ v0.4.3 meratifikasi keputusan yang tercatat pada `ADR-0039`, `ADR-0040`, `ADR-00
 7. Bagian 11.1: diperluas sampai `ADR-0044` dan `ADR-0051` dengan status ratifikasi. (Asal: 0044, 0051)
 8. Bagian 12: catatan pemisahan Langkah 2 (`admit()` bagian 5 dan uji bagian 9) dari kesiapan produksi `admit()` yang ditegakkan pada Langkah 7, beserta klausul pembuka-kembali. (Asal: 0051)
 9. Bagian 14: pembaruan butir terbuka `Event offline lama dan #9`, `Reversal`, dan `entry_id ganda`. Butir yang masih terbuka tetap `TODO(spec)` dan tidak ditulis sebagai aturan. (Asal: 0039, 0040, 0041, 0044)
+10. Bagian 6, 8.1, 11.1, dan 14: spesifikasi vault (P1-B, P2-D, P3, P4, K2 per tingkat perlindungan, K3-A) diratifikasi dari `ADR-0060` dengan status **diputuskan, belum diimplementasikan**; P5 tetap terbuka. (Asal: 0060)
 
 Belum diratifikasi (tetap di Bagian 14): ADR-0018 (perilaku #9 dua arah), ADR-0022 (nama aksi `approve`), ADR-0029 (aktor tak dikenal).
 
@@ -360,7 +361,15 @@ TODO(spec): butir 5 belum ditulis pada bagian 5.1 atau 7.4. Batas jumlah event P
 
 ## 6. Vault lokal
 
-Satu berkas SQLCipher per perangkat. DEK 256-bit terbungkus. KEK = Argon2id(PIN || secret keystore perangkat). Lima PIN gagal berturut-turut menghapus bungkus DEK.
+Satu berkas SQLCipher per perangkat. DEK 256-bit terbungkus. KEK = Argon2id dengan PIN sebagai *password* dan rahasia terikat perangkat sebagai *secret parameter* (Argon2 `new_with_secret`), bukan penggabungan `PIN || secret` buatan sendiri. Lima PIN gagal berturut-turut menghapus bungkus DEK. (Asal: ADR-0060, P1-B; K4-A)
+
+**Tingkat perlindungan perangkat.** Vault mengenal dua tingkat: **perangkat keras** (Android Keystore berbasis perangkat keras, iOS Secure Enclave, Windows TPM lewat CNG) dan **perangkat lunak** (Windows *Software Key Storage Provider* bila TPM tidak ada). Platform wajib melaporkan tingkat yang benar-benar didapat; laporan itu dicatat dan terlihat oleh owner tenant, bukan hanya tersimpan di log. (Asal: ADR-0060, P2-D)
+
+**Platform.** Target vault: Android, iOS, dan Windows. Android dan iOS fail-closed: perangkat tanpa keystore perangkat keras ditolak. Windows menerima tingkat perangkat lunak dengan label "perlindungan kasual". (Asal: ADR-0060, P3)
+
+**Parameter Argon2id per tingkat.** Tingkat perangkat keras memakai Argon2id 19 MiB, `t=2`, `p=1`. Tingkat perangkat lunak memakai Argon2id 64 MiB, `t=3`, `p=4`, dan wajib; bila RAM perangkat di bawah ambang, vault ditolak, bukan diturunkan ke parameter tingkat perangkat keras. Parameter ditulis di kepala blob sehingga vault lama tetap terbuka bila parameter dinaikkan. (Asal: ADR-0060, K2; ambang RAM: `TODO(spec)`, bagian 14)
+
+**Passcode perangkat.** Wajib di iOS (syarat kelas aksesibilitas terkuat), sangat dianjurkan di Android dan Windows; status passcode dicatat bersama tingkat perlindungan. Passcode tidak menggantikan PIN dan tidak mengubah ketahanan terhadap serangan offline. (Asal: ADR-0060, P4)
 
 PIN tidak menandatangani event. PIN hanya membuka kunci aktor orang itu di keystore. Tablet yang dipinjam tanpa PIN orang berikutnya tidak bisa menghasilkan sig_actor_ed25519.
 
@@ -442,6 +451,8 @@ Tempat penyimpanan kepala rantai perangkat di sisi server menunggu skema Langkah
 | Cabut | revoked_at, crypto-shred saat perangkat berikutnya terbuka, delta sah berikutnya dikarantina. |
 
 Sertifikat kapabilitas baru atau pencabutan hak adalah event jalur B. Kasir tidak bisa memperluas haknya sendiri.
+
+"Privat tetap di keystore" berlaku berbeda menurut tingkat perlindungan (bagian 6). Pada tingkat perangkat keras, privat tidak dapat diekspor. Pada tingkat perangkat lunak (Windows tanpa TPM), "keystore" berarti *Software Key Storage Provider*: privat tidak diekspor lewat API, tetapi dapat diekstrak oleh penyerang dengan hak administrator atau akses disk. Vault pada tingkat ini diberi label "perlindungan kasual" dan tidak menjamin kerahasiaan terhadap penyerang offline yang memegang berkas vault beserta disk perangkat. (Asal: ADR-0060, P2-D, P3)
 
 Tambahan v0.4.2:
 
@@ -619,6 +630,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0042-implement-duplicate-entry-id-check.md` | Implementasi penolakan `entry_id` ganda dalam satu event (ADR-0040 butir 1) | 5.3 | Hanya ADR |
 | `0044-self-reversal-implementation.md` | Implementasi penolakan reversal ke diri sendiri (ADR-0041 butir 3) | 5.1 | Hanya ADR |
 | `0051-step2-done-criteria-and-production-readiness.md` | Pemisahan Langkah 2 dari kesiapan produksi `admit()` (Langkah 7) dan klausul pembuka-kembali | 12 | Diratifikasi |
+| `0060-vault-key-specification.md` | Spesifikasi kunci vault: Argon2id, DEK terbungkus, rahasia terikat perangkat | 6, 8.1, 14 | Diratifikasi (P1-B, P2-D, P3, P4, K2, K3-A diputuskan; **diputuskan, belum diimplementasikan**; P5 terbuka) |
 
 ---
 
@@ -673,3 +685,12 @@ Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode
 | Syarat produksi `admit()` | Audit independen `ml-dsa`, `cargo-deny`, `cargo-fuzz`, dan perluasan gerbang build produksi ke seluruh workspace. (Asal: 0034, 0036, 0037) |
 | Skema v0.3.2 | Teks skema bagian 7.5 belum tersedia penuh. Dibutuhkan untuk Langkah 5. |
 | Vektor Emas 002 | Tidak punya berkas di `docs/`; byte-nya hanya hidup di uji. Penulisan berkas dokumentasi bersifat opsional dan harus disalin dari skrip dan uji yang ada. |
+| Vault: nilai enum tingkat perlindungan | "Perangkat keras", "perangkat lunak", dan nilai ketiga saat platform gagal melaporkan, belum didefinisikan sebagai nilai yang dibaca inti. (Asal: ADR-0060, P2-D) |
+| Vault: tempat penyimpanan laporan tingkat | Kepala blob, `tenant_devices` (kolom belum ada di §7.5), atau keduanya. Bila di `tenant_devices`, ini perubahan skema Langkah 5. (Asal: ADR-0060, P2-D) |
+| Vault: waktu evaluasi tingkat | Sekali saat enrollment dan dikunci, atau dievaluasi ulang setiap buka; apa yang terjadi bila Windows kehilangan TPM di tengah masa pakai. (Asal: ADR-0060, P2-D) |
+| Vault: pemicu fallback Windows | Siapa yang memutuskan "TPM tidak ada"; bukti yang dapat diaudit, bukan klaim. (Asal: ADR-0060, P2-D) |
+| Vault: ambang RAM untuk parameter tingkat perangkat lunak | Angka minimum agar Argon2id 64 MiB, `t=3`, `p=4` tidak menyebabkan OOM; di bawah ambang, vault ditolak. (Asal: ADR-0060, K2) |
+| Vault: bentuk "label terlihat oleh owner tenant" | Apakah status di layar owner, berkas laporan, atau keduanya; apakah wajib dikonfirmasi saat enrollment. (Asal: ADR-0060, P3) |
+| Vault: panjang PIN dan PIN kosong | Pondasi menolak PIN kosong; panjang minimum, bila ada, adalah kebijakan tenant, bukan konstanta pondasi. Bentuk kebijakan itu belum ditentukan. (Asal: ADR-0060, P1-B) |
+| Vault: zeroize dan panjang rahasia perangkat | `zeroize` sungguhan untuk DEK, kunci aktor, dan rahasia perangkat di RAM; panjang rahasia terikat perangkat belum dikunci. (Asal: ADR-0060, K1) |
+| Vault: tenant bernilai tinggi | SAD v0.4.3 tidak membedakan tenant berdasarkan nilai data. "Perlindungan kasual" berlaku seragam untuk semua tenant pada tingkat perangkat lunak, dengan label terlihat dan dikonfirmasi saat enrollment. Melarang tingkat perangkat lunak untuk kelas tenant tertentu menuntut konsep tier tenant yang belum ada di SAD; itu revisi SAD, bukan keputusan ADR-0060. (Asal: ADR-0060, P3) |

@@ -1,12 +1,11 @@
 # ADR-0060: Spesifikasi kunci vault (Argon2id, DEK terbungkus, rahasia terikat perangkat)
 
 ## Status
-**Diusulkan** (2026-11-20). Belum diterima. Dokumen ini hanya memuat opsi, bukti, dan pertanyaan terbuka.
-Tidak ada kode, kontrak byte, sidik jari korpus, atau Vektor Emas yang berubah. Pemilihan opsi adalah
-keputusan pemilik SAD. Penyusun tidak memilihkan.
-
-Syarat sebelum status boleh menjadi Diterima (ditulis di bagian "Syarat penutup"): pembuktian di perangkat
-nyata untuk tiap platform, tinjauan kripto oleh orang lain, dan vektor byte independen.
+**Diusulkan** (2026-11-20; diperbarui 2026-11-20 setelah keputusan pemilik SAD). Sebagian keputusan sudah
+diambil (P1, P2, P3, P4, K2, K3, K4); P5 tetap terbuka. Status tetap **Diusulkan** karena syarat penutup
+#1 sampai #6 belum terpenuhi. Keputusan di bawah berstatus **diputuskan, belum diimplementasikan**.
+Tidak ada kode, kontrak byte, sidik jari korpus, atau Vektor Emas yang berubah oleh keputusan ini.
+Pembekuan byte K3 tetap menuntut syarat penutup #4 dan #6.
 
 ## Konteks
 SAD v0.4.3 Bagian 6 menulis: "Satu berkas SQLCipher per perangkat. DEK 256-bit terbungkus.
@@ -21,18 +20,38 @@ Hitungan PIN ditulis sebelum verifikasi (write-ahead), dan `Err` dari verifier t
 percobaan (ADR-0059 butir 6). Pemetaan kegagalan pembukaan DEK ke `Wrong` atau `Err` karena itu punya
 akibat nyata bagi kasir yang sah.
 
-## Pertanyaan untuk pemilik SAD (tidak dijawab di sini)
-- **P1. Dua rumusan.** Apakah acuan Bagian 6 (`KEK = Argon2id(PIN || secret keystore)`, satu gembok gabungan)
-  atau tabel 003 ("DEK terbungkus keystore + Argon2id", bisa dibaca sebagai dua lapis)?
-- **P2. Daftar platform.** SAD hanya menyebut "Flutter UI" dan "tablet". Android, iOS, dan Windows tidak
-  disebut. Pemilik menyatakan di sesi pengerjaan bahwa target adalah semua perangkat, termasuk aplikasi
-  Windows. Itu perlu menjadi kalimat SAD sebelum ADR ini Diterima.
-- **P3. Perangkat tanpa penyimpanan kunci perangkat keras.** Ditolak, atau diterima dalam keadaan
-  "terdegradasi" yang tercatat? Kebijakan ini milik pemilik.
-- **P4. Passcode perangkat.** Wajib (iOS dan Windows), atau tidak? Lihat bagian platform.
-- **P5. Kegagalan platform dan hitungan PIN.** Bila keystore perangkat gagal merespons, apakah percobaan
-  tetap dihitung (sesuai ADR-0059 butir 6) atau dikecualikan? Mengecualikan berarti mengubah urutan
-  write-ahead. Tidak diputuskan di sini.
+## Keputusan pemilik SAD (2026-11-20)
+
+Keputusan berikut **diputuskan, belum diimplementasikan**. Tidak ada kode, kontrak byte, sidik jari korpus,
+atau Vektor Emas yang berubah. Status ADR tetap **Diusulkan**; syarat penutup butir 1–6 belum terpenuhi.
+
+- **P1 → P1-B** (K4-A). PIN sebagai *password*, rahasia perangkat sebagai *secret parameter* Argon2
+  (`new_with_secret`). Alasan: konstruksi standar (RFC 9106 §3.1, vektor §5 tersedia), panjang input
+  di-encode Argon2 sehingga tidak butuh panjang PIN tetap. **K4-A** ikut diputuskan.
+- **K2 → berbeda per tingkat.** Perangkat keras: 19 MiB, `t=2`, `p=1`. Perangkat lunak: 64 MiB, `t=3`,
+  `p=4`, wajib, tolak vault bila RAM di bawah ambang. Alasan: pada tingkat perangkat lunak, KDF adalah
+  satu-satunya biaya yang tersisa setelah rahasia dapat diekstrak. **Ambang RAM tetap `TODO(spec)`**
+  (SAD §14); angka adalah keluaran pengukuran perangkat (Syarat penutup #2), bukan masukan.
+- **K3 → K3-A** (XChaCha20-Poly1305). Satu-satunya crate dengan bukti T di tabel bukti; nonce masuk
+  lewat port.
+- **P2 → P2-D** (sudah). Android, iOS, Windows; Windows menerima tingkat perangkat lunak dengan label
+  "perlindungan kasual".
+- **P3 → fail-closed di Android/iOS; terima tingkat perangkat lunak di Windows** dengan label eksplisit.
+  Bukan karena konsistensi dengan P2-D, melainkan karena pada tingkat perangkat lunak keamanan bergantung
+  sepenuhnya pada PIN dan Argon2id, dan itu harus dinyatakan, bukan disamarkan.
+- **P4 → varian P4-C.** Wajib di iOS, sangat dianjurkan di Android dan Windows; status dicatat. Passcode
+  tidak menggantikan PIN dan tidak mengubah ketahanan terhadap serangan offline.
+- **P5 → tetap terbuka.** Tidak ada yang diputuskan. P5-A adalah status quo spesifikasi ADR-0059 butir 6,
+  bukan pilihan. Ditinjau setelah K1 punya bentuk. P5-B/C/D menuntut amandemen ADR-0059, yang tidak boleh
+  disisipkan ke ADR ini.
+
+**Klausul pembuka-kembali** (pola ADR-0051): bila tinjauan kripto (syarat penutup #6) atau pembuktian
+perangkat (#1–#3) membantah P1-B, K2, atau K3-A, ADR baru wajib membuka kembali keputusan itu sebelum
+byte dibekukan. Keputusan ini tidak membekukan byte; pembekuan tetap menuntut syarat penutup #4 dan #6.
+
+**Yang masih harus diputuskan pemilik dan tidak dijawab di sini:** apakah "perlindungan kasual" cukup
+untuk tenant yang datanya bernilai tinggi, atau tingkat perangkat lunak harus dilarang untuk tenant
+semacam itu. SAD belum punya konsep itu (lihat SAD §14, butir "Vault: tenant bernilai tinggi").
 
 ## Model ancaman
 | Skenario | Yang harus dijawab opsi |
@@ -142,6 +161,9 @@ Fitur `zeroize` belum diaktifkan pada percobaan dan belum diputuskan. `blake3/pu
 percobaan target iOS dan belum ada di `Cargo.toml`. Memasukkan salah satunya menjadi perubahan terpisah.
 
 ## Syarat penutup (sebelum status boleh Diterima)
+Catatan setelah keputusan pemilik SAD (2026-11-20): P1-B, K2, dan K3-A sudah diputuskan, tetapi
+pembekuan byte K3 tetap menunggu butir #4 dan #6. P5 tetap terbuka; butir #1–#3 tidak berubah.
+
 1. **iOS: belum terbukti, wajib dibuktikan.** Berkas uji lepas `SecureEnclaveSpike.swift` ada, belum pernah
    dikompilasi atau dijalankan. Jalur yang sedang dikaji: bangun `.ipa` di GitHub Actions (runner macOS),
    jalankan di iPhone nyata (milik orang lain atau layanan cloud iPhone). Tiga hal wajib terjawab: kunci

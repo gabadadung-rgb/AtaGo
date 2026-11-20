@@ -54,8 +54,11 @@ Tingkat bukti: **T** = terbukti di mesin pengembang; **D** = dokumentasi primer 
 | `argon2` 0.6.0 (`default-features = false`, fitur `alloc`) dan `chacha20poly1305` 0.11.0 (`default-features = false`, fitur `alloc`) tidak menimbulkan versi ganda | T | `cargo tree -d` kosong. |
 | `scripts/check_deny.sh` lulus dengan kedua crate | T | advisories, bans, licenses, sources ok. |
 | `argon2` tanpa `getrandom` (sesuai ADR-0034) | T | Fitur `getrandom` tidak aktif pada percobaan. Salt dan nonce harus masuk lewat port. |
-| `Argon2::new_with_secret(secret, algorithm, version, params)` ada | D | docs.rs. Versi 0.6.0 tepat tidak dibaca langsung. |
-| Pada argon2 0.4.0, panjang secret ikut di-encode ke hash awal | D | Kode sumber 0.4.0. Perlu dikonfirmasi untuk 0.6.0. |
+| `Argon2::new_with_secret(secret, algorithm, version, params)` ada | D | Kode sumber `argon2-0.6.0/src/lib.rs:256-274` (menolak `secret.len() > u32::MAX` dengan `Error::SecretTooLong`). |
+| Pada `argon2` 0.6.0, panjang `secret` ikut di-encode ke hash awal | D | Kode sumber `argon2-0.6.0/src/lib.rs:605-610` (`(secret.len() as u32).to_le_bytes()` diikuti byte `secret` di `Blake2b512`). |
+| `Params::DEFAULT` pada `argon2` 0.6.0 bernilai 19 MiB, 2 iterasi, 1 lane, 32 byte | D | Kode sumber `argon2-0.6.0/src/params.rs:46-83` (`DEFAULT_M_COST = 19 * 1024`, `t = 2`, `p = 1`, `out = 32`). |
+| `argon2` 0.6.0 menjalankan multi-lane (`p > 1`) secara sekuensial tanpa fitur `parallel` | D | Kode sumber `argon2-0.6.0/src/lib.rs:354-435` (`for_each_segment` tanpa wajib fitur `rayon`). |
+| Pembanding independen Python untuk `Argon2id` + `secret` tersedia di mesin ini | T | `cryptography 46.0.5` menghasilkan tag KAT RFC 9106 (`tests/kat.rs:275`) yang cocok byte-per-byte. |
 | `atago-core` lolos `cargo check` untuk `aarch64-apple-ios` dengan `blake3/pure` | T | Hanya pemeriksaan kode, belum ditautkan atau dijalankan. |
 | `blake3` tanpa `pure` gagal di iOS dan Android di mesin ini | T | Butuh `xcrun` atau Android NDK `clang`. Android dengan `pure` belum dicoba. |
 | Kecepatan `blake3/pure` | B | Belum diukur. Hash tetap sama, tetapi Vektor Emas dengan fitur itu belum dijalankan. |
@@ -114,8 +117,8 @@ KEK hanya membungkus DEK dan tidak dipakai untuk fungsi lain.
 ### K4. Penggabungan PIN dengan rahasia perangkat
 - **K4-A.** PIN sebagai `password`, rahasia perangkat sebagai input rahasia Argon2 (`new_with_secret`).
   Plus: tidak ada penggabungan buatan sendiri, dan panjang input sudah di-encode oleh Argon2 (dikonfirmasi
-  pada kode 0.4.0, belum pada 0.6.0). Minus: bergantung pada fitur yang dipakai sedikit orang, perlu uji
-  vektor RFC 9106 untuk input rahasia.
+  pada kode sumber 0.6.0, `src/lib.rs:605-610`). Minus: bergantung pada fitur yang dipakai sedikit orang,
+  perlu uji vektor RFC 9106 untuk input rahasia.
 - **K4-B.** Dua tahap: Argon2id(PIN) lalu digabung dengan rahasia perangkat lewat fungsi turunan kunci
   berawalan domain (BLAKE3 sudah ada di proyek). Plus: terpisah jelas. Minus: konstruksi buatan sendiri,
   butuh tinjauan.

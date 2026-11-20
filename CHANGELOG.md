@@ -4,6 +4,11 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Fixed (fixture uji hook, ADR-0057)
+- `test_gates.sh` dan `test_gates_strict.sh`: `new_repo` menyalin `pre-commit` dan `check_secrets.sh` tiruan. Sebelumnya `install_hooks.sh` gagal di repo sementara dan kedua suite berhenti sebelum ringkasan.
+- Kasus baru untuk `pre-commit` hilang dan pemanggilan `check_secrets.sh --staged`. Mutan I08 dan I09 ditambahkan.
+- Terbuka: suite skrip belum dijalankan oleh `scripts/gates.sh`.
+
 ### Added (pagar rahasia, ADR-0056)
 - `scripts/check_secrets.sh`: menolak blok kunci privat, nama berkas berisiko (`.env`, `.env.*`, `*.key`, `*.pem`, `*.p12`, `*.keystore`, `*.jks`), dan untai hex 64 karakter yang tidak ada di `scripts/secrets_allowlist.txt`. Mode penuh dan `--staged`. Gagal tertutup, nilai temuan tidak dicetak.
 - Hook `scripts/hooks/pre-commit` (dipasang lewat `scripts/install_hooks.sh`).

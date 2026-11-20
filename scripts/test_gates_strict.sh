@@ -95,6 +95,9 @@ new_repo() {
   cp -p "$REPO_ROOT/scripts/hooks/pre-push" "$d/scripts/hooks/"
   cp -p "$FAKE_PROD" "$d/scripts/check_no_foundation.sh"
   cp -p "$REPO_ROOT/scripts/check_exec_modes.sh" "$d/scripts/"
+  cp -p "$REPO_ROOT/scripts/hooks/pre-commit" "$d/scripts/hooks/"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$d/scripts/check_secrets.sh"
+  chmod +x "$d/scripts/check_secrets.sh"
   git -C "$d" init -q
   git -C "$d" add -A
   git -C "$d" ls-files -z scripts | xargs -0 git -C "$d" update-index --chmod=+x
@@ -173,7 +176,7 @@ assert "bersih dan lulus: keluar 0" code_is 0
 assert "bersih dan lulus: urutan dan argumen persis" log_is "$EXP_FULL"
 assert "bersih dan lulus: stderr kosong" err_empty
 assert "bersih dan lulus: OK gates di stdout" out_has "OK gates"
-assert "bersih dan lulus: pemeriksa mode berjalan (5 skrip)" out_has "OK check_exec_modes (5 skrip)"
+assert "bersih dan lulus: pemeriksa mode berjalan (7 skrip)" out_has "OK check_exec_modes (7 skrip)"
 
 LEAK=1 run_in "$Rh" bash scripts/hooks/pre-push
 assert "lima GATE_CMD_* bocor: hook tetap keluar 0" code_is 0

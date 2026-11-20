@@ -50,6 +50,8 @@ MUTANTS=(
 'I05|'$I'|readonly EXIT_USAGE=2|readonly EXIT_USAGE=1'
 'I06|'$I'|if (($# != 0)); then|if (($# != 5)); then'
 'I07|'$I'|current=$(git config --local --get core.hooksPath \|\| true)|current=""'
+'I08|'$I'| "$HOOKS_DIR/pre-commit"|'
+'I09|'$I'|+x "$HOOKS_DIR/pre-push" |+x '
 )
 
 fresh_copy() { rm -rf "$WORK/c"; mkdir -p "$WORK/c"; cp -a "$REPO_ROOT/scripts" "$WORK/c/scripts"; }

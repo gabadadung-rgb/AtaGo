@@ -12,6 +12,7 @@ WORK_DIR=$(mktemp -d)
 readonly WORK_DIR
 readonly ORDER="$WORK_DIR/order"
 readonly RAN="$WORK_DIR/hook_ran"
+readonly SECRETS_LOG="$WORK_DIR/secrets_calls"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 passed=0
@@ -146,6 +147,13 @@ new_repo() {
   cp "$REPO_ROOT/scripts/install_hooks.sh" "$d/scripts/"
   cp "$REPO_ROOT/scripts/check_exec_modes.sh" "$d/scripts/"
   cp "$REPO_ROOT/scripts/hooks/pre-push" "$d/scripts/hooks/"
+  cp "$REPO_ROOT/scripts/hooks/pre-commit" "$d/scripts/hooks/"
+  cat >"$d/scripts/check_secrets.sh" <<FAKE
+#!/usr/bin/env bash
+echo "\$*" >>"$SECRETS_LOG"
+exit 0
+FAKE
+  chmod +x "$d/scripts/check_secrets.sh"
   git -C "$d" init -q
   printf '%s\n' "$d"
 }
@@ -192,6 +200,20 @@ repo2=$(new_repo)
 CODE=0; (cd "$repo2" && bash scripts/install_hooks.sh extra >/dev/null 2>&1) || CODE=$?
 assert "argumen berlebih: keluar 2" code_is 2
 assert "argumen berlebih: tidak ada konfigurasi dipasang" [ -z "$(git -C "$repo2" config --local --get core.hooksPath || true)" ]
+
+echo "== install_hooks.sh: berkas hook"
+repo=$(new_repo)
+rm -f "$repo/scripts/hooks/pre-commit"
+CODE=0; (cd "$repo" && bash scripts/install_hooks.sh >/dev/null 2>&1) || CODE=$?
+assert "pre-commit hilang: pemasangan gagal (keluar bukan 0)" [ "$CODE" != 0 ]
+assert "pre-commit hilang: core.hooksPath tidak diset" [ -z "$(git -C "$repo" config --local --get core.hooksPath || true)" ]
+repo=$(new_repo); set_stub_gates "$repo" 0; commit_all "$repo"
+(cd "$repo" && bash scripts/install_hooks.sh >/dev/null)
+: >"$SECRETS_LOG"
+echo y >"$repo/pc.txt"; git -C "$repo" add pc.txt
+CODE=0; git -C "$repo" -c user.name=t -c user.email=t@t commit -qm pc >/dev/null 2>&1 || CODE=$?
+assert "hook pre-commit terpasang: commit berhasil" code_is 0
+assert "hook pre-commit memanggil check_secrets dengan --staged" grep -qx -- "--staged" "$SECRETS_LOG"
 
 echo "== hooks/pre-push (langsung)"
 repo=$(new_repo); set_stub_gates "$repo" 0; commit_all "$repo"

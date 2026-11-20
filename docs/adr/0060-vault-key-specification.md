@@ -164,6 +164,23 @@ percobaan target iOS dan belum ada di `Cargo.toml`. Memasukkan salah satunya men
 Catatan setelah keputusan pemilik SAD (2026-11-20): P1-B, K2, dan K3-A sudah diputuskan, tetapi
 pembekuan byte K3 tetap menunggu butir #4 dan #6. P5 tetap terbuka; butir #1–#3 tidak berubah.
 
+**Bukti byte-identik P1-B (2026-11-20).** Konstruksi P1-B (K4-A) diuji byte-identik antara `argon2 0.6.0` (Rust) dan `cryptography 46.0.5` (Python) pada input tetap berikut:
+
+| Parameter | Nilai |
+|---|---|
+| Algoritma | Argon2id, versi `0x13` |
+| `m`, `t`, `p` | 65536 KiB, 3, 4 |
+| `output_len` | 32 |
+| Salt | `000102030405060708090a0b0c0d0e0f` (16 byte) |
+| Secret | `202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f` (32 byte) |
+| Password | `1234` (4 byte ASCII) |
+| Tag | `eadee8192fdf9ac38d25d3378dd7c2d45df7690e9709ce58db960e6e590416bc` |
+
+Kedua implementasi menghasilkan tag yang sama persis. Bukti ini menutup Syarat penutup #4 bagian (a) untuk P1-B.
+
+Syarat penutup #4 bagian (b) (vektor RFC 9106 §5.3) **belum tertutup**: §5.3 memakai associated data 12 byte, dan tidak ada dari tiga pustaka yang diperiksa (`argon2 0.6.0` Rust, `cryptography 46.0.5`, `argon2-cffi` Python) yang mengekspos parameter associated data Argon2. P1-B sendiri tidak memakai associated data Argon2, sehingga #4(a) sudah memverifikasi konstruksi P1-B sebagaimana adanya. Menutup #4(b) menuntut pustaka tambahan (ADR dependensi terpisah) atau kompilasi referensi C `phc-winner-argon2`; keputusan itu milik pemilik SAD dan belum diambil.
+
+
 1. **iOS: belum terbukti, wajib dibuktikan.** Berkas uji lepas `SecureEnclaveSpike.swift` ada, belum pernah
    dikompilasi atau dijalankan. Jalur yang sedang dikaji: bangun `.ipa` di GitHub Actions (runner macOS),
    jalankan di iPhone nyata (milik orang lain atau layanan cloud iPhone). Tiga hal wajib terjawab: kunci

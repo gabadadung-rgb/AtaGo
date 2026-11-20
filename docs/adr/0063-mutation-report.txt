@@ -1,0 +1,23 @@
+M1 AAD: tukar device_id dan tenant_id
+   -> TERBUNUH oleh: both_python_blobs_open_to_the_dek, seal_matches_python_vector_hardware_tier, opened_outcome_never_prints_the_dek, seal_matches_python_vector_software_tier
+M2 AAD: header tidak ikut
+   -> TERBUNUH oleh: opened_outcome_never_prints_the_dek, both_python_blobs_open_to_the_dek, seal_matches_python_vector_hardware_tier, seal_matches_python_vector_software_tier
+M3 offset: nonce dibaca dari offset salt
+   -> TERBUNUH oleh: both_python_blobs_open_to_the_dek, opened_outcome_never_prints_the_dek
+M4 offset: tag bergeser 1 byte
+   -> TERBUNUH oleh: both_python_blobs_open_to_the_dek, opened_outcome_never_prints_the_dek
+M5 versi tidak diperiksa
+   -> TERBUNUH oleh: wrong_length_version_or_algorithm_is_invalid_blob
+M6 header: tukar m dan t
+   -> TERBUNUH oleh: seal_matches_python_vector_hardware_tier, seal_matches_python_vector_software_tier
+M7 tag salah jadi Err, bukan WrongCredentials
+   -> TERBUNUH oleh: one_flipped_bit_per_region_fails_to_open, wrong_password_secret_device_or_tenant_is_wrong_credentials
+M8 urutan: port dipanggil sebelum parse
+   -> TERBUNUH oleh: kdf_params_outside_bounds_are_rejected_before_any_port_call
+M9 panjang blob tidak diperiksa
+   -> TERBUNUH oleh: wrong_length_version_or_algorithm_is_invalid_blob
+M10 seal: AAD kosong
+   -> TERBUNUH oleh: seal_matches_python_vector_hardware_tier, seal_matches_python_vector_software_tier
+M11 open: AAD kosong
+   -> TERBUNUH oleh: both_python_blobs_open_to_the_dek, opened_outcome_never_prints_the_dek
+berkas dipulihkan

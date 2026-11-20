@@ -56,7 +56,10 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidIdleTimeout
         | DomainError::PinWipeRequired
         // Store errors (ADR-0059) never come from certificate checks; fail closed anyway.
-        | DomainError::PinStoreUnavailable => FORBIDDEN,
+        | DomainError::PinStoreUnavailable
+        // KDF errors (ADR-0062) never come from certificate checks either.
+        | DomainError::InvalidKdfParams
+        | DomainError::KdfFailed => FORBIDDEN,
     }
 }
 

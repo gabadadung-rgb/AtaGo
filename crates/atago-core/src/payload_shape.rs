@@ -119,7 +119,10 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidIdleTimeout
         | DomainError::PinWipeRequired
         // Store errors (ADR-0059) never come from the decoder either.
-        | DomainError::PinStoreUnavailable => RejectCode::Malformed,
+        | DomainError::PinStoreUnavailable
+        // KDF errors (ADR-0062) never come from the decoder either.
+        | DomainError::InvalidKdfParams
+        | DomainError::KdfFailed => RejectCode::Malformed,
     }
 }
 

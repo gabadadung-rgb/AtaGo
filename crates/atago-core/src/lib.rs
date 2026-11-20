@@ -20,6 +20,7 @@ pub mod actor_record;
 pub mod actor_sig_check;
 pub mod admit_stages;
 pub mod admit_stages_authorize;
+pub mod argon2id;
 pub mod capability_check;
 pub mod cbor;
 pub mod chain_hash;

@@ -99,3 +99,26 @@ pub const KEY_REVERSAL_OF: &str = "reversal_of";
 pub const IDLE_LOCK_TIMEOUT_SECS: u64 = 300;
 /// Consecutive wrong PIN entries that wipe the wrapped DEK (SAD 6, ADR-0054 item 8).
 pub const MAX_PIN_ATTEMPTS: u8 = 5;
+
+// --- Argon2id KDF (ADR-0060 K2, ADR-0062) ---
+pub const KDF_OUTPUT_LEN: usize = 32;
+pub const KDF_SALT_LEN: usize = 16;
+pub const KDF_SECRET_LEN: usize = 32;
+
+// K2 hardware tier.
+pub const KDF_HARDWARE_M_COST_KIB: u32 = 19 * 1024;
+pub const KDF_HARDWARE_T_COST: u32 = 2;
+pub const KDF_HARDWARE_P_COST: u32 = 1;
+
+// K2 software tier.
+pub const KDF_SOFTWARE_M_COST_KIB: u32 = 64 * 1024;
+pub const KDF_SOFTWARE_T_COST: u32 = 3;
+pub const KDF_SOFTWARE_P_COST: u32 = 4;
+
+// D1 bounds (ADR-0062). Lower bound = K2 hardware tier. Upper bound = owner decision.
+pub const KDF_MIN_M_COST_KIB: u32 = 19 * 1024;
+pub const KDF_MAX_M_COST_KIB: u32 = 256 * 1024;
+pub const KDF_MIN_T_COST: u32 = 2;
+pub const KDF_MAX_T_COST: u32 = 10;
+pub const KDF_MIN_P_COST: u32 = 1;
+pub const KDF_MAX_P_COST: u32 = 8;

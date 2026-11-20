@@ -37,6 +37,11 @@ pub enum DomainError {
     PinWipeRequired,
     /// The PIN attempt counter could not be read or written (ADR-0059).
     PinStoreUnavailable,
+    /// Argon2id parameters are outside the ADR-0062 bounds.
+    InvalidKdfParams,
+    /// The Argon2id library rejected the derivation (ADR-0062; practically unreachable
+    /// with typed inputs).
+    KdfFailed,
 }
 
 impl fmt::Display for DomainError {
@@ -86,6 +91,14 @@ impl fmt::Display for DomainError {
             Self::PinStoreUnavailable => write!(
                 f,
                 "Hitungan percobaan PIN belum dapat dibaca atau disimpan, sehingga proses belum dilanjutkan. Silakan coba lagi sebentar lagi."
+            ),
+            Self::InvalidKdfParams => write!(
+                f,
+                "Pengaturan KDF belum sesuai; periksa batas memori, iterasi, dan paralelisme."
+            ),
+            Self::KdfFailed => write!(
+                f,
+                "Kunci vault belum dapat diturunkan, sehingga proses belum dilanjutkan. Silakan coba lagi."
             ),
         }
     }

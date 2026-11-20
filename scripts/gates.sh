@@ -20,6 +20,11 @@ readonly CMD_PROD=${GATE_CMD_PROD:-"scripts/check_no_foundation.sh"}
 readonly CMD_PROD_FAST=${GATE_CMD_PROD_FAST:-"scripts/check_no_foundation.sh --fast"}
 readonly CMD_CLIPPY=${GATE_CMD_CLIPPY:-"cargo clippy --all-targets --features foundation-ed25519 -- -D warnings"}
 readonly CMD_TEST=${GATE_CMD_TEST:-"cargo test -p atago-core --features foundation-ed25519"}
+# ADR-0058: env -u keeps SECRETS_ROOT and SECRETS_ALLOWLIST from redirecting the check.
+readonly CMD_SECRETS=${GATE_CMD_SECRETS:-"env -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh"}
+readonly CMD_TEST_SECRETS=${GATE_CMD_TEST_SECRETS:-"scripts/test_check_secrets.sh"}
+readonly CMD_TEST_GATES=${GATE_CMD_TEST_GATES:-"scripts/test_gates.sh"}
+readonly CMD_TEST_GATES_STRICT=${GATE_CMD_TEST_GATES_STRICT:-"scripts/test_gates_strict.sh"}
 
 results=()
 failed=0
@@ -68,12 +73,16 @@ main() {
   fi
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
   run_gate "fmt" "$CMD_FMT"
+  run_gate "secrets" "$CMD_SECRETS"
   if ((fast == 1)); then
     run_gate "produksi (cepat)" "$CMD_PROD_FAST"
   else
     run_gate "produksi" "$CMD_PROD"
     run_gate "clippy" "$CMD_CLIPPY"
     run_gate "test" "$CMD_TEST"
+    run_gate "uji check_secrets" "$CMD_TEST_SECRETS"
+    run_gate "uji gates" "$CMD_TEST_GATES"
+    run_gate "uji gates strict" "$CMD_TEST_GATES_STRICT"
   fi
   print_summary "$fast"
   if ((failed > 0)); then

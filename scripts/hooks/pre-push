@@ -3,6 +3,8 @@
 # Bypass knowingly with: git push --no-verify
 set -euo pipefail
 unset GATE_CMD_FMT GATE_CMD_PROD GATE_CMD_PROD_FAST GATE_CMD_CLIPPY GATE_CMD_TEST
+unset GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT
+unset SECRETS_ROOT SECRETS_ALLOWLIST
 
 cd "$(git rev-parse --show-toplevel)"
 if [[ -n $(git status --porcelain) ]]; then

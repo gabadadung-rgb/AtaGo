@@ -1,7 +1,7 @@
 # CLAUDE.md — Kontrak Rekayasa & Standar Eksekusi AtaGO (SAD v0.4.3)
 
 Dokumen ini adalah hukum operasional wajib bagi setiap AI coding agent (Claude) dan kontributor manusia di repositori **AtaGO**.  
-Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.4.3.md` (Versi 0.4.2)**.
+Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.4.3.md` (Versi 0.4.3)**.
 
 ---
 
@@ -51,7 +51,7 @@ Setiap *crate* Rust di dalam workspace (`atago-core`, `atago-server`, `atago-adm
 ```
 
 - Pengecualian untuk `unwrap_used`, `expect_used`, dan `indexing_slicing` hanya diizinkan di dalam modul pengujian (`#[cfg(test)]`).
-- Setiap *build* wajib lolos dua gerbang: gerbang produksi (`scripts/check_no_foundation.sh`) dan gerbang pengembangan (`cargo fmt --check`, `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`, dan `cargo test -p atago-core --features foundation-ed25519`), dengan **0 peringatan** (ADR-0047). Keduanya dijalankan sekaligus lewat `scripts/gates.sh` (ADR-0049).
+- Setiap *build* wajib lolos dua gerbang: gerbang produksi (`scripts/check_no_foundation.sh`) dan gerbang pengembangan (`cargo fmt --check`, `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`, dan `cargo test -p atago-core --features foundation-ed25519`), dengan **0 peringatan** (ADR-0047). Keduanya, ditambah pemeriksa rahasia (`scripts/check_secrets.sh`, ADR-0056) dan tiga suite uji skrip gerbang (`scripts/test_check_secrets.sh`, `scripts/test_gates.sh`, `scripts/test_gates_strict.sh`), dijalankan sekaligus lewat `scripts/gates.sh` sebagai 8 gerbang (ADR-0049, ADR-0058). Mode `--fast` hanya menjalankan fmt, secrets, dan produksi cepat.
 
 ---
 

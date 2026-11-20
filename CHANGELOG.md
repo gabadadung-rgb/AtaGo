@@ -4,6 +4,15 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/). Versi mengikut
 
 ## [Unreleased]
 
+### Changed (gerbang mesin, ADR-0058)
+- `scripts/gates.sh` kini 8 gerbang: fmt, secrets, produksi, clippy, test, uji check_secrets, uji gates, uji gates strict. `--fast`: fmt, secrets, produksi cepat.
+- Gerbang secrets memakai `env -u SECRETS_ROOT -u SECRETS_ALLOWLIST`. Empat penimpa baru `GATE_CMD_*`. `pre-push` membuangnya beserta `SECRETS_ROOT` dan `SECRETS_ALLOWLIST`.
+- `test_gates.sh` 79 uji, `test_gates_strict.sh` 103 uji, `test_check_secrets.sh` 31 uji. Mutasi: `mutation_check_gates.sh` 39 mutan dan `mutation_check_gates_strict.sh` 32 mutan, semuanya terbunuh.
+- `CLAUDE.md` Bagian 3: kalimat gerbang kini menyebut 8 gerbang dan mode `--fast` (ADR-0058).
+
+### Fixed
+- `CLAUDE.md`: rujukan versi SAD di baris 4 dikoreksi menjadi 0.4.3 (sebelumnya tertulis 0.4.2).
+
 ### Added (vault, sinyal hapus kunci dari RAM, ADR-0055 commit B)
 - `VaultGate::take_key_wipe_request()` (`#[must_use]`): true sekali per perpindahan terbuka ke terkunci (idle, jam mundur, ganti shift, batas PIN). Penanda di `IdleLock`, tidak dihapus oleh `unlock`. `submit_pin` mengevaluasi waktu lebih dulu.
 - `tests/vault_key_wipe.rs` (15 uji). `scripts/mutation_check_vault.sh`: 38 mutan (37 terbunuh, 1 setara).

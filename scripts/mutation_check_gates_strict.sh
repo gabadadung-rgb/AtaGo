@@ -35,6 +35,16 @@ MUTANTS=(
 'S20|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|:'
 'S21|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|bash scripts/check_exec_modes.sh \|\| true'
 'S22|scripts/hooks/pre-push|bash scripts/check_exec_modes.sh|bash scripts/check_exec_modes.sh >/dev/null \|\| true'
+'S23|scripts/gates.sh|env -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh|env -u SECRETS_ALLOWLIST scripts/check_secrets.sh'
+'S24|scripts/gates.sh|env -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh|env -u SECRETS_ROOT scripts/check_secrets.sh'
+'S25|scripts/gates.sh|run_gate "secrets" "$CMD_SECRETS"|:'
+'S26|scripts/gates.sh|run_gate "uji check_secrets" "$CMD_TEST_SECRETS"|:'
+'S27|scripts/gates.sh|run_gate "uji gates" "$CMD_TEST_GATES"|:'
+'S28|scripts/gates.sh|run_gate "uji gates strict" "$CMD_TEST_GATES_STRICT"|:'
+'S29|scripts/hooks/pre-push|unset SECRETS_ROOT SECRETS_ALLOWLIST|unset SECRETS_ALLOWLIST'
+'S30|scripts/hooks/pre-push|unset SECRETS_ROOT SECRETS_ALLOWLIST|unset SECRETS_ROOT'
+'S31|scripts/hooks/pre-push|unset GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT|unset GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT'
+'S32|scripts/hooks/pre-push|unset GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT|unset GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES'
 )
 
 fresh_copy() { rm -rf "$WORK/c"; mkdir -p "$WORK/c"; cp -a "$REPO_ROOT/scripts" "$WORK/c/scripts"; }

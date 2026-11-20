@@ -71,11 +71,11 @@ Tingkat bukti: **T** = terbukti di mesin pengembang; **D** = dokumentasi primer 
 | `SecKeyCreateEncryptedData` dan `SecKeyCreateDecryptedData` tersedia di iOS | D | Binding `security-framework-sys`. |
 | Contoh aturan akses `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` dengan `privateKeyUsage` | S | Forum pengembang Apple (staf DTS). |
 | Perilaku iPhone tanpa passcode, setelah restore, atau pindah perangkat | B | Lihat "Syarat penutup". |
-| Windows: CNG dengan "Microsoft Platform Crypto Provider" menyimpan kunci di TPM, tidak bisa diekspor | S | Tutorial vendor dan dokumentasi pihak ketiga. |
-| Windows tanpa TPM: Microsoft Software Key Storage Provider, tidak bisa diekspor tetapi tidak berbasis perangkat keras | S | Dokumentasi pihak ketiga. |
-| Kunci Windows non-portabel antar mesin | S | Jawaban di Microsoft Q&A. |
-| Dekripsi RSA dengan kunci TPM lewat CNG | B | Hanya muncul di slide konferensi. Belum dibaca di dokumentasi Microsoft. |
-| `atago-core` dikompilasi untuk target Windows | B | Belum dicoba. |
+| Windows: `Microsoft Platform Crypto Provider` dan `Microsoft Software Key Storage Provider` terdaftar di OS | T | `certutil -csplist` di host Windows menampilkan keduanya aktif secara baku. |
+| Windows: `Get-Tpm` mengembalikan nilai kosong pada akun standar tanpa Administrator | T | Terbukti di PowerShell pengguna standar; deteksi TPM di aplikasi harus lewat `NCryptOpenStorageProvider`, bukan `Get-Tpm`. |
+| Windows: sifat non-ekspor & non-portabel kunci KSP TPM/DPAPI | S | Rujukan sekunder; perlu verifikasi dokumen primer Microsoft Learn sebelum Diterima. |
+| Dekripsi RSA-OAEP / ECDH dengan kunci TPM lewat CNG (`NCryptDecrypt`) | B | Kompilasi & tautan `ncrypt` berhasil, tetapi eksekusi biner uji tak bertanda tangan diblokir kebijakan Application Control Windows (`os error 4551`). Distribusi Windows wajib memakai *code signing*. |
+| `atago-core` dikompilasi untuk target Windows (`x86_64-pc-windows-msvc`) | T | Lulus `cargo check --locked --features blake3/pure` (4,95s); tanpa `blake3/pure` gagal mencari `ml64.exe` di WSL. |
 
 ## Keputusan yang dibutuhkan, dengan opsi
 

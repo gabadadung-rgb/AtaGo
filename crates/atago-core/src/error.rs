@@ -28,6 +28,13 @@ pub enum DomainError {
     EmptySchemaVersions,
     /// An event type name is empty.
     EmptyEventType,
+    /// The vault is locked: idle timeout, shift change, backwards clock, or not yet unlocked
+    /// (ADR-0054, SAD 6).
+    VaultLocked,
+    /// An idle timeout is zero or longer than the maximum (ADR-0054 item 5).
+    InvalidIdleTimeout,
+    /// Too many failed PIN attempts: the wrapped DEK must be wiped (ADR-0054 item 8, SAD 6).
+    PinWipeRequired,
 }
 
 impl fmt::Display for DomainError {
@@ -62,6 +69,18 @@ impl fmt::Display for DomainError {
                 "Daftar versi skema untuk tipe ini masih kosong; isi setidaknya satu versi."
             ),
             Self::EmptyEventType => write!(f, "Nama tipe event belum diisi."),
+            Self::VaultLocked => write!(
+                f,
+                "Vault sedang terkunci. Silakan buka kunci dengan PIN untuk melanjutkan."
+            ),
+            Self::InvalidIdleTimeout => write!(
+                f,
+                "Batas waktu kunci otomatis belum sesuai: isi lebih dari nol dan tidak lebih lama dari batas standar."
+            ),
+            Self::PinWipeRequired => write!(
+                f,
+                "Batas percobaan PIN sudah tercapai, sehingga kunci vault perlu dipulihkan lewat langkah pemulihan."
+            ),
         }
     }
 }

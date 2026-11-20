@@ -113,7 +113,11 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::BadSignature
         | DomainError::DuplicateTypeRegistration
         | DomainError::EmptySchemaVersions
-        | DomainError::EmptyEventType => RejectCode::Malformed,
+        | DomainError::EmptyEventType
+        // Vault errors (ADR-0054) never come from the decoder either.
+        | DomainError::VaultLocked
+        | DomainError::InvalidIdleTimeout
+        | DomainError::PinWipeRequired => RejectCode::Malformed,
     }
 }
 

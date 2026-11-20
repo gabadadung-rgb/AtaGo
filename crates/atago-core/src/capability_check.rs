@@ -50,7 +50,11 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidSchemaVersion
         | DomainError::DuplicateTypeRegistration
         | DomainError::EmptySchemaVersions
-        | DomainError::EmptyEventType => FORBIDDEN,
+        | DomainError::EmptyEventType
+        // Vault errors (ADR-0054) never come from certificate checks; fail closed anyway.
+        | DomainError::VaultLocked
+        | DomainError::InvalidIdleTimeout
+        | DomainError::PinWipeRequired => FORBIDDEN,
     }
 }
 

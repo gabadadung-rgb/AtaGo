@@ -93,3 +93,9 @@ pub const APPROVE_SIGNATURE_PREFIX: &[u8] = b"ATAGO_APPROVE_V1:";
 /// Payload body key naming the event that this event reverses (SAD 5.1, ADR-0024). Value is a
 /// byte string of `UUID_LEN` bytes: the parent `event_id`. Signed, so frozen.
 pub const KEY_REVERSAL_OF: &str = "reversal_of";
+
+/// Maximum idle time before the vault locks, in seconds: 5 minutes (SAD 6, ADR-0054 item 3).
+/// A tenant may lower it but never switch it off or exceed it.
+pub const IDLE_LOCK_TIMEOUT_SECS: u64 = 300;
+/// Consecutive wrong PIN entries that wipe the wrapped DEK (SAD 6, ADR-0054 item 8).
+pub const MAX_PIN_ATTEMPTS: u8 = 5;

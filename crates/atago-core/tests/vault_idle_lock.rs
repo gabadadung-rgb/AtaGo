@@ -8,22 +8,27 @@ use atago_core::error::DomainError;
 use atago_core::idle_lock::{IdleLock, LockState, MonotonicMicros};
 use atago_core::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 
+mod pin_store_fakes;
+use pin_store_fakes::FakeStore;
+
+type Gate = VaultGate<FakeStore>;
+
 fn secs(n: u64) -> MonotonicMicros {
     MonotonicMicros(n * MICROS_PER_SEC)
 }
 
-fn new_lock(timeout_secs: u64) -> VaultGate {
-    VaultGate::new(timeout_secs).expect("valid timeout")
+fn new_lock(timeout_secs: u64) -> Gate {
+    Gate::open(FakeStore::not_provisioned(), timeout_secs).expect("valid timeout")
 }
 
-fn open(lock: &mut VaultGate, now: MonotonicMicros) {
+fn open(lock: &mut Gate, now: MonotonicMicros) {
     assert_eq!(
-        lock.submit_pin(PinAttempt::Correct, now),
+        lock.submit_pin(|| Ok(PinAttempt::Correct), now),
         Ok(SubmitPinOutcome::Unlocked)
     );
 }
 
-fn unlocked_at_zero() -> VaultGate {
+fn unlocked_at_zero() -> Gate {
     let mut lock = new_lock(IDLE_LOCK_TIMEOUT_SECS);
     open(&mut lock, secs(0));
     lock

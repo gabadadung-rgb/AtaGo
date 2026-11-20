@@ -35,6 +35,8 @@ pub enum DomainError {
     InvalidIdleTimeout,
     /// Too many failed PIN attempts: the wrapped DEK must be wiped (ADR-0054 item 8, SAD 6).
     PinWipeRequired,
+    /// The PIN attempt counter could not be read or written (ADR-0059).
+    PinStoreUnavailable,
 }
 
 impl fmt::Display for DomainError {
@@ -80,6 +82,10 @@ impl fmt::Display for DomainError {
             Self::PinWipeRequired => write!(
                 f,
                 "Batas percobaan PIN sudah tercapai, sehingga kunci vault perlu dipulihkan lewat langkah pemulihan."
+            ),
+            Self::PinStoreUnavailable => write!(
+                f,
+                "Hitungan percobaan PIN belum dapat dibaca atau disimpan, sehingga proses belum dilanjutkan. Silakan coba lagi sebentar lagi."
             ),
         }
     }

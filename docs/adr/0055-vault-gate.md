@@ -138,3 +138,12 @@ Batas bukti (jujur), commit B:
   `record_*` belum ada. Skenario Bagian 9 nomor 15 baru terbukti di tingkat logika.
 - Terbuka (`TODO(spec)`): penghitung PIN tahan restart.
 - Satu mesin, satu build.
+
+## Pembaruan (ADR-0059)
+`VaultGate` kini generik atas `PinAttemptStore`: `VaultGate::new(timeout)` diganti
+`VaultGate::open(store, timeout)`, dan `submit_pin` menerima verifier
+`FnOnce() -> Result<PinAttempt, DomainError>` sebagai pengganti `PinAttempt` jadi. Hitungan PIN ditulis
+sebelum verifikasi dan tahan restart (logika, pada tiruan penyimpanan). Setelah keadaan wipe,
+`submit_pin` selalu `Err(PinWipeRequired)`. Butir 1, 2, 4 sampai 10 tetap berlaku. Butir 3 diperbarui
+oleh ADR-0059 butir 4 dan 5. "Terbuka (`TODO(spec)`): penghitung PIN tahan restart" kini berarti
+penyimpanan nyata (butir 3 Langkah 4).

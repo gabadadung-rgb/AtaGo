@@ -6,6 +6,11 @@ use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 
+mod pin_store_fakes;
+use pin_store_fakes::FakeStore;
+
+type Gate = VaultGate<FakeStore>;
+
 type TestResult = Result<(), DomainError>;
 
 const TIMEOUT_SECS: u64 = 300;
@@ -16,10 +21,10 @@ fn at(micros: u64) -> MonotonicMicros {
     MonotonicMicros(micros)
 }
 
-fn open_gate() -> Result<VaultGate, DomainError> {
-    let mut gate = VaultGate::new(TIMEOUT_SECS)?;
+fn open_gate() -> Result<Gate, DomainError> {
+    let mut gate = Gate::open(FakeStore::not_provisioned(), TIMEOUT_SECS)?;
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, at(0)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), at(0)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     Ok(gate)
@@ -27,7 +32,7 @@ fn open_gate() -> Result<VaultGate, DomainError> {
 
 #[test]
 fn a_new_locked_vault_raises_no_signal() -> TestResult {
-    let mut gate = VaultGate::new(TIMEOUT_SECS)?;
+    let mut gate = Gate::open(FakeStore::not_provisioned(), TIMEOUT_SECS)?;
     assert!(!gate.take_key_wipe_request());
     Ok(())
 }
@@ -51,9 +56,9 @@ fn idle_timeout_raises_the_signal_exactly_once() -> TestResult {
 
 #[test]
 fn a_clock_going_backwards_raises_the_signal() -> TestResult {
-    let mut gate = VaultGate::new(TIMEOUT_SECS)?;
+    let mut gate = Gate::open(FakeStore::not_provisioned(), TIMEOUT_SECS)?;
     let opened = 10 * MICROS_PER_SEC;
-    gate.submit_pin(PinAttempt::Correct, at(opened))?;
+    gate.submit_pin(|| Ok(PinAttempt::Correct), at(opened))?;
     assert_eq!(gate.state(at(5 * MICROS_PER_SEC)), LockState::Locked);
     assert!(gate.take_key_wipe_request());
     Ok(())
@@ -69,7 +74,7 @@ fn a_shift_change_on_an_open_vault_raises_the_signal() -> TestResult {
 
 #[test]
 fn a_shift_change_on_a_locked_vault_raises_no_signal() -> TestResult {
-    let mut gate = VaultGate::new(TIMEOUT_SECS)?;
+    let mut gate = Gate::open(FakeStore::not_provisioned(), TIMEOUT_SECS)?;
     gate.lock_on_shift_change();
     assert!(!gate.take_key_wipe_request());
     Ok(())
@@ -80,13 +85,13 @@ fn the_fifth_wrong_pin_on_an_open_vault_raises_the_signal() -> TestResult {
     let mut gate = open_gate()?;
     for remaining in [4, 3, 2, 1] {
         assert_eq!(
-            gate.submit_pin(PinAttempt::Wrong, at(1)),
+            gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1)),
             Ok(SubmitPinOutcome::Rejected { remaining })
         );
         assert!(!gate.take_key_wipe_request());
     }
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, at(1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1)),
         Ok(SubmitPinOutcome::WipeRequired)
     );
     assert!(gate.take_key_wipe_request());
@@ -95,12 +100,12 @@ fn the_fifth_wrong_pin_on_an_open_vault_raises_the_signal() -> TestResult {
 
 #[test]
 fn the_fifth_wrong_pin_on_a_locked_vault_raises_no_signal() -> TestResult {
-    let mut gate = VaultGate::new(TIMEOUT_SECS)?;
+    let mut gate = Gate::open(FakeStore::not_provisioned(), TIMEOUT_SECS)?;
     for _ in 0..4 {
-        gate.submit_pin(PinAttempt::Wrong, at(1))?;
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1))?;
     }
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, at(1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1)),
         Ok(SubmitPinOutcome::WipeRequired)
     );
     assert!(!gate.take_key_wipe_request());
@@ -122,7 +127,7 @@ fn opening_again_does_not_clear_a_pending_signal() -> TestResult {
     let mut gate = open_gate()?;
     gate.lock_on_shift_change();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, at(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), at(2)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(gate.state(at(3)), LockState::Unlocked);
@@ -135,7 +140,7 @@ fn opening_again_does_not_clear_a_pending_signal() -> TestResult {
 fn an_unchecked_idle_expiry_is_caught_before_a_wrong_pin_is_processed() -> TestResult {
     let mut gate = open_gate()?;
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, at(TIMEOUT_MICROS)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(TIMEOUT_MICROS)),
         Ok(SubmitPinOutcome::Rejected { remaining: 4 })
     );
     assert!(gate.take_key_wipe_request());
@@ -171,7 +176,7 @@ fn the_signal_does_not_change_the_pin_count() -> TestResult {
     assert!(gate.take_key_wipe_request());
     assert!(!gate.is_wipe_required());
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, at(1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1)),
         Ok(SubmitPinOutcome::Rejected { remaining: 4 })
     );
     Ok(())
@@ -181,11 +186,11 @@ fn the_signal_does_not_change_the_pin_count() -> TestResult {
 fn a_correct_pin_after_the_pin_limit_is_refused_without_a_second_signal() -> TestResult {
     let mut gate = open_gate()?;
     for _ in 0..5 {
-        gate.submit_pin(PinAttempt::Wrong, at(1))?;
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), at(1))?;
     }
     assert!(gate.take_key_wipe_request());
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, at(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), at(2)),
         Err(DomainError::PinWipeRequired)
     );
     assert!(!gate.take_key_wipe_request());

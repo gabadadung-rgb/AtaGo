@@ -3,8 +3,8 @@
 //! Pure: no I/O, no storage. Five consecutive failures require wiping the wrapped DEK; after
 //! that the state is final and even a correct PIN is refused. A correct PIN resets the count
 //! ("consecutive"). Idle lock never resets it. Performing the wipe is the caller's job.
-//! TODO(spec): the counter must survive an app restart, otherwise an attacker can guess PINs
-//! without limit by restarting the app; persistence belongs to the real vault (ADR-0054).
+//! Persistence (ADR-0059): `VaultGate` writes the count ahead of every attempt and restores it
+//! with `from_persisted`. A rollback of the store file is not defended against (ADR-0059).
 
 use crate::constants::MAX_PIN_ATTEMPTS;
 use crate::error::DomainError;
@@ -27,6 +27,26 @@ pub struct PinGuard {
 impl PinGuard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rebuilds the guard from a stored count. Values above the limit are clamped to it, so a
+    /// damaged count fails closed (ADR-0059).
+    pub fn from_persisted(consecutive_failures: u8) -> Self {
+        Self {
+            consecutive_failures: consecutive_failures.min(MAX_PIN_ATTEMPTS),
+        }
+    }
+
+    /// Current count of consecutive wrong PINs. Read only: nothing lowers it except a correct PIN.
+    pub fn consecutive_failures(&self) -> u8 {
+        self.consecutive_failures
+    }
+
+    /// Count after one more wrong PIN, capped at the limit. Used to write ahead of a verification.
+    pub fn count_after_next_failure(&self) -> u8 {
+        self.consecutive_failures
+            .checked_add(1)
+            .map_or(MAX_PIN_ATTEMPTS, |n| n.min(MAX_PIN_ATTEMPTS))
     }
 
     /// True once the limit is reached. Final: nothing resets it.

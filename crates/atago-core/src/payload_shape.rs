@@ -117,7 +117,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         // Vault errors (ADR-0054) never come from the decoder either.
         | DomainError::VaultLocked
         | DomainError::InvalidIdleTimeout
-        | DomainError::PinWipeRequired => RejectCode::Malformed,
+        | DomainError::PinWipeRequired
+        // Store errors (ADR-0059) never come from the decoder either.
+        | DomainError::PinStoreUnavailable => RejectCode::Malformed,
     }
 }
 

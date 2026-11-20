@@ -1,0 +1,106 @@
+=== mutation_check_vault.sh (51 mutan: G01-G13, I01-I14, P01-P08, B01-B08, S01-S08)
+=== baseline
+exit=0 passed=88 failed=0
+G01: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_key_wipe.rs
+G02: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_gate.rs
+G03: KILLED exit=101 red=31 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs doctest
+G04: KILLED exit=101 red=56 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs doctest
+G05: KILLED exit=101 red=6 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_persistence.rs
+G06: KILLED exit=101 red=6 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+G07: KILLED exit=101 red=4 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+G08: KILLED exit=101 red=26 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs
+G09: KILLED exit=101 red=11 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+G10: KILLED exit=101 red=13 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs
+I01: KILLED exit=101 red=11 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I02: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I03: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I04: KILLED exit=101 red=8 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I05: KILLED exit=101 red=4 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I06: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I07: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs
+I08: KILLED exit=101 red=19 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs
+I09: KILLED exit=101 red=6 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I10: KILLED exit=101 red=31 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs doctest
+I11: KILLED exit=101 red=14 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs tests/vault_pin_persistence.rs doctest
+I12: KILLED exit=101 red=11 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I13: KILLED exit=101 red=5 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_idle_lock.rs tests/vault_key_wipe.rs
+I14: KILLED exit=101 red=1 restore=clean
+    binaries: doctest
+P01: KILLED exit=101 red=16 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_key_wipe.rs tests/vault_pin_guard.rs tests/vault_pin_persistence.rs
+P02: SURVIVED (setara, diharapkan) exit=0 red=0 restore=clean
+    binaries: 
+P03: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_pin_guard.rs
+P04: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_pin_guard.rs
+P05: KILLED exit=101 red=27 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_key_wipe.rs tests/vault_pin_guard.rs tests/vault_pin_persistence.rs
+P06: KILLED exit=101 red=7 restore=clean
+    binaries: tests/vault_gate.rs tests/vault_key_wipe.rs tests/vault_pin_guard.rs tests/vault_pin_persistence.rs
+B01: KILLED exit=101 red=13 restore=clean
+    binaries: tests/vault_key_wipe.rs tests/vault_pin_persistence.rs
+B02: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_key_wipe.rs
+B03: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_key_wipe.rs
+B04: KILLED exit=101 red=8 restore=clean
+    binaries: tests/vault_key_wipe.rs
+B05: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_key_wipe.rs
+B06: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_key_wipe.rs
+B07: KILLED exit=101 red=13 restore=clean
+    binaries: tests/vault_key_wipe.rs tests/vault_pin_persistence.rs
+B08: KILLED exit=101 red=5 restore=clean
+    binaries: tests/vault_key_wipe.rs
+G11: SURVIVED (setara, diharapkan) exit=0 red=0 restore=clean
+    binaries: 
+G12: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+G13: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+P07: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+P08: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S01: KILLED exit=101 red=8 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S02: KILLED exit=101 red=4 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S03: KILLED exit=101 red=5 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S04: KILLED exit=101 red=2 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S05: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S06: KILLED exit=101 red=3 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S07: KILLED exit=101 red=1 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+S08: KILLED exit=101 red=9 restore=clean
+    binaries: tests/vault_pin_persistence.rs
+=== ringkasan: 49 terbunuh, 2 selamat (setara), 0 tidak terduga dari 51 mutan

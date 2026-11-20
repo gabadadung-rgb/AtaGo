@@ -8,26 +8,31 @@ use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 
+mod pin_store_fakes;
+use pin_store_fakes::FakeStore;
+
+type Gate = VaultGate<FakeStore>;
+
 fn secs(n: u64) -> MonotonicMicros {
     MonotonicMicros(n * MICROS_PER_SEC)
 }
 
-fn new_gate() -> VaultGate {
-    VaultGate::new(IDLE_LOCK_TIMEOUT_SECS).expect("valid timeout")
+fn new_gate() -> Gate {
+    Gate::open(FakeStore::not_provisioned(), IDLE_LOCK_TIMEOUT_SECS).expect("valid timeout")
 }
 
-fn unlocked_gate_at_zero() -> VaultGate {
+fn unlocked_gate_at_zero() -> Gate {
     let mut gate = new_gate();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(0)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(0)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     gate
 }
 
-fn wrong_n_times(gate: &mut VaultGate, n: u8, now: MonotonicMicros) {
+fn wrong_n_times(gate: &mut Gate, n: u8, now: MonotonicMicros) {
     for _ in 0..n {
-        let _ = gate.submit_pin(PinAttempt::Wrong, now);
+        let _ = gate.submit_pin(|| Ok(PinAttempt::Wrong), now);
     }
 }
 
@@ -44,21 +49,21 @@ fn a_new_gate_starts_locked() {
 #[test]
 fn the_timeout_is_validated_through_the_gate() {
     assert_eq!(
-        VaultGate::new(0).err(),
+        Gate::open(FakeStore::not_provisioned(), 0).err(),
         Some(DomainError::InvalidIdleTimeout)
     );
     assert_eq!(
-        VaultGate::new(IDLE_LOCK_TIMEOUT_SECS + 1).err(),
+        Gate::open(FakeStore::not_provisioned(), IDLE_LOCK_TIMEOUT_SECS + 1).err(),
         Some(DomainError::InvalidIdleTimeout)
     );
-    assert!(VaultGate::new(1).is_ok());
+    assert!(Gate::open(FakeStore::not_provisioned(), 1).is_ok());
 }
 
 #[test]
 fn a_correct_pin_unlocks_the_vault() {
     let mut gate = new_gate();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(5)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(5)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(gate.require_unlocked(secs(6)), Ok(()));
@@ -68,7 +73,7 @@ fn a_correct_pin_unlocks_the_vault() {
 fn a_wrong_pin_is_rejected_and_the_vault_stays_locked() {
     let mut gate = new_gate();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, secs(1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(1)),
         Ok(SubmitPinOutcome::Rejected { remaining: 4 })
     );
     assert_eq!(
@@ -82,7 +87,7 @@ fn wrong_pins_one_to_four_report_the_remaining_attempts() {
     let mut gate = new_gate();
     for remaining in [4u8, 3, 2, 1] {
         assert_eq!(
-            gate.submit_pin(PinAttempt::Wrong, secs(1)),
+            gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(1)),
             Ok(SubmitPinOutcome::Rejected { remaining })
         );
     }
@@ -94,7 +99,7 @@ fn the_fifth_wrong_pin_requires_a_wipe() {
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS - 1, secs(1));
     assert!(!gate.is_wipe_required());
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, secs(1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(1)),
         Ok(SubmitPinOutcome::WipeRequired)
     );
     assert!(gate.is_wipe_required());
@@ -122,7 +127,7 @@ fn after_the_wipe_a_correct_pin_is_refused_and_the_vault_stays_locked() {
     let mut gate = new_gate();
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS, secs(1));
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(2)),
         Err(DomainError::PinWipeRequired)
     );
     assert_eq!(
@@ -138,7 +143,7 @@ fn the_wipe_cannot_be_undone_by_repeating_the_correct_pin() {
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS, secs(1));
     for i in 0..100 {
         assert_eq!(
-            gate.submit_pin(PinAttempt::Correct, secs(2 + i)),
+            gate.submit_pin(|| Ok(PinAttempt::Correct), secs(2 + i)),
             Err(DomainError::PinWipeRequired)
         );
     }
@@ -154,7 +159,7 @@ fn the_wipe_survives_a_shift_change() {
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS, secs(1));
     gate.lock_on_shift_change();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(2)),
         Err(DomainError::PinWipeRequired)
     );
 }
@@ -164,13 +169,13 @@ fn a_correct_pin_resets_the_consecutive_count() {
     let mut gate = new_gate();
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS - 1, secs(1));
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(2)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS - 1, secs(3));
     assert!(!gate.is_wipe_required());
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, secs(3)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(3)),
         Ok(SubmitPinOutcome::WipeRequired)
     );
 }
@@ -181,7 +186,7 @@ fn a_shift_change_does_not_reset_the_pin_count() {
     wrong_n_times(&mut gate, MAX_PIN_ATTEMPTS - 1, secs(1));
     gate.lock_on_shift_change();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, secs(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(2)),
         Ok(SubmitPinOutcome::WipeRequired)
     );
 }
@@ -193,7 +198,7 @@ fn idle_locking_does_not_reset_the_pin_count() {
     let after_idle = secs(IDLE_LOCK_TIMEOUT_SECS + 1);
     assert_eq!(gate.state(after_idle), LockState::Locked);
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, after_idle),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), after_idle),
         Ok(SubmitPinOutcome::WipeRequired)
     );
 }
@@ -202,7 +207,7 @@ fn idle_locking_does_not_reset_the_pin_count() {
 fn a_wrong_pin_does_not_count_as_activity() {
     let mut gate = unlocked_gate_at_zero();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, secs(IDLE_LOCK_TIMEOUT_SECS - 1)),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), secs(IDLE_LOCK_TIMEOUT_SECS - 1)),
         Ok(SubmitPinOutcome::Rejected { remaining: 4 })
     );
     assert_eq!(
@@ -215,7 +220,7 @@ fn a_wrong_pin_does_not_count_as_activity() {
 fn a_correct_pin_on_an_open_vault_restarts_the_idle_period() {
     let mut gate = unlocked_gate_at_zero();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(IDLE_LOCK_TIMEOUT_SECS - 1)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(IDLE_LOCK_TIMEOUT_SECS - 1)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(
@@ -238,7 +243,7 @@ fn a_correct_pin_reopens_the_vault_after_the_idle_lock() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(IDLE_LOCK_TIMEOUT_SECS + 1)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(IDLE_LOCK_TIMEOUT_SECS + 1)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(
@@ -256,7 +261,7 @@ fn a_shift_change_locks_until_the_next_correct_pin() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(2)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(2)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(gate.require_unlocked(secs(3)), Ok(()));
@@ -276,7 +281,7 @@ fn touch_works_on_an_open_vault_and_never_unlocks_a_locked_one() {
 fn a_backwards_clock_locks_and_only_a_correct_pin_reopens() {
     let mut gate = new_gate();
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(100)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(100)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(
@@ -288,7 +293,7 @@ fn a_backwards_clock_locks_and_only_a_correct_pin_reopens() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, secs(151)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), secs(151)),
         Ok(SubmitPinOutcome::Unlocked)
     );
 }
@@ -301,7 +306,7 @@ fn extreme_clock_values_do_not_panic_and_fail_closed() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, MonotonicMicros(u64::MAX)),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), MonotonicMicros(u64::MAX)),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(gate.require_unlocked(MonotonicMicros(u64::MAX)), Ok(()));
@@ -321,7 +326,7 @@ fn section9_scenario_15_idle_blocks_record_until_the_pin_is_entered_again() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Wrong, after_idle),
+        gate.submit_pin(|| Ok(PinAttempt::Wrong), after_idle),
         Ok(SubmitPinOutcome::Rejected { remaining: 4 })
     );
     assert_eq!(
@@ -329,7 +334,7 @@ fn section9_scenario_15_idle_blocks_record_until_the_pin_is_entered_again() {
         Err(DomainError::VaultLocked)
     );
     assert_eq!(
-        gate.submit_pin(PinAttempt::Correct, after_idle),
+        gate.submit_pin(|| Ok(PinAttempt::Correct), after_idle),
         Ok(SubmitPinOutcome::Unlocked)
     );
     assert_eq!(gate.require_unlocked(after_idle), Ok(()));

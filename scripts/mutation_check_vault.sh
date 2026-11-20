@@ -12,14 +12,14 @@ exec python3 - "$@" << 'PY'
 import hashlib, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path.cwd()
-REPORT = ROOT / "docs/adr/0055-mutation-report.txt"
+REPORT = ROOT / "docs/adr/0059-mutation-report.txt"
 GATE = "crates/atago-core/src/vault_gate.rs"
 IDLE = "crates/atago-core/src/idle_lock.rs"
 PIN = "crates/atago-core/src/pin_guard.rs"
-EXPECTED_SURVIVORS = {"P02"}
+EXPECTED_SURVIVORS = {"P02", "G11"}
 
 BASE = ["cargo", "test", "-p", "atago-core", "--features", "foundation-ed25519", "--no-fail-fast"]
-TEST_CMD = BASE + ["--test", "vault_gate", "--test", "vault_idle_lock", "--test", "vault_pin_guard", "--test", "vault_key_wipe"]
+TEST_CMD = BASE + ["--test", "vault_gate", "--test", "vault_idle_lock", "--test", "vault_pin_guard", "--test", "vault_key_wipe", "--test", "vault_pin_persistence"]
 DOC_CMD = BASE + ["--doc"]
 
 LOCK_TOUCH = "        self.require_unlocked(now)?;\n        self.last_activity = Some(now.0);\n"
@@ -27,12 +27,13 @@ UNLOCK_SIG = "    pub(crate) fn unlock(&mut self, now: MonotonicMicros) {\n     
 
 MUTANTS = [
     ("G01", GATE, "                self.idle.force_lock();\n", ""),
-    ("G02", GATE, "self.pin.record_success()?;", "let _ = self.pin.record_success();"),
+    ("G02", GATE, "        self.pin.record_success()?;\n", ""),
     ("G03", GATE, "        self.idle.unlock(now);\n", ""),
     ("G04", GATE,
-     "            PinAttempt::Wrong => Ok(self.reject_pin()),\n            PinAttempt::Correct => self.accept_pin(now),\n",
-     "            PinAttempt::Wrong => self.accept_pin(now),\n            PinAttempt::Correct => Ok(self.reject_pin()),\n"),
-    ("G05", GATE, "self.pin.is_wipe_required()", "false"),
+     "            Ok(PinAttempt::Wrong) => Ok(self.reject_pin()),\n            Ok(PinAttempt::Correct) => self.accept_pin(now, next),\n",
+     "            Ok(PinAttempt::Wrong) => self.accept_pin(now, next),\n            Ok(PinAttempt::Correct) => Ok(self.reject_pin()),\n"),
+    ("G05", GATE, "    pub fn is_wipe_required(&self) -> bool {\n        self.pin.is_wipe_required()\n    }",
+     "    pub fn is_wipe_required(&self) -> bool {\n        false\n    }"),
     ("G06", GATE, "        self.idle.lock_on_shift_change();\n", ""),
     ("G07", GATE, "        self.idle.touch(now)\n", "        let _ = now;\n        Ok(())\n"),
     ("G08", GATE, "        self.idle.require_unlocked(now)\n", "        let _ = now;\n        Ok(())\n"),
@@ -76,6 +77,20 @@ MUTANTS = [
     ("B08", IDLE,
      "            _ => {\n                self.force_lock();\n                LockState::Locked\n            }",
      "            _ => {\n                self.last_activity = None;\n                LockState::Locked\n            }"),
+    ("G11", GATE, "self.pin.record_success()?;", "let _ = self.pin.record_success();"),
+    ("G12", GATE, "        if self.pin.is_wipe_required() {\n            self.idle.force_lock();\n        }\n", ""),
+    ("G13", GATE, "        if self.pin.is_wipe_required() {\n            return Err(DomainError::PinWipeRequired);\n        }\n", ""),
+    ("P07", PIN, "consecutive_failures: consecutive_failures.min(MAX_PIN_ATTEMPTS)", "consecutive_failures: consecutive_failures"),
+    ("P08", PIN, ".map_or(MAX_PIN_ATTEMPTS, |n| n.min(MAX_PIN_ATTEMPTS))", ".map_or(MAX_PIN_ATTEMPTS, |n| n)"),
+    ("S01", GATE, "        self.store.persist(next)?;\n", ""),
+    ("S02", GATE, "        self.store.persist(next)?;\n        match verify() {\n",
+     "        let verdict = verify();\n        self.store.persist(next)?;\n        match verdict {\n"),
+    ("S03", GATE, "self.store.persist(0)", "Ok::<(), DomainError>(())"),
+    ("S04", GATE, "StoredPinState::Unreadable => PinGuard::from_persisted(MAX_PIN_ATTEMPTS),", "StoredPinState::Unreadable => PinGuard::new(),"),
+    ("S05", GATE, "                self.sync_to(next);\n                Err(error)", "                Err(error)"),
+    ("S06", GATE, "            self.sync_to(next);\n            return Err(error);", "            return Err(error);"),
+    ("S07", GATE, "match store.load()? {", "match store.load().unwrap_or(StoredPinState::NotProvisioned) {"),
+    ("S08", GATE, "self.store.persist(next)?;", "self.store.persist(self.pin.consecutive_failures())?;"),
 ]
 
 
@@ -124,7 +139,7 @@ if rc1 != 0 or rc2 != 0:
     print("BERHENTI: baseline tidak hijau.", file=sys.stderr)
     sys.exit(2)
 
-lines = [f"=== mutation_check_vault.sh ({len(MUTANTS)} mutan: G01-G10, I01-I14, P01-P06, B01-B08)",
+lines = [f"=== mutation_check_vault.sh ({len(MUTANTS)} mutan: G01-G13, I01-I14, P01-P08, B01-B08, S01-S08)",
          "=== baseline", f"exit=0 passed={base_passed} failed=0"]
 unexpected, killed, survived_expected = [], 0, 0
 try:

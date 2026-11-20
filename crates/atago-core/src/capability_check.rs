@@ -54,7 +54,9 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         // Vault errors (ADR-0054) never come from certificate checks; fail closed anyway.
         | DomainError::VaultLocked
         | DomainError::InvalidIdleTimeout
-        | DomainError::PinWipeRequired => FORBIDDEN,
+        | DomainError::PinWipeRequired
+        // Store errors (ADR-0059) never come from certificate checks; fail closed anyway.
+        | DomainError::PinStoreUnavailable => FORBIDDEN,
     }
 }
 

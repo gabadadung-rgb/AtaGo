@@ -59,6 +59,8 @@ Tingkat bukti: **T** = terbukti di mesin pengembang; **D** = dokumentasi primer 
 | `Params::DEFAULT` pada `argon2` 0.6.0 bernilai 19 MiB, 2 iterasi, 1 lane, 32 byte | D | Kode sumber `argon2-0.6.0/src/params.rs:46-83` (`DEFAULT_M_COST = 19 * 1024`, `t = 2`, `p = 1`, `out = 32`). |
 | `argon2` 0.6.0 menjalankan multi-lane (`p > 1`) secara sekuensial tanpa fitur `parallel` | D | Kode sumber `argon2-0.6.0/src/lib.rs:354-435` (`for_each_segment` tanpa wajib fitur `rayon`). |
 | Pembanding independen Python untuk `Argon2id` + `secret` tersedia di mesin ini | T | `cryptography 46.0.5` menghasilkan tag KAT RFC 9106 (`tests/kat.rs:275`) yang cocok byte-per-byte. |
+| Waktu & RAM K2-A (`19 MiB, t=2, p=1`) dan K2-B (`64 MiB, t=3, p=4`) pada `argon2` 0.6.0 (`--release`, tanpa `parallel`) di WSL | T | WSL (4 inti, RAM 1.811 MB): K2-A median 38,2 ms (min 35,6 ms, max 71,8 ms); K2-B median 195,5 ms (min 183,9 ms, max 261,7 ms), `VmHWM` 87.408 kB (~85,4 MiB), swap 0 MB. Cocok byte-per-byte dengan `cryptography 46.0.5`. |
+| Waktu & tekanan RAM Argon2id di perangkat nyata (kelas Android 7.1 RAM 2 GB / Sunmi V2 Pro) | B | Pengukuran WSL (`x86_64`) tidak mewakili CPU ARM kelas kasir maupun tekanan RAM bersamaan dengan Flutter UI dan SQLCipher. |
 | `atago-core` lolos `cargo check` untuk `aarch64-apple-ios` dengan `blake3/pure` | T | Hanya pemeriksaan kode, belum ditautkan atau dijalankan. |
 | `blake3` tanpa `pure` gagal di iOS dan Android di mesin ini | T | Butuh `xcrun` atau Android NDK `clang`. Android dengan `pure` belum dicoba. |
 | Kecepatan `blake3/pure` | B | Belum diukur. Hash tetap sama, tetapi Vektor Emas dengan fitur itu belum dijalankan. |

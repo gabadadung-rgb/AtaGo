@@ -1,8 +1,9 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::io::Write;
 
 use atago_core::argon2id::KdfParams;
-use atago_core::constants::{KDF_SECRET_LEN, VAULT_DEK_LEN};
+use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
@@ -11,6 +12,7 @@ use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_vault_platform::{FileDeviceSecret, OsEntropy, provision_secret};
 use atago_vault_store::{provision_vault, FilePinStateStore, ProvisionParams, DiskVault, constants::{PIN_STATE_FILE_NAME, DEK_BLOB_FILE_NAME}};
+use zeroize::Zeroizing;
 
 struct Cleanup(PathBuf);
 impl Drop for Cleanup {
@@ -29,7 +31,6 @@ fn temp_path(tag: &str) -> PathBuf {
     dir
 }
 
-// 1. open tidak pernah membuat rahasia baru
 #[test]
 fn open_on_missing_file_returns_unavailable_and_does_not_create() {
     let path = temp_path("missing");
@@ -41,7 +42,6 @@ fn open_on_missing_file_returns_unavailable_and_does_not_create() {
     assert!(!path.exists(), "open() tidak boleh membuat file baru");
 }
 
-// 2. Rahasia sama pada setiap panggilan
 #[test]
 fn secret_is_stable_across_calls_and_instances() {
     let path = temp_path("stable");
@@ -60,7 +60,6 @@ fn secret_is_stable_across_calls_and_instances() {
     assert_eq!(*b1, *b3, "byte harus sama antar instance");
 }
 
-// 3. Tidak ada rahasia di Debug
 #[test]
 fn debug_does_not_leak_secret_bytes() {
     let path = temp_path("debug");
@@ -79,7 +78,6 @@ fn debug_does_not_leak_secret_bytes() {
     assert!(!debug_pretty.contains(&hex_str), "Hex rahasia bocor di Debug pretty");
 }
 
-// 4. Mode file lebih longgar dari 0600 (Unix)
 #[cfg(unix)]
 #[test]
 fn open_rejects_file_with_group_or_other_bits() {
@@ -97,7 +95,6 @@ fn open_rejects_file_with_group_or_other_bits() {
     assert!(matches!(result, Err(DomainError::DeviceSecretUnavailable)));
 }
 
-// 5. Provision menolak file yang sudah ada
 #[test]
 fn provision_secret_refuses_existing_file() {
     let path = temp_path("provision");
@@ -113,7 +110,6 @@ fn provision_secret_refuses_existing_file() {
     assert_eq!(first_bytes, second_bytes, "file pertama tidak boleh berubah");
 }
 
-// 6. Entropi gagal menjadi EntropyUnavailable
 struct FailingEntropy;
 impl EntropyPort for FailingEntropy {
     fn fill(&mut self, _out: &mut [u8]) -> Result<(), DomainError> {
@@ -130,7 +126,13 @@ fn entropy_source_failure_maps_to_entropy_unavailable() {
     assert!(matches!(result, Err(DomainError::EntropyUnavailable)));
 }
 
-// 7. Integrasi: port gagal di pre-flight tidak memakan PIN attempt (ADR-0065)
+struct MissingSecretPort;
+impl DeviceSecretPort for MissingSecretPort {
+    fn device_secret(&self) -> Result<Zeroizing<[u8; 32]>, DomainError> {
+        Err(DomainError::DeviceSecretUnavailable)
+    }
+}
+
 #[test]
 fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
     let path = temp_path("integration-pin");
@@ -159,17 +161,13 @@ fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
     };
     provision_vault(&mut store.clone(), params).unwrap();
     
-    // Hapus file rahasia untuk memicu DeviceSecretUnavailable
-    fs::remove_file(&path).unwrap();
-    
     let mut disk_vault = DiskVault::open(store.clone(), 300).unwrap();
-    let result = disk_vault.unlock_with_pin(b"123456", &ctx, &FileDeviceSecret::open(path.clone()).unwrap(), MonotonicMicros(0));
+    let result = disk_vault.unlock_with_pin(b"123456", &ctx, &MissingSecretPort, MonotonicMicros(0));
     
     assert!(result.is_err());
     assert_eq!(store.load().unwrap(), StoredPinState::Provisioned { failures: 0 }, "PIN attempt tidak boleh berkurang");
 }
 
-// 8. Integrasi: unlock sukses melintasi reopen
 #[test]
 fn integration_unlock_succeeds_across_disk_vault_reopen() {
     let path = temp_path("integration-reopen");
@@ -198,14 +196,12 @@ fn integration_unlock_succeeds_across_disk_vault_reopen() {
     };
     provision_vault(&mut store.clone(), params).unwrap();
     
-    // Buka pertama
     {
         let mut vault = DiskVault::open(store.clone(), 300).unwrap();
         let out = vault.unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(0)).unwrap();
         assert_eq!(out, SubmitPinOutcome::Unlocked);
     }
     
-    // Buka kedua (reopen in-process)
     {
         let mut vault = DiskVault::open(store.clone(), 300).unwrap();
         let out = vault.unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(1)).unwrap();

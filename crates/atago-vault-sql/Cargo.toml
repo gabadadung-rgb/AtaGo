@@ -7,5 +7,5 @@ description = "AtaGO local SQLCipher database (SAD section 6, ADR-0070)"
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
-rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

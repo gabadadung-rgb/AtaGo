@@ -2,7 +2,7 @@
 
 ## Status
 
-> **Catatan (ADR-0065, 2026-11-21):** Dua uji yang mengunci status quo (`platform_error_still_consumes_an_attempt_until_p5_amends_adr_0059`, `five_platform_errors_reach_the_wipe_state_until_p5_amends_adr_0059`) diganti per ADR-0065. Kalimat "`vault_gate.rs` tidak disentuh" **tetap benar**; amandemen memilih pre-flight di `VaultSession`, bukan rollback di `VaultGate`.
+> **Catatan (ADR-0065, 2026-11-21):** Dua uji yang mengunci status quo (`platform_error_still_consumes_an_attempt_until_p5_amends_adr_0059`, `five_platform_errors_reach_the_wipe_state_until_p5_amends_adr_0059`) diganti per ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21; kini `platform_error_does_not_consume_an_attempt` dan `five_platform_errors_do_not_reach_the_wipe_state`). Kalimat "`vault_gate.rs` tidak disentuh" **tetap benar**; amandemen memilih pre-flight di `VaultSession`, bukan rollback di `VaultGate`.
 **Diterima** (2026-11-21). `scripts/gates.sh` 8/8 LULUS pada versi final berkas uji (22 uji integrasi).
 
 ADR-0064 menambah kepercayaan fungsional pada pemetaan gate ↔ open_vault. Ia tidak menambah kepercayaan kriptografis pada blob atau vault. ADR-0060 tetap Diusulkan. Fuzzing vault_blob::parse, determinisme antar mesin, tinjauan kripto independen (ADR-0060 #6), dan adapter platform nyata tetap terbuka.

@@ -1,6 +1,6 @@
 # ADR-0059: Penghitung PIN tahan restart (write-ahead) lewat port penyimpanan
 
-> **Catatan (ADR-0065, 2026-11-21):** Butir 6 (Err dari closure verifier menghabiskan satu percobaan) dipersempit untuk jalur pra-verifikasi. Butir 6 sendiri tidak dihapus; ia tetap berlaku untuk closure verifier. Lihat ADR-0065.
+> **Catatan (ADR-0065, 2026-11-21):** Butir 6 (Err dari closure verifier menghabiskan satu percobaan) dipersempit untuk jalur pra-verifikasi. Butir 6 sendiri tidak dihapus; ia tetap berlaku untuk closure verifier. Lihat ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21).
 
 ## Status
 Diterima (2026-11-20). Logika terbukti pada tiruan penyimpanan. Penyimpanan nyata belum ada, jadi

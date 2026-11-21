@@ -2,7 +2,7 @@
 
 ## Status
 
-> **Catatan (ADR-0065, 2026-11-21):** P5 dijawab oleh ADR-0065. Butir 4 (K5) tetap berlaku untuk `WrongCredentials`; kalimat "`Err` tetap menghabiskan satu percobaan" disupersede untuk pra-verifikasi. Byte blob, AAD, dan Vektor 005 tidak berubah.
+> **Catatan (ADR-0065, 2026-11-21):** P5 dijawab oleh ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21). Butir 4 (K5) tetap berlaku untuk `WrongCredentials`; kalimat "`Err` tetap menghabiskan satu percobaan" disupersede untuk pra-verifikasi. Byte blob, AAD, dan Vektor 005 tidak berubah.
 **Diterima** (2026-11-21). Diimplementasikan dan diverifikasi di mesin pengembang: build, clippy `-D warnings`, `scripts/gates.sh` 8/8, dan 11 dari 11 mutan terbunuh. Keputusan P5 tetap terbuka.
 Tidak mengubah `admit()`, Vektor Emas 001 sampai 004, sidik jari korpus, atau ADR-0059.
 

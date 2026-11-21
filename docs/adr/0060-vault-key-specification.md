@@ -2,7 +2,7 @@
 
 ## Status
 
-> **Catatan (ADR-0065, 2026-11-21):** P5 dijawab oleh ADR-0065. Status ADR ini **tetap Diusulkan**; syarat penutup #1 sampai #6 belum terpenuhi. Amandemen ini tidak membekukan byte dan tidak menutup ADR-0060.
+> **Catatan (ADR-0065, 2026-11-21):** P5 dijawab oleh ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21). Status ADR ini **tetap Diusulkan**; syarat penutup #1 sampai #6 belum terpenuhi. Amandemen ini tidak membekukan byte dan tidak menutup ADR-0060.
 **Diusulkan** (2026-11-20; diperbarui 2026-11-20 setelah keputusan pemilik SAD). Sebagian keputusan sudah
 diambil (P1, P2, P3, P4, K2, K3, K4); P5 tetap terbuka. Status tetap **Diusulkan** karena syarat penutup
 #1 sampai #6 belum terpenuhi. Keputusan di bawah berstatus **diputuskan, belum diimplementasikan**.

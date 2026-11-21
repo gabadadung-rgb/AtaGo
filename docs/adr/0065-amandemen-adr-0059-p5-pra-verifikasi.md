@@ -2,7 +2,7 @@
 
 ## Status
 
-**Diusulkan** (2026-11-21). Amandemen ini menjawab P5 pada ADR-0060 dan menutup catatan D4 pada ADR-0063. Status naik menjadi **Diterima** setelah sesi implementasi (kode Rust dan uji) lulus `scripts/gates.sh` dan mutasi, dan setelah tabel bukti di bawah tidak lagi memuat baris tingkat B untuk perilaku yang dijanjikan.
+**Diterima** (2026-11-21). Amandemen ini menjawab P5 pada ADR-0060 dan menutup catatan D4 pada ADR-0063. Implementasi (kode Rust dan uji) lulus `scripts/gates.sh` 8/8 dan mutasi; hasilnya ada di bagian "Hasil implementasi" di bawah. Baris bukti yang masih tingkat B sengaja dipertahankan dan dijelaskan di sana.
 
 Amandemen ini **tidak** mengubah:
 
@@ -81,7 +81,7 @@ Konsekuensinya: kalimat ADR-0064 "`vault_gate.rs` tidak disentuh" **tetap benar*
 - (a) menambahkan fungsi baru yang menerima `Parsed` dan `Zeroizing<[u8; 32]>` yang sudah diambil; atau
 - (b) memecah `open_vault` menjadi `parse_blob` dan `open_with_secret`.
 
-**Nama dan signature fungsi baru adalah `TODO(spec)` dan ditentukan di sesi kode.** Amandemen ini membekukan **urutan** dan **klasifikasi**, bukan API.
+**Nama dan signature fungsi baru adalah `TODO(spec)` dan ditentukan di sesi kode.** Amandemen ini membekukan **urutan** dan **klasifikasi**, bukan API. *Ditutup 2026-11-21: lihat "Hasil implementasi".*
 
 ### 6. Dampak ke ADR lain
 
@@ -166,13 +166,49 @@ Tingkat: **T** terbukti di mesin pengembang; **B** belum terbukti.
 | `after_the_wipe_state_a_correct_pin_never_reaches_open_vault` memerlukan `probe.call_count() == 0` | T | Terbaca di `vault_gate_integration.rs`. |
 | `settle` adalah satu-satunya tempat `drop_dek_if_locked(now)` dipanggil dari `unlock_with_pin` | T | Terbaca di `vault_unlock.rs`. |
 | Sifat AEAD: tag mismatch menghasilkan `WrongCredentials` | T | Terbaca di `vault_blob.rs` (`decrypt_dek`) dan ADR-0063. |
-| `Err` pra-verifikasi tidak menghitung setelah amandemen | **B** | Belum diimplementasikan. |
-| Write-ahead untuk PIN asli tetap terjaga lewat urutan baru | **B** | Perlu sesi kode + uji. |
-| `KdfFailed` menghitung (pasca-persist, tanpa rollback) | **B** | Keputusan, belum diimplementasikan. |
-| Uji baru `unlock_with_pin_at_expired_idle_drops_the_dek_before_pre_flight_fails` lulus | **B** | Belum ditulis. |
-| `scripts/gates.sh` 8/8 LULUS setelah perubahan | **B** | Belum dijalankan. |
-| Mutasi pada `vault_unlock.rs` setelah perubahan | **B** | Belum dijalankan. |
+| `Err` pra-verifikasi tidak menghitung setelah amandemen | T | `platform_error_does_not_consume_an_attempt`, `five_platform_errors_do_not_reach_the_wipe_state`, blob cacat dan KDF di luar batas: store tidak berubah. Mutan M4, M4c, M5 terbunuh. |
+| Write-ahead untuk PIN asli tetap terjaga lewat urutan baru | T | `the_device_secret_is_fetched_before_the_attempt_is_persisted` (log `[Persist(1), Persist(0)]`), 5a (`persist(next)` gagal: verifier tidak jalan), dan `vault_pin_persistence` 22 uji tidak berubah. |
+| `KdfFailed` menghitung (pasca-persist, tanpa rollback) | **B** | Terjadi di dalam closure sehingga menghitung secara konstruksi, tetapi tidak terjangkau lewat API (`KdfParams` sudah tervalidasi). Tidak ada uji dan tidak ada mutan (M8). |
+| Uji baru `unlock_with_pin_at_expired_idle_drops_the_dek_before_pre_flight_fails` lulus | T | Lulus. Mutan M2 terbunuh olehnya. |
+| `scripts/gates.sh` 8/8 LULUS setelah perubahan | T | 8/8 LULUS (2026-11-21). |
+| Mutasi pada `vault_unlock.rs` setelah perubahan | T | Lihat tabel mutasi di bawah. M1 setara, M8 tingkat B, sisanya terbunuh. |
 | Zeroize nyata setelah `drop` | **B** | Butuh `unsafe`/`miri`; sama seperti ADR-0063 dan ADR-0064. |
+
+## Hasil implementasi (2026-11-21)
+
+Berkas yang berubah: `src/vault_blob.rs`, `src/vault_unlock.rs`, `tests/vault_gate_integration.rs`. Tidak disentuh: `vault_gate.rs`, `pin_attempt_store.rs`, `vault_pin_persistence.rs`, `vault_gate.rs` (uji), `vault_blob_golden.rs`, `Cargo.toml`, `Cargo.lock`. `cargo tree -d` kosong.
+
+**Penutupan `TODO(spec)` Keputusan 5** (opsi b, semuanya `pub(crate)`, hanya untuk `VaultSession`, tidak naik ke `pub` tanpa ADR):
+- `ParsedBlob`, `parse_vault_blob(&[u8]) -> Result<ParsedBlob, DomainError>`.
+- `open_parsed(ParsedBlob, password: &[u8], &VaultContext, device_secret: &[u8; KDF_SECRET_LEN]) -> Result<OpenOutcome, DomainError>`; tidak memanggil port.
+- `open_vault` tetap publik: `parse_vault_blob` + `device_secret()` + `open_parsed`. Perilakunya tidak berubah (`vault_blob_golden` 9 uji tetap hijau).
+- `VaultSession::preflight` (privat) menjalankan urutan Keputusan 2; rahasia dipegang `Zeroizing` dan hanya dipinjamkan ke `open_parsed`.
+
+**Uji.** Selisih dari tabel Keputusan 7: 6 uji berubah, 1 patokan tidak berubah, dan 4 uji baru (bukan 1), yaitu `unlock_with_pin_at_expired_idle_...`, `in_the_wipe_state_a_malformed_blob_reports_pin_wipe_required` (penjaga M7), `unlock_with_pin_with_failed_write_ahead_...`, dan `preflight_failure_on_open_unexpired_vault_keeps_the_dek`. `vault_gate_integration`: 22 menjadi 26. Total uji Rust (fitur `foundation-ed25519`, termasuk doctest): 534 pada `4a62920`, 538 sesudahnya.
+
+**Mutasi** (`vault_unlock.rs`, dijalankan terhadap suite integrasi, berkas dipulihkan dan terkonfirmasi identik):
+
+| Mutan | Hasil | Catatan |
+|---|---|---|
+| M1 tukar `drop_dek_if_locked` dan cek wipe | Setara | Jika wipe diperlukan, gate sudah terkunci dan DEK sudah dibuang oleh `sync_to`/`settle`. Dinilai lewat penalaran, bukan bukti formal. |
+| M2 tanpa `drop_dek_if_locked` di preflight | Terbunuh | uji idle kedaluwarsa |
+| M3 `device_secret()` dua kali | Terbunuh | tiga uji `call_count` |
+| M4 port sebelum parse | Terbunuh | uji blob cacat dan KDF di luar batas |
+| M4c galat parse ditunda ke closure | Terbunuh | empat uji |
+| M5 port dipanggil di dalam closure | Terbunuh | dua uji device-secret |
+| M6 cek wipe sesudah pra-verifikasi | Terbunuh | patokan dan `in_the_wipe_state_...` |
+| M7 cek wipe sesudah parse, sebelum port | Terbunuh | hanya oleh `in_the_wipe_state_...` |
+| M8 `KdfFailed` | Tingkat B | tidak terjangkau lewat API |
+| M9 closure memanggil `open_vault` | Terbunuh | asersi `call_count() == 1` di dua uji device-secret |
+
+M9 dan M4c pada percobaan pertama bermasalah pada skrip mutan (impor dan nama mutan yang keliru), lalu ditulis ulang; hasil di atas adalah hasil putaran yang sah.
+
+**Batas bukti (jujur).**
+- Fase merah: 9 dari 26 uji gagal sebelum kode diubah. `in_the_wipe_state_...` tidak merah karena kode lama menolak wipe-state lebih dulu; ia hanya penjaga mutan M7, bukan red-green.
+- Semua bukti memakai `FakeStore` dan tiruan port. Perilaku pada penyimpanan dan platform nyata belum terbukti.
+- Zeroize nyata setelah `drop` tetap tingkat B (butuh `unsafe` atau `miri`); satu salinan `[u8; 32]` sementara mungkin ada di tumpukan.
+- Mutan dipilih tangan; ini bukan pengganti fuzzing. Satu mesin, satu build.
+- ADR-0060 tetap **Diusulkan**; ini tidak menambah kepercayaan kriptografis pada blob atau vault.
 
 ## Alternatif ditolak
 

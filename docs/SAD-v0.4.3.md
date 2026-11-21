@@ -1,6 +1,6 @@
 # System Architecture Document (SAD): AtaGO Platform
 
-> **Catatan (ADR-0065, 2026-11-21):** P5 (keystore gagal bukan PIN salah) dijawab oleh ADR-0065. Byte blob, AAD, Vektor Emas 005, dan admit() tidak berubah.
+> **Catatan (ADR-0065, 2026-11-21):** P5 (keystore gagal bukan PIN salah) dijawab oleh ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21). Byte blob, AAD, Vektor Emas 005, dan admit() tidak berubah.
 
 **Versi dokumen:** 0.4.3 (terintegrasi)
 **Menggantikan:** SAD v0.4.2. Berkas `docs/SAD-v0.4.2.md` tidak diubah dan dipertahankan sebagai riwayat.

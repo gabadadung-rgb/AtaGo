@@ -87,3 +87,8 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - Batas: tag BLAKE3 bukan MAC. Rollback berkas tidak dilawan (ADR-0059). Urutan `sync_all` hanya terbukti lewat catatan panggilan di WSL.
 - Langkah 4 tetap **Berjalan**: penyimpanan nyata belum terhubung ke `VaultGate`, dan adapter platform nyata belum ada.
 - Syarat sebelum ADR-0066 menjadi Diterima (Irisan 4B): jalankan suite kontrak ADR-0059 terhadap `FilePinStateStore`, putuskan dan uji urutan penyiapan (`persist(0)` sebelum blob ditulis), perluas mutan ke logika slot, ukur `sync` direktori induk, dan tambah simulasi crash proses.
+
+## Irisan 4B: kontrak, penyiapan, crash, dan mutasi penuh vault-store (ADR-0066, ADR-0067)
+- Implementasi `provision_vault` (`provision.rs`, urutan tahan crash: `persist(0)` sebelum menulis `vault_dek.blob`) dengan varian galat `DomainError::VaultAlreadyProvisioned` (ADR-0067), serta integrasi sesi disk nyata (`session.rs`).
+- Bukti: 53 tes `atago-vault-store` hijau (14 unit, 14 `state_store`, 10 `io_order`, 5 `vault_session_disk`, 4 `crash_simulation`, 4 `wipe`, 2 `store_contract`), 12/12 mutan terbunuh lewat `scripts/mutation_check_vault_store.sh` (`VS01`–`VS12`, laporan `docs/adr/0066-mutation-report.txt`), dan `scripts/gates.sh` 8/8 gerbang hijau.
+- Sisa pekerjaan Langkah 4 sebelum status menjadi **Selesai**: adapter platform nyata (`DeviceSecretPort`, `EntropyPort`, penyimpanan kunci privat aktor di keystore), pembungkus penyimpanan terenkripsi **SQLCipher** memakai DEK dari `VaultSession` (dengan *zeroize* saat *idle lock* / ganti *shift*), serta alur `record_*` yang terikat pada sesi vault aktif.

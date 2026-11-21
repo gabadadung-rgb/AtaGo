@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use atago_core::constants::KDF_SECRET_LEN;
 use atago_core::error::DomainError;

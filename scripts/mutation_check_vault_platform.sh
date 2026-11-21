@@ -70,8 +70,8 @@ mutants = [
     (
         "VP04",
         "crates/atago-vault-platform/src/os_entropy.rs",
-        "getrandom::getrandom(out).map_err(|_| DomainError::EntropyUnavailable)",
-        "let _ = getrandom::getrandom(out); Ok(())",
+        "\(self.source\)(out)",
+        "let _ = (self.source)(out); Ok(())",
         "fill gagal menjadi panic/Ok bukan EntropyUnavailable",
     ),
     (

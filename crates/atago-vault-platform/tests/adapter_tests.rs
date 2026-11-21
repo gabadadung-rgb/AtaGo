@@ -130,9 +130,16 @@ fn entropy_source_failure_maps_to_entropy_unavailable() {
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
     
+    // Uji provision_secret dengan port yang gagal
     let mut entropy = FailingEntropy;
     let result = provision_secret(path, &mut entropy);
     assert!(matches!(result, Err(DomainError::EntropyUnavailable)));
+
+    // Uji OsEntropy secara langsung (menutup mutan VP04)
+    let mut os_entropy = OsEntropy::with_source(|_| Err(DomainError::EntropyUnavailable));
+    let mut buf = [0u8; 32];
+    let res = os_entropy.fill(&mut buf);
+    assert!(matches!(res, Err(DomainError::EntropyUnavailable)));
 }
 
 struct MissingSecretPort;

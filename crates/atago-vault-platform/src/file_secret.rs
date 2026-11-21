@@ -22,7 +22,7 @@ impl FileDeviceSecret {
     pub fn open(path: PathBuf) -> Result<Self, DomainError> {
         // 1. Cek keberadaan dan panjang file
         let meta = fs::metadata(&path).map_err(|_| DomainError::DeviceSecretUnavailable)?;
-        if meta.len() != KDF_SECRET_LEN as u64 {
+        if !meta.is_file() || meta.len() != KDF_SECRET_LEN as u64 {
             return Err(DomainError::DeviceSecretUnavailable);
         }
 

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::io::Write;
 
 use atago_core::argon2id::KdfParams;
 use atago_core::constants::VAULT_DEK_LEN;
@@ -14,27 +13,27 @@ use atago_vault_platform::{FileDeviceSecret, OsEntropy, provision_secret};
 use atago_vault_store::{provision_vault, FilePinStateStore, ProvisionParams, DiskVault, constants::{PIN_STATE_FILE_NAME, DEK_BLOB_FILE_NAME}};
 use zeroize::Zeroizing;
 
-struct Cleanup(PathBuf);
-impl Drop for Cleanup {
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-        let _ = fs::remove_file(self.0.with_file_name(PIN_STATE_FILE_NAME));
-        let _ = fs::remove_file(self.0.with_file_name(DEK_BLOB_FILE_NAME));
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn temp_path(tag: &str) -> PathBuf {
+fn temp_dir(tag: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    dir.push(format!("atago-vault-platform-{pid}-{nanos}-{tag}.secret"));
+    dir.push(format!("atago-vault-platform-{pid}-{nanos}-{tag}"));
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 #[test]
 fn open_on_missing_file_returns_unavailable_and_does_not_create() {
-    let path = temp_path("missing");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("missing");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
     assert!(!path.exists());
 
     let result = FileDeviceSecret::open(path.clone());
@@ -44,8 +43,10 @@ fn open_on_missing_file_returns_unavailable_and_does_not_create() {
 
 #[test]
 fn secret_is_stable_across_calls_and_instances() {
-    let path = temp_path("stable");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("stable");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -62,8 +63,10 @@ fn secret_is_stable_across_calls_and_instances() {
 
 #[test]
 fn debug_does_not_leak_secret_bytes() {
-    let path = temp_path("debug");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("debug");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -82,8 +85,10 @@ fn debug_does_not_leak_secret_bytes() {
 #[test]
 fn open_rejects_file_with_group_or_other_bits() {
     use std::os::unix::fs::PermissionsExt;
-    let path = temp_path("mode");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("mode");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -97,8 +102,10 @@ fn open_rejects_file_with_group_or_other_bits() {
 
 #[test]
 fn provision_secret_refuses_existing_file() {
-    let path = temp_path("provision");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("provision");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
     
@@ -119,8 +126,10 @@ impl EntropyPort for FailingEntropy {
 
 #[test]
 fn entropy_source_failure_maps_to_entropy_unavailable() {
-    let path = temp_path("entropy-fail");
-    let _guard = Cleanup(path.clone());
+    let dir = temp_dir("entropy-fail");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    
     let mut entropy = FailingEntropy;
     let result = provision_secret(path, &mut entropy);
     assert!(matches!(result, Err(DomainError::EntropyUnavailable)));
@@ -135,16 +144,16 @@ impl DeviceSecretPort for MissingSecretPort {
 
 #[test]
 fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
-    let path = temp_path("integration-pin");
-    let _guard = Cleanup(path.clone());
-    
-    let pin_path = path.with_file_name(PIN_STATE_FILE_NAME);
-    let dek_path = path.with_file_name(DEK_BLOB_FILE_NAME);
+    let dir = temp_dir("integration-pin");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    let pin_path = dir.join(PIN_STATE_FILE_NAME);
+    let dek_path = dir.join(DEK_BLOB_FILE_NAME);
     
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
-    let store = FilePinStateStore::open(pin_path.clone(), dek_path.clone(), atago_vault_store::io::StdIo);
+    let store = FilePinStateStore::open(pin_path, dek_path, atago_vault_store::io::StdIo);
     let device_id = [0u8; 16];
     let tenant_id = [0u8; 16];
     let ctx = VaultContext { device_id: &device_id, tenant_id: &tenant_id };
@@ -170,11 +179,11 @@ fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
 
 #[test]
 fn integration_unlock_succeeds_across_disk_vault_reopen() {
-    let path = temp_path("integration-reopen");
-    let _guard = Cleanup(path.clone());
-    
-    let pin_path = path.with_file_name(PIN_STATE_FILE_NAME);
-    let dek_path = path.with_file_name(DEK_BLOB_FILE_NAME);
+    let dir = temp_dir("integration-reopen");
+    let _guard = CleanupDir(dir.clone());
+    let path = dir.join("device.secret");
+    let pin_path = dir.join(PIN_STATE_FILE_NAME);
+    let dek_path = dir.join(DEK_BLOB_FILE_NAME);
     
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();

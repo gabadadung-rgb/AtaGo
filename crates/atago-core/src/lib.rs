@@ -52,6 +52,7 @@ pub mod step_up_check;
 pub mod type_registry;
 pub mod vault_blob;
 pub mod vault_gate;
+pub mod vault_unlock;
 
 // Check #5 exists (ADR-0036), so admit() and the decide stage are always compiled. Only the
 // `Foundation` profile, which skips #5, stays behind the feature (see `admit_profile`).

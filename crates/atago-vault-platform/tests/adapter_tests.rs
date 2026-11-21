@@ -9,8 +9,11 @@ use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, EntropyPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
-use atago_vault_platform::{FileDeviceSecret, OsEntropy, provision_secret};
-use atago_vault_store::{provision_vault, FilePinStateStore, ProvisionParams, DiskVault, constants::{PIN_STATE_FILE_NAME, DEK_BLOB_FILE_NAME}};
+use atago_vault_platform::{provision_secret, FileDeviceSecret, OsEntropy};
+use atago_vault_store::{
+    constants::{DEK_BLOB_FILE_NAME, PIN_STATE_FILE_NAME},
+    provision_vault, DiskVault, FilePinStateStore, ProvisionParams,
+};
 use zeroize::Zeroizing;
 
 struct CleanupDir(PathBuf);
@@ -23,7 +26,10 @@ impl Drop for CleanupDir {
 fn temp_dir(tag: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     dir.push(format!("atago-vault-platform-{pid}-{nanos}-{tag}"));
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -46,7 +52,7 @@ fn secret_is_stable_across_calls_and_instances() {
     let dir = temp_dir("stable");
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -66,7 +72,7 @@ fn debug_does_not_leak_secret_bytes() {
     let dir = temp_dir("debug");
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -75,10 +81,16 @@ fn debug_does_not_leak_secret_bytes() {
     let debug_pretty = format!("{:#?}", secret);
 
     let bytes = secret.device_secret().unwrap();
-    let hex_str = bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
-    
+    let hex_str = bytes
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>();
+
     assert!(!debug_str.contains(&hex_str), "Hex rahasia bocor di Debug");
-    assert!(!debug_pretty.contains(&hex_str), "Hex rahasia bocor di Debug pretty");
+    assert!(
+        !debug_pretty.contains(&hex_str),
+        "Hex rahasia bocor di Debug pretty"
+    );
 }
 
 #[cfg(unix)]
@@ -88,7 +100,7 @@ fn open_rejects_file_with_group_or_other_bits() {
     let dir = temp_dir("mode");
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
@@ -105,16 +117,19 @@ fn provision_secret_refuses_existing_file() {
     let dir = temp_dir("provision");
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
-    
+
     let first_bytes = fs::read(&path).unwrap();
     let err = provision_secret(path.clone(), &mut entropy);
     assert!(err.is_err(), "provision_secret kedua harus gagal");
-    
+
     let second_bytes = fs::read(&path).unwrap();
-    assert_eq!(first_bytes, second_bytes, "file pertama tidak boleh berubah");
+    assert_eq!(
+        first_bytes, second_bytes,
+        "file pertama tidak boleh berubah"
+    );
 }
 
 struct FailingEntropy;
@@ -129,7 +144,7 @@ fn entropy_source_failure_maps_to_entropy_unavailable() {
     let dir = temp_dir("entropy-fail");
     let _guard = CleanupDir(dir.clone());
     let path = dir.join("device.secret");
-    
+
     // Uji provision_secret dengan port yang gagal
     let mut entropy = FailingEntropy;
     let result = provision_secret(path, &mut entropy);
@@ -156,17 +171,20 @@ fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
     let path = dir.join("device.secret");
     let pin_path = dir.join(PIN_STATE_FILE_NAME);
     let dek_path = dir.join(DEK_BLOB_FILE_NAME);
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
     let store = FilePinStateStore::open(pin_path, dek_path, atago_vault_store::io::StdIo);
     let device_id = [0u8; 16];
     let tenant_id = [0u8; 16];
-    let ctx = VaultContext { device_id: &device_id, tenant_id: &tenant_id };
+    let ctx = VaultContext {
+        device_id: &device_id,
+        tenant_id: &tenant_id,
+    };
     let secret_port = FileDeviceSecret::open(path.clone()).unwrap();
     let dek = [1u8; VAULT_DEK_LEN];
-    
+
     let params = ProvisionParams {
         dek: &dek,
         pin: b"123456",
@@ -176,12 +194,17 @@ fn integration_unlock_does_not_spend_pin_attempt_on_device_secret_failure() {
         entropy: &mut entropy,
     };
     provision_vault(&mut store.clone(), params).unwrap();
-    
+
     let mut disk_vault = DiskVault::open(store.clone(), 300).unwrap();
-    let result = disk_vault.unlock_with_pin(b"123456", &ctx, &MissingSecretPort, MonotonicMicros(0));
-    
+    let result =
+        disk_vault.unlock_with_pin(b"123456", &ctx, &MissingSecretPort, MonotonicMicros(0));
+
     assert!(result.is_err());
-    assert_eq!(store.load().unwrap(), StoredPinState::Provisioned { failures: 0 }, "PIN attempt tidak boleh berkurang");
+    assert_eq!(
+        store.load().unwrap(),
+        StoredPinState::Provisioned { failures: 0 },
+        "PIN attempt tidak boleh berkurang"
+    );
 }
 
 #[test]
@@ -191,17 +214,20 @@ fn integration_unlock_succeeds_across_disk_vault_reopen() {
     let path = dir.join("device.secret");
     let pin_path = dir.join(PIN_STATE_FILE_NAME);
     let dek_path = dir.join(DEK_BLOB_FILE_NAME);
-    
+
     let mut entropy = OsEntropy::new();
     provision_secret(path.clone(), &mut entropy).unwrap();
 
     let store = FilePinStateStore::open(pin_path, dek_path, atago_vault_store::io::StdIo);
     let device_id = [0u8; 16];
     let tenant_id = [0u8; 16];
-    let ctx = VaultContext { device_id: &device_id, tenant_id: &tenant_id };
+    let ctx = VaultContext {
+        device_id: &device_id,
+        tenant_id: &tenant_id,
+    };
     let secret_port = FileDeviceSecret::open(path).unwrap();
     let dek = [2u8; VAULT_DEK_LEN];
-    
+
     let params = ProvisionParams {
         dek: &dek,
         pin: b"123456",
@@ -211,16 +237,20 @@ fn integration_unlock_succeeds_across_disk_vault_reopen() {
         entropy: &mut entropy,
     };
     provision_vault(&mut store.clone(), params).unwrap();
-    
+
     {
         let mut vault = DiskVault::open(store.clone(), 300).unwrap();
-        let out = vault.unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(0)).unwrap();
+        let out = vault
+            .unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(0))
+            .unwrap();
         assert_eq!(out, SubmitPinOutcome::Unlocked);
     }
-    
+
     {
         let mut vault = DiskVault::open(store.clone(), 300).unwrap();
-        let out = vault.unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(1)).unwrap();
+        let out = vault
+            .unlock_with_pin(b"123456", &ctx, &secret_port, MonotonicMicros(1))
+            .unwrap();
         assert_eq!(out, SubmitPinOutcome::Unlocked);
     }
 }

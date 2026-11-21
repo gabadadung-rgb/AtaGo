@@ -8,6 +8,12 @@ pub struct OsEntropy {
     source: EntropySource,
 }
 
+impl Default for OsEntropy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OsEntropy {
     pub fn new() -> Self {
         Self {

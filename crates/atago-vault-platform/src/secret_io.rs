@@ -7,13 +7,13 @@ use std::path::Path;
 pub fn create_new_secret_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    
+
     opts.open(path)
 }
 

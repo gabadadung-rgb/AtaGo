@@ -13,7 +13,9 @@ pub struct FileDeviceSecret {
 
 impl std::fmt::Debug for FileDeviceSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileDeviceSecret").field("path", &self.path).finish()
+        f.debug_struct("FileDeviceSecret")
+            .field("path", &self.path)
+            .finish()
     }
 }
 
@@ -43,7 +45,8 @@ impl DeviceSecretPort for FileDeviceSecret {
     fn device_secret(&self) -> Result<Zeroizing<[u8; 32]>, DomainError> {
         let mut file = File::open(&self.path).map_err(|_| DomainError::DeviceSecretUnavailable)?;
         let mut buf = Zeroizing::new([0u8; KDF_SECRET_LEN]);
-        file.read_exact(buf.as_mut()).map_err(|_| DomainError::DeviceSecretUnavailable)?;
+        file.read_exact(buf.as_mut())
+            .map_err(|_| DomainError::DeviceSecretUnavailable)?;
         Ok(buf)
     }
 }

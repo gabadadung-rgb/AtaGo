@@ -10,7 +10,11 @@ use crate::secret_io;
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let dir_path = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let dir_path = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     #[cfg(unix)]
     {
         std::fs::File::open(dir_path)?.sync_all()
@@ -43,7 +47,7 @@ pub fn provision_secret(path: PathBuf, entropy: &mut impl EntropyPort) -> Result
         Ok(())
     })();
 
-    if let Err(_) = write_res {
+    if write_res.is_err() {
         secret_io::abort_and_wipe_file(&path, file);
         return Err(DomainError::DeviceSecretUnavailable);
     }

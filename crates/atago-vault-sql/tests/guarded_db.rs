@@ -367,3 +367,30 @@ fn reopen_keeps_earlier_data_and_the_chain() {
 
     assert_eq!(count_rows(&tmp, "local_events"), "2");
 }
+
+// 16. RC04: the write lock is taken at BEGIN (IMMEDIATE), before the stored head is read.
+// Another connection holds the write lock. With IMMEDIATE the record fails at BEGIN
+// (DatabaseFailed). With DEFERRED it would get past BEGIN, read the head and report a mismatch.
+#[test]
+fn record_takes_the_write_lock_before_reading_the_head() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("immediate");
+    let mut g = GuardedDb::open(&tmp.0, &mut s, t(0)).unwrap();
+    let first = preimage(0x11, &Hash32::ZERO).unwrap();
+    rec(&mut g, &mut s, t(1), 0x11, &first).unwrap();
+    let stale = preimage(0x12, &Hash32::ZERO).unwrap();
+
+    let other = atago_vault_sql::LocalDb::open(&tmp.0, &common::DEK).unwrap();
+    other.execute("BEGIN IMMEDIATE;").unwrap();
+    let blocked = rec(&mut g, &mut s, t(2), 0x12, &stale);
+    other.execute("ROLLBACK;").unwrap();
+
+    assert_eq!(blocked, Err(DomainError::DatabaseFailed));
+    // Same input without the competing lock: the data really is a stale head.
+    assert_eq!(
+        rec(&mut g, &mut s, t(3), 0x12, &stale),
+        Err(DomainError::LocalDeviceHeadMismatch)
+    );
+    assert_eq!(count_rows(&tmp, "local_events"), "1");
+}

@@ -11,6 +11,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod record;
 pub mod schema;
 
 use atago_core::error::DomainError;

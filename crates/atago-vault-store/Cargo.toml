@@ -1,0 +1,10 @@
+[package]
+name = "atago-vault-store"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO durable PIN attempt store and vault DEK blob (ADR-0066)"
+
+[dependencies]
+atago-core = { path = "../atago-core" }
+blake3 = "1.8.7"

@@ -126,7 +126,8 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidVaultBlob
         | DomainError::DeviceSecretUnavailable
         | DomainError::EntropyUnavailable
-        | DomainError::VaultSealFailed => RejectCode::Malformed,
+        | DomainError::VaultSealFailed
+        | DomainError::VaultWipeFailed => RejectCode::Malformed,
     }
 }
 

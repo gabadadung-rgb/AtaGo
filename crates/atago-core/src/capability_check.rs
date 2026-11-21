@@ -63,7 +63,8 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidVaultBlob
         | DomainError::DeviceSecretUnavailable
         | DomainError::EntropyUnavailable
-        | DomainError::VaultSealFailed => FORBIDDEN,
+        | DomainError::VaultSealFailed
+        | DomainError::VaultWipeFailed => FORBIDDEN,
     }
 }
 

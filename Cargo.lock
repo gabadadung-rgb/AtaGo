@@ -46,6 +46,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-vault-store"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+ "blake3",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

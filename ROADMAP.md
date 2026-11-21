@@ -79,3 +79,11 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - Fixture: `hitung_vektor_tahap_c.py` dan `hitung_vektor_tahap_d.py` menulis `tests/vector_tahap_c/mod.rs` dan `tests/vector_tahap_d/mod.rs`.
 - Pengerasan #10 (`32f6057`, `e3f8191`, ADR-0048): `admit_check_10_balance.rs` (5 uji), mutasi 42 mutan (36 terbunuh, 5 dinilai setara lewat penalaran, V33 ditutup, W1 sampai W6 terbunuh). Gerbang pengembangan: 48 biner, 384 lulus, 3 diabaikan, dua putaran. #10 Selesai untuk cakupan mutan ini.
 - ADR-0047: dua gerbang mesin. Skrip masuk tunggal `scripts/gates.sh` dan hook pre-push dibuat di ADR-0049; penegak resminya tetap CI Langkah 7.
+
+## Irisan 4A: penyimpanan tahan lama penghitung PIN (ADR-0066, Diusulkan)
+- Crate `atago-vault-store`: `FilePinStateStore` (dua slot A/B, `pin_state.bin` 8192 byte), `reconcile_wipe` (timpa nol, `sync_all`, hapus), port `StoreIo`. Varian galat baru `DomainError::VaultWipeFailed`.
+- Bukti: 36 tes (14 unit, 11 disk nyata, 4 wipe, 7 urutan I/O), tiga mutan `sync_all` terbunuh pada asersi, clippy `-D warnings` bersih, `scripts/gates.sh` 8 gerbang hijau.
+- Belum: ADR-0066 masih Diusulkan (menunggu persetujuan pemilik), integrasi dengan `VaultGate` dan `VaultSession` memakai berkas nyata, simulasi crash proses, gerbang `gates.sh` untuk crate ini (clippy dan test saat ini hanya `atago-core`).
+- Batas: tag BLAKE3 bukan MAC. Rollback berkas tidak dilawan (ADR-0059). Urutan `sync_all` hanya terbukti lewat catatan panggilan di WSL.
+- Langkah 4 tetap **Berjalan**: penyimpanan nyata belum terhubung ke `VaultGate`, dan adapter platform nyata belum ada.
+- Syarat sebelum ADR-0066 menjadi Diterima (Irisan 4B): jalankan suite kontrak ADR-0059 terhadap `FilePinStateStore`, putuskan dan uji urutan penyiapan (`persist(0)` sebelum blob ditulis), perluas mutan ke logika slot, ukur `sync` direktori induk, dan tambah simulasi crash proses.

@@ -50,6 +50,8 @@ pub enum DomainError {
     EntropyUnavailable,
     /// Sealing the vault key failed (ADR-0063; practically unreachable with typed inputs).
     VaultSealFailed,
+    /// Wiping the wrapped DEK blob failed: overwrite, sync, or remove (ADR-0066).
+    VaultWipeFailed,
 }
 
 impl fmt::Display for DomainError {
@@ -123,6 +125,10 @@ impl fmt::Display for DomainError {
             Self::VaultSealFailed => write!(
                 f,
                 "Kunci vault belum dapat disimpan dengan aman, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::VaultWipeFailed => write!(
+                f,
+                "Kunci vault yang tersimpan belum dapat dihapus dengan tuntas, sehingga proses belum dilanjutkan. Silakan coba lagi."
             ),
         }
     }

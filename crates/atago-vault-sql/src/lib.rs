@@ -11,6 +11,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod guarded;
 pub mod record;
 pub mod schema;
 

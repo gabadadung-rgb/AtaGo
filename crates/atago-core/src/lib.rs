@@ -31,6 +31,7 @@ pub mod device_chain_check;
 pub mod device_head;
 pub mod device_known_check;
 pub mod device_mldsa_sig_check;
+pub mod device_preimage;
 pub mod device_record;
 pub mod device_sig_check;
 pub mod device_status_check;

@@ -66,7 +66,12 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::VaultSealFailed
         | DomainError::VaultWipeFailed
         | DomainError::VaultAlreadyProvisioned => FORBIDDEN,
-        DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt | DomainError::DatabaseFailed => FORBIDDEN,
+        // Local chain errors (Irisan 4E-2) never come from certificate checks; fail closed anyway.
+        DomainError::DatabaseUnavailable
+        | DomainError::DatabaseCorrupt
+        | DomainError::DatabaseFailed
+        | DomainError::LocalDeviceHeadMismatch
+        | DomainError::EventIdMismatch => FORBIDDEN,
     }
 }
 

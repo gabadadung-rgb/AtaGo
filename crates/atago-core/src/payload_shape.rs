@@ -129,7 +129,12 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::VaultSealFailed
         | DomainError::VaultWipeFailed
         | DomainError::VaultAlreadyProvisioned => RejectCode::Malformed,
-        DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt | DomainError::DatabaseFailed => RejectCode::Malformed,
+        // Local chain errors (Irisan 4E-2) never come from the decoder either.
+        DomainError::DatabaseUnavailable
+        | DomainError::DatabaseCorrupt
+        | DomainError::DatabaseFailed
+        | DomainError::LocalDeviceHeadMismatch
+        | DomainError::EventIdMismatch => RejectCode::Malformed,
     }
 }
 

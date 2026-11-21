@@ -60,6 +60,12 @@ pub enum DomainError {
     DatabaseCorrupt,
     /// A statement on the local database failed (ADR-0070).
     DatabaseFailed,
+    /// `device_prev_hash` in the preimage differs from the stored local device head
+    /// (SAD 4.2 and 4.6, Irisan 4E-2).
+    LocalDeviceHeadMismatch,
+    /// `event_id` in the preimage differs from the `event_id` given by the caller
+    /// (SAD 4.2, Irisan 4E-2).
+    EventIdMismatch,
 }
 
 impl fmt::Display for DomainError {
@@ -153,6 +159,14 @@ impl fmt::Display for DomainError {
             Self::DatabaseFailed => write!(
                 f,
                 "Perintah pada basis data lokal belum berhasil, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::LocalDeviceHeadMismatch => write!(
+                f,
+                "Urutan rantai event perangkat belum cocok dengan catatan lokal, sehingga event belum disimpan. Silakan coba lagi atau hubungi pemilik usaha bila berulang."
+            ),
+            Self::EventIdMismatch => write!(
+                f,
+                "Identitas event pada data yang ditandatangani belum sama dengan identitas yang diberikan, sehingga event belum disimpan. Silakan coba lagi."
             ),
         }
     }

@@ -21,4 +21,4 @@ for v in GATE_CMD_FMT GATE_CMD_PROD GATE_CMD_PROD_FAST GATE_CMD_CLIPPY GATE_CMD_
   unset "$v"
 done
 
-bash scripts/gates.sh --fast
+bash scripts/gates.sh

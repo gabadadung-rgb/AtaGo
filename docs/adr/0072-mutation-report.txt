@@ -1,0 +1,21 @@
+=== Laporan Uji Mutasi Irisan 4E-2 (ADR-0072) ===
+[DP01] KILLED        (harap KILLED) | crates/atago-core/src/device_preimage.rs | cek panjang: < jadi <=
+[DP02] KILLED        (harap KILLED) | crates/atago-core/src/device_preimage.rs | event_id dibaca dari offset 0
+[DP03] KILLED        (harap KILLED) | crates/atago-core/src/device_preimage.rs | device_prev_hash dibaca dari offset event_id
+[DP04] KILLED        (harap KILLED) | crates/atago-core/src/device_preimage.rs | cek panjang dibuang (panjang 71 harus tetap ditolak)
+[GD01] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | gerbang require_unlocked dibuang
+[GD02] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | koneksi tidak ditutup saat gerbang menolak
+[GD03] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | touch setelah commit dibuang
+[GD04] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | sync_lock tidak menutup koneksi
+[GD05] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | ganti shift tidak menutup koneksi
+[GD06] KILLED        (harap KILLED) | crates/atago-vault-sql/src/guarded.rs | record memakai record_event tanpa cek rantai
+[GD07] SURVIVED      (harap EQUIVALENT) | crates/atago-vault-sql/src/guarded.rs | touch gagal tidak menutup koneksi: jalur tak terjangkau (now sama dengan yang lolos gerbang)
+[RC01] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | cek event_id dibuang
+[RC02] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | perbandingan kepala dibalik
+[RC03] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | genesis tanpa kepala tersimpan bukan nol
+[RC04] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | BEGIN IMMEDIATE jadi DEFERRED
+[RC05] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | huruf besar diterima pada kepala tersimpan
+[RC06] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | cek panjang 64 karakter dibuang
+[RC07] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | kepala baru tidak ditulis
+[RC08] KILLED        (harap KILLED) | crates/atago-vault-sql/src/record.rs | urutan cek event_id dan kepala ditukar
+TOTAL=19 KILLED=18 SURVIVED=1 COMPILE_ERROR=0 TIDAK_SESUAI=0

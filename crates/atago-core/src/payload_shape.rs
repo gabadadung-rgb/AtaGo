@@ -129,6 +129,7 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::VaultSealFailed
         | DomainError::VaultWipeFailed
         | DomainError::VaultAlreadyProvisioned => RejectCode::Malformed,
+        DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt | DomainError::DatabaseFailed => RejectCode::Malformed,
     }
 }
 

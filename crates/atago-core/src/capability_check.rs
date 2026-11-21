@@ -66,6 +66,7 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::VaultSealFailed
         | DomainError::VaultWipeFailed
         | DomainError::VaultAlreadyProvisioned => FORBIDDEN,
+        DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt | DomainError::DatabaseFailed => FORBIDDEN,
     }
 }
 

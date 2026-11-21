@@ -30,6 +30,9 @@ import json
 import sys
 
 ALLOWED_EXPRESSIONS = {
+    "Zlib",
+    "MIT AND BSD-3-Clause AND blessing AND WTFPL",
+    "BSD-2-Clause OR Apache-2.0 OR MIT",
     "(MIT OR Apache-2.0) AND Unicode-3.0",
     "Apache-2.0 OR MIT",
     "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
@@ -42,7 +45,7 @@ ALLOWED_EXPRESSIONS = {
     "MIT/Apache-2.0",
     "Unlicense OR MIT",
 }
-LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform"}
+LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql"}
 
 try:
     packages = json.load(sys.stdin)["packages"]

@@ -54,6 +54,12 @@ pub enum DomainError {
     VaultWipeFailed,
     /// The vault is already provisioned; re-provisioning is refused (ADR-0067).
     VaultAlreadyProvisioned,
+    /// The local database could not be opened, or the key was rejected (ADR-0070, fail-closed).
+    DatabaseUnavailable,
+    /// The local database file is corrupt (ADR-0070).
+    DatabaseCorrupt,
+    /// A statement on the local database failed (ADR-0070).
+    DatabaseFailed,
 }
 
 impl fmt::Display for DomainError {
@@ -135,6 +141,18 @@ impl fmt::Display for DomainError {
             Self::VaultAlreadyProvisioned => write!(
                 f,
                 "Vault sudah terprovisi sebelumnya, sehingga penyiapan ulang tidak dilakukan."
+            ),
+            Self::DatabaseUnavailable => write!(
+                f,
+                "Basis data lokal belum dapat dibuka, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::DatabaseCorrupt => write!(
+                f,
+                "Berkas basis data lokal rusak atau tidak utuh, sehingga belum dibuka."
+            ),
+            Self::DatabaseFailed => write!(
+                f,
+                "Perintah pada basis data lokal belum berhasil, sehingga proses belum dilanjutkan. Silakan coba lagi."
             ),
         }
     }

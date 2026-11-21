@@ -70,7 +70,7 @@ mutants = [
     (
         "VP04",
         "crates/atago-vault-platform/src/os_entropy.rs",
-        "\(self.source\)(out)",
+        "(self.source)(out)",
         "let _ = (self.source)(out); Ok(())",
         "fill gagal menjadi panic/Ok bukan EntropyUnavailable",
     ),

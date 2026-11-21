@@ -2,11 +2,6 @@
 # Pre-push hook: runs scripts/gates.sh --fast after checking a clean tree and executable modes (ADR-0049).
 set -euo pipefail
 
-if (($# != 2)); then
-  echo "Pemakaian internal: scripts/hooks/pre-push <remote> <url>" >&2
-  exit 2
-fi
-
 cd "$(git rev-parse --show-toplevel)"
 
 if [[ -n $(git status --porcelain) ]]; then

@@ -45,11 +45,10 @@ EOF
 }
 
 echo "== uji matcher (lists_crate, tree_is_readable)"
-( source "$SCRIPT"
-  if lists_crate "atago-core v0.1.0 (path)" "atago-core"; then record "cocok nama persis" 0 0; else record "cocok nama persis" 0 1; fi
-  if lists_crate "atago-core-extra v0.1.0" "atago-core"; then record "tolak nama mirip" 1 0; else record "tolak nama mirip" 1 1; fi
-  if lists_crate "atago-core v0.1.0" "getrandom"; then record "tolak crate absen" 1 0; else record "tolak crate absen" 1 1; fi
-) || failed=$((failed + 1))
+source "$SCRIPT"
+if lists_crate "atago-core v0.1.0 (path)" "atago-core"; then record "cocok nama persis" 0 0; else record "cocok nama persis" 0 1; fi
+if lists_crate "atago-core-extra v0.1.0" "atago-core"; then record "tolak nama mirip" 1 0; else record "tolak nama mirip" 1 1; fi
+if lists_crate "atago-core v0.1.0" "getrandom"; then record "tolak crate absen" 1 0; else record "tolak crate absen" 1 1; fi
 
 echo "== uji perilaku gerbang (fake cargo)"
 

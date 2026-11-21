@@ -130,9 +130,16 @@ for sub in fmt clippy test; do
   assert "cargo $sub gagal: keluar 1" code_is 1
   assert "cargo $sub gagal: semua gerbang tetap jalan, argumen persis" log_is "$EXP_FULL"
   assert "cargo $sub gagal: GAGAL $sub (kode keluar 1) di stdout" out_has "  GAGAL  $sub (kode keluar 1)"
-  assert "cargo $sub gagal: tepat satu GAGAL" out_count "  GAGAL  " 1
-  assert "cargo $sub gagal: sebelas LULUS" out_count "  LULUS  " 11
-  assert "cargo $sub gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
+  if [[ $sub == "test" ]]; then
+    assert "cargo test gagal: GAGAL test workspace (kode keluar 1) di stdout" out_has "  GAGAL  test workspace (kode keluar 1)"
+    assert "cargo test gagal: tepat dua GAGAL" out_count "  GAGAL  " 2
+    assert "cargo test gagal: sepuluh LULUS" out_count "  LULUS  " 10
+    assert "cargo test gagal: stderr menghitung 2" err_is "GAGAL: 2 gerbang tidak lolos."
+  else
+    assert "cargo $sub gagal: tepat satu GAGAL" out_count "  GAGAL  " 1
+    assert "cargo $sub gagal: sebelas LULUS" out_count "  LULUS  " 11
+    assert "cargo $sub gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
+  fi
   assert "cargo $sub gagal: tanpa OK gates" out_lacks "OK gates"
 done
 

@@ -12,6 +12,7 @@ pub trait StoreIo {
     fn read_exact_at(&mut self, path: &Path, buf: &mut [u8], offset: u64) -> io::Result<()>;
     fn write_all_at(&mut self, path: &Path, buf: &[u8], offset: u64) -> io::Result<()>;
     fn sync_all(&mut self, path: &Path) -> io::Result<()>;
+    fn sync_parent_dir(&mut self, path: &Path) -> io::Result<()>;
     fn exists(&mut self, path: &Path) -> bool;
     fn remove_file(&mut self, path: &Path) -> io::Result<()>;
     fn len(&mut self, path: &Path) -> io::Result<u64>;
@@ -47,6 +48,32 @@ impl StoreIo for StdIo {
 
     fn sync_all(&mut self, path: &Path) -> io::Result<()> {
         OpenOptions::new().write(true).open(path)?.sync_all()
+    }
+
+    #[cfg(unix)]
+    fn sync_parent_dir(&mut self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+        })?;
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        File::open(dir_path)?.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync_parent_dir(&mut self, path: &Path) -> io::Result<()> {
+        // Non-Unix platforms cannot open directory handles with standard File::open;
+        // validate parent presence and return Ok(()).
+        if path.parent().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path has no parent directory",
+            ));
+        }
+        Ok(())
     }
 
     fn exists(&mut self, path: &Path) -> bool {
@@ -125,12 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn sync_all_succeeds_on_a_created_file() {
+    fn sync_all_and_sync_parent_dir_succeed() {
         let path = temp_path("sync");
         let _guard = Cleanup(path.clone());
         let mut io = StdIo;
         io.write_all_at(&path, b"data", 0).expect("write");
         io.sync_all(&path).expect("sync");
+        io.sync_parent_dir(&path).expect("sync parent");
+        assert!(io.sync_parent_dir(Path::new("/")).is_err());
     }
 
     #[test]

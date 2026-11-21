@@ -187,3 +187,42 @@ fn persist_repairs_the_corrupt_slot_and_keeps_the_valid_one() {
     assert_eq!(slot_at(&d.pin(), 0).expect("A repaired").seq, 3);
     assert_eq!(slot_at(&d.pin(), SLOT_STRIDE).expect("B kept").seq, 2);
 }
+
+#[test]
+fn persist_fourth_write_overwrites_older_slot_b_and_keeps_newer_slot_a() {
+    let d = Dir::new("alt-4");
+    let mut s = d.store();
+    s.persist(3).expect("1"); // A=(1,3), B=None
+    s.persist(2).expect("2"); // A=(1,3), B=(2,2)
+    s.persist(1).expect("3"); // A=(3,1), B=(2,2)
+    s.persist(0).expect("4"); // A tetap (3,1), B menjadi (4,0)
+
+    let a = slot_at(&d.pin(), 0).expect("A valid");
+    let b = slot_at(&d.pin(), SLOT_STRIDE).expect("B valid");
+    assert_eq!((a.seq, a.failures), (3, 1));
+    assert_eq!((b.seq, b.failures), (4, 0));
+    assert!(matches!(
+        s.load(),
+        Ok(StoredPinState::Provisioned { failures: 0 })
+    ));
+}
+
+#[test]
+fn load_unreadable_when_file_oversized() {
+    let d = Dir::new("over-load");
+    let mut s = d.store();
+    s.persist(3).expect("1");
+    truncate(&d.pin(), (PIN_STATE_FILE_LEN + 1) as u64);
+    assert!(matches!(s.load(), Ok(StoredPinState::Unreadable)));
+}
+
+#[test]
+fn persist_fails_closed_on_oversized_file() {
+    let d = Dir::new("over-persist");
+    let mut s = d.store();
+    s.persist(3).expect("1");
+    truncate(&d.pin(), (PIN_STATE_FILE_LEN + 1) as u64);
+    let before = fs::read(d.pin()).expect("read");
+    assert_eq!(s.persist(2), Err(DomainError::PinStoreUnavailable));
+    assert_eq!(fs::read(d.pin()).expect("read"), before);
+}

@@ -1,4 +1,4 @@
-//! Irisan 4E: atomic `record_event` and the chained variant (SAD sections 4.2, 4.6 and 6).
+//! Irisan 4E: atomic record of events and the chained variant (SAD sections 4.2, 4.6 and 6).
 //!
 //! One SQL transaction writes the event, moves the device head and queues the outbox row.
 //! Any failure drops the transaction, so the three tables never disagree.
@@ -54,22 +54,7 @@ pub struct RecordInput<'a> {
     pub created_at_micros: i64,
 }
 
-/// Records one event atomically: event row, new device head, outbox row.
-/// Refuses a preimage that is too short before opening the transaction.
-/// Does not check the chain: see `record_chained`.
-pub fn record_event(db: &LocalDb, input: &RecordInput<'_>) -> Result<(), DomainError> {
-    let head_hex = head_hex_of(input.signed_preimage)?;
-    let tx = db
-        .conn
-        .unchecked_transaction()
-        .map_err(map_statement_error)?;
-    insert_event(&tx, input)?;
-    upsert_head(&tx, &head_hex)?;
-    insert_outbox(&tx, input)?;
-    tx.commit().map_err(map_statement_error)
-}
-
-/// Like `record_event`, but refuses the event unless the preimage `event_id` equals
+/// Records an event atomically, but refuses it unless the preimage `event_id` equals
 /// `input.event_id` and the preimage `device_prev_hash` equals the stored head (genesis when no
 /// head is stored). Order: length, event_id, stored head. Nothing is written on any refusal.
 pub(crate) fn record_chained(db: &LocalDb, input: &RecordInput<'_>) -> Result<(), DomainError> {

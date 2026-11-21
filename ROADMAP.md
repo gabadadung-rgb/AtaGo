@@ -138,3 +138,15 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - Bukti: 7 tes integrasi (`tests/record_event.rs`), 9 mutan manual (M1 sampai M9): 8 terbunuh, M1 setara perilaku. `cargo fmt --check`, clippy `-D warnings`, dan `scripts/gates.sh` 12/12 hijau (2026-11-21).
 - Belum (Irisan 4E-2): pemeriksaan `device_prev_hash` terhadap kepala tersimpan dan `event_id` preimage, gerbang `VaultSession::require_unlocked` (skenario 15), penandatanganan Ed25519 perangkat dan aktor (menunggu kunci aktor di keystore), skrip mutasi permanen di `scripts/`.
 - Langkah 4 tetap **Berjalan**.
+
+## Irisan 4E-2: GuardedDb, record_chained, dan Validasi Rantai (ADR-0072, Diusulkan)
+- **Status:** Kode & Tes Selesai.
+- **Implementasi:** 
+  - `GuardedDb` di `atago-vault-sql` membungkus `VaultSession` dan `LocalDb`. Koneksi DB ditutup (Drop) saat vault terkunci, membersihkan kunci SQLCipher dari RAM.
+  - `record_event` dihapus. Penulisan hanya via `GuardedDb::record` yang memanggil `record_chained`.
+  - `record_chained` memvalidasi panjang preimage, `event_id`, dan `device_prev_hash` terhadap `device_head` tersimpan menggunakan `BEGIN IMMEDIATE`.
+  - `record` yang sukses memanggil `touch(now)`.
+- **Bukti:** 22 tes integrasi hijau (4 `db_tests`, 18 `guarded_db`). 19 mutan (18 terbunuh, 1 setara GD07). `scripts/gates.sh` 12/12 hijau (2026-11-22).
+- **Skenario 15:** Terbukti pada level `GuardedDb` (idle 5 menit membuat record gagal sampai PIN dimasukkan ulang).
+- **Batasan Jujur:** Mutasi manual; `LocalDb` mentah masih bisa dibuka; signing Ed25519 dan device_id matching ditunda.
+- Langkah 4 tetap **Berjalan**.

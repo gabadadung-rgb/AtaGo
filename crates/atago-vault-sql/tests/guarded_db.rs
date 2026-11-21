@@ -394,3 +394,48 @@ fn record_takes_the_write_lock_before_reading_the_head() {
     );
     assert_eq!(count_rows(&tmp, "local_events"), "1");
 }
+
+// 17. Column values written by one successful record (moved from the 4E-1 raw `record_event`
+// test; guards the outbox status, retry count, created_at, cbor and event_id in both tables).
+#[test]
+fn recorded_row_values_are_exact() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("values");
+    let mut g = GuardedDb::open(&tmp.0, &mut s, t(0)).unwrap();
+    let first = preimage(0x11, &Hash32::ZERO).unwrap();
+
+    rec(&mut g, &mut s, t(1), 0x11, &first).unwrap();
+
+    let raw = atago_vault_sql::LocalDb::open(&tmp.0, &common::DEK).unwrap();
+    let q = |sql: &str| raw.query_optional_text(sql).unwrap();
+    let expected_id = "11".repeat(UUID_LEN);
+    assert_eq!(
+        q("SELECT CAST(status AS TEXT) FROM sync_outbox").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        q("SELECT CAST(retry_count AS TEXT) FROM sync_outbox").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        q("SELECT CAST(created_at AS TEXT) FROM local_events").as_deref(),
+        Some("1700000000000000")
+    );
+    assert_eq!(
+        q("SELECT CAST(cbor AS TEXT) FROM local_events").as_deref(),
+        Some("cbor")
+    );
+    assert_eq!(
+        q("SELECT hex(event_id) FROM local_events")
+            .map(|s| s.to_lowercase())
+            .as_deref(),
+        Some(expected_id.as_str())
+    );
+    assert_eq!(
+        q("SELECT hex(event_id) FROM sync_outbox")
+            .map(|s| s.to_lowercase())
+            .as_deref(),
+        Some(expected_id.as_str())
+    );
+}

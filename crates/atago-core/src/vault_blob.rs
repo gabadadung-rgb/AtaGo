@@ -6,9 +6,9 @@
 //! Pure: no SQL, no network, no clock. Entropy and the device secret come in through ports.
 //!
 //! Outcome mapping (K5): a tag mismatch is `OpenOutcome::WrongCredentials`; a malformed blob,
-//! unknown version, out-of-bounds KDF parameters or a failing port is an `Err`. The caller wraps
-//! both into the `VaultGate` verifier (ADR-0059 item 6: an `Err` still spends one attempt).
-//! TODO(spec): P5 stays open; this module does not decide it.
+//! unknown version, out-of-bounds KDF parameters or a failing port is an `Err`.
+//! Which `Err` spends a PIN attempt is decided by the caller, not here (ADR-0065): `VaultSession`
+//! runs `parse_vault_blob` and the port before the gate, and only `open_parsed` runs inside it.
 
 use std::fmt;
 
@@ -17,10 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::argon2id::{derive_kek, KdfParams};
 use crate::constants::{
-    VAULT_AAD_PREFIX, VAULT_ALG_ARGON2ID_XCHACHA20, VAULT_BLOB_LEN, VAULT_BLOB_VERSION,
-    VAULT_CT_OFF, VAULT_DEK_LEN, VAULT_HEADER_LEN, VAULT_ID_LEN, VAULT_NONCE_LEN, VAULT_NONCE_OFF,
-    VAULT_OFF_ALG, VAULT_OFF_M, VAULT_OFF_P, VAULT_OFF_T, VAULT_OFF_VERSION, VAULT_SALT_LEN,
-    VAULT_SALT_OFF, VAULT_TAG_LEN, VAULT_TAG_OFF,
+    KDF_SECRET_LEN, VAULT_AAD_PREFIX, VAULT_ALG_ARGON2ID_XCHACHA20, VAULT_BLOB_LEN,
+    VAULT_BLOB_VERSION, VAULT_CT_OFF, VAULT_DEK_LEN, VAULT_HEADER_LEN, VAULT_ID_LEN,
+    VAULT_NONCE_LEN, VAULT_NONCE_OFF, VAULT_OFF_ALG, VAULT_OFF_M, VAULT_OFF_P, VAULT_OFF_T,
+    VAULT_OFF_VERSION, VAULT_SALT_LEN, VAULT_SALT_OFF, VAULT_TAG_LEN, VAULT_TAG_OFF,
 };
 use crate::error::DomainError;
 use crate::ports::{DeviceSecretPort, EntropyPort};
@@ -71,7 +71,9 @@ impl fmt::Debug for OpenOutcome {
     }
 }
 
-struct Parsed {
+/// Output of `parse_vault_blob`. Only for `VaultSession`. Do not raise to `pub` without an ADR.
+/// No `Debug`: it holds the sealed material of the blob.
+pub(crate) struct ParsedBlob {
     header: [u8; VAULT_HEADER_LEN],
     params: KdfParams,
     salt: [u8; VAULT_SALT_LEN],
@@ -92,7 +94,7 @@ fn read_u32(blob: &[u8], start: usize) -> Result<u32, DomainError> {
 }
 
 /// Length, version and algorithm first; KDF bounds (ADR-0062 D1) before any Argon2id work.
-fn parse_blob(blob: &[u8]) -> Result<Parsed, DomainError> {
+pub(crate) fn parse_vault_blob(blob: &[u8]) -> Result<ParsedBlob, DomainError> {
     if blob.len() != VAULT_BLOB_LEN {
         return Err(DomainError::InvalidVaultBlob);
     }
@@ -106,7 +108,7 @@ fn parse_blob(blob: &[u8]) -> Result<Parsed, DomainError> {
         read_u32(blob, VAULT_OFF_T)?,
         read_u32(blob, VAULT_OFF_P)?,
     )?;
-    Ok(Parsed {
+    Ok(ParsedBlob {
         header: field(blob, 0)?,
         params,
         salt: field(blob, VAULT_SALT_OFF)?,
@@ -217,6 +219,23 @@ fn decrypt_dek(
     }
 }
 
+/// Derives the KEK and decrypts. No port is called here: the caller already fetched the device
+/// secret, so a platform failure cannot surface after the attempt was written ahead (ADR-0065).
+/// `KdfFailed` and `InvalidKdfParams` from `derive_kek` still happen after `persist(next)`, so
+/// they spend an attempt (fail closed, ADR-0065 item 8). Both are practically unreachable because
+/// `ParsedBlob` holds validated `KdfParams`.
+/// Only for `VaultSession`. Do not raise to `pub` without an ADR.
+pub(crate) fn open_parsed(
+    parsed: ParsedBlob,
+    password: &[u8],
+    ctx: &VaultContext<'_>,
+    device_secret: &[u8; KDF_SECRET_LEN],
+) -> Result<OpenOutcome, DomainError> {
+    let kek = derive_kek(password, device_secret, &parsed.salt, parsed.params)?;
+    let aad = build_aad(ctx, &parsed.header);
+    decrypt_dek(&kek, &parsed.nonce, &parsed.ct, &parsed.tag, &aad)
+}
+
 /// Opens a blob. Parsing and KDF bounds are checked before the device secret is requested or any
 /// Argon2id work starts, so a hostile blob cannot cost memory or time.
 pub fn open_vault(
@@ -225,9 +244,7 @@ pub fn open_vault(
     ctx: &VaultContext<'_>,
     secret_port: &impl DeviceSecretPort,
 ) -> Result<OpenOutcome, DomainError> {
-    let parsed = parse_blob(blob)?;
+    let parsed = parse_vault_blob(blob)?;
     let device_secret = secret_port.device_secret()?;
-    let kek = derive_kek(password, &device_secret, &parsed.salt, parsed.params)?;
-    let aad = build_aad(ctx, &parsed.header);
-    decrypt_dek(&kek, &parsed.nonce, &parsed.ct, &parsed.tag, &aad)
+    open_parsed(parsed, password, ctx, &device_secret)
 }

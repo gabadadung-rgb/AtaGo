@@ -2,10 +2,10 @@
 //! ADR-0059 items 4 and 6, ADR-0055 item 8). The session owns the opened DEK so that the gate
 //! (and its `Debug`) never holds key material, and so the DEK follows the lock state.
 //!
-//! Mapping (K5, ADR-0063): `Opened` is a correct PIN, `WrongCredentials` is a wrong PIN, and any
-//! `Err` from `open_vault` is returned as is. The gate writes the count ahead of the attempt, so
-//! every `Err` still spends one attempt (ADR-0059 item 6). TODO(spec): P5 stays open; changing
-//! that needs its own amendment of ADR-0059, not this module.
+//! Mapping (K5, ADR-0063): `Opened` is a correct PIN and `WrongCredentials` is a wrong PIN.
+//! Pre-flight (ADR-0065): blob parsing, KDF bounds and the device secret run before the gate, so
+//! their errors never spend an attempt. Only `open_parsed` runs inside the gate verifier, after
+//! the write-ahead, so an `Err` from it still spends one attempt (ADR-0059 item 6).
 //!
 //! Limits:
 //! - The DEK is dropped when the gate is seen locked. Idle expiry is only seen when a method of
@@ -20,12 +20,12 @@ use core::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::constants::VAULT_DEK_LEN;
+use crate::constants::{KDF_SECRET_LEN, VAULT_DEK_LEN};
 use crate::error::DomainError;
 use crate::idle_lock::{LockState, MonotonicMicros};
 use crate::pin_attempt_store::PinAttemptStore;
 use crate::ports::DeviceSecretPort;
-use crate::vault_blob::{open_vault, OpenOutcome, VaultContext};
+use crate::vault_blob::{open_parsed, parse_vault_blob, OpenOutcome, ParsedBlob, VaultContext};
 use crate::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 
 type Dek = Zeroizing<[u8; VAULT_DEK_LEN]>;
@@ -80,9 +80,9 @@ impl<S: PinAttemptStore> VaultSession<S> {
         })
     }
 
-    /// The only way to open the vault. `blob` is parsed and bounds-checked inside `open_vault`
-    /// before the device secret is requested, so a hostile blob costs no Argon2id work. Every
-    /// `Err` spends one attempt until P5 amends ADR-0059.
+    /// The only way to open the vault. Pre-flight first (see `preflight`), then the gate: the
+    /// write-ahead `persist(next)` happens inside `submit_pin`, before the verifier runs. Errors
+    /// from pre-flight spend no attempt; an `Err` from `open_parsed` does (ADR-0065).
     pub fn unlock_with_pin(
         &mut self,
         blob: &[u8],
@@ -91,12 +91,35 @@ impl<S: PinAttemptStore> VaultSession<S> {
         secret_port: &impl DeviceSecretPort,
         now: MonotonicMicros,
     ) -> Result<SubmitPinOutcome, DomainError> {
+        let (parsed, secret) = self.preflight(blob, secret_port, now)?;
         let mut opened: Option<Dek> = None;
         let result = self.gate.submit_pin(
-            || open_vault(blob, pin, ctx, secret_port).map(|outcome| judge(outcome, &mut opened)),
+            || open_parsed(parsed, pin, ctx, &secret).map(|o| judge(o, &mut opened)),
             now,
         );
         self.settle(result, opened, now)
+    }
+
+    /// Everything that runs before PIN material is used, in this order (ADR-0065 item 2):
+    /// 1. drop an expired DEK, so a failing pre-flight cannot leave it in RAM;
+    /// 2. refuse in the wipe state, before parsing and before the port is called;
+    /// 3. parse the blob and check KDF bounds;
+    /// 4. fetch the device secret, exactly once per unlock.
+    ///
+    /// A failed `persist(next)` later drops the returned secret unused (`Zeroizing`).
+    fn preflight(
+        &mut self,
+        blob: &[u8],
+        secret_port: &impl DeviceSecretPort,
+        now: MonotonicMicros,
+    ) -> Result<(ParsedBlob, Zeroizing<[u8; KDF_SECRET_LEN]>), DomainError> {
+        self.drop_dek_if_locked(now);
+        if self.gate.is_wipe_required() {
+            return Err(DomainError::PinWipeRequired);
+        }
+        let parsed = parse_vault_blob(blob)?;
+        let secret = secret_port.device_secret()?;
+        Ok((parsed, secret))
     }
 
     /// Keeps the DEK only when the gate agrees the vault is open.

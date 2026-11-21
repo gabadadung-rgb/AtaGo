@@ -10,7 +10,7 @@
 mod pin_store_fakes;
 mod vault_blob_data;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use atago_core::constants::{
     IDLE_LOCK_TIMEOUT_SECS, KDF_MAX_M_COST_KIB, KDF_MAX_P_COST, KDF_MAX_T_COST, KDF_MIN_M_COST_KIB,
@@ -78,13 +78,6 @@ impl DeviceSecretPort for FixedSecret {
     }
 }
 
-struct FailingSecret;
-impl DeviceSecretPort for FailingSecret {
-    fn device_secret(&self) -> Result<Zeroizing<[u8; 32]>, DomainError> {
-        Err(DomainError::DeviceSecretUnavailable)
-    }
-}
-
 /// What the store held at the moment the port was called, i.e. inside `open_vault`.
 #[derive(Debug, PartialEq)]
 struct Observation {
@@ -118,6 +111,43 @@ impl DeviceSecretPort for SpySecret {
             stored: self.store.state(),
             log: self.store.log(),
         });
+        Ok(Zeroizing::new(secret_bytes()))
+    }
+}
+
+/// Fails the first `failures` calls with `DeviceSecretUnavailable`, then returns the real secret.
+/// Records the store state at every call, so it also witnesses ordering against `persist`.
+struct ScriptedSecret {
+    store: FakeStore,
+    failures_left: Cell<u32>,
+    calls: RefCell<Vec<Observation>>,
+}
+
+impl ScriptedSecret {
+    fn failing_first(store: &FakeStore, failures: u32) -> Self {
+        Self {
+            store: store.clone(),
+            failures_left: Cell::new(failures),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.borrow().len()
+    }
+}
+
+impl DeviceSecretPort for ScriptedSecret {
+    fn device_secret(&self) -> Result<Zeroizing<[u8; 32]>, DomainError> {
+        self.calls.borrow_mut().push(Observation {
+            stored: self.store.state(),
+            log: self.store.log(),
+        });
+        let left = self.failures_left.get();
+        if left > 0 {
+            self.failures_left.set(left.saturating_sub(1));
+            return Err(DomainError::DeviceSecretUnavailable);
+        }
         Ok(Zeroizing::new(secret_bytes()))
     }
 }
@@ -235,47 +265,53 @@ fn after_the_wipe_state_a_correct_pin_never_reaches_open_vault() -> TestResult {
     Ok(())
 }
 
-// ------------------------------------------------ errors that still spend an attempt (ADR-0059 item 6)
+// ------------------------------------------------ pre-flight errors do not spend an attempt (ADR-0065)
 
 #[test]
-fn platform_error_still_consumes_an_attempt_until_p5_amends_adr_0059() -> TestResult {
+fn platform_error_does_not_consume_an_attempt() -> TestResult {
     let store = FakeStore::not_provisioned();
+    let secret = ScriptedSecret::failing_first(&store, 1);
     let mut session = session_on(&store)?;
     assert_eq!(
-        unlock(&mut session, &FailingSecret, PIN, at(1)),
+        unlock(&mut session, &secret, PIN, at(1)),
         Err(DomainError::DeviceSecretUnavailable)
     );
-    assert_eq!(store.state(), failures(1));
+    assert_eq!(store.state(), StoredPinState::NotProvisioned);
+    assert!(store.log().is_empty());
+    assert_eq!(secret.call_count(), 1);
+    assert_locked_without_dek(&mut session, at(2));
+    // The platform recovers: the same correct PIN now opens the vault.
     assert_eq!(
-        unlock(&mut session, &FailingSecret, PIN, at(2)),
-        Err(DomainError::DeviceSecretUnavailable)
+        unlock(&mut session, &secret, PIN, at(3)),
+        Ok(SubmitPinOutcome::Unlocked)
     );
-    assert_eq!(store.state(), failures(2));
-    assert_locked_without_dek(&mut session, at(3));
+    assert!(dek_is_golden(&mut session, at(4)));
     Ok(())
 }
 
 #[test]
-fn five_platform_errors_reach_the_wipe_state_until_p5_amends_adr_0059() -> TestResult {
+fn five_platform_errors_do_not_reach_the_wipe_state() -> TestResult {
     let store = FakeStore::not_provisioned();
+    let secret = ScriptedSecret::failing_first(&store, u32::from(MAX_PIN_ATTEMPTS));
     let mut session = session_on(&store)?;
     for _ in 0..MAX_PIN_ATTEMPTS {
         assert_eq!(
-            unlock(&mut session, &FailingSecret, PIN, at(1)),
+            unlock(&mut session, &secret, PIN, at(1)),
             Err(DomainError::DeviceSecretUnavailable)
         );
     }
-    assert!(session.is_wipe_required());
+    assert!(!session.is_wipe_required());
+    assert_eq!(store.state(), StoredPinState::NotProvisioned);
     assert_eq!(
-        unlock(&mut session, &FixedSecret(secret_bytes()), PIN, at(2)),
-        Err(DomainError::PinWipeRequired)
+        unlock(&mut session, &secret, PIN, at(2)),
+        Ok(SubmitPinOutcome::Unlocked)
     );
+    assert!(dek_is_golden(&mut session, at(3)));
     Ok(())
 }
 
 #[test]
-fn a_malformed_blob_is_an_error_not_a_wrong_pin_and_still_spends_an_attempt_until_p5() -> TestResult
-{
+fn a_malformed_blob_is_an_error_not_a_wrong_pin_and_does_not_spend_an_attempt() -> TestResult {
     let good = hardware_blob();
     let mut cases: Vec<(&str, Vec<u8>)> = vec![
         ("too short", good[..VAULT_BLOB_LEN - 1].to_vec()),
@@ -300,7 +336,8 @@ fn a_malformed_blob_is_an_error_not_a_wrong_pin_and_still_spends_an_attempt_unti
             Err(DomainError::InvalidVaultBlob),
             "{label}"
         );
-        assert_eq!(store.state(), failures(1), "{label}");
+        assert_eq!(store.state(), StoredPinState::NotProvisioned, "{label}");
+        assert!(store.log().is_empty(), "{label}");
         assert_eq!(
             probe.call_count(),
             0,
@@ -334,7 +371,11 @@ fn out_of_bounds_kdf_params_are_an_error_and_the_secret_port_is_never_called() -
             "offset {offset}"
         );
         assert_eq!(probe.call_count(), 0, "offset {offset}");
-        assert_eq!(store.state(), failures(1), "offset {offset}");
+        assert_eq!(
+            store.state(),
+            StoredPinState::NotProvisioned,
+            "offset {offset}"
+        );
     }
     Ok(())
 }
@@ -342,7 +383,7 @@ fn out_of_bounds_kdf_params_are_an_error_and_the_secret_port_is_never_called() -
 // ------------------------------------------------------------------ write-ahead witness
 
 #[test]
-fn the_count_is_durable_before_open_vault_asks_for_the_device_secret() -> TestResult {
+fn the_device_secret_is_fetched_before_the_attempt_is_persisted() -> TestResult {
     let store = FakeStore::not_provisioned();
     let probe = SpySecret::on(&store);
     let mut session = session_on(&store)?;
@@ -350,11 +391,13 @@ fn the_count_is_durable_before_open_vault_asks_for_the_device_secret() -> TestRe
         unlock(&mut session, &probe, PIN, at(0)),
         Ok(SubmitPinOutcome::Unlocked)
     );
+    // Exactly one call: a second fetch inside the verifier would be a bug (ADR-0065 item 10).
+    assert_eq!(probe.call_count(), 1);
     assert_eq!(
         *probe.calls.borrow(),
         vec![Observation {
-            stored: failures(1),
-            log: vec![Event::Persist(1)],
+            stored: StoredPinState::NotProvisioned,
+            log: vec![],
         }]
     );
     assert_eq!(store.log(), vec![Event::Persist(1), Event::Persist(0)]);
@@ -362,7 +405,7 @@ fn the_count_is_durable_before_open_vault_asks_for_the_device_secret() -> TestRe
 }
 
 #[test]
-fn a_wrong_pin_after_two_failures_is_already_stored_as_three_when_open_vault_runs() -> TestResult {
+fn the_device_secret_is_fetched_while_the_count_is_still_two() -> TestResult {
     let store = FakeStore::provisioned(2);
     let probe = SpySecret::on(&store);
     let mut session = session_on(&store)?;
@@ -370,8 +413,9 @@ fn a_wrong_pin_after_two_failures_is_already_stored_as_three_when_open_vault_run
         unlock(&mut session, &probe, WRONG_PIN, at(1)),
         Ok(SubmitPinOutcome::Rejected { remaining: 2 })
     );
+    assert_eq!(probe.call_count(), 1);
     let seen: Vec<StoredPinState> = probe.calls.borrow().iter().map(|o| o.stored).collect();
-    assert_eq!(seen, vec![failures(3)]);
+    assert_eq!(seen, vec![failures(2)]);
     Ok(())
 }
 
@@ -553,5 +597,72 @@ fn require_unlocked_keeps_the_dek_while_open_and_drops_it_when_it_finds_the_vaul
         Err(DomainError::VaultLocked)
     );
     assert!(!session.has_dek());
+    Ok(())
+}
+
+// ------------------------------------------------------------ pre-flight ordering (ADR-0065)
+
+#[test]
+fn unlock_with_pin_at_expired_idle_drops_the_dek_before_pre_flight_fails() -> TestResult {
+    let store = FakeStore::not_provisioned();
+    let secret = FixedSecret(secret_bytes());
+    let mut session = session_on(&store)?;
+    unlock(&mut session, &secret, PIN, at(0))?;
+    assert!(session.has_dek());
+    let broken = hardware_blob()[..VAULT_BLOB_LEN - 1].to_vec();
+    assert_eq!(
+        unlock_blob(&mut session, &broken, &secret, PIN, at(after_idle())),
+        Err(DomainError::InvalidVaultBlob)
+    );
+    assert!(!session.has_dek());
+    assert_eq!(store.state(), failures(0));
+    Ok(())
+}
+
+#[test]
+fn in_the_wipe_state_a_malformed_blob_reports_pin_wipe_required() -> TestResult {
+    let store = FakeStore::provisioned(MAX_PIN_ATTEMPTS);
+    let probe = SpySecret::on(&store);
+    let mut session = session_on(&store)?;
+    let broken = hardware_blob()[..VAULT_BLOB_LEN - 1].to_vec();
+    assert_eq!(
+        unlock_blob(&mut session, &broken, &probe, PIN, at(1)),
+        Err(DomainError::PinWipeRequired)
+    );
+    assert_eq!(probe.call_count(), 0);
+    assert!(store.log().is_empty());
+    Ok(())
+}
+
+#[test]
+fn unlock_with_pin_with_failed_write_ahead_returns_err_and_keeps_vault_locked() -> TestResult {
+    let store = FakeStore::not_provisioned();
+    store.fail_persist_on(1);
+    let probe = SpySecret::on(&store);
+    let mut session = session_on(&store)?;
+    assert_eq!(
+        unlock(&mut session, &probe, PIN, at(1)),
+        Err(DomainError::PinStoreUnavailable)
+    );
+    assert!(!session.has_dek());
+    assert_eq!(store.state(), StoredPinState::NotProvisioned);
+    // Pre-flight already fetched the secret; the verifier never ran.
+    assert_eq!(probe.call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn preflight_failure_on_open_unexpired_vault_keeps_the_dek() -> TestResult {
+    let store = FakeStore::not_provisioned();
+    let secret = FixedSecret(secret_bytes());
+    let mut session = session_on(&store)?;
+    unlock(&mut session, &secret, PIN, at(0))?;
+    let broken = hardware_blob()[..VAULT_BLOB_LEN - 1].to_vec();
+    assert_eq!(
+        unlock_blob(&mut session, &broken, &secret, PIN, at(1)),
+        Err(DomainError::InvalidVaultBlob)
+    );
+    assert!(session.has_dek());
+    assert_eq!(store.state(), failures(0));
     Ok(())
 }

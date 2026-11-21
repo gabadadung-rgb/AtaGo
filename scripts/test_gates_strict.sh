@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Strict tests for gates.sh, install_hooks.sh and hooks/pre-push (ADR-0049).
+# Strict tests for gates.sh, install_hooks.sh and hooks/pre-push (ADR-0049, ADR-0069).
 # Unlike test_gates.sh, the default gate commands are NOT overridden: a fake cargo and a fake
 # check_no_foundation.sh record their arguments, and stdout/stderr are checked separately.
-# The real repository config is never modified. Needs: bash, git.
 set -euo pipefail
 export LC_ALL=C
 
@@ -32,7 +31,7 @@ exit 0
 FAKE
 chmod +x "$BIN/cargo" "$FAKE_PROD"
 
-readonly EXP_FULL=$'cargo:fmt --check\nsecrets:\nprod:\ncargo:clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo:test -p atago-core --features foundation-ed25519\ntest_check_secrets:\ntest_gates:\ntest_gates_strict:'
+readonly EXP_FULL=$'cargo:fmt --check\nsecrets:\nprod:\ncargo:clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo:test -p atago-core --features foundation-ed25519\ncargo:test --workspace --exclude atago-core\ncng:\ntucng:\ntest_check_secrets:\ntest_gates:\ntest_gates_strict:\ndeny:'
 readonly EXP_FAST=$'cargo:fmt --check\nsecrets:\nprod:--fast'
 
 passed=0
@@ -50,7 +49,6 @@ record() { # record <name> <ok|bad>
   fi
 }
 
-# Never use "cmd && cmd" followed by $?: under set -e the last failing command aborts the script.
 assert() { # assert <name> <command...>
   local name=$1
   shift
@@ -70,7 +68,6 @@ err_empty() { [[ ! -s $ERR ]]; }
 out_count() { [[ $(grep -cF -- "$1" "$OUT" || true) == "$2" ]]; }
 env_log_is() { [[ -f $LOG.env && $(cat "$LOG.env") == "$1" ]]; }
 
-# run_in <repo> <command...>: captures CODE, OUT, ERR, LOG. Resets CARGO_FAIL, PROD_FAIL, LEAK afterwards.
 run_in() {
   local repo=$1
   shift
@@ -99,10 +96,15 @@ new_repo() {
   cp -p "$REPO_ROOT/scripts/hooks/pre-commit" "$d/scripts/hooks/"
   printf '#!/usr/bin/env bash\nprintf "secrets:%%s\\n" "$*" >>"$CALLS_LOG"\nprintf "%%s|%%s\\n" "${SECRETS_ROOT-unset}" "${SECRETS_ALLOWLIST-unset}" >>"$CALLS_LOG.env"\nif [[ -n ${FAKE_SECRETS_FAIL:-} ]]; then exit 1; fi\nexit 0\n' >"$d/scripts/check_secrets.sh"
   local s
-  for s in test_check_secrets test_gates test_gates_strict; do
+  for s in test_check_secrets test_gates test_gates_strict check_core_no_getrandom test_check_core_no_getrandom check_deny; do
     printf '#!/usr/bin/env bash\nprintf "%s:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' "$s" >"$d/scripts/$s.sh"
   done
-  chmod +x "$d/scripts/check_secrets.sh" "$d/scripts/test_check_secrets.sh" "$d/scripts/test_gates.sh" "$d/scripts/test_gates_strict.sh"
+  # wait, check_deny di print pakai tag 'deny:' di EXP_FULL, check_core pakai 'cng:'
+  printf '#!/usr/bin/env bash\nprintf "cng:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/check_core_no_getrandom.sh"
+  printf '#!/usr/bin/env bash\nprintf "tucng:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/test_check_core_no_getrandom.sh"
+  printf '#!/usr/bin/env bash\nprintf "deny:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/check_deny.sh"
+
+  chmod +x "$d/scripts/"*.sh
   git -C "$d" init -q
   git -C "$d" add -A
   git -C "$d" ls-files -z scripts | xargs -0 git -C "$d" update-index --chmod=+x
@@ -115,11 +117,11 @@ R=$(new_repo)
 echo "== gates.sh: perintah nyata lewat cargo tiruan"
 run_in "$R" bash scripts/gates.sh
 assert "semua lulus: keluar 0" code_is 0
-assert "urutan dan argumen persis: 8 gerbang" log_is "$EXP_FULL"
+assert "urutan dan argumen persis: 12 gerbang" log_is "$EXP_FULL"
 assert "semua lulus: stderr kosong" err_empty
 assert "semua lulus: OK gates dan ringkasan di stdout" out_has "OK gates"
 assert "semua lulus: ada ringkasan" out_has "== ringkasan"
-assert "semua lulus: delapan LULUS" out_count "  LULUS  " 8
+assert "semua lulus: dua belas LULUS" out_count "  LULUS  " 12
 assert "semua lulus: nol GAGAL" out_count "  GAGAL  " 0
 assert "semua lulus: tanpa CEPAT" out_lacks "CEPAT"
 
@@ -129,7 +131,7 @@ for sub in fmt clippy test; do
   assert "cargo $sub gagal: semua gerbang tetap jalan, argumen persis" log_is "$EXP_FULL"
   assert "cargo $sub gagal: GAGAL $sub (kode keluar 1) di stdout" out_has "  GAGAL  $sub (kode keluar 1)"
   assert "cargo $sub gagal: tepat satu GAGAL" out_count "  GAGAL  " 1
-  assert "cargo $sub gagal: tujuh LULUS" out_count "  LULUS  " 7
+  assert "cargo $sub gagal: sebelas LULUS" out_count "  LULUS  " 11
   assert "cargo $sub gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
   assert "cargo $sub gagal: tanpa OK gates" out_lacks "OK gates"
 done
@@ -196,8 +198,8 @@ run_in "$R" env FAKE_SECRETS_FAIL=1 bash scripts/gates.sh
 assert "secrets gagal: keluar 1" code_is 1
 assert "secrets gagal: semua gerbang tetap jalan, argumen persis" log_is "$EXP_FULL"
 assert "secrets gagal: GAGAL secrets (kode keluar 1) di stdout" out_has "  GAGAL  secrets (kode keluar 1)"
-assert "secrets gagal: tepat satu GAGAL dan tujuh LULUS" out_count "  GAGAL  " 1
-assert "secrets gagal: tujuh LULUS" out_count "  LULUS  " 7
+assert "secrets gagal: tepat satu GAGAL dan sebelas LULUS" out_count "  GAGAL  " 1
+assert "secrets gagal: sebelas LULUS" out_count "  LULUS  " 11
 assert "secrets gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
 
 echo "== hooks/pre-push dengan gates.sh asli"
@@ -207,7 +209,7 @@ assert "bersih dan lulus: keluar 0" code_is 0
 assert "bersih dan lulus: urutan dan argumen persis" log_is "$EXP_FULL"
 assert "bersih dan lulus: stderr kosong" err_empty
 assert "bersih dan lulus: OK gates di stdout" out_has "OK gates"
-assert "bersih dan lulus: pemeriksa mode berjalan (10 skrip)" out_has "OK check_exec_modes (10 skrip)"
+assert "bersih dan lulus: pemeriksa mode berjalan (12 skrip)" out_has "OK check_exec_modes (13 skrip)"
 
 LEAK=1 run_in "$Rh" bash scripts/hooks/pre-push
 assert "lima GATE_CMD_* bocor: hook tetap keluar 0" code_is 0

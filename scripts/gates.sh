@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Single entry point for the machine gates (ADR-0047, ADR-0049).
+# Single entry point for the machine gates (ADR-0047, ADR-0049, ADR-0069).
 # Runs every gate, then prints a summary. One failing gate does not stop the others.
 #
 # Usage: scripts/gates.sh [--fast]
-#   (no argument)  fmt, production gate, clippy with foundation-ed25519, tests with foundation-ed25519
-#   --fast         fmt and production gate (--fast) only. NOT a complete gate.
+#   (no argument)  runs all 12 gates
+#   --fast         fmt, secrets, and production gate (--fast) only. NOT a complete gate.
 # Exit codes: 0 all gates passed, 1 at least one gate failed, 2 wrong usage.
-#
-# Known limits (ADR-0049): this script enforces nothing by itself. Skipping it, git push --no-verify,
-# or GATE_CMD_* overrides bypass it. Tests cover atago-core only (ADR-0047). Only CI (SAD step 7) enforces.
 set -euo pipefail
 export LC_ALL=C
 
@@ -20,11 +17,15 @@ readonly CMD_PROD=${GATE_CMD_PROD:-"scripts/check_no_foundation.sh"}
 readonly CMD_PROD_FAST=${GATE_CMD_PROD_FAST:-"scripts/check_no_foundation.sh --fast"}
 readonly CMD_CLIPPY=${GATE_CMD_CLIPPY:-"cargo clippy --all-targets --features foundation-ed25519 -- -D warnings"}
 readonly CMD_TEST=${GATE_CMD_TEST:-"cargo test -p atago-core --features foundation-ed25519"}
+readonly CMD_TEST_WORKSPACE=${GATE_CMD_TEST_WORKSPACE:-"cargo test --workspace --exclude atago-core"}
+readonly CMD_CORE_NO_GETRANDOM=${GATE_CMD_CORE_NO_GETRANDOM:-"scripts/check_core_no_getrandom.sh"}
+readonly CMD_TEST_CORE_NO_GETRANDOM=${GATE_CMD_TEST_CORE_NO_GETRANDOM:-"scripts/test_check_core_no_getrandom.sh"}
 # ADR-0058: env -u keeps SECRETS_ROOT and SECRETS_ALLOWLIST from redirecting the check.
 readonly CMD_SECRETS=${GATE_CMD_SECRETS:-"env -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh"}
 readonly CMD_TEST_SECRETS=${GATE_CMD_TEST_SECRETS:-"scripts/test_check_secrets.sh"}
 readonly CMD_TEST_GATES=${GATE_CMD_TEST_GATES:-"scripts/test_gates.sh"}
 readonly CMD_TEST_GATES_STRICT=${GATE_CMD_TEST_GATES_STRICT:-"scripts/test_gates_strict.sh"}
+readonly CMD_DENY=${GATE_CMD_DENY:-"scripts/check_deny.sh"}
 
 results=()
 failed=0
@@ -80,9 +81,13 @@ main() {
     run_gate "produksi" "$CMD_PROD"
     run_gate "clippy" "$CMD_CLIPPY"
     run_gate "test" "$CMD_TEST"
+    run_gate "test workspace" "$CMD_TEST_WORKSPACE"
+    run_gate "core no getrandom" "$CMD_CORE_NO_GETRANDOM"
+    run_gate "uji core no getrandom" "$CMD_TEST_CORE_NO_GETRANDOM"
     run_gate "uji check_secrets" "$CMD_TEST_SECRETS"
     run_gate "uji gates" "$CMD_TEST_GATES"
     run_gate "uji gates strict" "$CMD_TEST_GATES_STRICT"
+    run_gate "deny" "$CMD_DENY"
   fi
   print_summary "$fast"
   if ((failed > 0)); then

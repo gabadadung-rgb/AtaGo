@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/gates.sh, scripts/install_hooks.sh and scripts/hooks/pre-push (ADR-0049).
-# Gate commands are fake (true/false/exit N). Hook and install cases run in throwaway git repositories.
-# The real repository config is never modified. Needs: bash, git.
+# Tests for scripts/gates.sh, scripts/install_hooks.sh and scripts/hooks/pre-push (ADR-0049, ADR-0069).
 set -euo pipefail
 export LC_ALL=C
 
@@ -20,7 +18,7 @@ failed=0
 CODE=0
 OUT=""
 RUN_DIR="$PWD"
-XS=true XTS=true XTG=true XTGS=true
+XS=true XTS=true XTG=true XTGS=true XTW=true XCNG=true XTUC=true XD=true
 
 record() { # record <name> <ok|bad>
   if [[ $2 == ok ]]; then
@@ -30,7 +28,6 @@ record() { # record <name> <ok|bad>
   fi
 }
 
-# Never use "cmd && cmd" followed by $?: under set -e the last failing command aborts the script.
 assert() { # assert <name> <command...>
   local name=$1
   shift
@@ -50,28 +47,30 @@ run_case() { # run_case <fmt> <prod> <clippy> <test> [args...]
     GATE_CMD_PROD_FAST="echo prod_fast >>$ORDER; $p" GATE_CMD_CLIPPY="echo clippy >>$ORDER; $c" \
     GATE_CMD_TEST="echo test >>$ORDER; $t" GATE_CMD_SECRETS="echo secrets >>$ORDER; $XS" \
     GATE_CMD_TEST_SECRETS="echo tsec >>$ORDER; $XTS" GATE_CMD_TEST_GATES="echo tg >>$ORDER; $XTG" \
-    GATE_CMD_TEST_GATES_STRICT="echo tgs >>$ORDER; $XTGS" bash "$GATES" "$@" 2>&1) || CODE=$?
+    GATE_CMD_TEST_GATES_STRICT="echo tgs >>$ORDER; $XTGS" GATE_CMD_DENY="echo deny >>$ORDER; $XD" \
+    GATE_CMD_TEST_WORKSPACE="echo tws >>$ORDER; $XTW" GATE_CMD_CORE_NO_GETRANDOM="echo cng >>$ORDER; $XCNG" \
+    GATE_CMD_TEST_CORE_NO_GETRANDOM="echo tuc >>$ORDER; $XTUC" bash "$GATES" "$@" 2>&1) || CODE=$?
 }
 
 cond_all_pass() {
-  [[ $CODE == 0 ]] && has "OK gates" && [[ $(order) == "fmt secrets prod clippy test tsec tg tgs " ]] \
-    && [[ $(count_of "  LULUS  ") == 8 ]] && [[ $(count_of "  GAGAL  ") == 0 ]] && ! has "CEPAT"
+  [[ $CODE == 0 ]] && has "OK gates" && [[ $(order) == "fmt secrets prod clippy test tws cng tuc tsec tg tgs deny " ]] \
+    && [[ $(count_of "  LULUS  ") == 12 ]] && [[ $(count_of "  GAGAL  ") == 0 ]] && ! has "CEPAT"
 }
 cond_single() { # cond_single <name>
-  [[ $CODE == 1 ]] && has "  GAGAL  $1 (kode keluar 1)" && [[ $(order) == "fmt secrets prod clippy test tsec tg tgs " ]] \
-    && [[ $(count_of "  GAGAL  ") == 1 ]] && [[ $(count_of "  LULUS  ") == 7 ]] \
+  [[ $CODE == 1 ]] && has "  GAGAL  $1 (kode keluar 1)" && [[ $(order) == "fmt secrets prod clippy test tws cng tuc tsec tg tgs deny " ]] \
+    && [[ $(count_of "  GAGAL  ") == 1 ]] && [[ $(count_of "  LULUS  ") == 11 ]] \
     && has "GAGAL: 1 gerbang tidak lolos." && ! has "OK gates"
 }
 cond_two_fail() {
-  [[ $CODE == 1 ]] && [[ $(count_of "  GAGAL  ") == 2 ]] && [[ $(count_of "  LULUS  ") == 6 ]] \
-    && has "GAGAL: 2 gerbang tidak lolos." && [[ $(order) == "fmt secrets prod clippy test tsec tg tgs " ]]
+  [[ $CODE == 1 ]] && [[ $(count_of "  GAGAL  ") == 2 ]] && [[ $(count_of "  LULUS  ") == 10 ]] \
+    && has "GAGAL: 2 gerbang tidak lolos." && [[ $(order) == "fmt secrets prod clippy test tws cng tuc tsec tg tgs deny " ]]
 }
 cond_all_fail() {
-  [[ $CODE == 1 ]] && [[ $(count_of "  GAGAL  ") == 4 ]] && [[ $(count_of "  LULUS  ") == 4 ]] \
+  [[ $CODE == 1 ]] && [[ $(count_of "  GAGAL  ") == 4 ]] && [[ $(count_of "  LULUS  ") == 8 ]] \
     && has "GAGAL: 4 gerbang tidak lolos."
 }
 cond_exit7() { [[ $CODE == 1 ]] && has "  GAGAL  fmt (kode keluar 7)"; }
-cond_127() { [[ $CODE == 1 ]] && has "  GAGAL  produksi (kode keluar 127)" && [[ $(order) == "fmt secrets prod clippy test tsec tg tgs " ]]; }
+cond_127() { [[ $CODE == 1 ]] && has "  GAGAL  produksi (kode keluar 127)" && [[ $(order) == "fmt secrets prod clippy test tws cng tuc tsec tg tgs deny " ]]; }
 cond_usage() { [[ $CODE == 2 ]] && [[ -z $(order) ]] && has "Pemakaian" && ! has "== gerbang"; }
 cond_fast_pass() {
   [[ $CODE == 0 ]] && has "OK gates" && has "CEPAT: gerbang tidak lengkap" \
@@ -87,20 +86,20 @@ cond_fast_prod_fail() {
 
 echo "== gates.sh: jalur normal"
 run_case true true true true
-assert "semua lulus: keluar 0, urutan 8 gerbang, 8 LULUS, tanpa CEPAT" cond_all_pass
+assert "semua lulus: keluar 0, urutan 12 gerbang, 12 LULUS, tanpa CEPAT" cond_all_pass
 
 names=(fmt produksi clippy test)
 for i in 0 1 2 3; do
   args=(true true true true)
   args[i]=false
   run_case "${args[@]}"
-  assert "hanya gerbang ${names[$i]} gagal: keluar 1, tiga lain tetap jalan dan LULUS" cond_single "${names[$i]}"
+  assert "hanya gerbang ${names[$i]} gagal: keluar 1, gerbang lain tetap jalan dan LULUS" cond_single "${names[$i]}"
 done
 
 run_case true false false true
 assert "dua gagal: keduanya tercantum, jumlah dihitung 2" cond_two_fail
 run_case false false false false
-assert "empat gerbang lama gagal: empat GAGAL, empat LULUS" cond_all_fail
+assert "empat gerbang lama gagal: empat GAGAL, delapan LULUS" cond_all_fail
 run_case "exit 7" true true true
 assert "kode keluar gerbang (7) tampil di ringkasan, keluar skrip tetap 1" cond_exit7
 run_case true nonexistent_command_xyz true true
@@ -116,26 +115,43 @@ assert "--fast: fmt gagal tetap keluar 1 dan tetap ada CEPAT" cond_fast_fmt_fail
 run_case true false true true --fast
 assert "--fast: produksi cepat gagal keluar 1" cond_fast_prod_fail
 
-echo "== gates.sh: gerbang baru (ADR-0058)"
+echo "== gates.sh: gerbang baru (ADR-0058, ADR-0069)"
 cond_new_single() { # cond_new_single <name>
-  [[ $CODE == 1 ]] && has "  GAGAL  $1 (kode keluar 1)" && [[ $(order) == "fmt secrets prod clippy test tsec tg tgs " ]] \
-    && [[ $(count_of "  GAGAL  ") == 1 ]] && [[ $(count_of "  LULUS  ") == 7 ]] && has "GAGAL: 1 gerbang tidak lolos."
+  [[ $CODE == 1 ]] && has "  GAGAL  $1 (kode keluar 1)" && [[ $(order) == "fmt secrets prod clippy test tws cng tuc tsec tg tgs deny " ]] \
+    && [[ $(count_of "  GAGAL  ") == 1 ]] && [[ $(count_of "  LULUS  ") == 11 ]] && has "GAGAL: 1 gerbang tidak lolos."
 }
 cond_fast_secrets_fail() {
   [[ $CODE == 1 ]] && has "  GAGAL  secrets (kode keluar 1)" && [[ $(order) == "fmt secrets prod_fast " ]] && has "CEPAT"
 }
+
 XS=false run_case true true true true
-assert "secrets gagal: hanya secrets GAGAL, tujuh gerbang lain jalan" cond_new_single secrets
+assert "secrets gagal: hanya secrets GAGAL, sebelas gerbang lain jalan" cond_new_single secrets
+
 XTS=false run_case true true true true
 assert "uji check_secrets gagal: hanya itu GAGAL" cond_new_single "uji check_secrets"
+
 XTG=false run_case true true true true
 assert "uji gates gagal: hanya itu GAGAL" cond_new_single "uji gates"
+
 XTGS=false run_case true true true true
 assert "uji gates strict gagal: hanya itu GAGAL" cond_new_single "uji gates strict"
+
+XTW=false run_case true true true true
+assert "test workspace gagal: hanya itu GAGAL" cond_new_single "test workspace"
+
+XCNG=false run_case true true true true
+assert "core no getrandom gagal: hanya itu GAGAL" cond_new_single "core no getrandom"
+
+XTUC=false run_case true true true true
+assert "uji core no getrandom gagal: hanya itu GAGAL" cond_new_single "uji core no getrandom"
+
+XD=false run_case true true true true
+assert "deny gagal: hanya itu GAGAL" cond_new_single deny
+
 XS=false run_case true true true true --fast
 assert "--fast: secrets ikut dijalankan dan kegagalannya terlihat" cond_fast_secrets_fail
-XTS=false XTG=false XTGS=false run_case true true true true --fast
-assert "--fast: suite skrip tidak dijalankan" cond_fast_pass
+XTS=false XTG=false XTGS=false XTW=false XCNG=false XTUC=false XD=false run_case true true true true --fast
+assert "--fast: suite skrip dan gerbang baru tidak dijalankan" cond_fast_pass
 
 echo "== gates.sh: salah pakai"
 for a in --bogus "" -f --FAST --fast=1 fast; do
@@ -154,16 +170,18 @@ for dir in / "$WORK_DIR"; do
   rm -f "$WORK_DIR/cwd"
   CODE=0
   OUT=$(cd "$dir" && GATE_CMD_FMT="pwd >$WORK_DIR/cwd" GATE_CMD_PROD=true GATE_CMD_CLIPPY=true \
-    GATE_CMD_TEST=true GATE_CMD_SECRETS=true GATE_CMD_TEST_SECRETS=true GATE_CMD_TEST_GATES=true \
-    GATE_CMD_TEST_GATES_STRICT=true bash "$GATES" 2>&1) || CODE=$?
+    GATE_CMD_TEST=true GATE_CMD_TEST_WORKSPACE=true GATE_CMD_CORE_NO_GETRANDOM=true \
+    GATE_CMD_TEST_CORE_NO_GETRANDOM=true GATE_CMD_SECRETS=true GATE_CMD_TEST_SECRETS=true \
+    GATE_CMD_TEST_GATES=true GATE_CMD_TEST_GATES_STRICT=true GATE_CMD_DENY=true bash "$GATES" 2>&1) || CODE=$?
   assert "dijalankan dari $dir: gerbang berjalan di akar repo" [ "$(cat "$WORK_DIR/cwd")" = "$REPO_ROOT" ]
 done
 
 defaults=$(env -u GATE_CMD_FMT -u GATE_CMD_PROD -u GATE_CMD_PROD_FAST -u GATE_CMD_CLIPPY -u GATE_CMD_TEST \
   -u GATE_CMD_SECRETS -u GATE_CMD_TEST_SECRETS -u GATE_CMD_TEST_GATES -u GATE_CMD_TEST_GATES_STRICT \
-  bash -c 'source "$1"; printf "%s\n" "$CMD_FMT" "$CMD_PROD" "$CMD_PROD_FAST" "$CMD_CLIPPY" "$CMD_TEST" "$CMD_SECRETS" "$CMD_TEST_SECRETS" "$CMD_TEST_GATES" "$CMD_TEST_GATES_STRICT"' _ "$GATES")
-expected=$'cargo fmt --check\nscripts/check_no_foundation.sh\nscripts/check_no_foundation.sh --fast\ncargo clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo test -p atago-core --features foundation-ed25519\nenv -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh\nscripts/test_check_secrets.sh\nscripts/test_gates.sh\nscripts/test_gates_strict.sh'
-assert "perintah bawaan persis sama dengan ADR-0047" [ "$defaults" = "$expected" ]
+  -u GATE_CMD_TEST_WORKSPACE -u GATE_CMD_CORE_NO_GETRANDOM -u GATE_CMD_TEST_CORE_NO_GETRANDOM -u GATE_CMD_DENY \
+  bash -c 'source "$1"; printf "%s\n" "$CMD_FMT" "$CMD_PROD" "$CMD_PROD_FAST" "$CMD_CLIPPY" "$CMD_TEST" "$CMD_TEST_WORKSPACE" "$CMD_CORE_NO_GETRANDOM" "$CMD_TEST_CORE_NO_GETRANDOM" "$CMD_SECRETS" "$CMD_TEST_SECRETS" "$CMD_TEST_GATES" "$CMD_TEST_GATES_STRICT" "$CMD_DENY"' _ "$GATES")
+expected=$'cargo fmt --check\nscripts/check_no_foundation.sh\nscripts/check_no_foundation.sh --fast\ncargo clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo test -p atago-core --features foundation-ed25519\ncargo test --workspace --exclude atago-core\nscripts/check_core_no_getrandom.sh\nscripts/test_check_core_no_getrandom.sh\nenv -u SECRETS_ROOT -u SECRETS_ALLOWLIST scripts/check_secrets.sh\nscripts/test_check_secrets.sh\nscripts/test_gates.sh\nscripts/test_gates_strict.sh\nscripts/check_deny.sh'
+assert "perintah bawaan persis sama dengan ADR-0047 & ADR-0069" [ "$defaults" = "$expected" ]
 assert "skrip gerbang produksi yang dirujuk ada dan dapat dieksekusi" [ -x "$REPO_ROOT/scripts/check_no_foundation.sh" ]
 
 new_repo() {
@@ -183,7 +201,7 @@ FAKE
   git -C "$d" init -q
   printf '%s\n' "$d"
 }
-commit_all() { # forces 100755 in the index for every tracked script, independent of the filesystem
+commit_all() { # forces 100755 in the index for every tracked script
   git -C "$1" add -A
   git -C "$1" ls-files -z scripts | xargs -0 git -C "$1" update-index --chmod=+x
   git -C "$1" -c user.name=t -c user.email=t@t commit -qm init
@@ -271,14 +289,14 @@ echo "== hooks/pre-push: variabel gerbang baru dibuang"
 repo=$(new_repo)
 cat >"$repo/scripts/gates.sh" <<'STUB'
 #!/usr/bin/env bash
-for v in GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT SECRETS_ROOT SECRETS_ALLOWLIST; do
+for v in GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT SECRETS_ROOT SECRETS_ALLOWLIST GATE_CMD_TEST_WORKSPACE GATE_CMD_CORE_NO_GETRANDOM GATE_CMD_TEST_CORE_NO_GETRANDOM GATE_CMD_DENY; do
   if [[ -n ${!v+x} ]]; then exit 9; fi
 done
 exit 0
 STUB
 chmod +x "$repo/scripts/gates.sh"
 commit_all "$repo"
-for v in GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT SECRETS_ROOT SECRETS_ALLOWLIST; do
+for v in GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT SECRETS_ROOT SECRETS_ALLOWLIST GATE_CMD_TEST_WORKSPACE GATE_CMD_CORE_NO_GETRANDOM GATE_CMD_TEST_CORE_NO_GETRANDOM GATE_CMD_DENY; do
   export "$v=leak"
   run_hook "$repo"
   unset "$v"

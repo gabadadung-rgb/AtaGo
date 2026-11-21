@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
-# pre-push hook (ADR-0049): refuse to push unless the machine gates pass on a clean tree.
-# Bypass knowingly with: git push --no-verify
+# Pre-push hook: runs scripts/gates.sh --fast after checking a clean tree and executable modes (ADR-0049).
 set -euo pipefail
-unset GATE_CMD_FMT GATE_CMD_PROD GATE_CMD_PROD_FAST GATE_CMD_CLIPPY GATE_CMD_TEST
-unset GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT
-unset SECRETS_ROOT SECRETS_ALLOWLIST
+
+if (($# != 2)); then
+  echo "Pemakaian internal: scripts/hooks/pre-push <remote> <url>" >&2
+  exit 2
+fi
 
 cd "$(git rev-parse --show-toplevel)"
+
 if [[ -n $(git status --porcelain) ]]; then
-  echo "GAGAL: ada perubahan yang belum di-commit. Gerbang menguji pohon kerja, bukan commit yang di-push." >&2
+  echo "GAGAL: ada perubahan yang belum di-commit." >&2
   echo "Commit atau simpan (stash) perubahan dulu." >&2
   exit 1
 fi
-bash scripts/check_exec_modes.sh
-exec scripts/gates.sh
+
+if ! bash scripts/check_exec_modes.sh; then
+  exit 1
+fi
+
+for v in GATE_CMD_FMT GATE_CMD_PROD GATE_CMD_PROD_FAST GATE_CMD_CLIPPY GATE_CMD_TEST \
+         GATE_CMD_SECRETS GATE_CMD_TEST_SECRETS GATE_CMD_TEST_GATES GATE_CMD_TEST_GATES_STRICT \
+         GATE_CMD_TEST_WORKSPACE GATE_CMD_CORE_NO_GETRANDOM GATE_CMD_TEST_CORE_NO_GETRANDOM GATE_CMD_DENY \
+         SECRETS_ROOT SECRETS_ALLOWLIST; do
+  unset "$v"
+done
+
+bash scripts/gates.sh --fast

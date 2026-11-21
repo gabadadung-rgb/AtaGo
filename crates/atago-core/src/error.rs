@@ -52,6 +52,8 @@ pub enum DomainError {
     VaultSealFailed,
     /// Wiping the wrapped DEK blob failed: overwrite, sync, or remove (ADR-0066).
     VaultWipeFailed,
+    /// The vault is already provisioned; re-provisioning is refused (ADR-0067).
+    VaultAlreadyProvisioned,
 }
 
 impl fmt::Display for DomainError {
@@ -129,6 +131,10 @@ impl fmt::Display for DomainError {
             Self::VaultWipeFailed => write!(
                 f,
                 "Kunci vault yang tersimpan belum dapat dihapus dengan tuntas, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::VaultAlreadyProvisioned => write!(
+                f,
+                "Vault sudah terprovisi sebelumnya, sehingga penyiapan ulang tidak dilakukan."
             ),
         }
     }

@@ -1,0 +1,14 @@
+=== Laporan Uji Mutasi atago-vault-store (ADR-0066) ===
+[VS01] KILLED        | crates/atago-vault-store/src/state_store.rs | newest() memilih slot seq terbaru
+[VS02] KILLED        | crates/atago-vault-store/src/state_store.rs | stale() menulis ke slot lama bukan slot terbaru
+[VS03] KILLED        | crates/atago-vault-store/src/state_store.rs | load() menolak berkas dengan panjang != 8192
+[VS04] KILLED        | crates/atago-vault-store/src/state_store.rs | persist() menolak berkas dengan panjang != 8192
+[VS05] KILLED        | crates/atago-vault-store/src/state_store.rs | aturan F3: blob yatim tanpa pin_state.bin -> Unreadable
+[VS06] KILLED        | crates/atago-vault-store/src/state_store.rs | create_file menyinkronkan isi pin_state.bin sebelum sync_parent_dir
+[VS07] KILLED        | crates/atago-vault-store/src/state_store.rs | write_slot_in menyinkronkan slot setelah menulis
+[VS08] KILLED        | crates/atago-vault-store/src/state_store.rs | create_file menyinkronkan direktori induk
+[VS09] KILLED        | crates/atago-vault-store/src/dek_file.rs | write_blob_durable menyinkronkan direktori induk
+[VS10] KILLED        | crates/atago-vault-store/src/wipe.rs | reconcile_wipe menyinkronkan penimpaan nol sebelum remove_blob
+[VS11] KILLED        | crates/atago-vault-store/src/wipe.rs | reconcile_wipe menyinkronkan direktori induk setelah remove_blob
+[VS12] KILLED        | crates/atago-vault-store/src/provision.rs | provision_vault menolak vault yang sudah terprovisi dengan VaultAlreadyProvisioned
+TOTAL=12 KILLED=12 SURVIVED=0 COMPILE_ERROR=0

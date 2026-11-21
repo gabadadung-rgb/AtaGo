@@ -2,7 +2,7 @@
 [VP01] KILLED        | crates/atago-vault-platform/src/file_secret.rs | open() membuat rahasia baru kalau file hilang
 [VP02] KILLED        | crates/atago-vault-platform/src/file_secret.rs | device_secret() mengembalikan byte berbeda tiap panggilan
 [VP03] KILLED        | crates/atago-vault-platform/src/file_secret.rs | Debug mencetak byte rahasia
-[VP04] SURVIVED      | crates/atago-vault-platform/src/os_entropy.rs | fill gagal menjadi panic/Ok bukan EntropyUnavailable
+[VP04] KILLED        | crates/atago-vault-platform/src/os_entropy.rs | fill gagal menjadi panic/Ok bukan EntropyUnavailable
 [VP05] KILLED        | crates/atago-vault-platform/src/file_secret.rs | open tidak memeriksa mode file
 [VP06] KILLED        | crates/atago-vault-platform/src/secret_io.rs | create_new diganti exists + write
-TOTAL=6 KILLED=5 SURVIVED=1 COMPILE_ERROR=0
+TOTAL=6 KILLED=6 SURVIVED=0 COMPILE_ERROR=0

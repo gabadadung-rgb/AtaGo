@@ -1,5 +1,7 @@
 # Roadmap AtaGO (mengikuti SAD v0.4.3 Bagian 12)
 
+> **Catatan (ADR-0065, 2026-11-21):** P5 (keystore gagal bukan PIN salah) dijawab oleh ADR-0065. Sesi implementasi menyusul; status ADR-0060 tetap Diusulkan.
+
 Aturan: status hanya diubah menjadi **Selesai** setelah bukti kompilasi dan pengujian lulus 100% (CLAUDE.md Bagian 6). Satu langkah satu sesi. Sebuah langkah tidak boleh Selesai selama skenario Bagian 9 yang diserahkan kepadanya belum hijau (ADR-0032).
 
 | Langkah | Isi | Status |

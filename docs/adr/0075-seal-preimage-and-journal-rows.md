@@ -1,7 +1,8 @@
 # ADR-0075: Preimage segel proses dan baris jurnal sebagai fungsi murni di atago-core
 
 ## Status
-Diusulkan (2026-11-22). Naik ke Diterima setelah Irisan 6A di-commit dengan `scripts/gates.sh` hijau.
+Diterima (2026-11-22). Irisan 6A di-commit dan di-push (`185b986`), `scripts/gates.sh` 12/12 LULUS.
+Mutasi pada `seal.rs` dan `journal_rows.rs` serta kecocokan byte dengan SQL tetap tingkat B (lihat tabel bukti).
 
 ## Konteks
 Langkah 6 (worker) harus menandatangani segel proses (SAD 4.4) dan memberi `p_entries` kepada

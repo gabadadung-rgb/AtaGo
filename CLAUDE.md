@@ -1,7 +1,7 @@
 # CLAUDE.md — Kontrak Rekayasa & Standar Eksekusi AtaGO (SAD v0.4.4)
 
 Dokumen ini adalah hukum operasional wajib bagi setiap AI coding agent (Claude) dan kontributor manusia di repositori **AtaGO**.  
-Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.4.4.md` (Versi 0.4.3)**.
+Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.4.4.md` (Versi 0.4.4)**.
 
 ---
 
@@ -51,7 +51,7 @@ Setiap *crate* Rust di dalam workspace (`atago-core`, `atago-server`, `atago-adm
 ```
 
 - Pengecualian untuk `unwrap_used`, `expect_used`, dan `indexing_slicing` hanya diizinkan di dalam modul pengujian (`#[cfg(test)]`).
-- Setiap *build* wajib lolos dua gerbang: gerbang produksi (`scripts/check_no_foundation.sh`) dan gerbang pengembangan (`cargo fmt --check`, `cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`, dan `cargo test -p atago-core --features foundation-ed25519`), dengan **0 peringatan** (ADR-0047). Keduanya, ditambah pemeriksa rahasia (`scripts/check_secrets.sh`, ADR-0056) dan tiga suite uji skrip gerbang (`scripts/test_check_secrets.sh`, `scripts/test_gates.sh`, `scripts/test_gates_strict.sh`), dijalankan sekaligus lewat `scripts/gates.sh` sebagai 8 gerbang (ADR-0049, ADR-0058). Mode `--fast` hanya menjalankan fmt, secrets, dan produksi cepat.
+- Setiap *build* wajib lolos gerbang mesin lewat `scripts/gates.sh` yang menjalankan **13 gerbang** (ADR-0046, ADR-0047, ADR-0049, ADR-0058, ADR-0069, ADR-0079a): `fmt`, `secrets`, `produksi` (`scripts/check_no_foundation.sh`), `clippy` (`cargo clippy --all-targets --features foundation-ed25519 -- -D warnings`), `test` (`cargo test -p atago-core --features foundation-ed25519`), `test workspace` (`cargo test --workspace --exclude atago-core`), `core no getrandom` (`scripts/check_core_no_getrandom.sh`), `uji core no getrandom` (`scripts/test_check_core_no_getrandom.sh`), `uji check_secrets` (`scripts/test_check_secrets.sh`), `uji gates` (`scripts/test_gates.sh`), `uji gates strict` (`scripts/test_gates_strict.sh`), `uji check_deny` (`scripts/test_check_deny.sh`), dan `deny` (`scripts/check_deny.sh`, butuh jaringan untuk basis data advisory). Semua wajib **0 peringatan**. Mode `--fast` hanya menjalankan fmt, secrets, dan produksi cepat (bukan gerbang lengkap).
 
 ---
 

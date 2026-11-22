@@ -1,0 +1,4 @@
+comment = 'Ed25519 detached signature verification via libsodium for AtaGO process seal'
+default_version = '1.0'
+module_pathname = '$libdir/atago_ed25519'
+relocatable = true

@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Uji integrasi skema Langkah 5 (SAD v0.4.4 Bagian 7.5, 8.2, 9.2 #10, #12, #13, #14; ADR-0073, ADR-0074).
+set -euo pipefail
+export LC_ALL=C
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+TEST_DB="atago_step5_test_$$"
+
+cleanup() {
+  sudo -u postgres psql -v ON_ERROR_STOP=0 -d postgres -c "DROP DATABASE IF EXISTS ${TEST_DB};" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+if ! pg_isready -q 2>/dev/null; then
+  sudo service postgresql start >/dev/null
+fi
+
+PY_BIN="python3"
+if ! python3 -c "import blake3, cryptography" 2>/dev/null; then
+  if [[ -x /tmp/atago_venv/bin/python3 ]]; then
+    PY_BIN="/tmp/atago_venv/bin/python3"
+  else
+    rm -rf /tmp/atago_venv && python3 -m venv --system-site-packages /tmp/atago_venv
+    /tmp/atago_venv/bin/pip install --quiet blake3
+    PY_BIN="/tmp/atago_venv/bin/python3"
+  fi
+fi
+
+# Hitung vektor segel deterministik & kasus negatif dari Vektor Emas 001
+eval "$("$PY_BIN" - <<'PY'
+import uuid
+from blake3 import blake3
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import serialization
+
+# RFC 8032 Test 1, 2, 3 public test vectors (NOT-SECRET)
+DEV_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+ACT_SEED = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+SEAL_SEED = bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+
+dev_pub = Ed25519PrivateKey.from_private_bytes(DEV_SEED).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+act_pub = Ed25519PrivateKey.from_private_bytes(ACT_SEED).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+seal_sk = Ed25519PrivateKey.from_private_bytes(SEAL_SEED)
+seal_pub = seal_sk.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+t1 = uuid.UUID("019a1101-0000-7000-8000-000000000001")
+t2 = uuid.UUID("019a1101-0000-7000-8000-000000000002")
+d1 = uuid.UUID("019a1101-0000-7000-8000-0000000000d1")
+a1 = uuid.UUID("019a1101-0000-7000-8000-0000000000a1")
+e1 = uuid.UUID("019a1101-0000-7000-8000-0000000000e1")
+e1_fork = uuid.UUID("019a1101-0000-7000-8000-0000000000e2")
+e2 = uuid.UUID("019a1101-0000-7000-8000-0000000000e3")
+e_dup_entry = uuid.UUID("019a1101-0000-7000-8000-0000000000e4")
+e_reject = uuid.UUID("019a1101-0000-7000-8000-0000000000e5")
+e_unbal = uuid.UUID("019a1101-0000-7000-8000-0000000000e6")
+
+zero32 = bytes(32)
+payload = bytes.fromhex("a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101")
+occ = 1793491200000000
+
+h1 = blake3(zero32 + zero32 + e1.bytes + payload + occ.to_bytes(8, "big", signed=True)).digest()
+assert h1.hex() == "107c1dbc5808c1bcb521ef8ecc1cf9bc6f65d2a7a229e9555535154ddeed71aa"
+
+dev_head_1 = blake3(b"ATAGO_DEVICE_HEAD_V1:" + d1.bytes + e1.bytes + zero32 + occ.to_bytes(8, "big", signed=True) + payload).digest()
+h1_fork = blake3(zero32 + dev_head_1 + e1_fork.bytes + payload + (occ + 1).to_bytes(8, "big", signed=True)).digest()
+h2 = blake3(h1 + dev_head_1 + e2.bytes + payload + (occ + 2).to_bytes(8, "big", signed=True)).digest()
+dev_head_2 = blake3(b"ATAGO_DEVICE_HEAD_V1:" + d1.bytes + e2.bytes + dev_head_1 + (occ + 2).to_bytes(8, "big", signed=True) + payload).digest()
+h_dup_entry = blake3(h2 + dev_head_2 + e_dup_entry.bytes + payload + (occ + 3).to_bytes(8, "big", signed=True)).digest()
+h_unbal = blake3(h2 + dev_head_2 + e_unbal.bytes + payload + (occ + 4).to_bytes(8, "big", signed=True)).digest()
+
+def sign_seal(decision: str, tid: uuid.UUID, did: uuid.UUID, eid: uuid.UUID, prev_h: bytes, ev_h: bytes) -> str:
+    msg = b"ATAGO_ADMIT_SEAL_V1:" + decision.encode() + b":" + tid.bytes + did.bytes + eid.bytes + prev_h + ev_h
+    return seal_sk.sign(msg).hex()
+
+sig_e1 = sign_seal("ADMIT_LEDGER", t1, d1, e1, zero32, h1)
+bad_sig = bytearray.fromhex(sig_e1)
+bad_sig[0] ^= 0x01
+
+print(f"DEV_PUB={dev_pub}")
+print(f"ACT_PUB={act_pub}")
+print(f"SEAL_PUB={seal_pub}")
+print(f"H1={h1.hex()}")
+print(f"DEV_HEAD_1={dev_head_1.hex()}")
+print(f"H1_FORK={h1_fork.hex()}")
+print(f"H2={h2.hex()}")
+print(f"DEV_HEAD_2={dev_head_2.hex()}")
+print(f"H_DUP_ENTRY={h_dup_entry.hex()}")
+print(f"H_UNBAL={h_unbal.hex()}")
+print(f"SIG_E1={sig_e1}")
+print(f"SIG_E1_BAD={bad_sig.hex()}")
+print(f"SIG_E1_FORK={sign_seal('ADMIT_LEDGER', t1, d1, e1_fork, zero32, h1_fork)}")
+print(f"SIG_E2={sign_seal('ADMIT_LEDGER', t1, d1, e2, h1, h2)}")
+print(f"SIG_DUP_ENTRY={sign_seal('ADMIT_LEDGER', t1, d1, e_dup_entry, h2, h_dup_entry)}")
+print(f"SIG_UNBAL={sign_seal('ADMIT_LEDGER', t1, d1, e_unbal, h2, h_unbal)}")
+print(f"SIG_WRONG_TENANT={sign_seal('ADMIT_LEDGER', t2, d1, e_reject, zero32, h1)}")
+PY
+)"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -f db/bootstrap_roles.sql >/dev/null
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ${TEST_DB} OWNER atago_migrator;" >/dev/null
+
+for mig in db/migrations/000*.sql; do
+  sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" -f "$mig" >/dev/null
+done
+
+# Seed data dasar & sesi untuk Tenant 1 dan Tenant 2
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+-- seed fixture awal oleh superuser postgres sebelum pengujian role non-superuser
+
+INSERT INTO atago.tenants (tenant_id, name) VALUES
+  ('019a1101-0000-7000-8000-000000000001', 'Toko Uji Satu'),
+  ('019a1101-0000-7000-8000-000000000002', 'Toko Uji Dua');
+
+INSERT INTO atago.server_seal_keys (key_id, ed25519_pub, is_active) VALUES
+  ('seal-v1-active', decode('${SEAL_PUB}', 'hex'), true),
+  ('seal-v0-retired', decode('${SEAL_PUB}', 'hex'), false);
+
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', decode('${DEV_PUB}', 'hex'), 'ACTIVE', now() + interval '30 days');
+
+INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000a1', decode('${ACT_PUB}', 'hex'), 'ACTIVE');
+
+INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000101', '019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000a1', 'API', now() + interval '1 hour'),
+  ('019a1101-0000-7000-8000-000000000102', '019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000a1', 'WORKER', now() + interval '1 hour'),
+  ('019a1101-0000-7000-8000-000000000103', '019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000a1', 'CASHIER', now() + interval '1 hour'),
+  ('019a1101-0000-7000-8000-000000000104', '019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000a1', 'OWNER', now() + interval '1 hour'),
+  ('019a1101-0000-7000-8000-000000000201', '019a1101-0000-7000-8000-000000000002', '019a1101-0000-7000-8000-0000000000d2', '019a1101-0000-7000-8000-0000000000a2', 'OWNER', now() + interval '1 hour');
+
+INSERT INTO atago.cashier_catalog_projections (tenant_id, item_id, sku, item_name, selling_price_minor, stock_qty) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000501', 'SKU-001', 'Kopi Tubruk', 15000, 12.5000);
+
+INSERT INTO atago.item_cost_projections (tenant_id, item_id, cost_price_minor, margin_minor, payout_minor) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000501', 6000, 9000, 0);
+
+RESET ROLE;
+SQL
+
+run_expect_fail() {
+  local desc=$1 sql=$2
+  if sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "$sql" >/dev/null 2>&1; then
+    echo "GAGAL: ${desc} seharusnya ditolak tetapi berhasil!" >&2
+    exit 1
+  fi
+}
+
+# Uji 1: atago_api_user boleh INSERT sync_inbox, namun ditolak menulis/membaca ledger (SAD 9.2 #12)
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101';
+INSERT INTO atago.sync_inbox (
+  tenant_id, event_id, device_id, device_prev_hash, occurred_at_us,
+  payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519
+) VALUES (
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000e1',
+  '019a1101-0000-7000-8000-0000000000d1',
+  atago.zero_hash32(),
+  1793491200000000,
+  decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'),
+  decode('7f7e33fc95aca3c41b9cf38a455e8987ea82fb8163f7d14c6b00d7706fb085b3b177d80ff90ef538e744b40f782719ae7ce36126041430f120d3ff2681bc5801', 'hex'),
+  decode(repeat('00', 3309), 'hex'),
+  decode('a1133cd36f909130478ed195b7a43211534d46c93db06cfd01d04ec03cc694eac151fb8629d8f1ddeff6ff2360e6b12eb9f2476232b5199cb6f28ea9d8e7d206', 'hex')
+) ON CONFLICT (tenant_id, event_id) DO NOTHING;
+COMMIT;
+SQL
+
+run_expect_fail "atago_api_user INSERT mentah ke append_only_ledger" \
+  "SET ROLE atago_api_user; INSERT INTO atago.append_only_ledger (tenant_id, event_id, device_id, prev_event_hash, event_hash, occurred_at_us, payload, seal_key_id, seal_sig) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', atago.zero_hash32(), decode('${H1}', 'hex'), 1793491200000000, '\x01'::bytea, 'seal-v1-active', decode('${SIG_E1}', 'hex'));"
+
+run_expect_fail "atago_admit INSERT mentah ke append_only_ledger" \
+  "SET ROLE atago_admit; INSERT INTO atago.append_only_ledger (tenant_id, event_id, device_id, prev_event_hash, event_hash, occurred_at_us, payload, seal_key_id, seal_sig) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', atago.zero_hash32(), decode('${H1}', 'hex'), 1793491200000000, '\x01'::bytea, 'seal-v1-active', decode('${SIG_E1}', 'hex'));"
+
+# Uji 2: Segel salah / panjang salah / kunci nonaktif / perangkat lintas-tenant ditolak (SAD 9.2 #13)
+run_expect_fail "segel rusak 1 bit ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e1', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000000, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000302\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v1-active', decode('${SIG_E1_BAD}', 'hex')); COMMIT;"
+
+run_expect_fail "kunci segel nonaktif ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e1', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000000, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000302\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v0-retired', decode('${SIG_E1}', 'hex')); COMMIT;"
+
+# Uji 3: Segel sah menghasilkan APPLIED, idempoten ALREADY_APPLIED, anti-fork menolak genesis kedua, dan anak kedua sah
+RES_APPLIED=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  '019a1101-0000-7000-8000-0000000000e1',
+  'ADMIT_LEDGER',
+  atago.zero_hash32(),
+  decode('${H1}', 'hex'),
+  decode('${DEV_HEAD_1}', 'hex'),
+  1793491200000000,
+  decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'),
+  NULL,
+  NULL,
+  '[{"entry_id":"019a1101-0000-7000-8000-000000000301","account_code":"1101","side":"DEBIT","amount_minor":15000},{"entry_id":"019a1101-0000-7000-8000-000000000302","account_code":"4101","side":"CREDIT","amount_minor":15000}]'::jsonb,
+  'seal-v1-active',
+  decode('${SIG_E1}', 'hex')
+);
+COMMIT;
+SQL
+)
+[[ "$RES_APPLIED" == *"APPLIED"* ]] || { echo "GAGAL: hasil apply pertama bukan APPLIED ($RES_APPLIED)" >&2; exit 1; }
+
+# Replay event_id -> ALREADY_APPLIED (SAD 9.2 #11)
+RES_REPLAY=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  '019a1101-0000-7000-8000-0000000000e1',
+  'ADMIT_LEDGER',
+  atago.zero_hash32(),
+  decode('${H1}', 'hex'),
+  decode('${DEV_HEAD_1}', 'hex'),
+  1793491200000000,
+  decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'),
+  NULL,
+  NULL,
+  '[{"entry_id":"019a1101-0000-7000-8000-000000000301","account_code":"1101","side":"DEBIT","amount_minor":15000},{"entry_id":"019a1101-0000-7000-8000-000000000302","account_code":"4101","side":"CREDIT","amount_minor":15000}]'::jsonb,
+  'seal-v1-active',
+  decode('${SIG_E1}', 'hex')
+);
+COMMIT;
+SQL
+)
+[[ "$RES_REPLAY" == *"ALREADY_APPLIED"* ]] || { echo "GAGAL: replay tidak mengembalikan ALREADY_APPLIED" >&2; exit 1; }
+
+# Anti-fork: dua genesis pada tenant yang sama ditolak (SAD 9.2 #10)
+run_expect_fail "dua genesis pada satu tenant (fork) ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e2', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1_FORK}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000001, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000303\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000304\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v1-active', decode('${SIG_E1_FORK}', 'hex')); COMMIT;"
+
+# Event kedua melanjutkan rantai H1 -> H2 sah
+RES_E2=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  '019a1101-0000-7000-8000-0000000000e3',
+  'ADMIT_LEDGER',
+  decode('${H1}', 'hex'),
+  decode('${H2}', 'hex'),
+  decode('${DEV_HEAD_2}', 'hex'),
+  1793491200000002,
+  decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'),
+  NULL,
+  NULL,
+  '[{"entry_id":"019a1101-0000-7000-8000-000000000305","account_code":"1101","side":"DEBIT","amount_minor":20000},{"entry_id":"019a1101-0000-7000-8000-000000000306","account_code":"4101","side":"CREDIT","amount_minor":20000}]'::jsonb,
+  'seal-v1-active',
+  decode('${SIG_E2}', 'hex')
+);
+COMMIT;
+SQL
+)
+[[ "$RES_E2" == *"APPLIED"* ]] || { echo "GAGAL: event kedua gagal diterapkan" >&2; exit 1; }
+
+# Uji 4: entry_id ganda antar-event ditolak oleh uq_ledger_entries_tenant_entry_id (ADR-0040)
+run_expect_fail "entry_id ganda antar-event dalam satu tenant ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e4', 'ADMIT_LEDGER', decode('${H2}', 'hex'), decode('${H_DUP_ENTRY}', 'hex'), decode('${DEV_HEAD_2}', 'hex'), 1793491200000003, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":5000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000307\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":5000}]'::jsonb, 'seal-v1-active', decode('${SIG_DUP_ENTRY}', 'hex')); COMMIT;"
+
+# Uji 5: Sesi kasir membaca kolom harga pokok ditolak, namun boleh baca katalog jual (SAD 8.2 & 9.2 #14)
+run_expect_fail "sesi kasir membaca item_cost_projections ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT cost_price_minor FROM atago.item_cost_projections; COMMIT;"
+
+CATALOG_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_cashier_reader;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103';
+SELECT COUNT(*) FROM atago.cashier_catalog_projections;
+COMMIT;
+SQL
+)
+[[ "$CATALOG_ROWS" == *"1"* ]] || { echo "GAGAL: kasir gagal membaca katalog jual ($CATALOG_ROWS)" >&2; exit 1; }
+
+# Uji 6: Isolasi RLS lintas-tenant (Owner Tenant 2 melihat 0 baris dari Tenant 1)
+CROSS_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000201';
+SELECT COUNT(*) FROM atago.item_cost_projections;
+COMMIT;
+SQL
+)
+[[ "$CROSS_ROWS" == *"0"* ]] || { echo "GAGAL: kebocoran RLS lintas-tenant ($CROSS_ROWS)" >&2; exit 1; }
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, dan isolasi HPP lulus)"

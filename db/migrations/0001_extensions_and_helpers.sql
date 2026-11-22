@@ -1,0 +1,13 @@
+CREATE SCHEMA IF NOT EXISTS atago AUTHORIZATION atago_migrator;
+
+CREATE EXTENSION IF NOT EXISTS atago_ed25519 SCHEMA atago;
+
+CREATE OR REPLACE FUNCTION atago.zero_hash32()
+RETURNS bytea
+LANGUAGE sql
+IMMUTABLE STRICT PARALLEL SAFE
+AS $$
+    SELECT decode(repeat('00', 32), 'hex');
+$$;
+
+ALTER FUNCTION atago.zero_hash32() OWNER TO atago_migrator;

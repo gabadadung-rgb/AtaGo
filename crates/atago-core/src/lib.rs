@@ -60,3 +60,5 @@ pub mod vault_unlock;
 pub mod admit;
 pub mod admit_profile;
 pub mod admit_stages_decide;
+pub mod journal_rows;
+pub mod seal;

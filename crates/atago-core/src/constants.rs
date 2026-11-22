@@ -145,3 +145,18 @@ pub const VAULT_SALT_OFF: usize = 14;
 pub const VAULT_NONCE_OFF: usize = 30;
 pub const VAULT_CT_OFF: usize = 54;
 pub const VAULT_TAG_OFF: usize = 86;
+
+/// Domain-separation prefix of the process seal (SAD 4.4, ADR-0005, ADR-0073, ADR-0075, frozen
+/// contract, 20 bytes). `atago.apply_admitted()` builds the same bytes in SQL.
+pub const ADMIT_SEAL_PREFIX: &[u8] = b"ATAGO_ADMIT_SEAL_V1:";
+/// Byte that ends the `decision` label inside the process seal preimage (SAD 4.4).
+pub const ADMIT_SEAL_LABEL_END: u8 = b':';
+/// Process seal preimage without the `decision` label: prefix || label end || tenant_id ||
+/// device_id || event_id || prev_event_hash || event_hash (SAD 4.4).
+pub const SEAL_PREIMAGE_FIXED_LEN: usize = ADMIT_SEAL_PREFIX.len()
+    + std::mem::size_of::<u8>()
+    + UUID_LEN
+    + UUID_LEN
+    + UUID_LEN
+    + HASH_LEN
+    + HASH_LEN;

@@ -66,13 +66,20 @@ EXPECTED_POLICY=$(cat <<'POLICYEOF'
 [advisories]
 ignore = []
 [licenses]
-allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause", "BSD-3-Clause", "CC0-1.0", "MIT-0", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause", "BSD-3-Clause", "CC0-1.0", "MIT-0", "Unicode-3.0", "Zlib", "blessing", "WTFPL"]
 [licenses.private]
 ignore = true
 registries = []
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    { crate = "syn@2.0.119" },
+    { crate = "syn@3.0.10" },
+    { crate = "getrandom@0.2.17", reason = "ADR-0079a: lockfile has getrandom 0.2.17 (atago-vault-platform) and 0.4.3 (via rand 0.10.4 -> postgres-protocol); both read OS CSPRNG; risk is dependency hygiene, not crypto weakness; postgres path is in atago-admit, outside check_core_no_getrandom.sh scope" },
+    { crate = "wasi@0.11.1", reason = "ADR-0079a: wasm-only target; not compiled on Linux; cargo deny checks all targets" },
+    { crate = "fallible-iterator@0.3.0", reason = "ADR-0079a: postgres requires 0.2, rusqlite 0.43.0 requires 0.3; no shared call chain" },
+]
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

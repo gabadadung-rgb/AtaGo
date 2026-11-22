@@ -57,8 +57,8 @@ fn the_constants_hold_the_literal_names() {
 
 #[test]
 fn the_declared_names_exist_in_the_migration() {
-    // The primary key name is implicit in the SQL (PostgreSQL default), so it is not checked
-    // here. TODO: prove it through pg_constraint in the Step 6B-2 database test.
+    // The implicit primary-key name is verified against pg_constraint by the
+    // Step 6B-2 PostgreSQL integration test.
     for name in [
         CONSTRAINT_CHAIN_FORK,
         CONSTRAINT_ENTRY_ID,

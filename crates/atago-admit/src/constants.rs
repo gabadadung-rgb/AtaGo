@@ -4,6 +4,15 @@
 pub const CLAIM_BATCH_LIMIT: usize = 32;
 /// A claim older than this is free to take again, in seconds (SAD 7.2: 2 minutes).
 pub const CLAIM_STALE_SECS: i64 = 120;
+
+/// Number of microseconds in one second.
+pub const MICROS_PER_SEC: i64 = 1_000_000;
+
+/// Calculate the stale claim cutoff in microseconds.
+/// Returns None if arithmetic overflows.
+pub fn stale_before_micros(now_micros: i64) -> Option<i64> {
+    now_micros.checked_sub(CLAIM_STALE_SECS.checked_mul(MICROS_PER_SEC)?)
+}
 /// Most chain retries after a `unique_violation` on `(tenant_id, prev_event_hash)` (SAD 7.3
 /// item 4, CLAUDE.md 5.4).
 /// TODO(spec): the SAD does not say whether "8 times" counts the first attempt. This code reads

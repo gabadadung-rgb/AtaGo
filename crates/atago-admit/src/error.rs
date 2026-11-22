@@ -11,6 +11,20 @@ pub enum WorkerError {
     SealSignerUnavailable,
     /// The trusted owner key source could not be read.
     OwnerKeyUnavailable,
+    /// The database connection or server is unavailable.
+    DatabaseUnavailable,
+    /// PostgreSQL denied the worker's database permission.
+    DatabasePermissionDenied,
+    /// An unclassified database error; only a safe SQLSTATE may be displayed.
+    DatabaseOther { sqlstate: String },
+    /// The worker session is missing, expired, or revoked.
+    SessionNotActive,
+    /// The session tenant does not match the transaction tenant.
+    SessionTenantMismatch,
+    /// The worker identifier is empty or invalid.
+    InvalidWorkerId,
+    /// A value returned by the database has an invalid representation.
+    InvalidDatabaseValue,
 }
 
 impl fmt::Display for WorkerError {
@@ -23,6 +37,48 @@ impl fmt::Display for WorkerError {
             Self::OwnerKeyUnavailable => write!(
                 f,
                 "Kunci publik pemilik tenant belum dapat dibaca, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::DatabaseUnavailable => write!(
+                f,
+                "Database belum dapat dihubungi, sehingga proses belum dilanjutkan. Silakan coba lagi."
+            ),
+            Self::DatabasePermissionDenied => write!(
+                f,
+                "Akses database untuk proses ini ditolak. Proses belum dilanjutkan."
+            ),
+            Self::DatabaseOther { sqlstate } => {
+                let is_valid_sqlstate = sqlstate.len() == 5
+                    && sqlstate
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+
+                if is_valid_sqlstate {
+                    write!(
+                        f,
+                        "Kesalahan database (SQLSTATE {sqlstate}). Proses belum dilanjutkan."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Kesalahan database dengan kode yang tidak valid. Proses belum dilanjutkan."
+                    )
+                }
+            }
+            Self::SessionNotActive => write!(
+                f,
+                "Sesi worker tidak aktif atau tidak valid. Proses belum dilanjutkan."
+            ),
+            Self::SessionTenantMismatch => write!(
+                f,
+                "Tenant pada sesi tidak sesuai dengan konteks transaksi. Proses belum dilanjutkan."
+            ),
+            Self::InvalidWorkerId => write!(
+                f,
+                "Identitas worker tidak valid. Proses belum dilanjutkan."
+            ),
+            Self::InvalidDatabaseValue => write!(
+                f,
+                "Data dari database memiliki format yang tidak valid. Proses belum dilanjutkan."
             ),
         }
     }

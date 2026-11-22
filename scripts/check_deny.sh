@@ -45,7 +45,7 @@ ALLOWED_EXPRESSIONS = {
     "MIT/Apache-2.0",
     "Unlicense OR MIT",
 }
-LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql"}
+LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql", "atago-admit"}
 
 try:
     packages = json.load(sys.stdin)["packages"]

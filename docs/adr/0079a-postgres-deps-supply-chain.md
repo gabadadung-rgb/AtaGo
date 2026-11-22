@@ -1,7 +1,8 @@
 # ADR-0079a: Dependensi klien PostgreSQL sinkron dan pengecualian supply-chain
 
-Status: Diusulkan (2026-11-22). Diterima setelah `scripts/check_deny.sh` hijau dengan
-dependensi `postgres` di `Cargo.lock` dan irisan 6B-2 lulus `scripts/gates.sh`.
+Status: Diterima (2026-11-22): `scripts/check_deny.sh` dan `scripts/gates.sh` 12/12
+hijau dengan dependensi `postgres =0.19.14` di `atago-admit`. Irisan 6B-2 masih
+berjalan (Langkah 6 belum Selesai, ADR-0032).
 
 ## Konteks
 
@@ -54,17 +55,15 @@ state verifikasi. "Lock HEAD" = `18ff481` (sebelum dependensi `postgres`).
 Tiga versi baru (0.4.3, 0.14.7, 0.2.0) **belum ada di `Cargo.lock` HEAD**; semua nilai
 itu dari spike `/tmp` (Blok Q) dan akan dikonfirmasi saat dependensi ditambahkan.
 
-Format `skip` dan alasan, **diverifikasi saat implementasi**, bukan diklaim sebagai fakta:
+Format `skip` dan alasan, terbukti di commit dependency (`cargo-deny 0.21.0`,
+`postgres =0.19.14`, `check_deny exit: 0`, `gates 12/12`):
 
-1. Coba satu versi per crate (versi lama) dulu, lebih ketat: versi ketiga di masa depan
-   tetap memicu galat. Kalau cargo-deny 0.21.0 di repo ini tidak mendukung pencocokan
-   satu versi, fallback ke dua versi dan hasilnya dicatat di ADR ini.
-2. `wasi` di lock tertulis `0.11.1+wasi-snapshot-preview1`, bukan `0.11.1` polos. Apakah
-   entri `skip` harus menyebut build-metadata itu, atau cukup `0.11.1`, belum diuji.
-   Dicatat di sini sebagai butir verifikasi.
-3. Kolom `reason`: coba dulu. Entri `syn` yang ada tidak memakai `reason`, jadi dukungan
-   kolom ini belum terbukti di versi kita. Kalau parser menolak, alasan ditulis sebagai
-   komentar; ADR-0079b mencatat bahwa alasan tidak tercakup uji pengunci.
+1. Skip satu versi per crate (versi lama) diterima. Versi ketiga di masa depan tetap
+   memicu galat.
+2. `wasi@0.11.1` (tanpa build-metadata) cocok. Lock memuat `0.11.1+wasi-snapshot-preview1`,
+   dan `multiple-versions` tidak melaporkan `wasi`.
+3. Kolom `reason` didukung dan parse. Entri `syn` yang ada tidak memakainya, tetapi
+   entri baru kita parse tanpa galat.
 
 ### 2a. Dasar "dapat diterima" untuk getrandom
 
@@ -116,8 +115,14 @@ Hipotesis / TODO(spec), **tidak** diklaim sebagai fakta:
   perbaikan komentar tidak memengaruhi `effective_lines` yang dikunci uji.
 - `atago-core` tidak terpengaruh; `check_core_no_getrandom.sh` tetap hijau karena
   `postgres` hanya masuk ke `atago-admit`.
-- Build dan clippy dengan dependensi baru belum diuji; dibuktikan saat `scripts/gates.sh`
-  penuh di commit dependensi.
+- Build dan clippy dengan dependensi baru teruji di commit dependency (`gates 12/12`).
+- Versi dipin eksak (`postgres = "=0.19.14"`) sesuai ADR-0077 butir 1 ("versi tepat").
+  `cargo update` tidak menaikkan ke 0.19.15 tanpa commit baru. ADR-0077 sendiri belum
+  diubah; amandemennya (status + versi eksak) menunggu 6B-2 lulus gates.
+- Urutan commit dipisah (gate policy dasar dulu, dependency + skip kedua) karena
+  `unnecessary-skip` menolak entri `skip` untuk crate yang belum punya duplikat. Itu
+  perilaku `cargo-deny 0.21.0`, bukan kegagalan desain ADR; dicatat di sini agar
+  ADR-0079b tidak mengulang percobaan yang sama.
 
 ## Di luar cakupan
 

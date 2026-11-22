@@ -3,7 +3,7 @@
 # Runs every gate, then prints a summary. One failing gate does not stop the others.
 #
 # Usage: scripts/gates.sh [--fast]
-#   (no argument)  runs all 12 gates
+#   (no argument)  runs all 13 gates
 #   --fast         fmt, secrets, and production gate (--fast) only. NOT a complete gate.
 # Exit codes: 0 all gates passed, 1 at least one gate failed, 2 wrong usage.
 set -euo pipefail
@@ -25,6 +25,7 @@ readonly CMD_SECRETS=${GATE_CMD_SECRETS:-"env -u SECRETS_ROOT -u SECRETS_ALLOWLI
 readonly CMD_TEST_SECRETS=${GATE_CMD_TEST_SECRETS:-"scripts/test_check_secrets.sh"}
 readonly CMD_TEST_GATES=${GATE_CMD_TEST_GATES:-"scripts/test_gates.sh"}
 readonly CMD_TEST_GATES_STRICT=${GATE_CMD_TEST_GATES_STRICT:-"scripts/test_gates_strict.sh"}
+readonly CMD_TEST_CHECK_DENY=${GATE_CMD_TEST_CHECK_DENY:-"scripts/test_check_deny.sh"}
 readonly CMD_DENY=${GATE_CMD_DENY:-"scripts/check_deny.sh"}
 
 results=()
@@ -87,6 +88,7 @@ main() {
     run_gate "uji check_secrets" "$CMD_TEST_SECRETS"
     run_gate "uji gates" "$CMD_TEST_GATES"
     run_gate "uji gates strict" "$CMD_TEST_GATES_STRICT"
+    run_gate "uji check_deny" "$CMD_TEST_CHECK_DENY"
     run_gate "deny" "$CMD_DENY"
   fi
   print_summary "$fast"

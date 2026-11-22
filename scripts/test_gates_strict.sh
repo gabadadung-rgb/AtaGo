@@ -31,7 +31,7 @@ exit 0
 FAKE
 chmod +x "$BIN/cargo" "$FAKE_PROD"
 
-readonly EXP_FULL=$'cargo:fmt --check\nsecrets:\nprod:\ncargo:clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo:test -p atago-core --features foundation-ed25519\ncargo:test --workspace --exclude atago-core\ncng:\ntucng:\ntest_check_secrets:\ntest_gates:\ntest_gates_strict:\ndeny:'
+readonly EXP_FULL=$'cargo:fmt --check\nsecrets:\nprod:\ncargo:clippy --all-targets --features foundation-ed25519 -- -D warnings\ncargo:test -p atago-core --features foundation-ed25519\ncargo:test --workspace --exclude atago-core\ncng:\ntucng:\ntest_check_secrets:\ntest_gates:\ntest_gates_strict:\ntest_check_deny:\ndeny:'
 readonly EXP_FAST=$'cargo:fmt --check\nsecrets:\nprod:--fast'
 
 passed=0
@@ -76,10 +76,10 @@ run_in() {
   if [[ $LEAK == 1 ]]; then
     (cd "$repo" && env PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
       FAKE_PROD_FAIL="$PROD_FAIL" GATE_CMD_FMT=false GATE_CMD_PROD=false GATE_CMD_PROD_FAST=false \
-      GATE_CMD_CLIPPY=false GATE_CMD_TEST=false "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
+      GATE_CMD_CLIPPY=false GATE_CMD_TEST=false GATE_CMD_TEST_CHECK_DENY=false "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
   else
     (cd "$repo" && env -u GATE_CMD_FMT -u GATE_CMD_PROD -u GATE_CMD_PROD_FAST -u GATE_CMD_CLIPPY \
-      -u GATE_CMD_TEST PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
+      -u GATE_CMD_TEST -u GATE_CMD_TEST_CHECK_DENY PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
       FAKE_PROD_FAIL="$PROD_FAIL" "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
   fi
   CARGO_FAIL=""; PROD_FAIL=""; LEAK=0
@@ -96,7 +96,7 @@ new_repo() {
   cp -p "$REPO_ROOT/scripts/hooks/pre-commit" "$d/scripts/hooks/"
   printf '#!/usr/bin/env bash\nprintf "secrets:%%s\\n" "$*" >>"$CALLS_LOG"\nprintf "%%s|%%s\\n" "${SECRETS_ROOT-unset}" "${SECRETS_ALLOWLIST-unset}" >>"$CALLS_LOG.env"\nif [[ -n ${FAKE_SECRETS_FAIL:-} ]]; then exit 1; fi\nexit 0\n' >"$d/scripts/check_secrets.sh"
   local s
-  for s in test_check_secrets test_gates test_gates_strict check_core_no_getrandom test_check_core_no_getrandom check_deny; do
+  for s in test_check_secrets test_gates test_gates_strict test_check_deny check_core_no_getrandom test_check_core_no_getrandom check_deny; do
     printf '#!/usr/bin/env bash\nprintf "%s:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' "$s" >"$d/scripts/$s.sh"
   done
   # wait, check_deny di print pakai tag 'deny:' di EXP_FULL, check_core pakai 'cng:'
@@ -121,7 +121,7 @@ assert "urutan dan argumen persis: 12 gerbang" log_is "$EXP_FULL"
 assert "semua lulus: stderr kosong" err_empty
 assert "semua lulus: OK gates dan ringkasan di stdout" out_has "OK gates"
 assert "semua lulus: ada ringkasan" out_has "== ringkasan"
-assert "semua lulus: dua belas LULUS" out_count "  LULUS  " 12
+assert "semua lulus: tiga belas LULUS" out_count "  LULUS  " 13
 assert "semua lulus: nol GAGAL" out_count "  GAGAL  " 0
 assert "semua lulus: tanpa CEPAT" out_lacks "CEPAT"
 
@@ -133,11 +133,11 @@ for sub in fmt clippy test; do
   if [[ $sub == "test" ]]; then
     assert "cargo test gagal: GAGAL test workspace (kode keluar 1) di stdout" out_has "  GAGAL  test workspace (kode keluar 1)"
     assert "cargo test gagal: tepat dua GAGAL" out_count "  GAGAL  " 2
-    assert "cargo test gagal: sepuluh LULUS" out_count "  LULUS  " 10
+    assert "cargo test gagal: sebelas LULUS" out_count "  LULUS  " 11
     assert "cargo test gagal: stderr menghitung 2" err_is "GAGAL: 2 gerbang tidak lolos."
   else
     assert "cargo $sub gagal: tepat satu GAGAL" out_count "  GAGAL  " 1
-    assert "cargo $sub gagal: sebelas LULUS" out_count "  LULUS  " 11
+    assert "cargo $sub gagal: dua belas LULUS" out_count "  LULUS  " 12
     assert "cargo $sub gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
   fi
   assert "cargo $sub gagal: tanpa OK gates" out_lacks "OK gates"
@@ -206,7 +206,7 @@ assert "secrets gagal: keluar 1" code_is 1
 assert "secrets gagal: semua gerbang tetap jalan, argumen persis" log_is "$EXP_FULL"
 assert "secrets gagal: GAGAL secrets (kode keluar 1) di stdout" out_has "  GAGAL  secrets (kode keluar 1)"
 assert "secrets gagal: tepat satu GAGAL dan sebelas LULUS" out_count "  GAGAL  " 1
-assert "secrets gagal: sebelas LULUS" out_count "  LULUS  " 11
+assert "secrets gagal: dua belas LULUS" out_count "  LULUS  " 12
 assert "secrets gagal: stderr persis satu kalimat" err_is "GAGAL: 1 gerbang tidak lolos."
 
 echo "== hooks/pre-push dengan gates.sh asli"
@@ -216,11 +216,11 @@ assert "bersih dan lulus: keluar 0" code_is 0
 assert "bersih dan lulus: urutan dan argumen persis" log_is "$EXP_FULL"
 assert "bersih dan lulus: stderr kosong" err_empty
 assert "bersih dan lulus: OK gates di stdout" out_has "OK gates"
-assert "bersih dan lulus: pemeriksa mode berjalan (12 skrip)" out_has "OK check_exec_modes (13 skrip)"
+assert "bersih dan lulus: pemeriksa mode berjalan (14 skrip)" out_has "OK check_exec_modes (14 skrip)"
 
 LEAK=1 run_in "$Rh" bash scripts/hooks/pre-push
-assert "lima GATE_CMD_* bocor: hook tetap keluar 0" code_is 0
-assert "lima GATE_CMD_* bocor: perintah nyata tetap dipakai" log_is "$EXP_FULL"
+assert "enam GATE_CMD_* bocor: hook tetap keluar 0" code_is 0
+assert "enam GATE_CMD_* bocor: perintah nyata tetap dipakai" log_is "$EXP_FULL"
 
 CARGO_FAIL=clippy run_in "$Rh" bash scripts/hooks/pre-push
 assert "clippy gagal: hook keluar 1" code_is 1

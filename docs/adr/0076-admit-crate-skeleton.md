@@ -37,4 +37,4 @@ Langkah 6 (SAD 7.2 sampai 7.4) membutuhkan worker yang mengklaim baris `sync_inb
 - Sesi WORKER kedaluwarsa tidak menimbulkan galat: `current_tenant()` menjadi NULL dan RLS menyembunyikan semua baris. Worker 6B-2 harus memeriksa `current_tenant()` dan menganggap ketidakcocokan sebagai galat.
 - `mldsa65_pub` boleh NULL di tabel, tetapi `DeviceRecord` mewajibkan 1952 byte. Pemetaan untuk profil Production belum didefinisikan SAD: `TODO(spec)` untuk 6D.
 - Kunci JSON `p_entries` (`side`, `amount_minor`, `entry_id` teks UUID, `account_code`) berbeda dari payload CBOR (`direction`). Dikerjakan di 6C.
-- `scripts/test_check_deny.sh` tidak dijalankan oleh `gates.sh`, dan kebijakan terkunci di dalamnya basis sejak commit `807f348` (lisensi `Zlib`, `blessing`, `WTFPL` dan `bans.skip` belum tercermin). Perlu ADR sendiri.
+- `scripts/test_check_deny.sh` tidak dijalankan oleh `gates.sh`, dan kebijakan terkunci di dalamnya basi sejak commit `807f348` (lisensi `Zlib`, `blessing`, `WTFPL` dan `bans.skip` belum tercermin). Perlu ADR sendiri.

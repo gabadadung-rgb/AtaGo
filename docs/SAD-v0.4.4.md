@@ -1,21 +1,719 @@
-# System Architecture Document (SAD) — AtaGO v0.4.4
+# System Architecture Document (SAD): AtaGO Platform
 
-- **Status:** Berlaku (meratifikasi ADR-0073 dan ADR-0074 di atas SAD v0.4.3)
-- **Tanggal:** 2026-11-22
+> **Catatan (ADR-0065, 2026-11-21):** P5 (keystore gagal bukan PIN salah) dijawab oleh ADR-0065 (diimplementasikan dan diverifikasi, 2026-11-21). Byte blob, AAD, Vektor Emas 005, dan admit() tidak berubah.
 
-## 1. Hubungan dengan SAD v0.4.3
+**Versi dokumen:** 0.4.4 (terintegrasi, berdiri sendiri)
+**Menggantikan:** SAD v0.4.3 sebagai acuan arsitektur tunggal. Berkas `docs/SAD-v0.4.3.md` dan `docs/SAD-v0.4.2.md` tidak diubah dan dipertahankan sebagai riwayat.
+**Status:** Berlaku. Meratifikasi ADR-0073 dan ADR-0074 (Langkah 5 selesai) di atas v0.4.3. Dokumen ini memuat seluruh isi v0.4.3 dan dapat dibaca tanpa merujuk berkas lain.
+**Terakhir diperbarui:** 22 November 2026
 
-Dokumen ini memperbarui `docs/SAD-v0.4.3.md` tanpa melonggarkan satu pun invarian pada Bagian 0–13. Seluruh aturan kriptografi, preimage perangkat dan rantai, mesin keputusan murni `admit()`, serta kontrak Langkah 1–4 tetap berlaku penuh.
+Dokumen ini adalah satu-satunya sumber arsitektur. Modul POS (layar kasir, katalog, diskon, shift, QRIS, bagan akun toko, laporan bisnis) tidak didefinisikan di sini. Modul nanti hanya menambah event_type, isi body, dan template jurnal.
 
-## 2. Ratifikasi Skema Server & Isolasi Akses (Langkah 5)
+Setiap kalimat yang baru di v0.4.3 dan v0.4.4 ditandai `(Asal: <berkas ADR>)` supaya bisa ditelusuri ke `docs/adr/`.
 
-1. **Verifikasi Segel Proses (`ATAGO_ADMIT_SEAL_V1:`):**
-   - Pada PostgreSQL 18+, fungsi `atago.apply_admitted()` memverifikasi tanda tangan Ed25519 64 byte melalui ekstensi `atago_ed25519` (`crypto_sign_verify_detached` pada `libsodium`) atas preimage `ATAGO_ADMIT_SEAL_V1:<decision>:<tenant_id><device_id><event_id><prev_event_hash><event_hash>`.
-2. **Skema Terkunci (`db/migrations/0001..0009.sql`):**
-   - `atago.tenant_devices.device_head_hash` (`bytea`, 32 byte, default 32 byte nol) menyimpan kepala rantai perangkat di sisi server.
-   - `atago.ledger_entries` menegakkan `uq_ledger_entries_tenant_entry_id UNIQUE (tenant_id, entry_id)` terpisah dari `uq_append_only_ledger_tenant_prev_hash UNIQUE (tenant_id, prev_event_hash)`.
-   - `atago.append_only_ledger` menegakkan indeks unik parsial `uq_ledger_single_reversal_per_parent` pada `(tenant_id, reversal_of) WHERE reversal_of IS NOT NULL`.
-   - `atago.quarantined_deltas` menyimpan `quarantine_reason` (`REVOKED_OR_STALE_DEVICE` | `DUPLICATE_REVERSAL`) dan `reversal_of`.
-3. **Pemisahan Proyeksi Kasir dan Harga Pokok:**
-   - `atago.cashier_catalog_projections` dapat dibaca oleh `atago_cashier_reader` dan tidak memuat kolom harga pokok, margin, maupun payout.
-   - `atago.item_cost_projections` memuat `cost_price_minor`, `margin_minor`, dan `payout_minor`, dan hanya dapat dibaca oleh `atago_owner_reader` serta `atago_auditor`.
+---
+
+## 0. Perubahan
+
+### 0.0 Apa yang berubah dari v0.4.3
+
+v0.4.4 meratifikasi `ADR-0073` dan `ADR-0074` di `docs/adr/` (Langkah 5 selesai). Preimage, urutan field, panjang field, rumus hash, dan seluruh pemeriksaan `admit()` pada bagian 4 dan 5 tidak berubah. Seluruh isi v0.4.3 dipertahankan di bawah ini.
+
+1. Bagian 2: PostgreSQL 18+ (lingkungan target 18.6) dan penegasan bahwa worker meminta KMS menandatangani preimage segel utuh. (Asal: 0073)
+2. Bagian 4.4: verifikasi segel di PostgreSQL 18+ memakai ekstensi C minimal `atago_ed25519` (`crypto_sign_verify_detached` pada `libsodium`), bukan `pgsodium`. Worker mengirim preimage utuh ke KMS/HSM. (Asal: 0073)
+3. Bagian 5.3, 7.3, 7.4, dan 7.5: keunikan `entry_id` antar-event, indeks reversal tunggal, dan alasan karantina `DUPLICATE_REVERSAL` berubah dari "menunggu Langkah 5" menjadi **diimplementasikan di skema**. Perilaku worker tetap **diputuskan, belum diimplementasikan** (Langkah 6). (Asal: 0040, 0041, 0074)
+4. Bagian 7.5: penyimpanan kepala rantai perangkat di sisi server, pemisahan tabel proyeksi kasir dan harga pokok, serta role baca kasir dan owner. (Asal: 0004, 0073, 0074)
+5. Bagian 9.2: skenario 10 (sisi skema), 12, 13, dan 14 sudah dibuktikan pada Langkah 5. (Asal: 0073, 0074)
+6. Bagian 11.1: `ADR-0073` dan `ADR-0074` berstatus Diratifikasi. (Asal: 0073, 0074)
+7. Bagian 12: Langkah 5 selesai.
+8. Bagian 14: butir "Skema v0.3.2" dihapus, butir `Reversal` dan `entry_id ganda` dipersempit, dan dua butir terbuka baru dicatat dari pembacaan skema untuk Langkah 6 (kepala perangkat untuk `PENDING_CAUSAL`/`QUARANTINE`; sumber kunci owner, pemilihan sertifikat, dan sesi worker).
+
+### 0.1 Apa yang berubah dari v0.4.2
+
+v0.4.3 meratifikasi keputusan yang tercatat pada `ADR-0039`, `ADR-0040`, `ADR-0041`, `ADR-0044`, dan `ADR-0051` di `docs/adr/`. Tidak ada aturan baru di luar berkas ADR tersebut. Preimage, urutan field, panjang field, dan rumus hash pada bagian 4.2 sampai 4.6 tidak berubah. Butir yang sudah diputuskan secara kebijakan tetapi belum masuk kode atau skema ditandai eksplisit sebagai **diputuskan, belum diimplementasikan**.
+
+1. Bagian 4.7: penyelarasan penjelasan masa berlaku sertifikat terhadap `occurred_at` dengan arah kebijakan pengalihan event offline lama ke karantina (**diputuskan, belum diimplementasikan**). (Asal: 0039)
+2. Bagian 5 (baris #9 dan catatan): kualifikasi mode normal untuk batas drift 15 menit dan arah kebijakan pengalihan event offline lama ke karantina (**diputuskan, belum diimplementasikan**). (Asal: 0039)
+3. Bagian 5.1: `body.reversal_of` yang sama dengan `event_id` event itu sendiri ditolak sebagai `REJECT/MALFORMED`, diperiksa setelah #14 dan sebelum #13. (Asal: 0041, 0044)
+4. Bagian 5.3: `entry_id` ganda di dalam satu event ditolak pemeriksaan #10 sebagai `REJECT/UNBALANCED`. (Asal: 0040, 0042)
+5. Bagian 7.3, 7.4, dan 7.5: kontrak larangan *retry* rantai pada worker untuk galat keunikan `entry_id` antar-event dalam satu tenant (**diputuskan, belum diimplementasikan**), serta karantina `DUPLICATE_REVERSAL` untuk reversal ganda atas satu induk (**diputuskan, belum diimplementasikan**). (Asal: 0040, 0041)
+6. Bagian 9 dan 9.2 (baris 17): penegasan bahwa hasil ditolak berlaku pada mode normal. (Asal: 0039)
+7. Bagian 11.1: diperluas sampai `ADR-0044` dan `ADR-0051` dengan status ratifikasi. (Asal: 0044, 0051)
+8. Bagian 12: catatan pemisahan Langkah 2 (`admit()` bagian 5 dan uji bagian 9) dari kesiapan produksi `admit()` yang ditegakkan pada Langkah 7, beserta klausul pembuka-kembali. (Asal: 0051)
+9. Bagian 14: pembaruan butir terbuka `Event offline lama dan #9`, `Reversal`, dan `entry_id ganda`. Butir yang masih terbuka tetap `TODO(spec)` dan tidak ditulis sebagai aturan. (Asal: 0039, 0040, 0041, 0044)
+10. Bagian 6, 8.1, 11.1, dan 14: spesifikasi vault (P1-B, P2-D, P3, P4, K2 per tingkat perlindungan, K3-A) diratifikasi dari `ADR-0060` dengan status **diputuskan, belum diimplementasikan**; P5 tetap terbuka. (Asal: 0060)
+
+Belum diratifikasi (tetap di Bagian 14): ADR-0018 (perilaku #9 dua arah), ADR-0022 (nama aksi `approve`), ADR-0029 (aktor tak dikenal).
+
+### 0.2 Apa yang berubah dari v0.4.1 (teks v0.4.2, tidak diubah)
+
+v0.4.2 hanya meratifikasi keputusan yang sudah dicatat di `docs/adr/` (ADR 0009 sampai 0037). Tidak ada aturan baru di luar itu. Preimage, urutan field, panjang field, dan rumus hash pada bagian 4.2 sampai 4.6 tidak berubah. Beberapa butir mempersempit himpunan event yang sah dibanding teks v0.4.1 (akar payload tertutup, sertifikat tertutup enam kunci, baris jurnal tertutup empat kunci). Lihat ADR-0038.
+
+1. Bagian 4.1: aturan bentuk payload (akar tertutup, kunci terlarang di body), himpunan nilai CBOR, dan pembaca ketat. (Asal: ADR-0002, 0009, 0010, 0011, 0020)
+2. Bagian 4.7: bentuk sertifikat kapabilitas dan pemetaan tipe ke aksi. (Asal: 0021)
+3. Bagian 4.10 (baru): ML-DSA-65. (Asal: 0035)
+4. Bagian 5: masukan registri tipe, `tenant_id`, dan profil; catatan urutan eksekusi; baris 3, 13, dan 14. (Asal: 0013, 0021, 0027, 0036)
+5. Bagian 5.1, 5.2, 5.3: tipe `reversal_of`, penanda step-up, dan bentuk baris jurnal. (Asal: 0024, 0023, 0019)
+6. Bagian 5.4 dan 5.5 (baru): profil `admit()` dan kontrak pemanggil. (Asal: 0036; 0017, 0021, 0027, 0030, 0031)
+7. Bagian 8.1: penolakan kunci ML-DSA-65 degenerate saat enrollment dan status perangkat saat ini. (Asal: 0035, 0025, 0027)
+8. Bagian 9.1 dan 9.2: status vektor emas dan kolom "dibuktikan pada langkah". (Asal: 0021, 0023, 0032)
+9. Bagian 11.1: diperluas sampai ADR-0037 dengan status ratifikasi.
+10. Bagian 14: diperbarui. Butir yang masih terbuka tetap `TODO(spec)` dan tidak ditulis sebagai aturan.
+
+Belum diratifikasi (tetap di Bagian 14): ADR-0018 (perilaku #9 dua arah), ADR-0022 (nama aksi `approve`), ADR-0029 (aktor tak dikenal).
+
+### 0.3 Apa yang berubah dari v0.4.0 (teks v0.4.1, tidak diubah)
+
+Semua perubahan bersumber dari keputusan yang sudah dicatat di `docs/adr/`. Tidak ada aturan baru di luar itu.
+
+1. Bagian 4.2: genesis perangkat resmi 32 byte nol (K8). (Asal: 0004-device-chain-head-k14.md)
+2. Bagian 4.6 (baru): rumus kepala rantai perangkat untuk event kedua dan seterusnya (K14). (Asal: 0004-device-chain-head-k14.md)
+3. Bagian 4.4: string `decision` pada segel dan penegasan bahwa REJECT tidak disegel. (Asal: ADR-0005)
+4. Bagian 4.7 (baru): byte sertifikat kapabilitas dan tanda tangan owner. (Asal: ADR-0006)
+5. Bagian 4.8 (baru): tanda tangan approver, dan approver wajib berbeda dari aktor. (Asal: ADR-0007)
+6. Bagian 4.9 (baru): Ed25519 diverifikasi dengan mode ketat. (Asal: ADR-0008)
+7. Bagian 5: masukan admit() memakai sertifikat mentah beserta kunci publik owner tenant, dan admit() memverifikasinya sendiri. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
+8. Bagian 5: enum tertutup Decision dan 10 kode REJECT. ALREADY_APPLIED adalah hasil worker, bukan hasil admit(). (Asal: ADR-0005)
+9. Bagian 9: Vektor Emas 002 dikunci. Vektor 003 dan 004 menyusul.
+10. Bagian 14 (baru): daftar hal yang belum diputuskan.
+
+### 0.4 Apa yang berubah dari v0.3.2 (teks v0.4.0, tidak diubah)
+
+Tetap berlaku, tidak dilonggarkan:
+
+- Tiga kemampuan: terima inbox, admit() murni, tulis buku besar hanya lewat apply_admitted().
+- Rantai anti-fork struktural, tanpa pg_advisory_xact_lock.
+- Double-entry yang dicek saat COMMIT.
+- Preimage perangkat: device_id || event_id || device_prev_hash || occurred_at || payload.
+- Hash rantai global, urutan SAD asli: BLAKE3(prev_event_hash || device_prev_hash || event_id || payload || occurred_at).
+- Segel proses Ed25519 dengan preimage ATAGO_ADMIT_SEAL_V1:.
+- Batch maksimal 250, zstd, drift ±15 menit, lease perangkat 30 hari.
+- event_id boleh ULID atau UUIDv7, disimpan sebagai UUID 16 byte.
+
+Ditambahkan di v0.4.0 karena sebelumnya masih kebiasaan, bukan hukum:
+
+1. Identitas orang (actor_id) ikut ditandatangani. Kunci perangkat bukan identitas kasir.
+2. Kapabilitas jabatan diverifikasi di dalam admit(), berdasarkan sertifikat yang ditandatangani owner, bukan klaim di dalam event.
+3. Aksi berisiko butuh tanda tangan aktor kedua. Daftar nominal milik modul; mesin penolakannya milik pondasi.
+4. Idle lock menghapus DEK dan kunci aktor dari RAM.
+5. Role baca kasir tidak punya SELECT atas harga pokok dan margin.
+6. Produksi: segel server lewat KMS/HSM, jangkar WORM di akun lain, atago_migrator tidak menetap, DDoS di edge bukan di Rust.
+
+Profil uji foundation-ed25519 boleh mengisi ML-DSA dengan nol. Profil production menolak nol dan wajib memverifikasi ML-DSA-65. Produksi tidak boleh memakai profil uji.
+
+---
+
+## 1. Tujuan dan invarian
+
+AtaGO adalah sistem operasi bisnis dan POS offline-first untuk ritel/UMKM hingga jaringan distribusi, dengan buku besar yang tidak bisa digerakkan hanya karena seseorang bisa menulis SQL.
+
+1. Eksekusi lokal 0 ms. Jual, void yang sudah diotorisasi secara lokal, dan cetak struk tidak menunggu jaringan, termasuk setelah boot dingin.
+2. Dua jalur. Jalur A: CRDT, HLC, eventual consistency. Jalur B: RPC ACID untuk sesi, perangkat, sertifikat kapabilitas, pembayaran digital, payout, dan tutup buku. Auditor boleh membekukan jalur B tanpa menghentikan penerimaan inbox.
+3. Tiga kemampuan. atago_api_user hanya menulis sync_inbox. atago_core::admit() memutuskan tanpa SQL. atago_admit menulis hanya lewat SECURITY DEFINER apply_admitted(), setelah segel Ed25519.
+4. Buku besar immutable. Koreksi adalah reversal. Uang BIGINT/i64. Stok NUMERIC(18,4). Saldo jurnal nol per event_id saat COMMIT.
+5. Anti-fork struktural. prev_event_hash bytea NOT NULL, genesis 32 byte nol, UNIQUE (tenant_id, prev_event_hash), induk wajib ada. tenant_chain_heads hanya penunjuk. Tabrakan diulang, bukan dikunci advisory.
+6. Multi-tenant. FORCE ROW LEVEL SECURITY. Tenant diambil dari sesi, bukan dari body klien.
+7. Orang dan perangkat terpisah. Perangkat punya kunci hardware. Orang punya kunci aktor yang terbuka hanya setelah PIN atau biometrik. Jabatan tidak dipercaya dari payload yang ditandatangani sendiri.
+8. Uji deterministik. atago-sim wajib hijau sebelum kode pondasi masuk produksi.
+
+Mata uang pondasi v0.4.2: IDR, satuan minor = rupiah utuh. Bukan float.
+
+---
+
+## 2. Lima lapis
+
+1. Kasir: Flutter UI, atago-core (CRDT, HLC, admit, jurnal, BLAKE3), keystore (kunci perangkat + kunci aktor), SQLCipher.
+2. Edge: TLS 1.3, SPKI pin, zstd, rate limit. CDN/Shield di depan origin.
+3. Server: Jalur A inbox saja. Jalur B sesi, perangkat, kapabilitas. atago-admit tanpa port, segel via KMS. atago-auditor baca saja.
+4. PostgreSQL 18+ (lingkungan target 18.6; ADR-0073): sync_inbox, apply_admitted, append_only_ledger + entries.
+5. atago-sim di CI.
+
+Klien menulis SQLCipher lalu mengirim delta. HTTP tidak menggerakkan uang. Worker menarik inbox, menjalankan admit(), meminta KMS menandatangani preimage segel (bagian 4.4), lalu memanggil apply_admitted().
+
+---
+
+## 3. Jalur data
+
+| Jalur | Isi | Konsistensi |
+|---|---|---|
+| A, optimistic | Penjualan, void/refund, stok, katalog, harga. Delta maksimal 250 event, zstd, HLC, tanda tangan perangkat + aktor. | Eventual, setelah admit() |
+| B, authoritative | Login, sesi, enroll/cabut perangkat, sertifikat kapabilitas, bekukan jalur B, QRIS/VA, payout, tutup buku. | ACID, wajib online |
+
+Struktur CRDT yang tetap:
+
+- Penjualan dan void: himpunan event plus reversal. Bukan edit baris lama.
+- Stok: PN-Counter. Oversell memunculkan flag rekonsiliasi, bukan menghapus event.
+- Katalog dan harga: LWW berbasis HLC, drift ditolak di atas 15 menit.
+
+Merkle-bucket dan sinkronisasi LAN tetap ada di arsitektur, tetapi tidak boleh memperkenalkan preimage kedua. Keduanya menyusul setelah vektor kanonik v0.4.2 stabil.
+
+---
+
+## 4. Kontrak byte (dibekukan)
+
+Perubahan satu byte di bagian ini membatalkan tanda tangan lama. Hanya boleh lewat revisi dokumen, bukan lewat modul.
+
+### 4.1 Encoding
+
+| Field | Encoding |
+|---|---|
+| UUID / ULID | 16 byte mentah, urutan network. Bukan string. |
+| Hash | 32 byte mentah. |
+| occurred_at pada preimage | int64 big-endian, mikrodetik Unix UTC. |
+| Bilangan lain pada preimage | Big-endian. |
+| Payload | Satu map CBOR deterministik (RFC 8949 §4.2.1). Tanpa float, tanpa indefinite length. |
+
+Kunci payload wajib: schema (integer ≥ 1), type (text, sama dengan event_type), body (map). body wajib memuat actor_id (UUID). body tidak memuat tanda tangan, event_id, atau device_prev_hash.
+
+Aturan bentuk payload (v0.4.2):
+
+- Akar payload memuat tepat tiga kunci: `schema`, `type`, `body`. Kunci lain di akar adalah MALFORMED. Evolusi format dilakukan lewat kenaikan `schema`. (Asal: 0011)
+- `body` boleh memuat kunci tambahan milik modul. `body` dilarang memuat kunci `event_id`, `device_prev_hash`, dan kunci berawalan `sig_`. Larangan hanya berlaku pada kunci yang langsung berada di `body`; peta bersarang di bawahnya milik modul. `approver_actor_id` tidak dilarang di `body`, tetapi tidak pernah dibaca dari sana. (Asal: 0011)
+- Nilai CBOR yang bisa dikodekan dan dibaca: integer tak bertanda, byte string, teks, daftar teks, daftar map (array berpanjang definit yang semua elemennya map), dan map berkunci teks. Integer memakai bentuk terpendek, kunci map diurutkan menurut urutan bytewise encoding kuncinya, dan kunci ganda ditolak. Float, tag, integer negatif, nilai sederhana, panjang tak tentu, dan array lain tidak sah. (Asal: 0002, 0009, 0020)
+- Urutan elemen array dipertahankan persis. Array kosong dibaca sebagai daftar teks kosong. (Asal: 0009, 0020)
+- Bentuk sah ditentukan oleh pembaca yang membaca byte, mengodekan ulang hasilnya, lalu membandingkan dengan byte asli. Beda satu byte adalah MALFORMED. (Asal: 0010)
+
+TODO(spec): batas kedalaman sarang 16 hanya pengaman tumpukan. Batas ukuran payload dan jumlah elemen belum ditentukan. (Asal: 0010, 0020)
+
+### 4.2 Preimage perangkat
+
+device_id (16) || event_id (16) || device_prev_hash (32) || occurred_at (8) || payload CBOR
+
+Perangkat tidak menandatangani prev_event_hash global.
+
+Genesis perangkat: untuk event pertama sebuah perangkat, device_prev_hash adalah 32 byte 0x00, tanpa hash dan tanpa prefix. (Asal: 0004-device-chain-head-k14.md, meresmikan K8)
+
+### 4.3 Hash rantai server
+
+Urutan ini mengikuti SAD v0.3.2:
+
+event_hash = BLAKE3( prev_event_hash (32) || device_prev_hash (32) || event_id (16) || payload || occurred_at (8) )
+
+prev_event_hash dari tenant_chain_heads, atau 32 byte nol bila belum ada kepala.
+
+### 4.4 Segel proses
+
+Preimage tidak berubah. PostgreSQL 18+ memverifikasi lewat ekstensi C minimal `atago_ed25519`, yang membungkus `crypto_sign_verify_detached` milik `libsodium` melalui fungsi `atago.atago_ed25519_verify(sig bytea, msg bytea, pubkey bytea) RETURNS boolean`. `pgsodium` tidak dipakai karena tidak tersedia untuk PostgreSQL 18. (Asal: 0073)
+
+UTF-8 "ATAGO_ADMIT_SEAL_V1:" || decision || ":" || tenant_id (16) || device_id (16) || event_id (16) || prev_event_hash (32 atau 32 nol) || event_hash (32 atau 32 nol)
+
+String `decision` yang boleh disegel: `ADMIT_LEDGER`, `PENDING_CAUSAL`, `QUARANTINE`. REJECT tidak pernah disegel karena tidak menulis apa pun. (Asal: ADR-0005)
+
+Produksi: privat segel tidak ada di env, disk, atau memori jangka panjang worker. Worker mengirim preimage utuh di atas (bukan digest, karena Ed25519 menandatangani pesan) ke KMS/HSM dan menyimpan tanda tangan 64 byte yang kembali. (Asal: 0073) Uji lokal boleh memakai kunci di memori proses uji, dan kunci itu tidak boleh dipakai di production.
+
+### 4.5 Amplop
+
+Sama di vault, batch, dan sync_inbox: event_id, device_id, device_prev_hash, occurred_at, payload, sig_ed25519 (64), sig_mldsa65 (3309), sig_actor_ed25519 (64), dan bila event bertipe step-up: sig_approver_ed25519 (64) plus approver_actor_id.
+
+sig_actor_ed25519 menandatangani preimage perangkat yang sama. Dengan begitu orang dan mesin terikat pada byte yang sama.
+
+### 4.6 Kepala rantai perangkat
+
+device_prev_hash untuk event N+1 = BLAKE3-256( UTF-8 "ATAGO_DEVICE_HEAD_V1:" (21 byte) || preimage perangkat event N )
+
+- Preimage perangkat event N adalah byte persis yang ditandatangani (bagian 4.2).
+- Tanda tangan tidak ikut di-hash ke dalam kepala.
+- Prefix hanya berlaku pada hash kepala ini. Preimage yang ditandatangani tetap tanpa prefix.
+- Kepala perangkat yang diberikan kepada admit() adalah nilai rumus ini atas event terakhir perangkat itu yang sudah diterima, atau 32 byte nol bila belum ada.
+
+(Asal: 0004-device-chain-head-k14.md)
+
+### 4.7 Sertifikat kapabilitas
+
+Payload sertifikat adalah satu map CBOR deterministik (aturan bagian 4.1) dengan kunci: `schema`, `tenant_id`, `actor_id`, `actions`, `not_before`, `not_after`.
+
+Tanda tangan owner tenant (Ed25519) dihitung atas: UTF-8 "ATAGO_CAP_CERT_V1:" || byte CBOR payload sertifikat.
+
+Tipe nilai: `schema` integer, `tenant_id` dan `actor_id` bstr 16 byte, `actions` daftar teks, `not_before` dan `not_after` mikrodetik Unix UTC. Prefix `ATAGO_CAP_CERT_V1:` hanya berlaku pada tanda tangan sertifikat.
+
+Masa berlaku: `not_before <= occurred_at <= not_after`, kedua batas inklusif. Pembandingnya adalah `occurred_at` event, bukan `clock_now`, supaya event offline yang sah tidak ditolak karena telat diproses. Batas `occurred_at` dijaga oleh pemeriksaan drift (#9): pada mode normal berlaku batas 15 menit, sedangkan arah kebijakan ADR-0039 (**diputuskan, belum diimplementasikan**) mengarahkan event offline lama yang melewati jendela normal ke karantina—yang tidak berarti sah atau masuk buku besar—alih-alih ditolak permanen oleh #9. (Asal: ADR-0006, 0039)
+
+Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku menghasilkan `FORBIDDEN_CAPABILITY`. Tidak ada kode baru.
+
+Bentuk dan pencocokan (v0.4.2): (Asal: 0021)
+
+- Tanda tangan owner diverifikasi lebih dulu, mode ketat (bagian 4.9), sebelum byte sertifikat diurai.
+- Sertifikat adalah map dengan tepat enam kunci di atas. `schema` bernilai tepat 1. `not_before` dan `not_after` berupa integer tak bertanda yang tidak melebihi `i64::MAX`, dibaca sebagai `i64`, dan `not_before` tidak boleh lebih besar dari `not_after`.
+- `tenant_id` dan `actor_id` sertifikat harus sama dengan `tenant_id` dari sesi dan `actor_id` event. `tenant_id` adalah masukan `admit()` karena tidak masuk preimage mana pun (K12).
+- Aksi yang dibutuhkan sebuah event sama dengan nama tipenya. Pencocokan persis, peka huruf besar-kecil, tanpa wildcard, tanpa awalan, tanpa pemangkasan spasi.
+- Daftar `actions` kosong sah dan tidak memberi hak apa pun. Elemen ganda tidak ditolak. Urutan elemen tidak memengaruhi pencocokan, dan byte yang ditandatangani tetap apa adanya.
+- Semua kegagalan menghasilkan `FORBIDDEN_CAPABILITY`: tanda tangan salah, kunci owner tidak valid, sertifikat cacat bentuk, tenant atau aktor berbeda, di luar masa berlaku, dan aksi tidak tercakup.
+- Jabatan atau role yang tertulis di `body` tidak pernah dibaca.
+
+TODO(spec): pencabutan sertifikat sebelum `not_after`, batas ukuran sertifikat, jumlah aksi, dan panjang teks aksi, serta tabrakan nama aksi `approve` dengan nama tipe. Lihat bagian 14. (Asal: ADR-0006, 0021, 0022)
+
+### 4.8 Tanda tangan approver
+
+sig_approver_ed25519 dihitung atas: UTF-8 "ATAGO_APPROVE_V1:" || preimage perangkat (bagian 4.2).
+
+approver_actor_id wajib berbeda dari actor_id. (Asal: ADR-0007)
+
+### 4.9 Mode verifikasi Ed25519
+
+Semua tanda tangan Ed25519 (perangkat, aktor, approver, dan sertifikat) diverifikasi dengan mode ketat (`verify_strict` pada ed25519-dalek; menolak kunci lemah dan tanda tangan malleable), bukan verifikasi standar. Mode verifikasi menentukan tanda tangan mana yang sah, jadi dua implementasi harus memakai mode yang sama. (Asal: ADR-0008)
+
+### 4.10 ML-DSA-65
+
+Pemeriksaan #5 memakai aturan berikut. Setelah ada event bertanda tangan ML-DSA-65 di perangkat offline, butir 1 sampai 3 tidak bisa diubah. (Asal: 0035)
+
+1. Mode: ML-DSA-65 murni (FIPS 204, ML-DSA.Verify). Bukan HashML-DSA. Pesan adalah preimage perangkat utuh (bagian 4.2), bukan `event_hash`, tanpa prefix domain.
+2. Context string kosong (nol byte). Tanda tangan berkonteks tidak kosong ditolak.
+3. Ukuran: kunci publik 1952 byte (32 byte `rho` lalu 1920 byte `t1`), tanda tangan 3309 byte.
+4. Setiap kegagalan #5 (kunci tidak valid, tanda tangan tidak cocok, tidak terdekode, atau degenerate) adalah `BAD_DEVICE_SIG`. Tidak ada kode baru.
+5. Verifikasi menolak kunci yang bagian `t1`-nya semua nol (apa pun nilai `rho`) dan tanda tangan yang semua byte-nya nol. Penjaga ini hanya menutup kasus degenerate paling sederhana. Pertahanan sebenarnya adalah asal-usul kunci (bagian 8.1).
+6. Pustaka verifikasi bukan bagian kontrak. Pustaka yang dipakai dan syarat auditnya dicatat di ADR-0034.
+
+TODO(spec): perlindungan kunci ML-DSA-65 di klien, karena keystore perangkat keras umumnya belum mendukungnya. (Asal: 0034)
+
+---
+
+## 5. admit()
+
+Murni. Tanpa SQL, tanpa jaringan, tanpa jam tersembunyi. Jam adalah argumen clock_now.
+
+Masukan: amplop, publik perangkat, publik aktor, sertifikat kapabilitas mentah (payload CBOR dan tanda tangan owner) beserta kunci publik owner tenant, status perangkat, kepala rantai perangkat, keberadaan induk reversal, clock_now. Untuk event step-up, masukan juga memuat kunci publik approver beserta sertifikat mentah approver. (Asal: ADR-0006; sertifikat dan kunci approver adalah konsekuensi logis ADR-0007, tanpa byte tambahan)
+
+Masukan tambahan (v0.4.2): registri tipe (daftar tipe yang dikenal beserta versi `schema` yang didukung), `tenant_id` dari sesi, dan profil `admit()` (bagian 5.4). Rekaman perangkat memuat kunci publik Ed25519 dan ML-DSA-65. (Asal: 0013, 0021, 0036)
+
+Sertifikat kapabilitas bukan field yang boleh dikarang event. Ia diterbitkan jalur B, ditandatangani kunci owner tenant (bagian 4.7), dan berisi actor_id, daftar aksi yang diizinkan, dan masa berlaku. admit() memverifikasi sendiri tanda tangan owner pada sertifikat mentah. Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku (`not_before <= occurred_at <= not_after`) menghasilkan REJECT/FORBIDDEN_CAPABILITY. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
+
+Hasil admit() adalah enum tertutup Decision: ADMIT_LEDGER, PENDING_CAUSAL, QUARANTINE, atau REJECT dengan satu kode. (Asal: ADR-0005)
+
+Urutan, berhenti pada kegagalan pertama:
+
+| # | Cek | Gagal |
+|---|---|---|
+| 1 | Panjang field tetap | REJECT/MALFORMED |
+| 2 | CBOR deterministik + schema, type, body, actor_id | REJECT/MALFORMED |
+| 3 | Tipe dikenal (terdaftar di registri, dan `schema` didukung) | REJECT/UNKNOWN_TYPE |
+| 4 | Ed25519 perangkat sah (mode ketat, bagian 4.9) | REJECT/BAD_DEVICE_SIG |
+| 5 | Produksi: ML-DSA-65 sah atas preimage yang sama (bagian 4.10) | REJECT/BAD_DEVICE_SIG |
+| 6 | Ed25519 aktor sah atas preimage yang sama (mode ketat) | REJECT/BAD_ACTOR_SIG |
+| 7 | Perangkat terdaftar pada tenant | REJECT/UNKNOWN_DEVICE |
+| 8 | device_prev_hash menyambung (bagian 4.2 dan 4.6) | REJECT/DEVICE_CHAIN_GAP |
+| 9 | Drift > 15 menit (mode normal); event offline lama melewati jendela normal → karantina (arah kebijakan ADR-0039: **diputuskan, belum diimplementasikan**) | REJECT/CLOCK_DRIFT (mode normal) |
+| 10 | Jurnal, jika ada, seimbang dan amount > 0 | REJECT/UNBALANCED |
+| 11 | Sertifikat aktor sah (tanda tangan owner, tenant, masa berlaku) dan mencakup aksi tipe ini | REJECT/FORBIDDEN_CAPABILITY |
+| 12 | Tipe step-up tanpa tanda tangan approver yang berkapabilitas approve, atau approver sama dengan aktor | REJECT/STEP_UP_REQUIRED |
+| 13 | Reversal yang induknya belum ada, dari perangkat ACTIVE | PENDING_CAUSAL |
+| 14 | Perangkat REVOKED atau STALE, kripto, jurnal, kapabilitas, dan step-up sudah lulus | QUARANTINE |
+| 15 | Lulus | ADMIT_LEDGER |
+
+Urutan eksekusi: 1, 2, 3, 7, 4, 5, 6, 8, 9, 10, 11, 12, 14, 13, 15. Nomor di tabel tidak diubah demi keterbacaan. Rekaman perangkat dicari sebelum #4, karena kunci publik perangkat berasal dari rekaman itu. Perangkat tanpa rekaman, atau dengan rekaman milik perangkat lain, ditolak UNKNOWN_DEVICE (#7) sebelum tanda tangan apa pun diverifikasi. #14 berjalan sebelum #13: perangkat REVOKED atau STALE langsung QUARANTINE tanpa melihat induk reversal. REVOKED dengan kripto rusak tetap REJECT karena #4 sampai #6 berjalan lebih dulu. (Asal: 0027, 0025)
+
+occurred_at negatif ditolak oleh #9 sebagai CLOCK_DRIFT, apa pun nilai clock_now. Pengodean preimage tidak memeriksanya. (Asal: ADR-0008, diperjelas oleh ADR-0018) Mode ketat pada #4, #6, serta tanda tangan approver dan sertifikat berasal dari ADR-0008.
+
+Pada pemeriksaan #9, `clock_now` hanya berasal dari waktu server (klien tidak pernah menentukan `clock_now`), dan batas drift 15 menit berlaku pada mode normal. Menurut arah kebijakan ADR-0039 (**diputuskan, belum diimplementasikan**), event offline lama yang kriptografi dan validasi lainnya sah diarahkan ke karantina alih-alih ditolak permanen (`REJECT/CLOCK_DRIFT`), sedangkan event dengan `occurred_at` lebih dari 15 menit di masa depan tetap ditolak `REJECT/CLOCK_DRIFT`; angka jendela offline normal dan posisi karantina usia pada urutan pemeriksaan tetap `TODO(spec)` di bagian 14, dan kode saat ini masih menerapkan batas 15 menit pada semua mode. (Asal: 0039)
+
+REJECT tidak menulis ledger, karantina, maupun pending. Delta rusak dari perangkat cabut ditolak, bukan dikarantina.
+
+ALREADY_APPLIED bukan hasil admit(). Itu hasil worker saat event_id sudah ada (bagian 7.3). (Asal: ADR-0005)
+
+admit() tidak menghitung kepala rantai global, tidak memilih nama akun bisnis, dan tidak percaya role yang ditulis di dalam body.
+
+### 5.1 Reversal
+
+body.reversal_of menandai reversal. Induk harus sudah masuk ledger atau sudah lulus di batch yang sama dan diurutkan lebih dulu. Jurnal reversal membalik arah induk dengan amount yang sama. Tidak ada foreign key keras.
+
+`body.reversal_of` adalah bstr 16 byte, yaitu `event_id` induk. Cacat bentuk (bukan bstr, atau panjang bukan 16) adalah MALFORMED. Tanpa `body.reversal_of`, event bukan reversal dan #13 tidak berlaku. Hanya `body.reversal_of` yang dibaca; kunci bernama sama di tempat lain tidak dikenali. (Asal: 0024)
+
+`body.reversal_of` yang bernilai sama dengan `event_id` event itu sendiri ditolak sebagai `REJECT/MALFORMED` (menggantikan karakterisasi pending selamanya pada ADR-0024). Pemeriksaan ini berjalan pada tahap kausal setelah #14 dan sebelum pencarian induk (#13), sehingga perangkat `REVOKED` atau `STALE` tetap menghasilkan `QUARANTINE` lebih dulu dan bukti induk dari pemanggil tidak mengubah hasilnya. `event_id` dibaca dari amplop, bukan dari `body`. (Asal: 0041, 0044)
+
+### 5.2 Step-up
+
+Pondasi hanya mengenal mesin ini: tipe yang didaftarkan sebagai berisiko wajib membawa tanda tangan aktor kedua yang sertifikatnya berisi approve. Modul pertama yang wajib memakainya: void/refund di atas ambang, diskon manual di atas ambang, ubah harga, dan penyesuaian stok. Angka ambang bukan konstanta pondasi.
+
+Persetujuan hanya di UI, tanpa tanda tangan kedua, tidak sah.
+
+Tanda tangan approver mengikuti bagian 4.8, dan approver_actor_id wajib berbeda dari actor_id. (Asal: ADR-0007)
+
+Registri tipe menyimpan penanda step-up per tipe (tidak wajib atau wajib). Tipe tidak terdaftar tidak berisiko; penolakannya milik #3. Semua kegagalan #12 menghasilkan STEP_UP_REQUIRED. `approver_actor_id` dibaca dari amplop, tidak pernah dari `body`. Tipe yang tidak berisiko mengabaikan field approver. (Asal: 0023, 0011)
+
+### 5.3 Mesin jurnal
+
+Baris: entry_id, account_code [A-Z0-9_]{1,32}, DEBIT atau CREDIT, amount_minor > 0. Jika body.entries ada: minimal dua baris dan selisih debit-kredit nol. Dicek lagi oleh trigger DEFERRABLE INITIALLY DEFERRED.
+
+Modul mendaftarkan journal(body) dan menulis hasilnya ke payload sebelum tanda tangan. Server tidak menghitung uang.
+
+Nama akun CASH, SALES, INVENTORY, pajak, dan diskon bukan bagian dokumen ini.
+
+Bentuk `body.entries` (v0.4.2): (Asal: 0019)
+
+- `entries` adalah array CBOR berpanjang definit. Tiap elemen adalah map dengan tepat empat kunci: `entry_id` (bstr 16 byte), `account_code` (teks), `direction` (teks `DEBIT` atau `CREDIT`, huruf besar persis), `amount_minor` (integer tak bertanda).
+- `account_code` diperiksa per byte: hanya `A` sampai `Z`, `0` sampai `9`, dan `_`, panjang 1 sampai 32.
+- `amount_minor` lebih dari 0 dan paling besar `i64::MAX`.
+- Jika `entries` ada: minimal dua baris, dan jumlah seluruh DEBIT sama dengan jumlah seluruh CREDIT, dihitung tanpa luapan (`i128`).
+- Seluruh pelanggaran di atas, termasuk cacat bentuk baris, menghasilkan UNBALANCED di #10. Akar atau `body` yang bukan map adalah MALFORMED.
+- Tanpa `entries` di `body`, #10 lolos.
+- Baris bersifat tertutup (tepat empat kunci). Evolusi bentuk dilakukan lewat kenaikan `schema`.
+- `entry_id` ganda di dalam satu event ditolak oleh pemeriksaan #10 sebagai `REJECT/UNBALANCED` (menggantikan kelonggaran ADR-0019). `admit()` bersifat murni dan hanya memeriksa keunikan `entry_id` di dalam satu event; larangan `entry_id` yang sama pada event berbeda dalam satu tenant menjadi tanggung jawab skema dan sudah ditegakkan oleh `uq_ledger_entries_tenant_entry_id` (Langkah 5; bagian 7.5). (Asal: 0040, 0042, 0074)
+
+TODO(spec): batas jumlah baris belum ditentukan. Jurnal reversal (membalik arah induk) belum punya pemeriksa. Hasil akhir event yang bentrok `entry_id` antar-event di worker (Langkah 6) belum ditentukan. Lihat bagian 14.
+
+### 5.4 Profil admit()
+
+(Asal: 0036)
+
+- Profil `Production` selalu ada. Ia memverifikasi ML-DSA-65 (#5) dan menolak tanda tangan bernilai nol.
+- Profil `Foundation` hanya ada bila fitur Cargo `foundation-ed25519` aktif, dan melewati #5. Tidak ada profil bawaan; pemanggil wajib memilih.
+- Build produksi tidak boleh memuat fitur `foundation-ed25519`. Gerbangnya adalah `scripts/check_no_foundation.sh`, yang saat ini hanya memeriksa `atago-core`.
+
+TODO(spec): fitur Cargo bersifat aditif, sehingga crate lain di workspace dapat menyalakan fitur itu. Gerbang perlu diperluas ke seluruh workspace.
+
+### 5.5 Kontrak pemanggil admit()
+
+`admit()` murni dan mempercayai masukannya. Kebenaran hasil bergantung pada pemanggil (worker, Langkah 6). Bagian ini adalah kontrak implementasi, bukan byte. (Asal: 0017, 0021, 0027, 0030, 0031)
+
+1. Kepala rantai perangkat adalah nilai bagian 4.6. Kepala yang keliru membuat event sah ditolak atau event palsu lolos #8.
+2. `tenant_id` berasal dari sesi, dan kunci publik owner berasal dari sumber tepercaya. Keduanya keliru berarti sertifikat palsu lolos atau event sah ditolak.
+3. Rekaman perangkat dicari lebih dulu dan diberikan apa adanya.
+4. Untuk rekaman aktor, sertifikat aktor, dan material approver, `None` berarti "sudah dicari dan memang tidak ada". Galat pencarian database wajib ditangani pemanggil tanpa memanggil `admit()`, karena REJECT mengisi `processed_at` dan event sah tidak diproses lagi (bagian 7.3).
+5. Bukti induk reversal diberikan bersama id yang dibuktikan. Bukti kosong atau untuk id lain dihitung "tidak ditemukan", sehingga hasilnya PENDING_CAUSAL, bukan REJECT. "Ditemukan" berarti induk sudah berstatus APPLIED di ledger, bukan sekadar ada atau dikarantina.
+
+TODO(spec): butir 5 belum ditulis pada bagian 5.1 atau 7.4. Batas jumlah event PENDING_CAUSAL belum ada, sehingga bukti yang keliru bisa menahan event tanpa batas. Lihat bagian 14.
+
+---
+
+## 6. Vault lokal
+
+Satu berkas SQLCipher per perangkat. DEK 256-bit terbungkus. KEK = Argon2id dengan PIN sebagai *password* dan rahasia terikat perangkat sebagai *secret parameter* (Argon2 `new_with_secret`), bukan penggabungan `PIN || secret` buatan sendiri. Lima PIN gagal berturut-turut menghapus bungkus DEK. (Asal: ADR-0060, P1-B; K4-A)
+
+**Tingkat perlindungan perangkat.** Vault mengenal dua tingkat: **perangkat keras** (Android Keystore berbasis perangkat keras, iOS Secure Enclave, Windows TPM lewat CNG) dan **perangkat lunak** (Windows *Software Key Storage Provider* bila TPM tidak ada). Platform wajib melaporkan tingkat yang benar-benar didapat; laporan itu dicatat dan terlihat oleh owner tenant, bukan hanya tersimpan di log. (Asal: ADR-0060, P2-D)
+
+**Platform.** Target vault: Android, iOS, dan Windows. Android dan iOS fail-closed: perangkat tanpa keystore perangkat keras ditolak. Windows menerima tingkat perangkat lunak dengan label "perlindungan kasual". (Asal: ADR-0060, P3)
+
+**Parameter Argon2id per tingkat.** Tingkat perangkat keras memakai Argon2id 19 MiB, `t=2`, `p=1`. Tingkat perangkat lunak memakai Argon2id 64 MiB, `t=3`, `p=4`, dan wajib; bila RAM perangkat di bawah ambang, vault ditolak, bukan diturunkan ke parameter tingkat perangkat keras. Parameter ditulis di kepala blob sehingga vault lama tetap terbuka bila parameter dinaikkan. (Asal: ADR-0060, K2; ambang RAM: `TODO(spec)`, bagian 14)
+
+**Passcode perangkat.** Wajib di iOS (syarat kelas aksesibilitas terkuat), sangat dianjurkan di Android dan Windows; status passcode dicatat bersama tingkat perlindungan. Passcode tidak menggantikan PIN dan tidak mengubah ketahanan terhadap serangan offline. (Asal: ADR-0060, P4)
+
+PIN tidak menandatangani event. PIN hanya membuka kunci aktor orang itu di keystore. Tablet yang dipinjam tanpa PIN orang berikutnya tidak bisa menghasilkan sig_actor_ed25519.
+
+Idle lock. Setelah menganggur 5 menit, atau saat ganti shift, proses menghapus DEK terbuka dan kunci aktor dari RAM. Penjualan berikutnya gagal sampai buka kunci lagi. Nilai 5 menit boleh diturunkan per tenant, tidak boleh dimatikan.
+
+| Tabel lokal | Peran |
+|---|---|
+| local_meta | device_id, tenant_id, schema_version, kepala rantai perangkat, horizon |
+| local_events | Amplop tertandatangani, append-only |
+| sync_outbox | PENDING, SENT, ACKED |
+| projection_cache | Boleh dihapus dan diisi ulang. Bukan sumber kebenaran. |
+
+record_* dalam satu transaksi lokal: tulis event, geser kepala perangkat (rumus bagian 4.6), masukkan outbox, perbarui cache, kembali ke UI. Jaringan tidak ikut. ACKED berarti inbox sudah menerima, bukan berarti sudah masuk ledger.
+
+---
+
+## 7. Server, inbox, rantai, pending
+
+### 7.1 Jalur A
+
+atago_api_user: sesi sah, tenant dari sesi, dekompresi zstd, tolak batch di atas 250 atau field yang panjangnya salah, INSERT ke sync_inbox. Konflik event_id adalah sukses idempoten. Balasan: ack, missing, horizon. Tidak memanggil admit() dan tidak menyegel.
+
+### 7.2 Klaim worker
+
+sync_inbox tetap bukan uang. UPDATE hanya boleh mengubah claimed_at, claimed_by, dan processed_at. Trigger menolak ubah payload, tanda tangan, atau event_id.
+
+Worker tanpa port mengambil paling banyak 32 baris FOR UPDATE SKIP LOCKED yang belum processed_at dan klaimnya kosong atau lebih tua dari 2 menit. Satu proses tidak memproses tenant yang sama secara paralel. Jika tetap bertabrakan, indeks unik yang menang.
+
+### 7.3 Terapkan
+
+1. admit() di luar transaksi.
+2. REJECT: set processed_at, jangan tulis ledger atau karantina. Kode tolak di log worker.
+3. Selain itu: baca kepala, hitung event_hash dengan urutan bagian 4.3, minta segel KMS, panggil apply_admitted() dalam satu transaksi.
+4. unique_violation pada (tenant_id, prev_event_hash): rollback, baca kepala baru, ulang hash dan segel, maksimal 8 kali.
+5. event_id sudah ada: ALREADY_APPLIED, kepala tidak bergeser.
+
+Kontrak galat keunikan `entry_id` antar-event (skema **sudah diimplementasikan** pada Langkah 5 sebagai `uq_ledger_entries_tenant_entry_id`; perilaku worker **diputuskan, belum diimplementasikan**, menunggu Langkah 6): `entry_id` yang sama pada event berbeda dalam satu tenant dilarang di tingkat skema. Saat `apply_admitted()` gagal karena pelanggaran keunikan `entry_id` antar-event dalam satu tenant, worker wajib membedakannya dari tabrakan rantai `(tenant_id, prev_event_hash)` pada butir 4 dan **tidak boleh** memicu siklus *retry* rantai; hasil akhir bagi event yang bentrok antar-event (`REJECT` di tingkat worker atau karantina) masih `TODO(spec)` di bagian 14. (Asal: 0040)
+
+### 7.4 Pending causal
+
+Setelah event berstatus APPLIED, worker mencari pending_causal_events untuk reversal_of itu, menjalankan admit() lagi, dan menghapus baris pending hanya di transaksi yang sama dengan sisipan ledger.
+
+Reversal ganda (skema **sudah diimplementasikan** pada Langkah 5; eksekusi karantina di worker **diputuskan, belum diimplementasikan**, menunggu Langkah 6): reversal ganda untuk satu induk yang sama dalam satu tenant tidak boleh membalik jurnal dua kali. Reversal kedua dan berikutnya diarahkan ke karantina dengan alasan `DUPLICATE_REVERSAL`, bukan `REJECT`, agar rantai perangkat tidak terputus. `DUPLICATE_REVERSAL` adalah alasan karantina milik worker dan skema—bukan `RejectCode` baru pada enum tertutup `admit()`—dan pembacaan `reversal_of` di worker wajib memakai fungsi `atago-core`, bukan salinan aturan di handler. Di skema, `atago.append_only_ledger` menegakkan indeks unik parsial `uq_ledger_single_reversal_per_parent` pada `(tenant_id, reversal_of) WHERE reversal_of IS NOT NULL`, dan `atago.quarantined_deltas` menyimpan `quarantine_reason` (`REVOKED_OR_STALE_DEVICE` atau `DUPLICATE_REVERSAL`) serta `reversal_of` (bagian 7.5). (Asal: 0041, 0074)
+
+### 7.5 Skema yang mengunci
+
+Skema v0.3.2 tetap: server_seal_keys, sync_inbox, tenant_chain_heads, append_only_ledger, ledger_entries, quarantined_deltas, pending_causal_events, trigger induk, trigger immutability, trigger saldo, dan apply_admitted().
+
+Tambahan v0.4.0:
+
+- sync_inbox.claimed_at, sync_inbox.claimed_by.
+- sync_inbox juga menyimpan sig_actor_ed25519 dan, bila ada, sig_approver_ed25519 plus approver_actor_id.
+- tenant_devices: PK (tenant_id, device_id), ed25519_pub, mldsa65_pub (wajib di produksi), status, last_seen_at, revoked_at, lease_expires_at.
+- actors: PK (tenant_id, actor_id), ed25519_pub, status. Privat aktor tidak pernah masuk database.
+- capability_certs: sertifikat yang payload dan tanda tangan owner-nya disimpan append-only. admit() memverifikasi ulang, tidak percaya status cache semata.
+- sessions: session_id, tenant_id, device_id, actor_id, expires_at, revoked_at, lane_b_frozen_at.
+- projection_offsets: checkpoint replay.
+- current_tenant() SECURITY DEFINER: dari app.current_session_id, hanya sesi yang belum dicabut dan belum kedaluwarsa.
+- Policy: USING (tenant_id = current_tenant()) dan WITH CHECK yang sama, pada tabel tenant, dengan FORCE ROW LEVEL SECURITY.
+
+apply_admitted() tetap menolak segel yang panjangnya bukan 64, kunci segel nonaktif, perangkat di luar tenant, dan keputusan yang tidak dikenal. Idempoten pada event_id. Hak EXECUTE hanya untuk atago_admit.
+
+Enam role tidak berubah: atago_migrator (bukan runtime), atago_rls_resolver, atago_auth_user, atago_api_user (hanya insert inbox), atago_admit (hanya execute prosedur), atago_auditor (hanya select). ADR-0073 menambah dua role baca non-superuser: `atago_cashier_reader` dan `atago_owner_reader` (pemisahan harga pokok, bagian 8.2). Seluruh role runtime adalah `NOSUPERUSER NOCREATEDB NOCREATEROLE`. (Asal: 0073)
+
+Skema Langkah 5 (**diimplementasikan**; migrasi `db/migrations/0001..0009.sql` dan ekstensi C `db/ext/atago_ed25519`; terbukti oleh `scripts/test_db_roles.sh`). (Asal: 0073, 0074)
+
+- Kepala rantai perangkat di sisi server: `atago.tenant_devices.device_head_hash` (`bytea`, 32 byte, default 32 byte nol). `apply_admitted()` memperbaruinya pada cabang `ADMIT_LEDGER` bersama `tenant_chain_heads`. Perilaku untuk `PENDING_CAUSAL` dan `QUARANTINE` ada di bagian 14. (Asal: 0004, 0074)
+- Keunikan `entry_id` antar-event: `uq_ledger_entries_tenant_entry_id UNIQUE (tenant_id, entry_id)` pada `atago.ledger_entries`, terpisah nama dan definisinya dari `uq_append_only_ledger_tenant_prev_hash UNIQUE (tenant_id, prev_event_hash)`, sehingga worker dapat membedakan keduanya. (Asal: 0040, 0074)
+- Reversal tunggal dan karantina: `uq_ledger_single_reversal_per_parent` pada `atago.append_only_ledger`; `atago.quarantined_deltas` memuat `quarantine_reason` (`REVOKED_OR_STALE_DEVICE` | `DUPLICATE_REVERSAL`), `reversal_of`, dan indeks `idx_quarantined_deltas_tenant_reversal_of`. (Asal: 0041, 0074)
+- Pemisahan proyeksi kasir dan harga pokok (bagian 8.2): `atago.cashier_catalog_projections` (`item_id`, `sku`, `item_name`, `selling_price_minor`, `stock_qty`) dapat dibaca `atago_cashier_reader` dan tidak memuat harga pokok, margin, atau payout. `atago.item_cost_projections` (`cost_price_minor`, `margin_minor`, `payout_minor`) hanya dapat dibaca `atago_owner_reader` dan `atago_auditor`; sesi kasir tidak punya `SELECT` sama sekali pada tabel ini. Keduanya memakai `FORCE ROW LEVEL SECURITY`. (Asal: 0074)
+
+---
+
+## 8. Orang, laporan, dan produksi
+
+### 8.1 Daur perangkat dan aktor
+
+| Aksi | Akibat |
+|---|---|
+| Enroll perangkat | Publik perangkat di tenant_devices. Privat tetap di keystore. |
+| Enroll aktor | Publik aktor. PIN/biometrik mengikat kunci itu ke orang tersebut. |
+| Heartbeat atau batch | last_seen_at, lease + 30 hari, status ACTIVE jika tidak REVOKED. |
+| Lease lewat | Job membuat STALE. Bukan kasir. |
+| Cabut | revoked_at, crypto-shred saat perangkat berikutnya terbuka, delta sah berikutnya dikarantina. |
+
+Sertifikat kapabilitas baru atau pencabutan hak adalah event jalur B. Kasir tidak bisa memperluas haknya sendiri.
+
+"Privat tetap di keystore" berlaku berbeda menurut tingkat perlindungan (bagian 6). Pada tingkat perangkat keras, privat tidak dapat diekspor. Pada tingkat perangkat lunak (Windows tanpa TPM), "keystore" berarti *Software Key Storage Provider*: privat tidak diekspor lewat API, tetapi dapat diekstrak oleh penyerang dengan hak administrator atau akses disk. Vault pada tingkat ini diberi label "perlindungan kasual" dan tidak menjamin kerahasiaan terhadap penyerang offline yang memegang berkas vault beserta disk perangkat. (Asal: ADR-0060, P2-D, P3)
+
+Tambahan v0.4.2:
+
+- Enrollment perangkat wajib menolak kunci ML-DSA-65 yang degenerate (bagian `t1` semua nol). Penjaga di verifikasi (bagian 4.10) tidak cukup, dan kunci hanya masuk `tenant_devices` lewat enrollment jalur B. (Asal: 0035)
+- Status perangkat yang dipakai #14 adalah status saat ini pada rekaman yang diberikan pemanggil, bukan status pada `occurred_at`. Delta sah berikutnya dari perangkat REVOKED atau STALE dikarantina, tidak menjadi pending. (Asal: 0025, 0027)
+
+### 8.2 Harga pokok
+
+Bukan filter di UI. Role PostgreSQL yang dipakai sesi kasir tidak memiliki SELECT pada tabel atau view yang memuat harga pokok, margin, atau payout. Laporan owner memakai role baca lain. Proyeksi kasir dan proyeksi owner adalah dua konsumen, bukan satu tabel yang disembunyikan di handler.
+
+### 8.3 Jika server produksi dikuasai
+
+| Kontrol | Apa yang dicegah | Apa yang tidak dicegah |
+|---|---|---|
+| KMS/HSM, kunci tidak bisa diekspor | Menyalin privat segel dari disk atau env | Pemanggilan Sign oleh identitas worker yang sudah diambil alih |
+| Auditor mengulang tanda tangan perangkat dan rantai | Segel tanpa perangkat yang sah, rantai putus | Tidak berguna jika prosesnya dimatikan dan tidak ada saksi luar |
+| WORM di akun lain | Menulis ulang head_event_hash yang sudah dijangkarkan | Memperpanjang rantai dengan segel KMS yang masih bisa diminta |
+| Migrator hanya selama CI | DDL dari kredensial yang menetap di server | Superuser Postgres, yang tetap di luar model ancaman |
+
+WORM: tiap jam dan saat tutup buku, salin tenant_id || head_event_hash ke objek write-once di akun yang tidak bisa dihapus oleh root server aplikasi. Jangkar yang berhenti bertambah adalah sinyal, bukan fitur kasir.
+
+DDoS tidak ditangani di Rust. Origin hanya menerima trafik dari reverse proxy. Di depan proxy ada CDN atau Shield dan rate limit. Kasir tetap menjual dari vault bila origin tidak terjangkau.
+
+Notifikasi ke ponsel owner (void, selisih, perangkat baru) adalah modul operasi. Ia tidak menjadi syarat sahnya admit().
+
+---
+
+## 9. Uji yang mengunci
+
+CI profil foundation gagal jika salah satu butir gagal. UI tidak ikut.
+
+Vektor emas satu event, termasuk actor_id dan kedua tanda tangan Ed25519, disimpan di repo. Byte preimage dan byte event_hash wajib cocok dengan bagian 4.
+
+| Kasus | Hasil |
+|---|---|
+| Amplop sah, kapabilitas cukup, jurnal seimbang | ADMIT_LEDGER |
+| Satu bit payload berubah | BAD_DEVICE_SIG atau BAD_ACTOR_SIG |
+| role = Owner di body, sertifikat tetap kasir | FORBIDDEN_CAPABILITY |
+| Void berisiko tanpa approver | STEP_UP_REQUIRED |
+| Drift 15 menit + 1 µs | CLOCK_DRIFT |
+| Debit tidak sama kredit, atau amount 0 | UNBALANCED |
+| Reversal sebelum induk | PENDING_CAUSAL, lalu masuk setelah induk |
+| REVOKED dan kripto sah | QUARANTINE |
+| REVOKED dan kripto rusak | REJECT, bukan karantina |
+| Dua genesis atau dua anak untuk satu induk | yang kedua gagal; retry tidak membuat fork |
+| Replay event_id | ALREADY_APPLIED |
+| atago_api_user atau atago_admit insert mentah ke ledger | ditolak |
+| Segel salah | ditolak, nol baris |
+| Sesi kasir membaca kolom harga pokok | ditolak atau nol kolom |
+| Idle 5 menit | record gagal sampai buka kunci |
+| Dua worker, satu tenant | satu rantai dari genesis |
+| Jam dimajukan 16 menit (mode normal; arah kebijakan event offline lama ke karantina pada ADR-0039 **diputuskan, belum diimplementasikan**) (Asal: 0039) | ditolak pada mode normal, kepala tidak bergerak |
+
+atago-sim memakai seed deterministik untuk kombinasi di atas, termasuk dua perangkat offline, reversal yang mendahului sale, dan perangkat STALE.
+
+### 9.1 Vektor emas
+
+| Vektor | Isi | Status |
+|---|---|---|
+| 001 | Satu event genesis (bagian 4.1 sampai 4.3, 4.5) | Dikunci. `docs/vektor-emas-001.md` |
+| 002 | Event kedua, memakai rumus kepala perangkat bagian 4.6 | Dikunci. Diuji oleh `crates/atago-core/tests/golden_vector_002.rs` dan `golden_vector_002_event.rs`. Tidak ada berkas `docs/`; byte-nya hanya terbaca lewat uji. Wajib tetap lolos mode ketat (ADR-0008). (Asal: 0004-device-chain-head-k14.md) |
+| 003 | Byte sertifikat kapabilitas (bagian 4.7) | Dikunci. `docs/vektor-emas-003.md`. (Asal: 0021) |
+| 004 | Event step-up, sertifikat aktor dan approver (bagian 4.8, 5.2) | Dikunci. `docs/vektor-emas-004.md`. (Asal: 0023) |
+
+Vektor emas bersifat immutable. Perbaiki kode, bukan vektornya.
+
+### 9.2 Dibuktikan pada langkah
+
+Pembuktian 17 skenario dibagi menurut langkah pembangunan, karena `admit()` murni dan tidak punya database, worker, atau vault. Tidak ada skenario yang dihapus atau dilonggarkan. Sebuah langkah tidak boleh ditandai Selesai selama skenario yang diserahkan kepadanya belum hijau. (Asal: 0032)
+
+| # | Kasus | Dibuktikan pada |
+|---|---|---|
+| 1 | Amplop sah | Langkah 2 |
+| 2 | Satu bit payload berubah | Langkah 2 |
+| 3 | role = Owner di body | Langkah 2 |
+| 4 | Void berisiko tanpa approver | Langkah 2 |
+| 5 | Drift 15 menit + 1 µs | Langkah 2 |
+| 6 | Debit tidak sama kredit, atau amount 0 | Langkah 2 |
+| 7 | Reversal sebelum induk | Langkah 2 |
+| 8 | REVOKED dan kripto sah | Langkah 2 |
+| 9 | REVOKED dan kripto rusak | Langkah 2 |
+| 10 | Dua genesis atau dua anak untuk satu induk | Langkah 5 (skema; **terbukti**) dan 6 (retry) |
+| 11 | Replay event_id | Langkah 6 |
+| 12 | Insert mentah ke ledger | Langkah 5 (**terbukti**) |
+| 13 | Segel salah | Langkah 5 (**terbukti**) |
+| 14 | Sesi kasir membaca harga pokok | Langkah 5 (**terbukti**) |
+| 15 | Idle 5 menit | Langkah 4 |
+| 16 | Dua worker, satu tenant | Langkah 6 dan 7 |
+| 17 | Jam dimajukan 16 menit (mode normal) (Asal: 0039) | Langkah 2 (ditolak), Langkah 6 (kepala tidak bergerak) |
+
+---
+
+## 10. Threat model ringkas
+
+| Ancaman | Hasil |
+|---|---|
+| Delta palsu lewat API | Mati di admit() |
+| Password role API | Paling jauh mengotori inbox |
+| Password role admit tanpa hak KMS | apply_admitted() menolak |
+| Dump database | Tidak ada privat segel dan tidak ada privat aktor |
+| Worker admit diambil alih dan KMS masih bisa Sign | Bisa menyegel, tidak bisa memalsukan tanda tangan perangkat atau aktor. Auditor dan WORM menjadi saksi. |
+| PIN kasir diberikan atau tablet terbuka | Idle lock membatasi jendela. Aksi berisiko tetap butuh aktor kedua. Penjualan biasa selama sesi terbuka adalah batas yang diterima. |
+| Kasir mengirim ubah harga atau stok | FORBIDDEN_CAPABILITY |
+| Superuser Postgres | Di luar model, sama seperti PostgreSQL pada umumnya |
+| DDoS origin | Kasir offline tetap jalan. Origin tidak diekspos. |
+
+---
+
+## 11. ADR
+
+Tabel ini tidak diubah dari v0.4.0. Nomor di sini adalah nomor arsitektur SAD, berbeda dari nomor berkas di `docs/adr/`.
+
+| ADR | Keputusan |
+|---|---|
+| 001 | Satu atago-core untuk server, worker, auditor, simulator, dan Flutter. |
+| 002 | LAN dan Merkle-bucket menyusul, memakai preimage yang sama, dengan horizon agar perangkat STALE tidak menyisipkan delta usang. |
+| 003 | DEK terbungkus keystore + Argon2id, wipe 5 PIN, cabut mengarah ke karantina bukan buang diam-diam. |
+| 004 | Role terpisah, FORCE RLS, event_id idempoten, reversal tanpa FK keras, lease 30 hari. |
+| 005 | Tanpa advisory lock. Unik (tenant_id, prev_event_hash), genesis 32 nol, retry hash + segel. |
+| 006 | Ed25519 + ML-DSA-65 atas preimage yang sama. ML-DSA wajib di produksi. Batch 250 dan zstd. |
+| 007 | atago-sim adalah gerbang CI. |
+| 008 | Tiga kemampuan. HMAC di tabel ditolak. ML-DSA tidak diverifikasi di dalam SQL. |
+| 009 | actor_id dan kunci aktor ada di preimage lewat payload dan sig_actor_ed25519. Kapabilitas dari sertifikat owner, dicek di admit(). |
+| 010 | Tipe berisiko butuh tanda tangan approver. Idle lock menghapus kunci dari RAM. Ambang nominal milik modul. |
+| 011 | Produksi menandatangani segel di KMS/HSM. WORM di akun lain. Migrator tidak menetap. |
+| 012 | DDoS dan origin firewall ada di edge, tidak di crate Rust. |
+
+### 11.1 Keputusan implementasi
+
+Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supaya satu nomor tidak punya dua makna. Kolom "Status v0.4.4": **Diratifikasi** berarti isinya sudah menjadi kalimat SAD di bagian yang disebut; **Hanya ADR** berarti detail implementasi yang cukup tinggal di ADR; **Belum** berarti belum diratifikasi dan tercatat di bagian 14. (Asal: keputusan P2 sesi sebelumnya; ratifikasi v0.4.2 dan v0.4.3)
+
+| Berkas | Isi | Masuk ke bagian | Status v0.4.4 |
+|---|---|---|---|
+| `0001-adopt-vektor-emas-001-fixture-decisions.md` | Keputusan fixture K1 sampai K14 diikuti apa adanya | 4.1 sampai 4.3, 4.5 | Diratifikasi (v0.4.1) |
+| `0002-minimal-deterministic-cbor-encoder.md` | Encoder CBOR minimal buatan sendiri | 4.1 | Diratifikasi (v0.4.1) |
+| `0003-crypto-dependencies.md` | blake3 dan ed25519-dalek | 4.3, 4.9 | Diratifikasi (v0.4.1) |
+| `0004-device-chain-head-k14.md` | Kepala rantai perangkat dan peresmian K8 | 4.2, 4.6 | Diratifikasi (v0.4.1) |
+| `0005-admit-decision-enum.md` | Enum Decision, 10 kode REJECT, string decision pada segel | 4.4, 5 | Diratifikasi (v0.4.1) |
+| `0006-capability-certificate-bytes.md` | Byte sertifikat kapabilitas, sertifikat mentah masuk admit() | 4.7, 5 | Diratifikasi (v0.4.1) |
+| `0007-approver-signature-preimage.md` | Tanda tangan approver, approver berbeda dari aktor | 4.8, 5.2 | Diratifikasi (v0.4.1) |
+| `0008-close-todo-spec-negative-time-and-ed25519-mode.md` | Ed25519 mode ketat, occurred_at negatif | 4.9, 5 | Diratifikasi (v0.4.1) |
+| `0009-cbor-text-list.md` | Daftar teks pada encoder CBOR | 4.1 | Diratifikasi |
+| `0010-strict-cbor-decoder-by-reencoding.md` | Pembaca CBOR ketat: kode ulang dan bandingkan | 4.1 | Diratifikasi |
+| `0011-payload-shape-rules.md` | Akar tertutup tiga kunci, kunci terlarang di body | 4.1, 5.2 | Diratifikasi |
+| `0012-payload-error-mapping.md` | Pemetaan galat decoder ke MALFORMED | tidak ada | Hanya ADR |
+| `0013-type-registry.md` | Registri tipe sebagai masukan admit(); schema tak didukung menjadi UNKNOWN_TYPE | 5 | Diratifikasi |
+| `0014-device-signature-check.md` | #4: kunci tidak valid dan tanda tangan salah menjadi BAD_DEVICE_SIG | 5 (#4) | Diratifikasi |
+| `0015-actor-signature-check.md` | #6: kunci tidak valid dan tanda tangan salah menjadi BAD_ACTOR_SIG | 5 (#6) | Diratifikasi |
+| `0016-known-device-check.md` | #7: rekaman milik perangkat lain menjadi UNKNOWN_DEVICE | 5 (#7) | Diratifikasi |
+| `0017-device-chain-check.md` | #8: bandingkan device_prev_hash dengan kepala dari pemanggil | 5 (#8), 5.5 | Diratifikasi |
+| `0018-clock-drift-check.md` | #9: dua arah, batas inklusif, negatif selalu CLOCK_DRIFT | 14 | **Belum** |
+| `0019-journal-entries-shape.md` | Bentuk body.entries dan pemeriksaan #10 | 5.3 | Diratifikasi |
+| `0020-cbor-map-list.md` | Daftar map pada encoder dan pembaca | 4.1 | Diratifikasi |
+| `0021-capability-check.md` | #11: pemetaan tipe ke aksi, bentuk sertifikat, tenant_id dari sesi | 4.7, 5 | Diratifikasi |
+| `0022-approve-action-name-collision.md` | Tabrakan nama aksi approve dengan nama tipe | 14 | **Belum** |
+| `0023-step-up-policy-and-check.md` | Penanda step-up di registri dan pemeriksaan #12 | 5.2 | Diratifikasi |
+| `0024-reversal-parent-check.md` | body.reversal_of bstr 16 byte dan pemeriksaan #13 | 5.1 | Diratifikasi |
+| `0025-device-status-quarantine.md` | #14: status saat ini | 5, 8.1 | Diratifikasi |
+| `0026-admit-assembly-stages.md` | Perakitan admit() bertahap | tidak ada | Hanya ADR |
+| `0027-admit-order-device-lookup-and-quarantine.md` | Urutan eksekusi: rekaman perangkat sebelum #4, #14 sebelum #13 | 5 | Diratifikasi |
+| `0028-admit-device-stage.md` | Tahap perangkat: Shaped membawa event | tidak ada | Hanya ADR |
+| `0029-admit-occurred-at-and-actor-record.md` | occurred_at dibawa Shaped; rekaman aktor mengikat kunci | 14 | **Belum** |
+| `0030-admit-authorize-stage.md` | Tahap #9 sampai #12; masukan tidak ada gagal tertutup | 5.5 | Diratifikasi |
+| `0031-admit-decide-stage-and-public-admit.md` | Tahap D, ParentEvidence, arti "ditemukan" | 5.5 | Diratifikasi |
+| `0032-section9-split-across-steps.md` | 17 skenario dibagi per langkah | 9.2 | Diratifikasi |
+| `0033-admit-robustness-and-determinism.md` | Uji ketahanan, determinisme, sidik jari Foundation | tidak ada | Hanya ADR |
+| `0034-mldsa-library.md` | Pustaka ml-dsa 0.1.2, verifikasi saja | 4.10 (butir 6) | Hanya ADR |
+| `0035-mldsa-check-5.md` | Byte kontrak ML-DSA-65 dan penjaga kunci degenerate | 4.10, 8.1 | Diratifikasi |
+| `0036-admit-calls-check-5-and-profile.md` | admit() memanggil #5; AdmitProfile; gerbang produksi | 5, 5.4 | Diratifikasi |
+| `0037-admit-production-corpus-fingerprint.md` | Sidik jari korpus Production | tidak ada | Hanya ADR |
+| `0038-reconcile-sad-v0-4-2.md` | Rekonsiliasi SAD v0.4.2 dengan ADR 0009 sampai 0037 | tidak ada | Hanya ADR |
+| `0039-offline-events-vs-clock-drift.md` | Arah kebijakan event offline lama ke karantina; mode normal #9 tetap 15 menit | 4.7, 5 (#9), 9, 14 | Diratifikasi (arah kebijakan; **diputuskan, belum diimplementasikan**) |
+| `0040-duplicate-entry-id.md` | `entry_id` ganda dalam satu event ditolak #10 (`UNBALANCED`); unik antar-event di skema dan larangan *retry* rantai di worker | 5.3, 7.3, 7.5, 14 | Diratifikasi (intra-event dan skema diimplementasikan; perilaku worker **diputuskan, belum diimplementasikan**) |
+| `0041-duplicate-and-self-reversal.md` | Reversal ke diri sendiri `MALFORMED`; reversal ganda dikarantina `DUPLICATE_REVERSAL` | 5.1, 7.4, 7.5, 14 | Diratifikasi (butir 3 dan skema butir 1–2 diimplementasikan; perilaku worker butir 1–2 **diputuskan, belum diimplementasikan**) |
+| `0042-implement-duplicate-entry-id-check.md` | Implementasi penolakan `entry_id` ganda dalam satu event (ADR-0040 butir 1) | 5.3 | Hanya ADR |
+| `0044-self-reversal-implementation.md` | Implementasi penolakan reversal ke diri sendiri (ADR-0041 butir 3) | 5.1 | Hanya ADR |
+| `0051-step2-done-criteria-and-production-readiness.md` | Pemisahan Langkah 2 dari kesiapan produksi `admit()` (Langkah 7) dan klausul pembuka-kembali | 12 | Diratifikasi |
+| `0060-vault-key-specification.md` | Spesifikasi kunci vault: Argon2id, DEK terbungkus, rahasia terikat perangkat | 6, 8.1, 14 | Diratifikasi (P1-B, P2-D, P3, P4, K2, K3-A diputuskan; **diputuskan, belum diimplementasikan**; P5 terbuka) |
+| `0073-server-schema-decisions.md` | Verifikasi segel Ed25519 lewat ekstensi C `atago_ed25519` (`libsodium`), role runtime non-superuser termasuk `atago_cashier_reader` dan `atago_owner_reader`, `FORCE ROW LEVEL SECURITY` lewat `current_tenant()` | 2, 4.4, 7.5 | Diratifikasi (v0.4.4) |
+| `0074-langkah-5-schema-and-rls-decisions.md` | Kepala perangkat di `tenant_devices`, keunikan `entry_id` antar-event, indeks reversal tunggal dan alasan karantina, isolasi proyeksi harga pokok | 7.3, 7.4, 7.5, 8.2, 14 | Diratifikasi (v0.4.4) |
+
+---
+
+## 12. Urutan membangun
+
+1. Vektor emas bagian 4, termasuk hash dengan urutan payload lalu occurred_at.
+2. admit() bagian 5 dan uji bagian 9.
+3. Mesin jurnal tanpa bagan akun.
+4. Vault, kunci aktor, idle lock, tanpa HTTP.
+5. Migrasi skema bagian 7 plus uji role dan uji harga pokok. **Selesai** (ADR-0073, ADR-0074; `db/migrations/0001..0009.sql`).
+6. Worker, KMS (atau kunci uji), retry, pending.
+7. atago-sim hijau.
+
+Setelah langkah 7, modul pertama yang sah adalah satu event jual dan satu reversal. Bukan aplikasi POS lengkap.
+
+Pondasi selesai bila, tanpa layar: preimage cocok dengan vektor emas, admit() satu-satunya aturan, uang hanya bergerak lewat prosedur bersegel, fork tidak bisa ditulis, role API tidak menyentuh ledger, kasir tidak membaca harga pokok, dan simulator hijau.
+
+Pemisahan Langkah 2 dan kesiapan produksi `admit()` (Asal: 0051): Langkah 2 mencakup fungsi murni `admit()` pada bagian 5 dan pembuktian skenario yang diserahkan kepadanya pada bagian 9, dan dapat dinyatakan selesai pada profil uji dan produksi setelah gerbang mesin serta vektor emas lulus. Syarat kesiapan produksi `admit()` yang membutuhkan infrastruktur luar `atago-core` (seperti *fuzzing*, pembanding independen `ml-dsa`, `cargo-deny`, penolakan kunci ML-DSA-65 *degenerate* saat *enrollment* jalur B, perluasan gerbang build produksi ke seluruh *workspace*, dan keseragaman antar-mesin) dipisahkan dari Langkah 2 dan ditegakkan pada Langkah 7. Perubahan perilaku `admit()` yang disengaja setelahnya—termasuk implementasi arah kebijakan ADR-0039—wajib melalui ADR baru dan membuka kembali status Langkah 2 sampai seluruh gerbang kembali lulus.
+
+---
+
+## 13. Aturan repo (CLAUDE.md)
+
+- Uang tidak boleh float. Stok decimal / NUMERIC(18,4).
+- Jangan menyalin aturan admit() ke handler Axum.
+- Jangan menyimpan privat segel atau privat aktor di tabel, migrasi, atau env produksi.
+- Jangan memakai pg_advisory_xact_lock.
+- Jangan UPDATE/DELETE ledger atau ledger_entries.
+- Jangan memberi atago_api_user atau sesi kasir hak tulis ledger, atau hak SELECT harga pokok.
+- Setiap migrasi wajib lulus uji role. Setiap ubah atago-core wajib lulus atago-sim.
+- Modul tidak boleh menambah preimage, algoritma hash, atau jalan tulis selain apply_admitted().
+
+---
+
+## 14. Belum diputuskan
+
+Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode dan tidak boleh ditebak. Butir yang sudah diputuskan di v0.4.3 dan v0.4.4 diperbarui pada daftar ini.
+
+| Butir | Keterangan |
+|---|---|
+| Event offline lama dan #9 | Arah kebijakan telah **diputuskan oleh ADR-0039 (belum diimplementasikan)**: mode normal #9 tetap 15 menit dengan `clock_now` dari server; event offline lama yang kriptografi dan validasinya sah diarahkan ke karantina (bukan `REJECT/CLOCK_DRIFT` permanen), sedangkan `occurred_at` > 15 menit di masa depan tetap `REJECT/CLOCK_DRIFT`. Target desain offline sampai 7 hari dicatat sebagai target, bukan aturan aktif. Masih `TODO(spec)` dan belum boleh diimplementasikan sebelum diputuskan: (1) angka jendela offline normal dan perilaku tepat di batasnya; (2) alasan karantina baru untuk event lama dan bentuk penyimpanannya; (3) pelepasan karantina dan nasib event terkarantina; (4) pencabutan sertifikat sebelum `not_after`; (5) bukti waktu selama offline dan penanganan jam tablet yang dimundurkan; (6) status perangkat saat ini versus status saat `occurred_at`; (7) tablet mati berhari-hari dan sertifikat kedaluwarsa selama offline; (8) pemulihan rantai perangkat setelah `REJECT`; (9) pengamanan penyimpanan lokal; (10) cara `admit()` menerima data *lease* atau batas offline per perangkat; (11) arti "sudah diterima" untuk kepala rantai perangkat bila event dikarantina karena usia; dan (12) posisi karantina usia dalam urutan pemeriksaan agar event rusak tetap di-`REJECT`. (Asal: 0018, 0021, 0039) |
+| Aktor tak dikenal | Kode saat ini: rekaman aktor yang tidak ada atau tidak cocok menjadi BAD_ACTOR_SIG pada #6. Kode tolak khusus dan status aktor (`actors.status`) belum diputuskan. (Asal: 0029) |
+| Nama aksi `approve` | Aksi yang dibutuhkan sama dengan nama tipe, sehingga tipe bernama `approve` bertabrakan dengan kapabilitas approver. Perlu memisahkan ruang nama atau melarang tipe itu, sebelum tipe pertama didaftarkan. (Asal: 0022, 0021) |
+| Pencabutan sertifikat | Cara pencabutan sebelum `not_after` sampai ke admit() belum diputuskan. Sertifikat dicabut tetap sah sampai `not_after`. (Asal: ADR-0006, 0021) |
+| Reversal | Reversal ke diri sendiri (`reversal_of == event_id`) sudah diputuskan dan diimplementasikan sebagai `REJECT/MALFORMED` (bagian 5.1; ADR-0041 butir 3, ADR-0044). Reversal ganda untuk satu induk dalam satu tenant telah **diputuskan oleh ADR-0041 butir 1–2** agar dikarantina dengan alasan `DUPLICATE_REVERSAL` oleh worker dan skema (bagian 7.4). Skema sudah diimplementasikan pada Langkah 5 (ADR-0074); eksekusi di worker belum (Langkah 6). Masih `TODO(spec)`: (1) siapa memverifikasi pembalikan arah jurnal induk; (2) penegakan ganda antar-batch dan konkurensi worker (Langkah 6); dan (3) pelepasan karantina serta nasib reversal `DUPLICATE_REVERSAL` setelah ditinjau. (Asal: 0024, 0041, 0044, 0074) |
+| Pending dan karantina | Batas jumlah event pending per tenant. Ulangan admit() pada event pending bisa menolak event sah lewat #9 atau #8. Pelepasan karantina, nasib event terkarantina bila perangkat kembali ACTIVE, status saat ini versus status saat `occurred_at`, dan batas horizon perangkat STALE. (Asal: 0024, 0025, 0027, 0031) |
+| `entry_id` ganda | Duplikat `entry_id` di dalam satu event sudah diputuskan dan diimplementasikan sebagai `REJECT/UNBALANCED` pada #10 (bagian 5.3; ADR-0040 butir 1, ADR-0042). Larangan `entry_id` yang sama pada event berbeda dalam satu tenant sudah ditegakkan skema (`uq_ledger_entries_tenant_entry_id`, Langkah 5, ADR-0074). Kontrak bahwa galat uniknya tidak memicu *retry* rantai pada worker (Langkah 6) **diputuskan oleh ADR-0040 butir 3 (belum diimplementasikan)** (bagian 7.3). Masih `TODO(spec)`: hasil akhir bagi event yang bentrok `entry_id` antar-event (`REJECT` di tingkat worker atau karantina). (Asal: 0019, 0040, 0042, 0074) |
+| Batas ukuran | Ukuran payload, jumlah baris `entries`, ukuran sertifikat, jumlah aksi, panjang teks aksi, dan kedalaman sarang. (Asal: 0010, 0019, 0020, 0021, 0033) |
+| Tipe non-step-up dengan field approver | Sementara diabaikan. Kunci publik approver sama dengan kunci aktor tidak dilarang. (Asal: 0023) |
+| Pemulihan perangkat setelah REJECT | Event berikutnya akan kena DEVICE_CHAIN_GAP. (Asal: 0004, 0017) |
+| Kunci ML-DSA-65 di klien | Perlindungan kunci perangkat lunak di klien belum dijawab. (Asal: 0034) |
+| Syarat produksi `admit()` | Audit independen `ml-dsa`, `cargo-deny`, `cargo-fuzz`, dan perluasan gerbang build produksi ke seluruh workspace. (Asal: 0034, 0036, 0037) |
+| Kepala rantai perangkat untuk `PENDING_CAUSAL` dan `QUARANTINE` | `apply_admitted()` (migrasi `0007`) menggeser `tenant_devices.device_head_hash` hanya pada `ADMIT_LEDGER`. Akibatnya event berikutnya dari perangkat yang eventnya `PENDING_CAUSAL` atau `QUARANTINE` kena `REJECT/DEVICE_CHAIN_GAP`, karena #8 berjalan sebelum #14 dan `REJECT` permanen. Arah penyelesaian disetujui pemilik (22 November 2026): migrasi baru yang menggeser kepala perangkat juga pada kedua keputusan itu, dengan worker mengirim `p_new_device_head` berisi hasil `next_device_head` event itu. Tetap `TODO(spec)` sampai ADR sendiri dan migrasinya diimplementasikan. (Asal: temuan pembacaan skema untuk Langkah 6; ADR-0004, 0017, 0041, 0074; belum ada ADR penyelesaian) |
+| Sumber kunci owner, pemilihan sertifikat, dan sesi worker | Skema 7.5 tidak punya tempat kunci publik owner (`owner_pub` pada masukan `admit()`, bagian 5.5 butir 2). Satu aktor dapat punya banyak baris `capability_certs` tanpa aturan pemilihan. `atago_admit` tidak punya `SELECT` pada `tenants` atau `sessions`, sehingga worker bergantung pada sesi `WORKER` per tenant (RLS `current_tenant()`) yang diberikan dari luar. Sementara untuk Langkah 6: port `TrustedOwnerKeys`, sertifikat terbaru menurut `issued_at`, dan daftar `(tenant_id, session_id)` dari konfigurasi. Semuanya `TODO(spec)`. (Asal: temuan pembacaan skema untuk Langkah 6; ADR-0021, 0030, 0073; belum ada ADR) |
+| Vektor Emas 002 | Tidak punya berkas di `docs/`; byte-nya hanya hidup di uji. Penulisan berkas dokumentasi bersifat opsional dan harus disalin dari skrip dan uji yang ada. |
+| Vault: nilai enum tingkat perlindungan | "Perangkat keras", "perangkat lunak", dan nilai ketiga saat platform gagal melaporkan, belum didefinisikan sebagai nilai yang dibaca inti. (Asal: ADR-0060, P2-D) |
+| Vault: tempat penyimpanan laporan tingkat | Kepala blob, `tenant_devices` (kolom belum ada di §7.5), atau keduanya. Bila di `tenant_devices`, ini perubahan skema Langkah 5. (Asal: ADR-0060, P2-D) |
+| Vault: waktu evaluasi tingkat | Sekali saat enrollment dan dikunci, atau dievaluasi ulang setiap buka; apa yang terjadi bila Windows kehilangan TPM di tengah masa pakai. (Asal: ADR-0060, P2-D) |
+| Vault: pemicu fallback Windows | Siapa yang memutuskan "TPM tidak ada"; bukti yang dapat diaudit, bukan klaim. (Asal: ADR-0060, P2-D) |
+| Vault: ambang RAM untuk parameter tingkat perangkat lunak | Angka minimum agar Argon2id 64 MiB, `t=3`, `p=4` tidak menyebabkan OOM; di bawah ambang, vault ditolak. (Asal: ADR-0060, K2) |
+| Vault: bentuk "label terlihat oleh owner tenant" | Apakah status di layar owner, berkas laporan, atau keduanya; apakah wajib dikonfirmasi saat enrollment. (Asal: ADR-0060, P3) |
+| Vault: panjang PIN dan PIN kosong | Pondasi menolak PIN kosong; panjang minimum, bila ada, adalah kebijakan tenant, bukan konstanta pondasi. Bentuk kebijakan itu belum ditentukan. (Asal: ADR-0060, P1-B) |
+| Vault: zeroize dan panjang rahasia perangkat | `zeroize` sungguhan untuk DEK, kunci aktor, dan rahasia perangkat di RAM; panjang rahasia terikat perangkat belum dikunci. (Asal: ADR-0060, K1) |
+| Vault: tenant bernilai tinggi | SAD v0.4.4 tidak membedakan tenant berdasarkan nilai data. "Perlindungan kasual" berlaku seragam untuk semua tenant pada tingkat perangkat lunak, dengan label terlihat dan dikonfirmasi saat enrollment. Melarang tingkat perangkat lunak untuk kelas tenant tertentu menuntut konsep tier tenant yang belum ada di SAD; itu revisi SAD, bukan keputusan ADR-0060. (Asal: ADR-0060, P3) |

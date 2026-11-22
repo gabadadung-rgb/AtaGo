@@ -6,3 +6,4 @@ publish = false
 description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending. Slice 6B-1: constants, ports, unique violation classes"
 
 [dependencies]
+postgres = "=0.19.14"

@@ -1,7 +1,8 @@
 # Supply-chain policy for cargo-deny 0.21.0 (ADR-0046).
 # Every key here was exercised against this workspace before it was locked.
 # scripts/test_check_deny.sh pins the effective lines of this file: change it only through a new ADR.
-# Exceptions (bans.skip) must carry a written reason. There are none today.
+# Exceptions (bans.skip) must carry a written reason. The two syn entries predate
+# this rule (ADR-0046); new entries must include one.
 
 [advisories]
 ignore = []

@@ -31,6 +31,7 @@ import sys
 
 ALLOWED_EXPRESSIONS = {
     "Zlib",
+    "Zlib OR Apache-2.0 OR MIT",
     "MIT AND BSD-3-Clause AND blessing AND WTFPL",
     "BSD-2-Clause OR Apache-2.0 OR MIT",
     "(MIT OR Apache-2.0) AND Unicode-3.0",
@@ -42,6 +43,8 @@ ALLOWED_EXPRESSIONS = {
     "MIT",
     "MIT OR Apache-2.0",
     "MIT OR Apache-2.0 OR BSD-1-Clause",
+    "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+    "Apache-2.0 OR BSL-1.0 OR MIT",
     "MIT/Apache-2.0",
     "Unlicense OR MIT",
 }

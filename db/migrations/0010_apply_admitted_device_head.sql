@@ -68,6 +68,9 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
+    -- Seal preimage (SAD 4.4, frozen contract):
+    -- UTF-8 "ATAGO_ADMIT_SEAL_V1:" || decision || ":" || tenant_id(16) || device_id(16)
+    --   || event_id(16) || prev_event_hash(32) || event_hash(32)
     v_seal_msg := convert_to('ATAGO_ADMIT_SEAL_V1:' || p_decision || ':', 'UTF8')
                || uuid_send(p_tenant_id)
                || uuid_send(p_device_id)
@@ -88,6 +91,7 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
+    -- Idempotent on event_id (SAD 7.3 item 5 and 7.5)
     IF EXISTS (
         SELECT 1 FROM atago.append_only_ledger l
         WHERE l.tenant_id = p_tenant_id AND l.event_id = p_event_id

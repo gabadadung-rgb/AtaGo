@@ -225,7 +225,11 @@ fn set_device_head(
     Ok(())
 }
 
-fn total_rows(admin: &mut Client) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+// Counts only the rows of one tenant: other tests run in parallel on the same
+// cluster and seed their own tenants, so a cross-tenant count is racy.
+fn total_rows(admin: &mut Client, t: u8) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+    let tenant = tenant_id(t);
+    let tenant_bytes: &[u8] = &tenant;
     let mut counts = Vec::new();
     for table in [
         "tenant_devices",
@@ -237,8 +241,15 @@ fn total_rows(admin: &mut Client) -> Result<Vec<i64>, Box<dyn std::error::Error>
         "sync_inbox",
     ] {
         // `table` is a literal from this file, never external input.
-        let sql = format!("SELECT count(*) FROM atago.{table}");
-        counts.push(admin.query_one(sql.as_str(), &[])?.try_get(0)?);
+        let sql = format!(
+            "SELECT count(*) FROM atago.{table} \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid"
+        );
+        counts.push(
+            admin
+                .query_one(sql.as_str(), &[&tenant_bytes])?
+                .try_get(0)?,
+        );
     }
     Ok(counts)
 }
@@ -415,13 +426,13 @@ fn gathering_writes_nothing() -> TestResult {
     let parent = EventId::from_bytes(id(KIND_EVENT, t, 0, 90));
     let mut inbox = event_row(t, 1, reversal_payload(t, 1, parent.as_bytes())?);
     inbox.approver_actor_id = Some(id(KIND_ACTOR, t, 2, 0));
-    let before = total_rows(&mut admin)?;
+    let before = total_rows(&mut admin, t)?;
     let mut worker = connect_worker()?;
     let mut tx = begin_worker_tx(&mut worker, &session)?;
 
     gather_material(&mut tx, &inbox, &owner_keys())?;
     tx.rollback()?;
-    assert_eq!(total_rows(&mut admin)?, before);
+    assert_eq!(total_rows(&mut admin, t)?, before);
     Ok(())
 }
 

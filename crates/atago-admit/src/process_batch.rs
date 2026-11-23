@@ -1,0 +1,224 @@
+//! The batch loop: claim -> for each row: gather -> admit -> plan -> apply -> mark
+//! (Step 6D-3, ADR-0085). Never loops internally; the caller polls with a pause.
+
+use std::collections::BTreeSet;
+
+use atago_core::admit::admit;
+use atago_core::decision::RejectCode;
+use atago_core::type_registry::TypeRegistry;
+use postgres::Client;
+
+use crate::admit_input::{build_admit_input, AdmitContext};
+use crate::admit_material::{gather_material, AdmitMaterial};
+use crate::apply_plan::{plan_disposition, Disposition};
+use crate::batch_ports::{RejectLog, ServerClock};
+use crate::constants::stale_before_micros;
+use crate::error::WorkerError;
+use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
+use crate::owner_keys::TrustedOwnerKeys;
+use crate::process::apply_event_with_retry;
+use crate::process_event::{
+    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult, StuckReason,
+};
+use crate::session::{begin_worker_tx, WorkerSession};
+use crate::signer::SealSigner;
+
+/// Everything the batch loop needs besides the client.
+pub struct BatchDeps<'a> {
+    pub owner_keys: &'a dyn TrustedOwnerKeys,
+    pub signer: &'a dyn SealSigner,
+    pub registry: &'a TypeRegistry,
+    pub clock: &'a dyn ServerClock,
+    pub log: &'a dyn RejectLog,
+}
+
+/// One row's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventReport {
+    pub event_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub result: EventResult,
+}
+
+/// Report of one `process_batch` pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchReport {
+    pub claimed: usize,
+    pub events: Vec<EventReport>,
+}
+
+/// One pass: claim up to `CLAIM_BATCH_LIMIT` rows and process them. `Err` means the batch
+/// was aborted at the session or connection level; the caller retries after `POLL_INTERVAL_MS`.
+pub fn process_batch(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    deps: &BatchDeps<'_>,
+) -> Result<BatchReport, WorkerError> {
+    let rows = claim_step(client, session, worker_id, deps.clock)?;
+    let claimed = rows.len();
+    let mut halted_devices: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut events = Vec::with_capacity(claimed);
+
+    for row in &rows {
+        let result = process_row(client, session, worker_id, row, deps, &mut halted_devices)?;
+        events.push(EventReport {
+            event_id: row.event_id,
+            device_id: row.device_id,
+            result,
+        });
+    }
+
+    Ok(BatchReport { claimed, events })
+}
+
+fn claim_step(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    clock: &dyn ServerClock,
+) -> Result<Vec<InboxRow>, WorkerError> {
+    let now = clock.now_micros();
+    let stale = stale_before_micros(now).ok_or(WorkerError::InvalidDatabaseValue)?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let rows = claim_batch(&mut tx, worker_id, now, stale)?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+fn process_row(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    deps: &BatchDeps<'_>,
+    halted_devices: &mut BTreeSet<[u8; 16]>,
+) -> Result<EventResult, WorkerError> {
+    if halted_devices.contains(&row.device_id) {
+        return Ok(EventResult::SkippedDeviceHalted);
+    }
+    let result = decide_and_finish(client, session, worker_id, row, deps)?;
+    if matches!(result, EventResult::Stuck(_)) {
+        halted_devices.insert(row.device_id);
+    }
+    Ok(result)
+}
+
+fn decide_and_finish(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    deps: &BatchDeps<'_>,
+) -> Result<EventResult, WorkerError> {
+    let material = match read_material(client, session, row, deps.owner_keys)? {
+        Ok(material) => material,
+        Err(error) => return stuck_or_fatal(error),
+    };
+    let ctx = AdmitContext {
+        registry: deps.registry,
+        clock_now_micros: deps.clock.now_micros(),
+    };
+    let decision = admit(&build_admit_input(row, &material, &ctx));
+    let disposition = match plan_disposition(decision, row) {
+        Ok(d) => d,
+        Err(error) => return stuck_or_fatal(error),
+    };
+    match &disposition {
+        Disposition::Reject(code) => finish_reject(client, session, worker_id, row, deps, *code),
+        Disposition::Apply(_) => finish_apply(client, session, worker_id, row, deps, &disposition),
+    }
+}
+
+/// Read-only pass: gather via a fresh transaction. On `Err` from begin/commit/rollback the
+/// session is broken and the whole batch aborts. On `Err` from gather, only this event is stuck.
+fn read_material(
+    client: &mut Client,
+    session: &WorkerSession,
+    row: &InboxRow,
+    owner_keys: &dyn TrustedOwnerKeys,
+) -> Result<Result<AdmitMaterial, WorkerError>, WorkerError> {
+    let mut tx = begin_worker_tx(client, session)?;
+    let result = gather_material(&mut tx, row, owner_keys);
+    match &result {
+        Ok(_) => tx.commit()?,
+        Err(_) => tx.rollback()?,
+    }
+    Ok(result)
+}
+
+fn stuck_or_fatal(error: WorkerError) -> Result<EventResult, WorkerError> {
+    if is_batch_fatal(&error) {
+        Err(error)
+    } else {
+        Ok(EventResult::Stuck(StuckReason::Lookup(error)))
+    }
+}
+
+fn stuck_from_reason(reason: StuckReason) -> Result<EventResult, WorkerError> {
+    if let StuckReason::Apply(error) = &reason {
+        if is_batch_fatal(error) {
+            return Err(error.clone());
+        }
+    }
+    Ok(EventResult::Stuck(reason))
+}
+
+fn finish_reject(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    deps: &BatchDeps<'_>,
+    code: RejectCode,
+) -> Result<EventResult, WorkerError> {
+    if let Err(error) = deps.log.record_reject(&row.tenant_id, &row.event_id, code) {
+        return Ok(EventResult::Stuck(StuckReason::LogFailed(error)));
+    }
+    let mark = mark_done(client, session, worker_id, row, deps.clock)?;
+    Ok(EventResult::Done {
+        completion: Completion::Rejected(code),
+        mark,
+    })
+}
+
+fn finish_apply(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    deps: &BatchDeps<'_>,
+    disposition: &Disposition,
+) -> Result<EventResult, WorkerError> {
+    let plan = match disposition {
+        Disposition::Apply(plan) => plan,
+        Disposition::Reject(_) => {
+            return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent))
+        }
+    };
+    if let Err(reason) = check_journal_rows(disposition) {
+        return Ok(EventResult::Stuck(reason));
+    }
+    let event = plan.as_admitted(row);
+    let result = apply_event_with_retry(client, session, &event, deps.signer);
+    let completion = match completion_from_apply(disposition, result) {
+        Ok(c) => c,
+        Err(reason) => return stuck_from_reason(reason),
+    };
+    let mark = mark_done(client, session, worker_id, row, deps.clock)?;
+    Ok(EventResult::Done { completion, mark })
+}
+
+fn mark_done(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    clock: &dyn ServerClock,
+) -> Result<MarkOutcome, WorkerError> {
+    let now = clock.now_micros();
+    let mut tx = begin_worker_tx(client, session)?;
+    let outcome = mark_processed(&mut tx, &row.event_id, worker_id, now)?;
+    tx.commit()?;
+    Ok(outcome)
+}

@@ -1152,3 +1152,67 @@ fn worker_cannot_mutate_immutable_inbox_or_read_sessions() -> Result<(), Box<dyn
 
     Ok(())
 }
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn claim_batch_prefers_never_claimed_over_stale() -> Result<(), Box<dyn std::error::Error>> {
+    // SAD 7.2 says nothing about the order. Keputusan 2 (ADR-0085 A2) fixed it as
+    // `claimed_at NULLS FIRST, received_at, event_id`. This test kills the mutant that
+    // reverts to `ORDER BY received_at, event_id`.
+    let tenant_id = test_id(0x5c);
+    let session_id = test_id(0x6d);
+    let fresh_a = worker_event_id(0x8b, 1);
+    let fresh_b = worker_event_id(0x8b, 2);
+    let stale = worker_event_id(0x8b, 3);
+    let base_received = 1_700_000_000_000_500_i64;
+
+    {
+        let mut admin = connect_test_superuser()?;
+        seed_session(&mut admin, session_id, tenant_id, 3600, false)?;
+
+        // `stale` is the oldest received_at. Under the old ORDER BY it would come first.
+        insert_worker_inbox_event(&mut admin, tenant_id, stale, base_received, base_received)?;
+        insert_worker_inbox_event(
+            &mut admin,
+            tenant_id,
+            fresh_a,
+            base_received + 1,
+            base_received + 1,
+        )?;
+        insert_worker_inbox_event(
+            &mut admin,
+            tenant_id,
+            fresh_b,
+            base_received + 2,
+            base_received + 2,
+        )?;
+
+        // Make `stale` a reclaimable stale claim.
+        set_worker_claim_fixture(
+            &mut admin,
+            tenant_id,
+            stale,
+            1_600_000_000_000_000,
+            "old-worker",
+        )?;
+    }
+
+    let now = worker_now_micros()?;
+    let stale_before = now - 120_000_000;
+    let mut worker = connect_test_worker()?;
+    let session = WorkerSession {
+        session_id,
+        tenant_id,
+    };
+    let mut tx = begin_worker_tx(&mut worker, &session)?;
+    let rows = claim_batch(&mut tx, "worker-nulls-first", now, stale_before)?;
+
+    let ids: Vec<[u8; 16]> = rows.iter().map(|row| row.event_id).collect();
+    assert_eq!(
+        ids,
+        vec![fresh_a, fresh_b, stale],
+        "never-claimed rows must precede stale ones (keputusan 2, ADR-0085 A2)"
+    );
+    tx.commit()?;
+    Ok(())
+}

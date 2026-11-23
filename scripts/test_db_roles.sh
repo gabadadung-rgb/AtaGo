@@ -95,15 +95,19 @@ print(f"SIG_E2={sign_seal('ADMIT_LEDGER', t1, d1, e2, h1, h2)}")
 print(f"SIG_DUP_ENTRY={sign_seal('ADMIT_LEDGER', t1, d1, e_dup_entry, h2, h_dup_entry)}")
 print(f"SIG_UNBAL={sign_seal('ADMIT_LEDGER', t1, d1, e_unbal, h2, h_unbal)}")
 print(f"SIG_WRONG_TENANT={sign_seal('ADMIT_LEDGER', t2, d1, e_reject, zero32, h1)}")
+e_pend = uuid.UUID("019a1101-0000-7000-8000-0000000000e7")
+e_quar = uuid.UUID("019a1101-0000-7000-8000-0000000000e8")
+print(f"SIG_PENDING={sign_seal('PENDING_CAUSAL', t1, d1, e_pend, zero32, zero32)}")
+print(f"SIG_QUARANTINE={sign_seal('QUARANTINE', t1, d1, e_quar, zero32, zero32)}")
 PY
 )"
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -f db/bootstrap_roles.sql >/dev/null
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ${TEST_DB} OWNER atago_migrator;" >/dev/null
 
-for mig in db/migrations/000*.sql; do
+while IFS= read -r mig; do
   sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" -f "$mig" >/dev/null
-done
+done < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | sort -V)
 
 # Seed data dasar & sesi untuk Tenant 1 dan Tenant 2
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
@@ -293,4 +297,67 @@ SQL
 )
 [[ "$CROSS_ROWS" == *"0"* ]] || { echo "GAGAL: kebocoran RLS lintas-tenant ($CROSS_ROWS)" >&2; exit 1; }
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, dan isolasi HPP lulus)"
+# ADR-0083: the device head moves on PENDING_CAUSAL and QUARANTINE.
+PENDING_HEAD="cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+QUAR_HEAD="efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+PAYLOAD_HEX="a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101"
+
+RES_PENDING=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  '019a1101-0000-7000-8000-0000000000e7',
+  'PENDING_CAUSAL',
+  atago.zero_hash32(), atago.zero_hash32(),
+  decode('${PENDING_HEAD}', 'hex'),
+  1793491200000007,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  '019a1101-0000-7000-8000-000000000060',
+  NULL, NULL,
+  'seal-v1-active',
+  decode('${SIG_PENDING}', 'hex')
+);
+COMMIT;
+SQL
+)
+[[ "$RES_PENDING" == *"PENDING_RECORDED"* ]] || { echo "GAGAL: PENDING_CAUSAL tidak PENDING_RECORDED" >&2; exit 1; }
+
+RES_QUAR=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  '019a1101-0000-7000-8000-0000000000e8',
+  'QUARANTINE',
+  atago.zero_hash32(), atago.zero_hash32(),
+  decode('${QUAR_HEAD}', 'hex'),
+  1793491200000008,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  NULL,
+  'REVOKED_OR_STALE_DEVICE',
+  NULL,
+  'seal-v1-active',
+  decode('${SIG_QUARANTINE}', 'hex')
+);
+COMMIT;
+SQL
+)
+[[ "$RES_QUAR" == *"QUARANTINED"* ]] || { echo "GAGAL: QUARANTINE tidak QUARANTINED" >&2; exit 1; }
+
+HEAD_FINAL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+SET ROLE atago_admit;
+SET app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT encode(device_head_hash, 'hex') FROM atago.tenant_devices
+  WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid
+    AND device_id = '019a1101-0000-7000-8000-0000000000d1'::uuid;
+SQL
+)
+HEAD_FINAL=$(printf '%s\n' "$HEAD_FINAL" | tail -n 1)
+[[ "$HEAD_FINAL" == "$QUAR_HEAD" ]] || { echo "GAGAL: ADR-0083, kepala perangkat tidak bergeser ($HEAD_FINAL)" >&2; exit 1; }
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, dan ADR-0083 lulus)"

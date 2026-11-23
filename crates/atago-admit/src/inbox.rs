@@ -163,7 +163,7 @@ pub fn claim_batch(
                AND (claimed_at IS NULL \
                     OR claimed_at < timestamptz 'epoch' \
                        + $2::bigint * interval '1 microsecond') \
-             ORDER BY received_at, event_id \
+             ORDER BY claimed_at NULLS FIRST, received_at, event_id \
              LIMIT $3 \
              FOR UPDATE SKIP LOCKED",
             &[&tenant_id_bytes, &stale_before_micros, &limit],

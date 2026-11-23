@@ -25,6 +25,9 @@ pub enum WorkerError {
     InvalidWorkerId,
     /// A value returned by the database has an invalid representation.
     InvalidDatabaseValue,
+    /// A state that `admit()` and the payload readers should make impossible (ADR-0084 D6).
+    /// The event must not be marked processed.
+    AdmissionInconsistent,
 }
 
 impl fmt::Display for WorkerError {
@@ -79,6 +82,10 @@ impl fmt::Display for WorkerError {
             Self::InvalidDatabaseValue => write!(
                 f,
                 "Data dari database memiliki format yang tidak valid. Proses belum dilanjutkan."
+            ),
+            Self::AdmissionInconsistent => write!(
+                f,
+                "Hasil pemeriksaan event tidak konsisten dengan isinya. Event belum ditandai selesai dan proses belum dilanjutkan."
             ),
         }
     }

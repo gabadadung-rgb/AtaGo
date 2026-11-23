@@ -16,6 +16,7 @@ fn every_worker_error_has_a_nonempty_display_message() {
         WorkerError::SessionTenantMismatch,
         WorkerError::InvalidWorkerId,
         WorkerError::InvalidDatabaseValue,
+        WorkerError::AdmissionInconsistent,
     ];
 
     for error in errors {

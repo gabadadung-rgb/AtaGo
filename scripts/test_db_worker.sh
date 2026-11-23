@@ -240,5 +240,6 @@ printf '\n=== RUN EXPLICIT WORKER ROLE TEST ===\n'
 cargo test -p atago-admit --test db_worker -- --ignored --nocapture
 cargo test -p atago-admit --test db_apply -- --ignored --nocapture
 cargo test -p atago-admit --test db_lookup -- --ignored --nocapture
+cargo test -p atago-admit --test db_material -- --ignored --nocapture
 
 printf '\n=== WORKER DATABASE TEST PASSED ===\n'

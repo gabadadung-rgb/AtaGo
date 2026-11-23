@@ -120,9 +120,9 @@ mutants = [
     (
         "VSQ10",
         "crates/atago-vault-sql/src/lib.rs",
-        "verify_readable(&conn)?;",
-        "let _ = &conn;",
-        "LocalDb::open() memverifikasi kunci SQLCipher secara fail-closed",
+        "apply_raw_key(&conn, dek)?;",
+        "let _ = (&conn, dek);",
+        "LocalDb::open() menerapkan kunci enkripsi SQLCipher",
     ),
 ]
 

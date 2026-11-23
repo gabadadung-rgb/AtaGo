@@ -8,10 +8,14 @@ const PLACEHOLDER: &str = "STUB";
 /// Words that blame the user. None may appear in a user-facing message.
 const BLAMING_WORDS: &[&str] = &["salah anda", "kesalahan anda", "anda salah", "gagal total"];
 
-fn new_variants() -> [DomainError; 2] {
+fn new_variants() -> [DomainError; 6] {
     [
         DomainError::LocalDeviceHeadMismatch,
         DomainError::EventIdMismatch,
+        DomainError::LocalDeviceIdMismatch,
+        DomainError::ActorKeyUnavailable,
+        DomainError::SameActorAndApprover,
+        DomainError::InvalidTimestamp,
     ]
 }
 
@@ -53,23 +57,34 @@ fn messages_do_not_blame_the_user() {
 
 #[test]
 fn the_two_messages_differ_from_each_other_and_from_existing_ones() {
-    let [head, id] = new_variants();
-    assert_ne!(head.to_string(), id.to_string());
-    for old in [
-        DomainError::DatabaseFailed,
-        DomainError::DatabaseCorrupt,
-        DomainError::DatabaseUnavailable,
-        DomainError::VaultLocked,
-    ] {
-        assert_ne!(head.to_string(), old.to_string());
-        assert_ne!(id.to_string(), old.to_string());
+    let variants = new_variants();
+    for (idx_a, a) in variants.iter().enumerate() {
+        for (idx_b, b) in variants.iter().enumerate() {
+            if idx_a != idx_b {
+                assert_ne!(a.to_string(), b.to_string());
+            }
+        }
+        for old in [
+            DomainError::DatabaseFailed,
+            DomainError::DatabaseCorrupt,
+            DomainError::DatabaseUnavailable,
+            DomainError::VaultLocked,
+        ] {
+            assert_ne!(a.to_string(), old.to_string());
+        }
     }
 }
 
 #[test]
 fn the_two_variants_are_distinct_values() {
-    let [head, id] = new_variants();
+    let [head, id, dev, actor, approver, ts] = new_variants();
     assert_ne!(head, id);
+    assert_ne!(dev, actor);
+    assert_ne!(approver, ts);
     assert_eq!(head.clone(), DomainError::LocalDeviceHeadMismatch);
     assert_eq!(id.clone(), DomainError::EventIdMismatch);
+    assert_eq!(dev.clone(), DomainError::LocalDeviceIdMismatch);
+    assert_eq!(actor.clone(), DomainError::ActorKeyUnavailable);
+    assert_eq!(approver.clone(), DomainError::SameActorAndApprover);
+    assert_eq!(ts.clone(), DomainError::InvalidTimestamp);
 }

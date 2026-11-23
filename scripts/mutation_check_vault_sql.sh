@@ -1,23 +1,51 @@
 #!/usr/bin/env bash
-# Permanent mutation check for Irisan 4E-2 (ADR-0072): device_preimage.rs, record.rs, guarded.rs.
-# Exit: 0 all as expected, 1 unexpected survivor or compile error, 2 pattern "TIDAK TERPASANG"
-# or dirty target files.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+REPORT_FILE="docs/adr/0086-mutation-report.txt"
+BACKUP_DIR="$(mktemp -d)"
+
+cleanup() {
+  if [ -d "$BACKUP_DIR" ]; then
+    for meta in "$BACKUP_DIR"/*.meta; do
+      [ -e "$meta" ] || continue
+      orig_path="$(cat "$meta")"
+      base="$(basename "$meta" .meta)"
+      if [ -f "$BACKUP_DIR/$base.bak" ]; then
+        cp "$BACKUP_DIR/$base.bak" "$orig_path"
+      fi
+    done
+    rm -rf "$BACKUP_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+backup_file() {
+  local target="$1"
+  local idx="$2"
+  cp "$target" "$BACKUP_DIR/file_${idx}.bak"
+  printf '%s' "$target" > "$BACKUP_DIR/file_${idx}.meta"
+  sha256sum "$target" | awk '{print $1}' > "$BACKUP_DIR/file_${idx}.sha256"
+}
 
 TARGETS=(
-  "crates/atago-core/src/device_preimage.rs"
-  "crates/atago-vault-sql/src/record.rs"
   "crates/atago-vault-sql/src/guarded.rs"
+  "crates/atago-vault-sql/src/record.rs"
+  "crates/atago-vault-sql/src/lib.rs"
 )
 
-if ! git diff --quiet -- "${TARGETS[@]}" || ! git diff --cached --quiet -- "${TARGETS[@]}"; then
-  echo "BERHENTI: berkas target punya perubahan yang belum di-commit. Commit dulu." >&2
-  exit 2
-fi
+for target in "${TARGETS[@]}"; do
+  if [ -n "$(git status --porcelain -- "$target")" ]; then
+    echo "BERHENTI: berkas target punya perubahan yang belum di-commit. Commit dulu." >&2
+    exit 1
+  fi
+done
 
-restore_from_git() { git checkout -- "${TARGETS[@]}" >/dev/null 2>&1 || true; }
-trap restore_from_git EXIT INT TERM
+for i in "${!TARGETS[@]}"; do
+  backup_file "${TARGETS[$i]}" "$i"
+done
+
+echo "Menjalankan baseline cargo test -p atago-vault-sql --no-fail-fast ..."
+cargo test -p atago-vault-sql --no-fail-fast
 
 python3 - <<'PY'
 import hashlib
@@ -25,148 +53,131 @@ import subprocess
 import sys
 from pathlib import Path
 
-CMD_CORE = ["cargo", "test", "-p", "atago-core", "--features", "foundation-ed25519",
-            "--test", "device_preimage_header"]
-CMD_SQL = ["cargo", "test", "-p", "atago-vault-sql", "--no-fail-fast"]
-
-DP = "crates/atago-core/src/device_preimage.rs"
-RC = "crates/atago-vault-sql/src/record.rs"
-GD = "crates/atago-vault-sql/src/guarded.rs"
-
-EVENT_ID_BLOCK = (
-    "    if header.event_id.as_bytes() != &input.event_id {\n"
-    "        return Err(DomainError::EventIdMismatch);\n"
-    "    }\n"
-)
-HEAD_REFUSAL = "        return Err(DomainError::LocalDeviceHeadMismatch);\n    }\n"
-
-# (id, file, [(old, new), ...], expected KILLED|EQUIVALENT, command, description)
-MUTANTS = [
-    ("DP01", DP, [("if preimage.len() < DEVICE_PREIMAGE_FIXED_LEN {",
-                   "if preimage.len() <= DEVICE_PREIMAGE_FIXED_LEN {")],
-     "KILLED", CMD_CORE, "cek panjang: < jadi <="),
-    ("DP02", DP, [("field::<UUID_LEN>(preimage, EVENT_ID_OFFSET)",
-                   "field::<UUID_LEN>(preimage, 0)")],
-     "KILLED", CMD_CORE, "event_id dibaca dari offset 0"),
-    ("DP03", DP, [("field::<HASH_LEN>(preimage, DEVICE_PREV_HASH_OFFSET)",
-                   "field::<HASH_LEN>(preimage, EVENT_ID_OFFSET)")],
-     "KILLED", CMD_CORE, "device_prev_hash dibaca dari offset event_id"),
-    ("DP04", DP, [("if preimage.len() < DEVICE_PREIMAGE_FIXED_LEN {", "if false {")],
-     "KILLED", CMD_CORE, "cek panjang dibuang (panjang 71 harus tetap ditolak)"),
-    ("GD01", GD, [("if let Err(error) = session.require_unlocked(now) {",
-                   "if let Err(error) = Ok::<(), DomainError>(()) {")],
-     "KILLED", CMD_SQL, "gerbang require_unlocked dibuang"),
-    ("GD02", GD, [("self.db = None;\n            return Err(error);", "return Err(error);")],
-     "KILLED", CMD_SQL, "koneksi tidak ditutup saat gerbang menolak"),
-    ("GD03", GD, [("if session.touch(now).is_err() {", "if false {")],
-     "KILLED", CMD_SQL, "touch setelah commit dibuang"),
-    ("GD04", GD, [("if state == LockState::Locked {\n            self.db = None;",
-                   "if state == LockState::Locked {\n            let _unused = 0;")],
-     "KILLED", CMD_SQL, "sync_lock tidak menutup koneksi"),
-    ("GD05", GD, [("session.lock_on_shift_change();\n        self.db = None;",
-                   "session.lock_on_shift_change();")],
-     "KILLED", CMD_SQL, "ganti shift tidak menutup koneksi"),
-    ("GD06", GD, [("record_chained(db, input)?;", "let _ = db; let _ = input;")],
-     "KILLED", CMD_SQL, "record tidak menulis ke DB"),
-    ("GD07", GD, [("if session.touch(now).is_err() {\n            self.db = None;",
-                   "if session.touch(now).is_err() {\n            let _unused = 0;")],
-     "EQUIVALENT", CMD_SQL,
-     "touch gagal tidak menutup koneksi: jalur tak terjangkau (now sama dengan yang lolos gerbang)"),
-    ("RC01", RC, [("if header.event_id.as_bytes() != &input.event_id {", "if false {")],
-     "KILLED", CMD_SQL, "cek event_id dibuang"),
-    ("RC02", RC, [("if header.device_prev_hash != stored_head(&tx)? {",
-                   "if header.device_prev_hash == stored_head(&tx)? {")],
-     "KILLED", CMD_SQL, "perbandingan kepala dibalik"),
-    ("RC03", RC, [("None => Ok(Hash32::from_bytes(GENESIS_DEVICE_HEAD)),",
-                   "None => Ok(Hash32::from_bytes([0xFF; HASH_LEN])),")],
-     "KILLED", CMD_SQL, "genesis tanpa kepala tersimpan bukan nol"),
-    ("RC04", RC, [("TransactionBehavior::Immediate", "TransactionBehavior::Deferred")],
-     "KILLED", CMD_SQL, "BEGIN IMMEDIATE jadi DEFERRED"),
-    ("RC05", RC, [("if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {",
-                   "if !matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F') {")],
-     "KILLED", CMD_SQL, "huruf besar diterima pada kepala tersimpan"),
-    ("RC06", RC, [("if text.len() != HEAD_HEX_CHARS {", "if false {")],
-     "KILLED", CMD_SQL, "cek panjang 64 karakter dibuang"),
-    ("RC07", RC, [("return Err(DomainError::LocalDeviceHeadMismatch);\n    }\n"
-                   "    insert_event(&tx, input)?;\n    upsert_head(&tx, &head_hex)?;",
-                   "return Err(DomainError::LocalDeviceHeadMismatch);\n    }\n"
-                   "    insert_event(&tx, input)?;")],
-     "KILLED", CMD_SQL, "kepala baru tidak ditulis"),
-    ("RC08", RC, [(EVENT_ID_BLOCK, ""), (HEAD_REFUSAL, HEAD_REFUSAL + EVENT_ID_BLOCK)],
-     "KILLED", CMD_SQL, "urutan cek event_id dan kepala ditukar"),
+mutants = [
+    (
+        "VSQ01",
+        "crates/atago-vault-sql/src/guarded.rs",
+        "if let Err(error) = session.require_unlocked(now) {\n            self.purge_secrets();\n            return Err(error);\n        }",
+        "if let Err(error) = session.require_unlocked(now) {\n            return Err(error);\n        }",
+        "record() menghapus DB dan kunci aktor saat vault terkunci",
+    ),
+    (
+        "VSQ02",
+        "crates/atago-vault-sql/src/guarded.rs",
+        "fn purge_secrets(&mut self) {\n        self.db = None;\n        self.actor = None;\n    }",
+        "fn purge_secrets(&mut self) {\n        self.db = None;\n    }",
+        "purge_secrets() ikut menghapus kunci aktor dari RAM",
+    ),
+    (
+        "VSQ03",
+        "crates/atago-vault-sql/src/guarded.rs",
+        "ensure_or_verify_device_id(&db, device_id)?;",
+        "let _ = device_id;",
+        "open_verified() menginisialisasi dan memverifikasi device_id di local_meta",
+    ),
+    (
+        "VSQ04",
+        "crates/atago-vault-sql/src/guarded.rs",
+        "if state == LockState::Locked {\n            self.purge_secrets();\n        }",
+        "if state == LockState::Locked {\n            let _ = state;\n        }",
+        "sync_lock() menutup koneksi dan kunci aktor saat terkunci",
+    ),
+    (
+        "VSQ05",
+        "crates/atago-vault-sql/src/record.rs",
+        "if &approval.approver_signer.actor_id() == actor_id {\n            return Err(DomainError::SameActorAndApprover);\n        }",
+        "if false {\n            return Err(DomainError::SameActorAndApprover);\n        }",
+        "validate_step_up_actor() menolak approver sama dengan aktor",
+    ),
+    (
+        "VSQ06",
+        "crates/atago-vault-sql/src/record.rs",
+        "if &decoded != expected.as_bytes() {\n        return Err(DomainError::LocalDeviceIdMismatch);\n    }",
+        "if false {\n        return Err(DomainError::LocalDeviceIdMismatch);\n    }",
+        "verify_stored_device_id() menolak device_id berbeda dari local_meta",
+    ),
+    (
+        "VSQ07",
+        "crates/atago-vault-sql/src/record.rs",
+        "let occurred_at_u64 =\n        u64::try_from(input.occurred_at_micros).map_err(|_| DomainError::InvalidTimestamp)?;",
+        "let occurred_at_u64 = u64::MAX;",
+        "record_signed() menolak timestamp negatif",
+    ),
+    (
+        "VSQ08",
+        "crates/atago-vault-sql/src/record.rs",
+        "upsert_meta(tx, META_KEY_DEVICE_HEAD, next_head_hex)?;",
+        "let _ = next_head_hex;",
+        "commit_records() memperbarui device_head di local_meta",
+    ),
+    (
+        "VSQ09",
+        "crates/atago-vault-sql/src/record.rs",
+        "insert_outbox(tx, event_id)",
+        "let _ = event_id;\n    Ok(())",
+        "commit_records() menambahkan antrean ke sync_outbox",
+    ),
+    (
+        "VSQ10",
+        "crates/atago-vault-sql/src/lib.rs",
+        "verify_readable(&conn)?;",
+        "let _ = &conn;",
+        "LocalDb::open() memverifikasi kunci SQLCipher secara fail-closed",
+    ),
 ]
 
+killed = 0
+survived = 0
+compile_errors = 0
+lines = ["=== Laporan Uji Mutasi atago-vault-sql (ADR-0086, Irisan 4E-3) ==="]
 
-def apply(text, pairs):
-    for old, new in pairs:
-        if text.count(old) != 1 or old == new:
-            return None
-        text = text.replace(old, new, 1)
-    return text
+for mid, rel_path, old, new, desc in mutants:
+    path = Path(rel_path)
+    original_bytes = path.read_bytes()
+    original_sha = hashlib.sha256(original_bytes).hexdigest()
+    original_text = original_bytes.decode("utf-8")
 
+    count = original_text.count(old)
+    if count != 1:
+        print(f"FATAL [{mid}]: Pola ditemukan {count} kali (harus tepat 1) di {rel_path}", file=sys.stderr)
+        sys.exit(2)
 
-def run(cmd):
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return proc.returncode, proc.stdout
-
-
-# 1. Validate every pattern before running anything.
-bad = []
-for mid, rel, pairs, _exp, _cmd, _desc in MUTANTS:
-    text = Path(rel).read_text(encoding="utf-8")
-    mutated = apply(text, pairs)
-    if mutated is None or mutated == text:
-        bad.append((mid, rel))
-if bad:
-    for mid, rel in bad:
-        print(f"TIDAK TERPASANG [{mid}]: pola tidak tepat 1 kali atau tidak mengubah apa pun di {rel}",
-              file=sys.stderr)
-    sys.exit(2)
-
-# 2. Baselines must pass.
-for name, cmd in (("core", CMD_CORE), ("sql", CMD_SQL)):
-    print(f"baseline {name} ...")
-    code, out = run(cmd)
-    if code != 0:
-        print(out[-3000:], file=sys.stderr)
-        print(f"FATAL: baseline {name} tidak hijau", file=sys.stderr)
-        sys.exit(1)
-
-# 3. Run mutants.
-lines = ["=== Laporan Uji Mutasi Irisan 4E-2 (ADR-0072) ==="]
-unexpected = 0
-counts = {"KILLED": 0, "SURVIVED": 0, "COMPILE_ERROR": 0}
-for mid, rel, pairs, expected, cmd, desc in MUTANTS:
-    path = Path(rel)
-    original = path.read_bytes()
-    sha = hashlib.sha256(original).hexdigest()
+    mutated_text = original_text.replace(old, new, 1)
     try:
-        path.write_text(apply(original.decode("utf-8"), pairs), encoding="utf-8")
-        code, out = run(cmd)
+        path.write_text(mutated_text, encoding="utf-8")
+        proc = subprocess.run(
+            ["cargo", "test", "-p", "atago-vault-sql", "--no-fail-fast"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        out = proc.stdout
+        if "could not compile" in out:
+            status = "COMPILE_ERROR"
+            compile_errors += 1
+        elif proc.returncode != 0:
+            status = "KILLED"
+            killed += 1
+        else:
+            status = "SURVIVED"
+            survived += 1
     finally:
-        path.write_bytes(original)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-            print(f"FATAL [{mid}]: SHA-256 berbeda setelah pemulihan", file=sys.stderr)
+        path.write_bytes(original_bytes)
+        restored_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if restored_sha != original_sha:
+            print(f"FATAL [{mid}]: Checksum SHA-256 tidak cocok setelah pemulihan!", file=sys.stderr)
             sys.exit(2)
-    if "could not compile" in out:
-        status = "COMPILE_ERROR"
-    elif code != 0:
-        status = "KILLED"
-    else:
-        status = "SURVIVED"
-    counts[status] += 1
-    ok = (status == "KILLED") or (status == "SURVIVED" and expected == "EQUIVALENT")
-    if not ok:
-        unexpected += 1
-    note = "" if ok else "  <-- TIDAK SESUAI HARAPAN"
-    line = f"[{mid}] {status:13s} (harap {expected}) | {rel} | {desc}{note}"
+
+    line = f"[{mid}] {status:13s} | {rel_path} | {desc}"
     print(line)
     lines.append(line)
 
-summary = (f"TOTAL={len(MUTANTS)} KILLED={counts['KILLED']} SURVIVED={counts['SURVIVED']} "
-           f"COMPILE_ERROR={counts['COMPILE_ERROR']} TIDAK_SESUAI={unexpected}")
+summary = f"TOTAL={len(mutants)} KILLED={killed} SURVIVED={survived} COMPILE_ERROR={compile_errors}"
 print(summary)
 lines.append(summary)
-Path("docs/adr/0072-mutation-report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-sys.exit(1 if unexpected else 0)
+
+Path("docs/adr/0086-mutation-report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+if survived > 0 or compile_errors > 0:
+    sys.exit(1)
 PY

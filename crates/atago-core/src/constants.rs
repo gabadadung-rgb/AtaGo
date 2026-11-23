@@ -160,3 +160,17 @@ pub const SEAL_PREIMAGE_FIXED_LEN: usize = ADMIT_SEAL_PREFIX.len()
     + UUID_LEN
     + HASH_LEN
     + HASH_LEN;
+
+/// Ed25519 private seed length in bytes (RFC 8032).
+pub const ED25519_SEED_LEN: usize = 32;
+/// Deterministic CBOR envelope keys (SAD 4.5).
+pub const KEY_EVENT_ID: &str = "event_id";
+pub const KEY_DEVICE_ID: &str = "device_id";
+pub const KEY_DEVICE_PREV_HASH: &str = "device_prev_hash";
+pub const KEY_OCCURRED_AT: &str = "occurred_at";
+pub const KEY_PAYLOAD: &str = "payload";
+pub const KEY_SIG_ED25519: &str = "sig_ed25519";
+pub const KEY_SIG_MLDSA65: &str = "sig_mldsa65";
+pub const KEY_SIG_ACTOR_ED25519: &str = "sig_actor_ed25519";
+pub const KEY_SIG_APPROVER_ED25519: &str = "sig_approver_ed25519";
+pub const KEY_APPROVER_ACTOR_ID: &str = "approver_actor_id";

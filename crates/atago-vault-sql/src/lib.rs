@@ -1,4 +1,4 @@
-//! AtaGO local SQLCipher database (SAD section 6, ADR-0070).
+//! AtaGO local SQLCipher database (SAD section 6, ADR-0070, Irisan 4E-3).
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -15,28 +15,33 @@ pub mod guarded;
 pub mod record;
 pub mod schema;
 
+use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const DEK_HEX_CHARS: usize = 64;
+const DEK_HEX_CHARS: usize = VAULT_DEK_LEN * 2;
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u8 = 0x0f;
 const SQLITE_PRIMARY_CODE_MASK: i32 = 0xff;
 const SQLITE_CORRUPT: i32 = 11;
 const SQLITE_NOTADB: i32 = 26;
 
-pub struct LocalDb {
-    conn: Connection,
+/// Local SQLCipher handle. Restricted to `pub(crate)` so production callers can only open
+/// the database through `GuardedDb` with an active `VaultSession` and actor key.
+pub(crate) struct LocalDb {
+    pub(crate) conn: Connection,
 }
 
 impl Drop for LocalDb {
     fn drop(&mut self) {
-        // `Connection`'s own Drop closes the handle after this body.
+        // `Connection`'s own Drop closes the handle and lets SQLCipher wipe its key.
     }
 }
 
 impl LocalDb {
-    pub fn open(path: &Path, dek: &[u8; 32]) -> Result<Self, DomainError> {
+    pub(crate) fn open(path: &Path, dek: &[u8; VAULT_DEK_LEN]) -> Result<Self, DomainError> {
         let conn = Connection::open(path).map_err(map_open_error)?;
         apply_raw_key(&conn, dek)?;
         verify_readable(&conn)?;
@@ -44,11 +49,14 @@ impl LocalDb {
         Ok(Self { conn })
     }
 
-    pub fn execute(&self, sql: &str) -> Result<(), DomainError> {
-        self.conn.execute_batch(sql).map_err(map_statement_error)
+    pub(crate) fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DomainError> {
+        self.conn
+            .query_row(sql, [], |row| row.get(0))
+            .optional()
+            .map_err(map_statement_error)
     }
 
-    pub fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DomainError> {
+    pub(crate) fn query_optional_blob(&self, sql: &str) -> Result<Option<Vec<u8>>, DomainError> {
         self.conn
             .query_row(sql, [], |row| row.get(0))
             .optional()
@@ -56,9 +64,42 @@ impl LocalDb {
     }
 }
 
-fn apply_raw_key(conn: &Connection, dek: &[u8; 32]) -> Result<(), DomainError> {
+/// Test-only read inspection helper; not part of the stable API.
+#[doc(hidden)]
+pub fn inspect_query_text(
+    path: &Path,
+    dek: &[u8; VAULT_DEK_LEN],
+    sql: &str,
+) -> Result<Option<String>, DomainError> {
+    let db = LocalDb::open(path, dek)?;
+    db.query_optional_text(sql)
+}
+
+/// Test-only read inspection helper for BLOB columns; not part of the stable API.
+#[doc(hidden)]
+pub fn inspect_query_blob(
+    path: &Path,
+    dek: &[u8; VAULT_DEK_LEN],
+    sql: &str,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    let db = LocalDb::open(path, dek)?;
+    db.query_optional_blob(sql)
+}
+
+/// Test-only raw SQL execution helper for fault/lock injection; not part of the stable API.
+#[doc(hidden)]
+pub fn inspect_execute_sql(
+    path: &Path,
+    dek: &[u8; VAULT_DEK_LEN],
+    sql: &str,
+) -> Result<(), DomainError> {
+    let db = LocalDb::open(path, dek)?;
+    db.conn.execute_batch(sql).map_err(map_statement_error)
+}
+
+fn apply_raw_key(conn: &Connection, dek: &[u8; VAULT_DEK_LEN]) -> Result<(), DomainError> {
     let hex = encode_dek_hex(dek);
-    let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex.as_str()));
+    let pragma = Zeroizing::new(format!("PRAGMA key = \"x\'{}\'\";", hex.as_str()));
     conn.execute_batch(pragma.as_str())
         .map_err(map_open_error)?;
     Ok(())
@@ -85,18 +126,18 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn encode_dek_hex(dek: &[u8; 32]) -> Zeroizing<String> {
+fn encode_dek_hex(dek: &[u8; VAULT_DEK_LEN]) -> Zeroizing<String> {
     let mut hex = String::with_capacity(DEK_HEX_CHARS);
     for byte in dek {
-        push_hex_digit(&mut hex, byte >> 4);
-        push_hex_digit(&mut hex, byte & 0x0f);
+        push_hex_digit(&mut hex, byte >> NIBBLE_BITS);
+        push_hex_digit(&mut hex, byte & NIBBLE_MASK);
     }
     Zeroizing::new(hex)
 }
 
-fn push_hex_digit(out: &mut String, nibble: u8) {
+pub(crate) fn push_hex_digit(out: &mut String, nibble: u8) {
     const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
-    let index = usize::from(nibble & 0x0f);
+    let index = usize::from(nibble & NIBBLE_MASK);
     if let Some(digit) = HEX_DIGITS.get(index) {
         out.push(char::from(*digit));
     }
@@ -119,10 +160,88 @@ fn map_open_error(err: rusqlite::Error) -> DomainError {
     }
 }
 
-fn map_statement_error(err: rusqlite::Error) -> DomainError {
+pub(crate) fn map_statement_error(err: rusqlite::Error) -> DomainError {
     match primary_sqlite_code(&err) {
         Some(SQLITE_CORRUPT) => DomainError::DatabaseCorrupt,
         Some(SQLITE_NOTADB) => DomainError::DatabaseUnavailable,
         _ => DomainError::DatabaseFailed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const TEST_DEK_A: [u8; VAULT_DEK_LEN] = [0x11; VAULT_DEK_LEN];
+    const TEST_DEK_B: [u8; VAULT_DEK_LEN] = [0x22; VAULT_DEK_LEN];
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_db(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("atago-sql-{}-{seq}-{tag}.db", std::process::id()))
+    }
+
+    #[test]
+    fn open_with_correct_dek_succeeds() {
+        let path = temp_db("correct");
+        let _guard = Cleanup(path.clone());
+        let db = LocalDb::open(&path, &TEST_DEK_A);
+        assert!(db.is_ok());
+    }
+
+    #[test]
+    fn open_with_wrong_dek_fails() {
+        let path = temp_db("wrong");
+        let _guard = Cleanup(path.clone());
+        let _ = LocalDb::open(&path, &TEST_DEK_A);
+        let db2 = LocalDb::open(&path, &TEST_DEK_B);
+        assert!(matches!(
+            db2.err(),
+            Some(DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt)
+        ));
+    }
+
+    #[test]
+    fn append_only_trigger_prevents_update_and_delete() -> Result<(), DomainError> {
+        let path = temp_db("trigger");
+        let _guard = Cleanup(path.clone());
+        let db = LocalDb::open(&path, &TEST_DEK_A)?;
+        db.conn
+            .execute_batch(
+                "INSERT INTO local_events (event_id, cbor, created_at) VALUES (X'01', X'02', 1);",
+            )
+            .map_err(map_statement_error)?;
+        assert!(db
+            .conn
+            .execute_batch("UPDATE local_events SET created_at = 2;")
+            .is_err());
+        assert!(db.conn.execute_batch("DELETE FROM local_events;").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_with_correct_dek_retains_data() -> Result<(), DomainError> {
+        let path = temp_db("reopen");
+        let _guard = Cleanup(path.clone());
+        {
+            let db = LocalDb::open(&path, &TEST_DEK_A)?;
+            db.conn
+                .execute_batch("INSERT INTO local_meta (key, value) VALUES ('device_head', 'abc');")
+                .map_err(map_statement_error)?;
+        }
+        let db = LocalDb::open(&path, &TEST_DEK_A)?;
+        let value =
+            db.query_optional_text("SELECT value FROM local_meta WHERE key = 'device_head';")?;
+        assert_eq!(value.as_deref(), Some("abc"));
+        Ok(())
     }
 }

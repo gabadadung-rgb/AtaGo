@@ -49,6 +49,7 @@ pub mod ports;
 pub mod preimage;
 pub mod reversal_check;
 pub mod signature;
+pub mod signer;
 pub mod step_up_check;
 pub mod type_registry;
 pub mod vault_blob;

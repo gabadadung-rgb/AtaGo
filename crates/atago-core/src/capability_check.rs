@@ -71,7 +71,11 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::DatabaseCorrupt
         | DomainError::DatabaseFailed
         | DomainError::LocalDeviceHeadMismatch
-        | DomainError::EventIdMismatch => FORBIDDEN,
+        | DomainError::EventIdMismatch
+        | DomainError::LocalDeviceIdMismatch
+        | DomainError::ActorKeyUnavailable
+        | DomainError::SameActorAndApprover
+        | DomainError::InvalidTimestamp => FORBIDDEN,
     }
 }
 

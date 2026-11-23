@@ -134,7 +134,11 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::DatabaseCorrupt
         | DomainError::DatabaseFailed
         | DomainError::LocalDeviceHeadMismatch
-        | DomainError::EventIdMismatch => RejectCode::Malformed,
+        | DomainError::EventIdMismatch
+        | DomainError::LocalDeviceIdMismatch
+        | DomainError::ActorKeyUnavailable
+        | DomainError::SameActorAndApprover
+        | DomainError::InvalidTimestamp => RejectCode::Malformed,
     }
 }
 

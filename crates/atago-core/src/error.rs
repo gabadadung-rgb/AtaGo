@@ -66,6 +66,15 @@ pub enum DomainError {
     /// `event_id` in the preimage differs from the `event_id` given by the caller
     /// (SAD 4.2, Irisan 4E-2).
     EventIdMismatch,
+    /// `device_id` does not match the device identity stored in `local_meta` (SAD 4.2, 6, Irisan 4E-3).
+    LocalDeviceIdMismatch,
+    /// No unlocked actor key is bound to the active session, or `actor_id` in payload differs
+    /// (SAD 4.1, 6, Irisan 4E-3).
+    ActorKeyUnavailable,
+    /// Approver identity equals the primary actor identity on a step-up event (SAD 4.8, ADR-0007).
+    SameActorAndApprover,
+    /// Event timestamp is negative (before Unix epoch 1970-01-01T00:00:00Z) (SAD 4.1, 5).
+    InvalidTimestamp,
 }
 
 impl fmt::Display for DomainError {
@@ -168,7 +177,23 @@ impl fmt::Display for DomainError {
                 f,
                 "Identitas event pada data yang ditandatangani belum sama dengan identitas yang diberikan, sehingga event belum disimpan. Silakan coba lagi."
             ),
-        }
+                    Self::LocalDeviceIdMismatch => write!(
+                f,
+                "Identitas perangkat belum cocok dengan catatan basis data lokal, sehingga event belum disimpan. Silakan periksa pendaftaran perangkat ini."
+            ),
+            Self::ActorKeyUnavailable => write!(
+                f,
+                "Kunci aktor yang aktif belum tersedia atau tidak cocok dengan identitas aktor pada event, sehingga proses belum dilanjutkan. Silakan buka kunci sesi aktor terlebih dahulu."
+            ),
+            Self::SameActorAndApprover => write!(
+                f,
+                "Penyetuju aksi berisiko harus berbeda dari aktor yang mencatat transaksi, sehingga persetujuan belum dapat diterima."
+            ),
+            Self::InvalidTimestamp => write!(
+                f,
+                "Waktu kejadian event belum valid, sehingga event belum dapat dicatat. Silakan periksa pengaturan waktu perangkat."
+            ),
+}
     }
 }
 

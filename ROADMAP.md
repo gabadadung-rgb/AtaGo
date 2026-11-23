@@ -191,3 +191,11 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - **Berikutnya:** 6D (membaca data untuk `admit()`, sumber kunci owner, penandaan inbox), lalu 6E (pending, karantina `DUPLICATE_REVERSAL`).
 - Langkah 6 tetap **Berjalan**.
 
+
+## Irisan 6D-1: pembaca database untuk admit() (ADR-0082)
+
+- **Implementasi:** `lookup_device.rs` (`read_device`), `lookup_actor.rs` (`read_actor`), `lookup_cert.rs` (`read_latest_cert`), `lookup_parent.rs` (`read_parent_evidence`). Baca-saja lewat `VerifiedTx`. Tanpa migrasi, tanpa perubahan `atago-core`.
+- **Bukti:** `lookup_pure` 11 uji, `db_lookup` 15 uji hijau lewat `scripts/test_db_worker.sh` (db_worker 17, db_apply 8); `scripts/gates.sh` 13/13; mutan manual M1 sampai M6 terbunuh oleh asersi perilaku.
+- **Catatan:** uji `readers_change_no_table` semula menghitung seluruh tabel lintas tenant dan gagal karena uji paralel; dibatasi ke tenant uji. Kode produksi tidak berubah.
+- **TODO(spec) tetap terbuka:** sertifikat terbaru yang lebih sempit dapat menolak event sah permanen; `actors.status` tidak disaring (ADR-0029); baris inbox dengan `mldsa65_pub` NULL diklaim ulang tanpa batas.
+- **Belum:** 6D-2 (perakitan `AdmitInput`, pemetaan `Decision` ke `AdmittedEvent`), ADR-0083 dan migrasi kepala perangkat (syarat 6D-3), 6D-3 (loop), ADR-0078 (syarat 6E). Langkah 6 tetap **Berjalan**.

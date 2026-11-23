@@ -3,7 +3,8 @@ name = "atago-admit"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending. Slice 6B-1: constants, ports, unique violation classes"
+description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending. Slice 6C-1: apply and chain retry"
 
 [dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }
 postgres = "=0.19.14"

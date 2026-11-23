@@ -20,8 +20,14 @@ nasib baris yang tidak dapat diselesaikan dan tidak menetapkan tempat kode tolak
    Baris berikutnya dari perangkat itu menjadi `SkippedDeviceHalted` dan tidak ditandai.
    Perangkat lain tetap diproses. Alasan: melewati event N lalu memproses N+1 dari perangkat
    yang sama menghasilkan `DEVICE_CHAIN_GAP` yang permanen.
-   Urutan klaim di `inbox.rs`: `claimed_at NULLS FIRST, received_at, event_id`, agar baris
-   yang macet dan diklaim ulang tidak menghalangi baris baru.
+   **Dikoreksi (2026-11-23).** Urutan lama `claimed_at NULLS FIRST, received_at, event_id`
+   salah: baris baru dari perangkat yang sama dapat mendahului baris macet yang klaimnya
+   basi, sehingga kena `DEVICE_CHAIN_GAP` yang final. Klaim sekarang `ORDER BY received_at,
+   event_id` dan sebuah baris tidak diklaim bila ada baris lebih awal dari perangkat yang
+   sama yang belum selesai dan klaimnya masih segar (`NOT EXISTS` di `claim_batch`).
+   Dibuktikan oleh uji `claim_skips_row_behind_fresh_claim_of_same_device` dan
+   `claim_orders_stale_row_before_later_row_of_same_device` (keduanya merah sebelum
+   perbaikan) serta mutan M1, M12 sampai M15.
 4. **D6, jurnal kosong.** `ADMIT_LEDGER` tanpa baris jurnal menjadi `Stuck(NoJournalRows)`
    sebelum memanggil apply, karena database menolak ADMIT_LEDGER kurang dari dua baris.
 5. **D7, bentrok `entry_id` antar-event.** Menjadi `Stuck(EntryIdCollision)`, tidak diulang
@@ -51,3 +57,10 @@ nasib baris yang tidak dapat diselesaikan dan tidak menetapkan tempat kode tolak
 - Asumsi `event_id` naik per perangkat agar urutan klaim sama dengan urutan rantai perangkat.
 - Implementasi produksi `RejectLog` dan `ServerClock`.
 - Pencabutan hak klaim bagi baris yang macet tanpa batas dan tanpa alarm (SAD 14).
+  Akibat koreksi urutan klaim: baris macet kini menahan semua event lanjutan perangkatnya
+  lintas pass (kelaparan per perangkat), sampai ada alarm atau penanganan.
+- Subkueri `NOT EXISTS` tidak melihat klaim worker lain yang belum di-commit. Dua worker
+  serentak pada tenant yang sama masih bisa mengambil baris perangkat yang sama (uji
+  konkuren tetap hijau). Penjaganya aturan SAD 7.2 (satu proses per tenant), bukan SQL.
+- Segel (SAD 4.4) tidak mencakup `p_new_device_head`; worker yang diambil alih dapat
+  menggeser kepala perangkat. Dicatat, tidak diubah (kontrak beku).

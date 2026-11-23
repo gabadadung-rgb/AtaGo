@@ -3,6 +3,7 @@
 //! All operations require a VerifiedTx. Tenant scope comes only from that verified
 //! transaction; callers cannot supply a tenant ID.
 
+use atago_core::constants::MLDSA65_SIG_LEN;
 use postgres::Row;
 
 use crate::constants::CLAIM_BATCH_LIMIT;
@@ -82,7 +83,7 @@ fn decode_inbox_row(row: &Row) -> Result<InboxRow, WorkerError> {
         .try_get(7)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
 
-    if sig_mldsa65.len() != 3309 {
+    if sig_mldsa65.len() != MLDSA65_SIG_LEN {
         return Err(WorkerError::InvalidDatabaseValue);
     }
 
@@ -157,15 +158,23 @@ pub fn claim_batch(
                     sig_actor_ed25519, \
                     uuid_send(approver_actor_id), \
                     sig_approver_ed25519 \
-             FROM atago.sync_inbox \
-             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
-               AND processed_at IS NULL \
-               AND (claimed_at IS NULL \
-                    OR claimed_at < timestamptz 'epoch' \
+             FROM atago.sync_inbox i \
+             WHERE i.tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND i.processed_at IS NULL \
+               AND (i.claimed_at IS NULL \
+                    OR i.claimed_at < timestamptz 'epoch' \
                        + $2::bigint * interval '1 microsecond') \
-             ORDER BY claimed_at NULLS FIRST, received_at, event_id \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM atago.sync_inbox p \
+                   WHERE p.tenant_id = i.tenant_id \
+                     AND p.device_id = i.device_id \
+                     AND p.processed_at IS NULL \
+                     AND p.claimed_at >= timestamptz 'epoch' \
+                         + $2::bigint * interval '1 microsecond' \
+                     AND (p.received_at, p.event_id) < (i.received_at, i.event_id)) \
+             ORDER BY i.received_at, i.event_id \
              LIMIT $3 \
-             FOR UPDATE SKIP LOCKED",
+             FOR UPDATE OF i SKIP LOCKED",
             &[&tenant_id_bytes, &stale_before_micros, &limit],
         )
         .map_err(|error| map_pg_error(&error))?;

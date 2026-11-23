@@ -33,8 +33,24 @@ PY
 }
 
 mutate M1 $SRC/inbox.rs db \
-  "ORDER BY claimed_at NULLS FIRST, received_at, event_id \\" \
-  "ORDER BY received_at, event_id \\"
+  "ORDER BY i.received_at, i.event_id \\" \
+  "ORDER BY i.received_at DESC, i.event_id \\"
+
+mutate M12 $SRC/inbox.rs db \
+  "AND p.claimed_at >= timestamptz 'epoch' \\" \
+  "AND p.claimed_at >= timestamptz 'epoch' - interval '100 years' \\"
+
+mutate M13 $SRC/inbox.rs db \
+  "AND p.device_id = i.device_id \\" \
+  "AND p.device_id IS NOT NULL \\"
+
+mutate M14 $SRC/inbox.rs db \
+  "AND p.processed_at IS NULL \\" \
+  "AND TRUE \\"
+
+mutate M15 $SRC/inbox.rs db \
+  "AND (p.received_at, p.event_id) < (i.received_at, i.event_id))" \
+  "AND (p.received_at, p.event_id) > (i.received_at, i.event_id))"
 
 mutate M2 $SRC/process_batch.rs db \
   "    if let Err(error) = deps.log.record_reject(&row.tenant_id, &row.event_id, code) {

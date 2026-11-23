@@ -410,11 +410,11 @@ fn claim_batch_returns_32_then_8_then_empty() -> Result<(), Box<dyn std::error::
 
         for index in 0_u16..40 {
             let timestamp = base_received + i64::from(index);
-            insert_worker_inbox_event(
+            insert_worker_inbox_event_for_device(
                 &mut admin,
                 tenant_id,
+                worker_event_id(0xd8, index),
                 worker_event_id(0x81, index),
-                timestamp,
                 timestamp,
             )?;
         }
@@ -537,7 +537,10 @@ fn claim_batch_respects_strict_stale_cutoff_and_reclaims_owner(
             .enumerate()
         {
             let received = 1_700_000_000_000_010_i64 + index as i64;
-            insert_worker_inbox_event(&mut admin, tenant_id, event_id, received, received)?;
+            let device_id = test_id(0xa0_u8.wrapping_add(index as u8));
+            insert_worker_inbox_event_for_device(
+                &mut admin, tenant_id, device_id, event_id, received,
+            )?;
         }
 
         set_worker_claim_fixture(&mut admin, tenant_id, equal_event, cutoff, "old-worker")?;
@@ -654,11 +657,11 @@ fn claim_batch_is_fifo_by_received_at() -> Result<(), Box<dyn std::error::Error>
 
         for index in 0_u16..35 {
             let received = base_received + i64::from(index);
-            insert_worker_inbox_event(
+            insert_worker_inbox_event_for_device(
                 &mut admin,
                 tenant_id,
+                worker_event_id(0xd7, index),
                 worker_event_id(0x87, index),
-                received,
                 received,
             )?;
         }
@@ -1153,66 +1156,171 @@ fn worker_cannot_mutate_immutable_inbox_or_read_sessions() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[test]
-#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
-fn claim_batch_prefers_never_claimed_over_stale() -> Result<(), Box<dyn std::error::Error>> {
-    // SAD 7.2 says nothing about the order. Keputusan 2 (ADR-0085 A2) fixed it as
-    // `claimed_at NULLS FIRST, received_at, event_id`. This test kills the mutant that
-    // reverts to `ORDER BY received_at, event_id`.
-    let tenant_id = test_id(0x5c);
-    let session_id = test_id(0x6d);
-    let fresh_a = worker_event_id(0x8b, 1);
-    let fresh_b = worker_event_id(0x8b, 2);
-    let stale = worker_event_id(0x8b, 3);
-    let base_received = 1_700_000_000_000_500_i64;
+// ---- ADR-0085 D2b (B): per-device claim gate -------------------------------------------
+
+fn insert_worker_inbox_event_for_device(
+    client: &mut Client,
+    tenant_id: [u8; 16],
+    device_id: [u8; 16],
+    event_id: [u8; 16],
+    received_at_us: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tenant_bytes: &[u8] = &tenant_id;
+    let event_bytes: &[u8] = &event_id;
+    let device_bytes: &[u8] = &device_id;
+    let prev_hash = vec![0x31_u8; 32];
+    let payload = vec![0x42_u8, event_id[14], event_id[15]];
+    let sig_ed25519 = vec![0x51_u8; 64];
+    let sig_mldsa65 = vec![0x61_u8; atago_core::constants::MLDSA65_SIG_LEN];
+    let sig_actor_ed25519 = vec![0x71_u8; 64];
+
+    client.execute(
+        "INSERT INTO atago.sync_inbox ( \
+             tenant_id, event_id, device_id, device_prev_hash, occurred_at_us, \
+             payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519, received_at \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+             encode($3::bytea, 'hex')::uuid, $4, $5, $6, $7, $8, $9, \
+             timestamptz 'epoch' + $5::bigint * interval '1 microsecond' \
+         )",
+        &[
+            &tenant_bytes,
+            &event_bytes,
+            &device_bytes,
+            &prev_hash,
+            &received_at_us,
+            &payload,
+            &sig_ed25519,
+            &sig_mldsa65,
+            &sig_actor_ed25519,
+        ],
+    )?;
+    Ok(())
+}
+
+type ClaimTwoRowsResult = Result<(Vec<[u8; 16]>, [u8; 16], [u8; 16]), Box<dyn std::error::Error>>;
+
+/// Two rows, same device: E1 (earlier) and E3 (later). `e1_claim` sets E1's claim
+/// (micros, None = never claimed). Returns the ids claimed by one `claim_batch` call.
+fn claim_two_rows_same_or_other_device(
+    tenant_byte: u8,
+    session_byte: u8,
+    event_prefix: u8,
+    e1_device: [u8; 16],
+    e3_device: [u8; 16],
+    e1_claim_age_micros: Option<i64>,
+) -> ClaimTwoRowsResult {
+    let tenant_id = test_id(tenant_byte);
+    let session_id = test_id(session_byte);
+    let e1 = worker_event_id(event_prefix, 1);
+    let e3 = worker_event_id(event_prefix, 3);
+    let base = 1_700_000_000_000_900_i64;
+    let now = worker_now_micros()?;
+    let stale_before = now - 120_000_000;
 
     {
         let mut admin = connect_test_superuser()?;
         seed_session(&mut admin, session_id, tenant_id, 3600, false)?;
-
-        // `stale` is the oldest received_at. Under the old ORDER BY it would come first.
-        insert_worker_inbox_event(&mut admin, tenant_id, stale, base_received, base_received)?;
-        insert_worker_inbox_event(
-            &mut admin,
-            tenant_id,
-            fresh_a,
-            base_received + 1,
-            base_received + 1,
-        )?;
-        insert_worker_inbox_event(
-            &mut admin,
-            tenant_id,
-            fresh_b,
-            base_received + 2,
-            base_received + 2,
-        )?;
-
-        // Make `stale` a reclaimable stale claim.
-        set_worker_claim_fixture(
-            &mut admin,
-            tenant_id,
-            stale,
-            1_600_000_000_000_000,
-            "old-worker",
-        )?;
+        insert_worker_inbox_event_for_device(&mut admin, tenant_id, e1_device, e1, base)?;
+        insert_worker_inbox_event_for_device(&mut admin, tenant_id, e3_device, e3, base + 1)?;
+        if let Some(age) = e1_claim_age_micros {
+            set_worker_claim_fixture(&mut admin, tenant_id, e1, now - age, "old-worker")?;
+        }
     }
 
-    let now = worker_now_micros()?;
-    let stale_before = now - 120_000_000;
     let mut worker = connect_test_worker()?;
     let session = WorkerSession {
         session_id,
         tenant_id,
     };
     let mut tx = begin_worker_tx(&mut worker, &session)?;
-    let rows = claim_batch(&mut tx, "worker-nulls-first", now, stale_before)?;
-
-    let ids: Vec<[u8; 16]> = rows.iter().map(|row| row.event_id).collect();
-    assert_eq!(
-        ids,
-        vec![fresh_a, fresh_b, stale],
-        "never-claimed rows must precede stale ones (keputusan 2, ADR-0085 A2)"
-    );
+    let rows = claim_batch(&mut tx, "worker-gate", now, stale_before)?;
+    let ids = rows.iter().map(|row| row.event_id).collect();
     tx.commit()?;
+    Ok((ids, e1, e3))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn claim_skips_row_behind_fresh_claim_of_same_device() -> Result<(), Box<dyn std::error::Error>> {
+    // E1 claimed 1 s ago (fresh, unprocessed). E3 of the same device must wait.
+    let device = test_id(0xd1);
+    let (ids, _e1, _e3) =
+        claim_two_rows_same_or_other_device(0xe1, 0xf1, 0xc1, device, device, Some(1_000_000))?;
+    assert!(
+        ids.is_empty(),
+        "E3 jumped over a fresh unfinished E1: {ids:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn claim_orders_stale_row_before_later_row_of_same_device() -> Result<(), Box<dyn std::error::Error>>
+{
+    // E1 has a stale claim (200 s ago), E3 never claimed. E1 must come first.
+    let device = test_id(0xd2);
+    let (ids, e1, e3) =
+        claim_two_rows_same_or_other_device(0xe2, 0xf2, 0xc2, device, device, Some(200_000_000))?;
+    assert_eq!(ids, vec![e1, e3]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn claim_other_device_not_blocked_by_fresh_claim() -> Result<(), Box<dyn std::error::Error>> {
+    // Same shape as the first test, but E3 belongs to another device: it must be claimed.
+    let (ids, _e1, e3) = claim_two_rows_same_or_other_device(
+        0xe3,
+        0xf3,
+        0xc3,
+        test_id(0xd3),
+        test_id(0xd4),
+        Some(1_000_000),
+    )?;
+    assert_eq!(ids, vec![e3]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn claim_processed_earlier_row_does_not_block_same_device() -> Result<(), Box<dyn std::error::Error>>
+{
+    // E1 is processed and its claim is still fresh. It must not hold E3 back.
+    let tenant_id = test_id(0xe4);
+    let session_id = test_id(0xf4);
+    let device = test_id(0xd5);
+    let e1 = worker_event_id(0xc4, 1);
+    let e3 = worker_event_id(0xc4, 3);
+    let base = 1_700_000_000_000_900_i64;
+    let now = worker_now_micros()?;
+
+    {
+        let mut admin = connect_test_superuser()?;
+        seed_session(&mut admin, session_id, tenant_id, 3600, false)?;
+        insert_worker_inbox_event_for_device(&mut admin, tenant_id, device, e1, base)?;
+        insert_worker_inbox_event_for_device(&mut admin, tenant_id, device, e3, base + 1)?;
+        set_worker_claim_fixture(&mut admin, tenant_id, e1, now - 1_000_000, "old-worker")?;
+        let tenant_bytes: &[u8] = &tenant_id;
+        let e1_bytes: &[u8] = &e1;
+        let updated = admin.execute(
+            "UPDATE atago.sync_inbox SET processed_at = now() \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&tenant_bytes, &e1_bytes],
+        )?;
+        assert_eq!(updated, 1);
+    }
+
+    let mut worker = connect_test_worker()?;
+    let session = WorkerSession {
+        session_id,
+        tenant_id,
+    };
+    let mut tx = begin_worker_tx(&mut worker, &session)?;
+    let rows = claim_batch(&mut tx, "worker-gate", now, now - 120_000_000)?;
+    let ids: Vec<[u8; 16]> = rows.iter().map(|row| row.event_id).collect();
+    tx.commit()?;
+    assert_eq!(ids, vec![e3]);
     Ok(())
 }

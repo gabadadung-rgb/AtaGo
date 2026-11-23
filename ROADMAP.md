@@ -180,3 +180,14 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - **TODO(spec) tetap terbuka:** apakah "maks. 8 kali" menghitung percobaan pertama; hasil akhir event yang bentrok `entry_id` antar-event; event `ADMIT_LEDGER` tanpa `body.entries` (ditolak database `23514`).
 - **Berikutnya:** 6C-2 (penanda tangan uji dan uji database skenario 10 dan 11), lalu 6D (membaca data untuk `admit()`, sumber kunci owner), lalu 6E (pending, karantina `DUPLICATE_REVERSAL`, ADR-0078).
 - Langkah 6 tetap **Berjalan**.
+
+## Irisan 6C-2: uji database terapkan event (ADR-0081, 2026-11-23)
+
+- **Implementasi:** hanya uji. `tests/db_apply.rs` (8 uji), penanda tangan seal uji dari seed tetap, dan `RacingSigner` yang menyuntik balapan rantai tepat antara baca kepala dan `apply_admitted()`. Dev-dependency `ed25519-dalek` di `atago-admit`.
+- **Bukti:** `scripts/gates.sh` 13/13, `scripts/test_db_worker.sh` 17 + 8 hijau, tiga mutan manual terbunuh.
+- **Terbukti sekarang:** genesis dan kepala rantai, rantai linear, replay `ALREADY_APPLIED` dengan kepala tidak bergeser, satu tabrakan diulang sekali, anggaran 9 percobaan habis menjadi `RetriesExhausted`, tabrakan `entry_id` tidak diulang, pending dan karantina disegel dengan dua hash nol, segel rusak ditolak database.
+- **Skenario Bagian 9:** nomor 10 (sisi retry) dan 11 hijau pada tingkat terapkan. Belum penuh: sisi skema nomor 10 milik Langkah 5, dan jalur loop event (klaim, `admit()`, terapkan, tandai) belum ada sampai 6D.
+- **TODO(spec) tetap terbuka:** "maks. 8 kali" menghitung percobaan pertama atau tidak; hasil akhir event yang bentrok `entry_id`; event `ADMIT_LEDGER` tanpa `body.entries`.
+- **Berikutnya:** 6D (membaca data untuk `admit()`, sumber kunci owner, penandaan inbox), lalu 6E (pending, karantina `DUPLICATE_REVERSAL`).
+- Langkah 6 tetap **Berjalan**.
+

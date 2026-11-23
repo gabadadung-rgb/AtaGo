@@ -47,6 +47,7 @@ name = "atago-admit"
 version = "0.1.0"
 dependencies = [
  "atago-core",
+ "ed25519-dalek",
  "postgres",
 ]
 

@@ -8,3 +8,7 @@ description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending. Slic
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
 postgres = "=0.19.14"
+
+[dev-dependencies]
+# ADR-0081: signs the test seal only. Same version as atago-core; already in the lockfile.
+ed25519-dalek = "3.0.0"

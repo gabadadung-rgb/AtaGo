@@ -25,6 +25,7 @@ pub mod inbox;
 pub mod lookup_actor;
 pub mod lookup_cert;
 pub mod lookup_device;
+pub mod lookup_event;
 pub mod lookup_parent;
 pub mod outcome;
 pub mod owner_keys;

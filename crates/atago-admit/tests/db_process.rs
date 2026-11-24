@@ -1320,12 +1320,13 @@ fn simulate_crash_before_mark(admin: &mut Client, inbox: &InboxRow) -> TestResul
     Ok(())
 }
 
-/// Characterisation: the outcome of the second pass is printed, not locked, because SAD 7.3
-/// item 5 (`ALREADY_APPLIED`) comes after `admit()`, and #8 may reject first once the device
-/// head has moved. The invariants below hold whichever outcome the owner decides on.
+/// SAD 7.3 item 5 through the loop (ADR-0090): a row whose event is already in the ledger is
+/// finished as `AlreadyApplied` before `admit()`, without a reject log line. Before 6F-2b the
+/// result was `REJECT/DEVICE_CHAIN_GAP` (ADR-0089 keputusan 3): #8 saw the head that this
+/// very event had already moved.
 #[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
-fn loop_replay_after_crash_keeps_ledger_and_heads() -> TestResult {
+fn loop_replay_after_crash_is_already_applied_without_reject() -> TestResult {
     let mut admin = connect_superuser()?;
     reset_fixture_tenant(&mut admin)?;
     let session = seed_fixture_tenant(&mut admin, 64)?;
@@ -1353,10 +1354,14 @@ fn loop_replay_after_crash_keeps_ledger_and_heads() -> TestResult {
     );
 
     assert_eq!(second.claimed, 1);
+    assert!(
+        log.calls().is_empty(),
+        "an event already in the ledger must not be logged as a reject (ADR-0090)"
+    );
     assert!(matches!(
         second.events[0].result,
         EventResult::Done {
-            completion: Completion::AlreadyApplied | Completion::Rejected(_),
+            completion: Completion::AlreadyApplied,
             mark: MarkOutcome::Marked,
             ..
         }

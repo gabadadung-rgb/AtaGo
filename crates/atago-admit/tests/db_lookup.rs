@@ -14,6 +14,7 @@ use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_actor::read_actor;
 use atago_admit::lookup_cert::read_latest_cert;
 use atago_admit::lookup_device::read_device;
+use atago_admit::lookup_event::read_event_in_ledger;
 use atago_admit::lookup_parent::read_parent_evidence;
 use atago_admit::outcome::ApplyOutcome;
 use atago_admit::process::apply_event_with_retry;
@@ -644,5 +645,70 @@ fn worker_role_can_read_each_table_the_readers_use() -> TestResult {
     assert!(read_actor(&mut tx, &actor_of(t, 1))?.is_some());
     assert!(read_latest_cert(&mut tx, &actor_of(t, 1))?.is_some());
     tx.rollback()?;
+    Ok(())
+}
+
+// ---------- event in the ledger (Step 6F-2b, ADR-0090) ----------
+
+fn event_in_ledger(
+    worker: &mut Client,
+    session: &WorkerSession,
+    event_id: &[u8; 16],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut tx = begin_worker_tx(worker, session)?;
+    let found = read_event_in_ledger(&mut tx, event_id)?;
+    tx.rollback()?;
+    Ok(found)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn event_in_ledger_is_true_and_reading_writes_nothing() -> TestResult {
+    let t = 0x31;
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    let mut worker = connect_worker()?;
+    let applied = inbox_row(t, 1);
+    applied_to_ledger(&mut worker, &session, &applied, &journal(t, 1))?;
+
+    let before = total_rows(&mut admin, t)?;
+    assert!(event_in_ledger(&mut worker, &session, &applied.event_id)?);
+    assert_eq!(
+        total_rows(&mut admin, t)?,
+        before,
+        "the reader writes nothing"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn absent_event_is_false_even_when_the_tenant_has_other_events() -> TestResult {
+    let t = 0x32;
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    let mut worker = connect_worker()?;
+    let applied = inbox_row(t, 1);
+    applied_to_ledger(&mut worker, &session, &applied, &journal(t, 1))?;
+    let missing = id(KIND_EVENT, t, 0, 77);
+
+    assert!(event_in_ledger(&mut worker, &session, &applied.event_id)?);
+    assert!(!event_in_ledger(&mut worker, &session, &missing)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn event_of_another_tenant_is_not_visible() -> TestResult {
+    let (t1, t2) = (0x33, 0x34);
+    let mut admin = connect_superuser()?;
+    let first = seed_tenant(&mut admin, t1)?;
+    let second = seed_tenant(&mut admin, t2)?;
+    let mut worker = connect_worker()?;
+    let applied = inbox_row(t1, 1);
+    applied_to_ledger(&mut worker, &first, &applied, &journal(t1, 1))?;
+
+    assert!(event_in_ledger(&mut worker, &first, &applied.event_id)?);
+    assert!(!event_in_ledger(&mut worker, &second, &applied.event_id)?);
     Ok(())
 }

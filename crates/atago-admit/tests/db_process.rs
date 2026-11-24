@@ -941,3 +941,436 @@ fn quarantine_replay_after_manual_shift_does_not_regress_head() -> TestResult {
     );
     Ok(())
 }
+
+// ---------- 6F-2: scenario 17, the clock moved forward, through the loop (ADR-0089) ----------
+
+const MICROS_PER_MINUTE: i64 = 60 * 1_000_000;
+const MAX_CLOCK_DRIFT_US: i64 = 15 * MICROS_PER_MINUTE;
+const ONE_MICROSECOND: i64 = 1;
+
+struct ClockRun {
+    admin: Client,
+    inbox: InboxRow,
+    report: atago_admit::process_batch::BatchReport,
+    rejects: Vec<RejectCall>,
+    head_before: Vec<u8>,
+}
+
+/// One pass over the recorded Production genesis event with the server clock at `clock_us`.
+fn run_c1_pass_with_clock(tag: u8, clock_us: i64) -> Result<ClockRun, Box<dyn std::error::Error>> {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, tag)?;
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+    let head_before = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    let clock = clock_at(clock_us);
+    let log = RecordingLog::ok();
+    let keys = fixture_owner_keys()?;
+    let registry = registry_sale()?;
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer(),
+        registry: &registry,
+        clock: &clock,
+        log: &log,
+    };
+    let mut worker = connect_worker()?;
+    let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
+    Ok(ClockRun {
+        admin,
+        inbox,
+        report,
+        rejects: log.calls(),
+        head_before,
+    })
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn clock_forward_16_minutes_rejects_and_nothing_moves() -> TestResult {
+    let at = production_fixture::OCCURRED_AT_US + MAX_CLOCK_DRIFT_US + ONE_MICROSECOND;
+    let mut run = run_c1_pass_with_clock(60, at)?;
+
+    assert_eq!(run.report.claimed, 1);
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Rejected(RejectCode::ClockDrift),
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    assert_eq!(
+        run.rejects,
+        vec![(
+            RejectCode::ClockDrift,
+            run.inbox.tenant_id,
+            run.inbox.event_id
+        )]
+    );
+    assert!(processed_at_is_set(&mut run.admin, &run.inbox)?);
+    let ledger = count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?;
+    assert_eq!(ledger, 0, "a rejected event writes no ledger row");
+    let head_after = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    assert_eq!(run.head_before, head_after, "the device head must not move");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn clock_forward_exactly_15_minutes_is_still_applied() -> TestResult {
+    let at = production_fixture::OCCURRED_AT_US + MAX_CLOCK_DRIFT_US;
+    let mut run = run_c1_pass_with_clock(61, at)?;
+
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Applied,
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    assert!(
+        run.rejects.is_empty(),
+        "nothing is rejected at the boundary"
+    );
+    let ledger = count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?;
+    assert_eq!(ledger, 1);
+    let head_after = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    let expected = expected_device_head(&run.inbox)?;
+    assert_eq!(head_after, expected.as_bytes().to_vec());
+    Ok(())
+}
+
+// ---------- 6F-2: scenario 10, chain collisions through the loop (ADR-0089) ----------
+
+use atago_admit::apply::{ledger_event_hash, AdmittedEvent};
+use atago_admit::constants::MAX_CHAIN_RETRIES;
+use atago_core::journal_rows::JournalRow;
+use std::collections::VecDeque;
+
+type Rival = (InboxRow, Vec<JournalRow>);
+
+/// Before every seal it signs, commits one rival event through a second connection. The seal
+/// is made after the chain head is read and before `apply_admitted()`, which is the race that
+/// SAD 7.3 item 4 is about. A rival that cannot be applied is recorded in `failure`, so it
+/// can never hide as a retry.
+struct RacingSigner {
+    inner: TestSigner,
+    client: RefCell<Client>,
+    session: WorkerSession,
+    rivals: RefCell<VecDeque<Rival>>,
+    calls: Cell<u32>,
+    failure: RefCell<Option<String>>,
+}
+
+impl SealSigner for RacingSigner {
+    fn key_id(&self) -> &str {
+        self.inner.key_id()
+    }
+
+    fn sign_seal(&self, preimage: &[u8]) -> Result<[u8; 64], WorkerError> {
+        self.calls.set(self.calls.get() + 1);
+        let next = self.rivals.borrow_mut().pop_front();
+        if let Some((inbox, rows)) = next {
+            let event = rival_event(&inbox, &rows);
+            let mut client = self.client.borrow_mut();
+            if let Err(error) =
+                apply_event_with_retry(&mut client, &self.session, &event, &signer())
+            {
+                *self.failure.borrow_mut() = Some(format!("{error:?}"));
+                return Err(WorkerError::SealSignerUnavailable);
+            }
+        }
+        self.inner.sign_seal(preimage)
+    }
+}
+
+/// A rival is an already admitted event, applied directly. Migration 0011 accepts a null
+/// device head only for pending reprocessing, so the rival sends `Some(Hash32::ZERO)`: the
+/// head the device starts with. The head stays where it was, and the event under test still
+/// sees head zero.
+fn rival_event<'a>(inbox: &'a InboxRow, rows: &'a [JournalRow]) -> AdmittedEvent<'a> {
+    AdmittedEvent {
+        decision: Decision::AdmitLedger,
+        inbox,
+        new_device_head: Some(Hash32::ZERO),
+        reversal_of: None,
+        quarantine_reason: None,
+        rows,
+    }
+}
+
+fn rival_event_id(n: u8) -> [u8; 16] {
+    let mut id = [0xE1_u8; 16];
+    id[15] = n;
+    id
+}
+
+fn rival_entry_id(original: [u8; 16], n: u8, index: u8) -> [u8; 16] {
+    let mut id = original;
+    id[0] ^= 0xFF;
+    id[13] = 0x5A;
+    id[14] = n;
+    id[15] = index;
+    id
+}
+
+fn make_rival(
+    base: &InboxRow,
+    rows: &[JournalRow],
+    n: u8,
+) -> Result<Rival, Box<dyn std::error::Error>> {
+    let mut inbox = base.clone();
+    inbox.event_id = rival_event_id(n);
+    let mut rival_rows = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let mut copy = row.clone();
+        copy.entry_id = rival_entry_id(row.entry_id, n, u8::try_from(index)?);
+        rival_rows.push(copy);
+    }
+    Ok((inbox, rival_rows))
+}
+
+fn c1_journal_rows(inbox: &InboxRow) -> Result<Vec<JournalRow>, Box<dyn std::error::Error>> {
+    match plan_disposition(Decision::AdmitLedger, inbox)? {
+        Disposition::Apply(plan) => Ok(plan.as_admitted(inbox).rows.to_vec()),
+        _ => Err("expected an Apply plan".into()),
+    }
+}
+
+type HashPair = (Vec<u8>, Vec<u8>);
+
+fn ledger_hash_pair(
+    admin: &mut Client,
+    inbox: &InboxRow,
+) -> Result<Option<HashPair>, Box<dyn std::error::Error>> {
+    let t: &[u8] = &inbox.tenant_id;
+    let e: &[u8] = &inbox.event_id;
+    let row = admin.query_opt(
+        "SELECT prev_event_hash, event_hash FROM atago.append_only_ledger \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+           AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&t, &e],
+    )?;
+    match row {
+        Some(found) => Ok(Some((found.try_get(0)?, found.try_get(1)?))),
+        None => Ok(None),
+    }
+}
+
+struct RaceRun {
+    admin: Client,
+    inbox: InboxRow,
+    rivals: Vec<InboxRow>,
+    report: atago_admit::process_batch::BatchReport,
+    calls: u32,
+    failure: Option<String>,
+    head_before: Vec<u8>,
+}
+
+/// One pass over the recorded genesis event while `rival_count` rivals each commit in front of
+/// one seal attempt.
+fn run_race(tag: u8, rival_count: u32) -> Result<RaceRun, Box<dyn std::error::Error>> {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, tag)?;
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+    let head_before = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    let rows = c1_journal_rows(&inbox)?;
+    let mut made = Vec::new();
+    for index in 0..rival_count {
+        made.push(make_rival(&inbox, &rows, u8::try_from(index)? + 1)?);
+    }
+    let rivals: Vec<InboxRow> = made.iter().map(|(rival, _)| rival.clone()).collect();
+    let racing = RacingSigner {
+        inner: signer(),
+        client: RefCell::new(connect_worker()?),
+        session: session.clone(),
+        rivals: RefCell::new(made.into()),
+        calls: Cell::new(0),
+        failure: RefCell::new(None),
+    };
+    let clock = clock_at(production_fixture::OCCURRED_AT_US);
+    let log = RecordingLog::ok();
+    let keys = fixture_owner_keys()?;
+    let registry = registry_sale()?;
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &racing,
+        registry: &registry,
+        clock: &clock,
+        log: &log,
+    };
+    let mut worker = connect_worker()?;
+    let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
+    let (calls, failure) = (racing.calls.get(), racing.failure.borrow().clone());
+    Ok(RaceRun {
+        admin,
+        inbox,
+        rivals,
+        report,
+        calls,
+        failure,
+        head_before,
+    })
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn loop_retries_a_chain_collision_without_forking() -> TestResult {
+    let mut run = run_race(62, 1)?;
+
+    assert_eq!(run.failure, None, "the rival must be applicable");
+    assert_eq!(run.calls, 2, "one failed attempt, one retry");
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Applied,
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    let rival_hash = ledger_event_hash(&Hash32::ZERO, &run.rivals[0]);
+    let our_hash = ledger_event_hash(&rival_hash, &run.inbox);
+    let rival_stored = ledger_hash_pair(&mut run.admin, &run.rivals[0])?;
+    assert_eq!(
+        rival_stored,
+        Some((vec![0_u8; 32], rival_hash.as_bytes().to_vec()))
+    );
+    let ours_stored = ledger_hash_pair(&mut run.admin, &run.inbox)?;
+    assert_eq!(
+        ours_stored,
+        Some((rival_hash.as_bytes().to_vec(), our_hash.as_bytes().to_vec()))
+    );
+    let ledger = count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?;
+    assert_eq!(ledger, 2, "a retry must never leave a fork");
+    assert!(processed_at_is_set(&mut run.admin, &run.inbox)?);
+    let head = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    assert_eq!(head, expected_device_head(&run.inbox)?.as_bytes().to_vec());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn loop_marks_stuck_when_every_chain_attempt_forks() -> TestResult {
+    let attempts = u32::from(MAX_CHAIN_RETRIES) + 1;
+    let mut run = run_race(63, attempts)?;
+
+    assert_eq!(run.failure, None, "every rival must be applicable");
+    assert_eq!(run.calls, attempts);
+    match &run.report.events[0].result {
+        EventResult::Stuck(StuckReason::RetriesExhausted) => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    assert!(
+        !processed_at_is_set(&mut run.admin, &run.inbox)?,
+        "a stuck row is not marked"
+    );
+    assert_eq!(ledger_hash_pair(&mut run.admin, &run.inbox)?, None);
+    let ledger = count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?;
+    assert_eq!(
+        ledger,
+        i64::from(attempts),
+        "only the rivals are in the ledger"
+    );
+    let head = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    assert_eq!(
+        head, run.head_before,
+        "an exhausted retry must not move the device head"
+    );
+    Ok(())
+}
+
+// ---------- 6F-2: scenario 11, replay after a crash, through the loop (ADR-0089) ----------
+
+fn pass_once(
+    session: &WorkerSession,
+    log: &RecordingLog,
+) -> Result<atago_admit::process_batch::BatchReport, Box<dyn std::error::Error>> {
+    let clock = clock_at(production_fixture::OCCURRED_AT_US);
+    let keys = fixture_owner_keys()?;
+    let registry = registry_sale()?;
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer(),
+        registry: &registry,
+        clock: &clock,
+        log,
+    };
+    let mut worker = connect_worker()?;
+    Ok(process_batch(&mut worker, session, WORKER_ID, &deps)?)
+}
+
+/// A worker that died after `apply_admitted()` committed and before `mark_processed`: the
+/// event is in the ledger, and the row is claimable again once its claim goes stale.
+fn simulate_crash_before_mark(admin: &mut Client, inbox: &InboxRow) -> TestResult {
+    let t: &[u8] = &inbox.tenant_id;
+    let e: &[u8] = &inbox.event_id;
+    let changed = admin.execute(
+        "UPDATE atago.sync_inbox \
+            SET processed_at = NULL, claimed_at = NULL, claimed_by = NULL \
+          WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+            AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&t, &e],
+    )?;
+    assert_eq!(changed, 1, "exactly the one inbox row is reopened");
+    Ok(())
+}
+
+/// Characterisation: the outcome of the second pass is printed, not locked, because SAD 7.3
+/// item 5 (`ALREADY_APPLIED`) comes after `admit()`, and #8 may reject first once the device
+/// head has moved. The invariants below hold whichever outcome the owner decides on.
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn loop_replay_after_crash_keeps_ledger_and_heads() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 64)?;
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+
+    let first = pass_once(&session, &RecordingLog::ok())?;
+    assert!(matches!(
+        first.events[0].result,
+        EventResult::Done {
+            completion: Completion::Applied,
+            ..
+        }
+    ));
+    let pair_before = ledger_hash_pair(&mut admin, &inbox)?;
+    let head_before = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+
+    simulate_crash_before_mark(&mut admin, &inbox)?;
+    let log = RecordingLog::ok();
+    let second = pass_once(&session, &log)?;
+    eprintln!(
+        "6F-2 replay after crash: result={:?} rejects={:?}",
+        second.events.first().map(|event| &event.result),
+        log.calls()
+    );
+
+    assert_eq!(second.claimed, 1);
+    assert!(matches!(
+        second.events[0].result,
+        EventResult::Done {
+            completion: Completion::AlreadyApplied | Completion::Rejected(_),
+            mark: MarkOutcome::Marked,
+            ..
+        }
+    ));
+    assert_eq!(ledger_hash_pair(&mut admin, &inbox)?, pair_before);
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", &inbox.tenant_id)?,
+        1
+    );
+    let head_after = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    assert_eq!(
+        head_after, head_before,
+        "a replay must not move the device head"
+    );
+    assert!(processed_at_is_set(&mut admin, &inbox)?);
+    Ok(())
+}

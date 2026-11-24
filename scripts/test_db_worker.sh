@@ -237,12 +237,27 @@ SELECT 'PASS: extension, worker grants, and RLS assertions' AS preflight_result;
 SQL
 
 printf '\n=== RUN EXPLICIT WORKER ROLE TEST ===\n'
-cargo test -p atago-admit --test db_worker -- --ignored --nocapture
-cargo test -p atago-admit --test db_apply -- --ignored --nocapture
-cargo test -p atago-admit --test db_lookup -- --ignored --nocapture
-cargo test -p atago-admit --test db_material -- --ignored --nocapture
-cargo test -p atago-admit --test db_process -- --ignored --nocapture --test-threads=1
-cargo test -p atago-admit --test db_pending_causal -- --ignored --nocapture --test-threads=1
-cargo test -p atago-admit --test db_pending_sweep -- --ignored --nocapture --test-threads=1
+# ATAGO_DB_TESTS (opsional, dipisah spasi) membatasi berkas uji, misalnya untuk mutasi
+# (ADR-0089). Tanpa nilai, seluruh daftar berjalan dengan urutan yang sama seperti biasa.
+DEFAULT_DB_TESTS="db_worker db_apply db_lookup db_material db_process db_pending_causal db_pending_sweep"
+
+run_db_test() {
+    case "$1" in
+        db_worker|db_apply|db_lookup|db_material)
+            cargo test -p atago-admit --test "$1" -- --ignored --nocapture
+            ;;
+        db_process|db_pending_causal|db_pending_sweep)
+            cargo test -p atago-admit --test "$1" -- --ignored --nocapture --test-threads=1
+            ;;
+        *)
+            echo "ABORT: berkas uji tidak dikenal di ATAGO_DB_TESTS: $1" >&2
+            exit 1
+            ;;
+    esac
+}
+
+for db_test in ${ATAGO_DB_TESTS:-$DEFAULT_DB_TESTS}; do
+    run_db_test "$db_test"
+done
 
 printf '\n=== WORKER DATABASE TEST PASSED ===\n'

@@ -277,3 +277,11 @@ Semua irisan di bawah lulus fmt, clippy, dan test.
 - **Catatan perbaikan:** tiga uji baru semula gagal karena tag tenant bentrok dengan `db_worker.rs` (cacat fixture, bukan kode produksi); diganti `0x31` sampai `0x34`.
 - **TODO(spec) tetap terbuka:** skenario 11 untuk event pending dan karantina; revisi teks SAD 7.3 (urutan periksa ledger sebelum `admit()`, wewenang pemilik dokumen); pemeriksaan dan penerapan tidak atomik (penjaga: SAD 7.2).
 - **Belum:** 6F-3 (skenario 16, dua worker), skenario 11 penuh untuk pending dan karantina, biner yang memasang `SystemClock` dan `WriterRejectLog`, KMS produksi dan sumber kunci owner, jalur sukses utuh lewat `admit()` profil Production. **Langkah 6 tetap Berjalan.**
+
+## Irisan 6F-3: dua koneksi berebut satu rantai (ADR-0091)
+
+- **Implementasi:** hanya uji. `two_threads_race_one_chain` di `db_process.rs` (17 uji) dengan `GatedSigner` yang memaksa dua segel pertama bertabrakan; satu thread menjalankan `process_batch`, satu lagi `apply_event_with_retry`. Tanpa kode produksi dan tanpa migrasi.
+- **Skenario 16:** satu rantai dari genesis terbukti untuk satu loop dan satu penerap pesaing pada tenant yang sama. Belum dua loop penuh.
+- **Bukti:** enam putaran hijau; `scripts/mut6f3.sh` M1 sampai M4 terbunuh (M4 hanya oleh uji klaim lama di `db_worker`, lewat timeout).
+- **Batas bukti:** bukan dua loop penuh; uji tidak pernah merah karena perilaku; kepala perangkat tidak diasersi; perangkat sama tidak diuji; mutasi manual.
+- **Belum:** skenario 16 penuh dan 17 skenario ulang di Langkah 7 (`atago-sim`), skenario 11 untuk pending dan karantina, pemasangan `SystemClock` dan `WriterRejectLog`, KMS produksi dan sumber kunci owner. **Langkah 6 tetap Berjalan.**

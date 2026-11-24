@@ -1379,3 +1379,168 @@ fn loop_replay_after_crash_is_already_applied_without_reject() -> TestResult {
     assert!(processed_at_is_set(&mut admin, &inbox)?);
     Ok(())
 }
+
+// ---------- 6F-3: scenario 16, two connections racing for one chain (ADR-0091) ----------
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const GATE_TIMEOUT_SECS: u64 = 10;
+const GATE_PARTIES: u32 = 2;
+const RACE_TAG: u8 = 70;
+const RACE_WORKER_ID: &str = "worker-6f3-a";
+
+struct Gate {
+    arrived: Mutex<u32>,
+    changed: Condvar,
+}
+
+/// The first seal of each party waits until both parties have reached this point, which is
+/// after the chain head was read and before `apply_admitted()`. Both therefore seal over the
+/// same head and the unique index decides the winner. A wait that times out is an error, so
+/// the test fails instead of passing without a real race. Later seals (retries) do not wait.
+struct GatedSigner {
+    inner: TestSigner,
+    gate: Arc<Gate>,
+    calls: Arc<AtomicU32>,
+    waited: Cell<bool>,
+}
+
+impl GatedSigner {
+    fn new(gate: &Arc<Gate>, calls: &Arc<AtomicU32>) -> Self {
+        Self {
+            inner: signer(),
+            gate: Arc::clone(gate),
+            calls: Arc::clone(calls),
+            waited: Cell::new(false),
+        }
+    }
+
+    fn wait_for_the_other_party(&self) -> Result<(), WorkerError> {
+        let mut arrived = self
+            .gate
+            .arrived
+            .lock()
+            .map_err(|_| WorkerError::SealSignerUnavailable)?;
+        *arrived += 1;
+        self.gate.changed.notify_all();
+        let (_guard, result) = self
+            .gate
+            .changed
+            .wait_timeout_while(arrived, Duration::from_secs(GATE_TIMEOUT_SECS), |n| {
+                *n < GATE_PARTIES
+            })
+            .map_err(|_| WorkerError::SealSignerUnavailable)?;
+        if result.timed_out() {
+            return Err(WorkerError::SealSignerUnavailable);
+        }
+        Ok(())
+    }
+}
+
+impl SealSigner for GatedSigner {
+    fn key_id(&self) -> &str {
+        self.inner.key_id()
+    }
+
+    fn sign_seal(&self, preimage: &[u8]) -> Result<[u8; 64], WorkerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.waited.replace(true) {
+            self.wait_for_the_other_party()?;
+        }
+        self.inner.sign_seal(preimage)
+    }
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn two_threads_race_one_chain() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, RACE_TAG)?;
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+    let rows = c1_journal_rows(&inbox)?;
+    let (rival_inbox, rival_rows) = make_rival(&inbox, &rows, 1)?;
+
+    let gate = Arc::new(Gate {
+        arrived: Mutex::new(0),
+        changed: Condvar::new(),
+    });
+    let calls = Arc::new(AtomicU32::new(0));
+
+    let loop_side = {
+        let (gate, calls, session) = (Arc::clone(&gate), Arc::clone(&calls), session.clone());
+        let mut client = connect_worker()?;
+        std::thread::spawn(move || -> Result<String, String> {
+            let gated = GatedSigner::new(&gate, &calls);
+            let clock = clock_at(production_fixture::OCCURRED_AT_US);
+            let log = RecordingLog::ok();
+            let keys = fixture_owner_keys().map_err(|e| e.to_string())?;
+            let registry = registry_sale().map_err(|e| e.to_string())?;
+            let deps = BatchDeps {
+                owner_keys: &keys,
+                signer: &gated,
+                registry: &registry,
+                clock: &clock,
+                log: &log,
+            };
+            let report = process_batch(&mut client, &session, RACE_WORKER_ID, &deps)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(format!("{:?}", report.events))
+        })
+    };
+    let applier_side = {
+        let (gate, calls, session) = (Arc::clone(&gate), Arc::clone(&calls), session.clone());
+        let mut client = connect_worker()?;
+        let (rival_inbox, rival_rows) = (rival_inbox.clone(), rival_rows);
+        std::thread::spawn(move || -> Result<ApplyOutcome, String> {
+            let gated = GatedSigner::new(&gate, &calls);
+            let event = rival_event(&rival_inbox, &rival_rows);
+            apply_event_with_retry(&mut client, &session, &event, &gated)
+                .map_err(|e| format!("{e:?}"))
+        })
+    };
+    let loop_report = loop_side.join().map_err(|_| "loop thread panicked")??;
+    let applier_outcome = applier_side
+        .join()
+        .map_err(|_| "applier thread panicked")??;
+
+    assert_eq!(applier_outcome, ApplyOutcome::Applied);
+    assert!(
+        loop_report.contains("Applied") && loop_report.contains("Marked"),
+        "the loop must finish its row as applied and marked: {loop_report}"
+    );
+    assert!(!loop_report.contains("Stuck"), "{loop_report}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "two first seals that collided plus exactly one retry"
+    );
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", &inbox.tenant_id)?,
+        2
+    );
+    assert!(processed_at_is_set(&mut admin, &inbox)?);
+
+    let ours = ledger_hash_pair(&mut admin, &inbox)?.ok_or("event under test missing")?;
+    let theirs = ledger_hash_pair(&mut admin, &rival_inbox)?.ok_or("rival missing")?;
+    let zero = vec![0_u8; 32];
+    assert_ne!(
+        ours.0, theirs.0,
+        "two children of one parent would be a fork"
+    );
+    let (first, second, first_pair, second_pair) = if ours.0 == zero {
+        (&inbox, &rival_inbox, &ours, &theirs)
+    } else {
+        (&rival_inbox, &inbox, &theirs, &ours)
+    };
+    assert_eq!(first_pair.0, zero, "exactly one genesis");
+    let first_hash = ledger_event_hash(&Hash32::ZERO, first);
+    assert_eq!(first_pair.1, first_hash.as_bytes().to_vec());
+    assert_eq!(second_pair.0, first_hash.as_bytes().to_vec());
+    let second_hash = ledger_event_hash(&first_hash, second);
+    assert_eq!(second_pair.1, second_hash.as_bytes().to_vec());
+    Ok(())
+}

@@ -49,6 +49,7 @@ dependencies = [
  "atago-core",
  "ed25519-dalek",
  "postgres",
+ "zeroize",
 ]
 
 [[package]]

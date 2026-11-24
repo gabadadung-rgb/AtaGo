@@ -1678,3 +1678,335 @@ fn loop_replay_after_crash_on_quarantine_is_already_applied_without_reject() -> 
     )?;
     Ok(())
 }
+
+// ---------- 6F-4 / Scenario 16 full: two worker loops racing for one chain ----------
+
+use atago_admit::process_batch::BatchReport;
+use atago_core::cbor::{encode, CborValue};
+use atago_core::constants::{
+    DIRECTION_CREDIT, DIRECTION_DEBIT, ED25519_SEED_LEN, HASH_LEN, KEY_ACCOUNT_CODE, KEY_ACTOR_ID,
+    KEY_AMOUNT_MINOR, KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, MIN_SCHEMA_VERSION,
+    MLDSA65_PUBKEY_LEN, MLDSA65_RND_LEN, MLDSA65_SEED_LEN, UUID_LEN,
+};
+use atago_core::error::DomainError;
+use atago_core::ids::ActorId;
+use atago_core::payload::encode_validated_payload;
+use atago_core::ports::EntropyPort;
+use atago_core::signer::{DeviceMldsaSignerPort, SoftwareMldsa65DeviceSigner};
+use std::thread::JoinHandle;
+use zeroize::Zeroizing;
+
+const SECOND_RACE_TAG: u8 = 71;
+const SECOND_WORKER_ID: &str = "worker-6f4-b";
+const SECOND_SALE_AMOUNT_MINOR: u64 = 1500;
+const RACE_ROUNDS: u8 = 6;
+const KIND_SECOND_DEVICE: u8 = 0xD2;
+const KIND_SECOND_EVENT: u8 = 0xEC;
+const KIND_SECOND_ENTRY: u8 = 0xEF;
+const KIND_SECOND_SESSION: u8 = 0x5F;
+const EVENT_TYPE_SALE: &str = "sale";
+const ACCOUNT_DEBIT: &str = "ACC_A";
+const ACCOUNT_CREDIT: &str = "ACC_B";
+
+// Deterministic test-only seeds (NOT-SECRET, never used outside tests; byte arrays keep 64-hex clean).
+const SECOND_DEVICE_ED25519_SEED: [u8; ED25519_SEED_LEN] = [0xD2; ED25519_SEED_LEN];
+const SECOND_DEVICE_MLDSA_SEED: [u8; MLDSA65_SEED_LEN] = [0xD3; MLDSA65_SEED_LEN];
+const SECOND_DEVICE_MLDSA_RND: [u8; MLDSA65_RND_LEN] = [0xD4; MLDSA65_RND_LEN];
+// RFC 8032 section 7.1 test vector 2 secret key (NOT-SECRET; matches production_fixture::ACTOR_PUB_HEX).
+const RFC8032_TEST2_SEED: [u8; ED25519_SEED_LEN] = [
+    0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+    0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb,
+];
+
+struct FixedEntropy([u8; MLDSA65_RND_LEN]);
+
+impl EntropyPort for FixedEntropy {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), DomainError> {
+        if out.len() != self.0.len() {
+            return Err(DomainError::EntropyUnavailable);
+        }
+        out.copy_from_slice(&self.0);
+        Ok(())
+    }
+}
+
+fn wait_until_arrived(gate: &Gate, target: u32) -> TestResult {
+    let arrived = gate.arrived.lock().map_err(|_| "gate mutex poisoned")?;
+    let (_guard, timeout) = gate
+        .changed
+        .wait_timeout_while(arrived, Duration::from_secs(GATE_TIMEOUT_SECS), |n| {
+            *n < target
+        })
+        .map_err(|_| "gate condvar failed")?;
+    if timeout.timed_out() {
+        return Err(format!("timed out waiting for gate arrival >= {target}").into());
+    }
+    Ok(())
+}
+
+fn seed_second_device(
+    admin: &mut Client,
+    tenant: &[u8; UUID_LEN],
+    device_id: &[u8; UUID_LEN],
+    mldsa_pub: &[u8; MLDSA65_PUBKEY_LEN],
+    round: u8,
+) -> Result<WorkerSession, Box<dyn std::error::Error>> {
+    let dev_pub = SigningKey::from_bytes(&SECOND_DEVICE_ED25519_SEED)
+        .verifying_key()
+        .to_bytes();
+    let actor = hex_array::<UUID_LEN>(production_fixture::ACTOR_ID_HEX)?;
+    let session_id = unique_id(KIND_SECOND_SESSION, tenant[15], round, 2);
+    let (tb, db, dp, mb) = (
+        tenant.as_slice(),
+        device_id.as_slice(),
+        dev_pub.as_slice(),
+        mldsa_pub.as_slice(),
+    );
+    let (sb, ab) = (session_id.as_slice(), actor.as_slice());
+
+    admin.execute(
+        "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, mldsa65_pub, \
+         status, lease_expires_at) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, $4, \
+                 'ACTIVE', now() + interval '1 day') \
+         ON CONFLICT (tenant_id, device_id) DO UPDATE SET \
+             ed25519_pub = EXCLUDED.ed25519_pub, \
+             mldsa65_pub = EXCLUDED.mldsa65_pub, \
+             status = EXCLUDED.status, \
+             device_head_hash = EXCLUDED.device_head_hash",
+        &[&tb, &db, &dp, &mb],
+    )?;
+    admin.execute(
+        "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, \
+         expires_at) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                 encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'WORKER', \
+                 now() + interval '1 hour') \
+         ON CONFLICT (session_id) DO NOTHING",
+        &[&sb, &tb, &db, &ab],
+    )?;
+    Ok(WorkerSession {
+        session_id,
+        tenant_id: *tenant,
+    })
+}
+
+fn build_second_device_payload(
+    actor_id: &ActorId,
+    round: u8,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let entry_debit = unique_id(KIND_SECOND_ENTRY, SECOND_RACE_TAG, round, 1);
+    let entry_credit = unique_id(KIND_SECOND_ENTRY, SECOND_RACE_TAG, round, 2);
+    let entries = CborValue::MapList(vec![
+        vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(&entry_debit)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(ACCOUNT_DEBIT)),
+            (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(SECOND_SALE_AMOUNT_MINOR)),
+        ],
+        vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(&entry_credit)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(ACCOUNT_CREDIT)),
+            (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(SECOND_SALE_AMOUNT_MINOR)),
+        ],
+    ]);
+    let body = CborValue::Map(vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor_id.as_bytes())),
+        (KEY_ENTRIES, entries),
+    ]);
+    let body_cbor = encode(&body)?;
+    Ok(encode_validated_payload(
+        MIN_SCHEMA_VERSION,
+        EVENT_TYPE_SALE,
+        &body_cbor,
+        actor_id,
+    )?)
+}
+
+fn build_second_device_inbox(
+    tenant: [u8; UUID_LEN],
+    device_id: [u8; UUID_LEN],
+    round: u8,
+) -> Result<(InboxRow, [u8; MLDSA65_PUBKEY_LEN]), Box<dyn std::error::Error>> {
+    let actor_bytes = hex_array::<UUID_LEN>(production_fixture::ACTOR_ID_HEX)?;
+    let actor_id = ActorId::from_bytes(actor_bytes);
+    let event_id = unique_id(KIND_SECOND_EVENT, SECOND_RACE_TAG, round, 2);
+    let payload = build_second_device_payload(&actor_id, round)?;
+    let occurred_at_us = production_fixture::OCCURRED_AT_US;
+    let preimage = device_preimage(
+        &DeviceId::from_bytes(device_id),
+        &EventId::from_bytes(event_id),
+        &Hash32::ZERO,
+        occurred_at_us,
+        &payload,
+    );
+
+    let dev_key = SigningKey::from_bytes(&SECOND_DEVICE_ED25519_SEED);
+    let actor_key = SigningKey::from_bytes(&RFC8032_TEST2_SEED);
+    if actor_key.verifying_key().to_bytes() != hex_array::<32>(production_fixture::ACTOR_PUB_HEX)? {
+        return Err("RFC8032 test 2 seed does not match ACTOR_PUB_HEX".into());
+    }
+    let mldsa_signer = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(device_id),
+        Zeroizing::new(SECOND_DEVICE_MLDSA_SEED),
+    )?;
+    let mut entropy = FixedEntropy(SECOND_DEVICE_MLDSA_RND);
+    let sig_mldsa = mldsa_signer.sign_device_preimage_mldsa65(&preimage, &mut entropy)?;
+    let mldsa_pub = mldsa_signer.public_key_bytes();
+
+    let inbox = InboxRow {
+        tenant_id: tenant,
+        event_id,
+        device_id,
+        prev_hash: [0u8; HASH_LEN],
+        occurred_at_us,
+        payload,
+        sig_ed25519: dev_key.sign(&preimage).to_bytes(),
+        sig_mldsa65: sig_mldsa.to_vec(),
+        sig_actor_ed25519: actor_key.sign(&preimage).to_bytes(),
+        approver_actor_id: None,
+        sig_approver_ed25519: None,
+    };
+    Ok((inbox, mldsa_pub))
+}
+
+fn spawn_worker_loop(
+    gate: &Arc<Gate>,
+    calls: &Arc<AtomicU32>,
+    session: &WorkerSession,
+    worker_id: &'static str,
+) -> Result<JoinHandle<Result<BatchReport, String>>, Box<dyn std::error::Error>> {
+    let (gate, calls, session) = (Arc::clone(gate), Arc::clone(calls), session.clone());
+    let mut client = connect_worker()?;
+    Ok(std::thread::spawn(move || {
+        let gated = GatedSigner::new(&gate, &calls);
+        let clock = clock_at(production_fixture::OCCURRED_AT_US);
+        let log = RecordingLog::ok();
+        let keys = fixture_owner_keys().map_err(|e| e.to_string())?;
+        let registry = registry_sale().map_err(|e| e.to_string())?;
+        let deps = BatchDeps {
+            owner_keys: &keys,
+            signer: &gated,
+            registry: &registry,
+            clock: &clock,
+            log: &log,
+        };
+        process_batch(&mut client, &session, worker_id, &deps).map_err(|e| format!("{e:?}"))
+    }))
+}
+
+fn assert_worker_applied_one(
+    label: &str,
+    report: &BatchReport,
+    expected_event_id: &[u8; UUID_LEN],
+) -> TestResult {
+    assert_eq!(report.claimed, 1, "{label}: expected 1 claimed row");
+    assert_eq!(report.events.len(), 1, "{label}: expected 1 event report");
+    let event = report
+        .events
+        .first()
+        .ok_or_else(|| format!("{label}: missing event report"))?;
+    assert_eq!(
+        &event.event_id, expected_event_id,
+        "{label}: event_id mismatch"
+    );
+    match &event.result {
+        EventResult::Done {
+            completion: Completion::Applied,
+            mark: MarkOutcome::Marked,
+            ..
+        } => Ok(()),
+        other => Err(format!("{label}: expected Applied + Marked, got {other:?}").into()),
+    }
+}
+
+fn assert_linear_two_event_chain(
+    admin: &mut Client,
+    inbox1: &InboxRow,
+    inbox2: &InboxRow,
+) -> TestResult {
+    assert_eq!(
+        count_rows(admin, "append_only_ledger", &inbox1.tenant_id)?,
+        2
+    );
+    assert!(processed_at_is_set(admin, inbox1)?);
+    assert!(processed_at_is_set(admin, inbox2)?);
+
+    let pair1 = ledger_hash_pair(admin, inbox1)?.ok_or("event 1 missing from ledger")?;
+    let pair2 = ledger_hash_pair(admin, inbox2)?.ok_or("event 2 missing from ledger")?;
+    let zero = vec![0_u8; HASH_LEN];
+    assert_ne!(
+        pair1.0, pair2.0,
+        "two children of one parent would be a fork"
+    );
+
+    let (first, second, first_pair, second_pair) = if pair1.0 == zero {
+        (inbox1, inbox2, &pair1, &pair2)
+    } else {
+        (inbox2, inbox1, &pair2, &pair1)
+    };
+    assert_eq!(first_pair.0, zero, "exactly one genesis");
+    let first_hash = ledger_event_hash(&Hash32::ZERO, first);
+    assert_eq!(first_pair.1, first_hash.as_bytes().to_vec());
+    assert_eq!(second_pair.0, first_hash.as_bytes().to_vec());
+    let second_hash = ledger_event_hash(&first_hash, second);
+    assert_eq!(second_pair.1, second_hash.as_bytes().to_vec());
+
+    let head1 = device_head_hash(admin, &inbox1.tenant_id, &inbox1.device_id)?;
+    assert_eq!(head1, expected_device_head(inbox1)?.as_bytes().to_vec());
+    let head2 = device_head_hash(admin, &inbox2.tenant_id, &inbox2.device_id)?;
+    assert_eq!(head2, expected_device_head(inbox2)?.as_bytes().to_vec());
+    Ok(())
+}
+
+fn run_two_worker_loops_round(round: u8) -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session1 = seed_fixture_tenant(&mut admin, SECOND_RACE_TAG + round)?;
+    let inbox1 = c1_inbox()?;
+    let device2_id = unique_id(KIND_SECOND_DEVICE, SECOND_RACE_TAG, 0, 2);
+    let (inbox2, mldsa_pub2) = build_second_device_inbox(inbox1.tenant_id, device2_id, round)?;
+    let session2 = seed_second_device(
+        &mut admin,
+        &inbox1.tenant_id,
+        &device2_id,
+        &mldsa_pub2,
+        round,
+    )?;
+
+    let gate = Arc::new(Gate {
+        arrived: Mutex::new(0),
+        changed: Condvar::new(),
+    });
+    let calls = Arc::new(AtomicU32::new(0));
+
+    // Stage inbox insertion so Worker A cannot claim both rows in one claim_batch pass.
+    insert_inbox_row(&mut admin, &inbox1, DEFAULT_RECEIVED_US)?;
+    let worker_a = spawn_worker_loop(&gate, &calls, &session1, RACE_WORKER_ID)?;
+    wait_until_arrived(&gate, 1)?;
+
+    insert_inbox_row(&mut admin, &inbox2, DEFAULT_RECEIVED_US + 1)?;
+    let worker_b = spawn_worker_loop(&gate, &calls, &session2, SECOND_WORKER_ID)?;
+
+    let report_a = worker_a.join().map_err(|_| "worker A panicked")??;
+    let report_b = worker_b.join().map_err(|_| "worker B panicked")??;
+
+    assert_worker_applied_one("worker A", &report_a, &inbox1.event_id)?;
+    assert_worker_applied_one("worker B", &report_b, &inbox2.event_id)?;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "round {round}: two colliding initial seals plus exactly one retry"
+    );
+    assert_linear_two_event_chain(&mut admin, &inbox1, &inbox2)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn two_worker_loops_race_one_chain() -> TestResult {
+    for round in 0..RACE_ROUNDS {
+        run_two_worker_loops_round(round)?;
+    }
+    Ok(())
+}

@@ -12,3 +12,5 @@ postgres = "=0.19.14"
 [dev-dependencies]
 # ADR-0081: signs the test seal only. Same version as atago-core; already in the lockfile.
 ed25519-dalek = "3.0.0"
+# ADR-0094: wraps the test ML-DSA-65 seed for SoftwareMldsa65DeviceSigner. Same version/features as atago-core; already in Cargo.lock.
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

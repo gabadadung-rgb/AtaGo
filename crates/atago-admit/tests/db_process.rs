@@ -1544,3 +1544,137 @@ fn two_threads_race_one_chain() -> TestResult {
     assert_eq!(second_pair.1, second_hash.as_bytes().to_vec());
     Ok(())
 }
+
+// ---------- 6F-2c: scenario 11, replay after a crash on PENDING_CAUSAL and QUARANTINE ----------
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn loop_replay_after_crash_on_pending_is_already_applied_without_reject() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 65)?;
+    let inbox = r91_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+
+    let first = pass_once(&session, &RecordingLog::ok())?;
+    assert_eq!(first.claimed, 1);
+    assert!(matches!(
+        first.events[0].result,
+        EventResult::Done {
+            completion: Completion::PendingRecorded,
+            mark: MarkOutcome::Marked,
+            ..
+        }
+    ));
+    assert_eq!(
+        count_rows(&mut admin, "pending_causal_events", &inbox.tenant_id)?,
+        1
+    );
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", &inbox.tenant_id)?,
+        0
+    );
+    let head_before = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    assert_ne!(head_before, vec![0u8; 32]);
+
+    simulate_crash_before_mark(&mut admin, &inbox)?;
+    let log = RecordingLog::ok();
+    let second = pass_once(&session, &log)?;
+    eprintln!(
+        "6F-2c pending replay after crash: result={:?} rejects={:?}",
+        second.events.first().map(|event| &event.result),
+        log.calls()
+    );
+
+    assert_eq!(second.claimed, 1);
+    assert!(
+        log.calls().is_empty(),
+        "an event already parked in pending_causal_events must not be logged as a reject"
+    );
+    assert!(matches!(
+        second.events[0].result,
+        EventResult::Done {
+            completion: Completion::AlreadyApplied,
+            mark: MarkOutcome::Marked,
+            ..
+        }
+    ));
+    assert_eq!(
+        count_rows(&mut admin, "pending_causal_events", &inbox.tenant_id)?,
+        1
+    );
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", &inbox.tenant_id)?,
+        0
+    );
+    let head_after = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    assert_eq!(head_after, head_before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn loop_replay_after_crash_on_quarantine_is_already_applied_without_reject() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 66)?;
+    let tenant = hex_array::<16>(production_fixture::TENANT_ID_HEX)?;
+    let device = hex_array::<16>(production_fixture::DEVICE_ID_HEX)?;
+    let t: &[u8] = &tenant;
+    let d: &[u8] = &device;
+    admin.execute(
+        "UPDATE atago.tenant_devices SET status = 'REVOKED'          WHERE tenant_id = encode($1::bytea, 'hex')::uuid            AND device_id = encode($2::bytea, 'hex')::uuid",
+        &[&t, &d],
+    )?;
+
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+
+    let first = pass_once(&session, &RecordingLog::ok())?;
+    assert_eq!(first.claimed, 1);
+    assert!(matches!(
+        first.events[0].result,
+        EventResult::Done {
+            completion: Completion::Quarantined,
+            mark: MarkOutcome::Marked,
+            ..
+        }
+    ));
+    assert_eq!(count_rows(&mut admin, "quarantined_deltas", &tenant)?, 1);
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", &tenant)?, 0);
+    let head_before = device_head_hash(&mut admin, &tenant, &device)?;
+    assert_ne!(head_before, vec![0u8; 32]);
+
+    simulate_crash_before_mark(&mut admin, &inbox)?;
+    let log = RecordingLog::ok();
+    let second = pass_once(&session, &log)?;
+    eprintln!(
+        "6F-2c quarantine replay after crash: result={:?} rejects={:?}",
+        second.events.first().map(|event| &event.result),
+        log.calls()
+    );
+
+    assert_eq!(second.claimed, 1);
+    assert!(
+        log.calls().is_empty(),
+        "an event already stored in quarantined_deltas must not be logged as a reject"
+    );
+    assert!(matches!(
+        second.events[0].result,
+        EventResult::Done {
+            completion: Completion::AlreadyApplied,
+            mark: MarkOutcome::Marked,
+            ..
+        }
+    ));
+    assert_eq!(count_rows(&mut admin, "quarantined_deltas", &tenant)?, 1);
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", &tenant)?, 0);
+    let head_after = device_head_hash(&mut admin, &tenant, &device)?;
+    assert_eq!(head_after, head_before);
+
+    admin.execute(
+        "UPDATE atago.tenant_devices SET status = 'ACTIVE'          WHERE tenant_id = encode($1::bytea, 'hex')::uuid            AND device_id = encode($2::bytea, 'hex')::uuid",
+        &[&t, &d],
+    )?;
+    Ok(())
+}

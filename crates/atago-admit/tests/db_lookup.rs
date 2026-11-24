@@ -14,7 +14,7 @@ use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_actor::read_actor;
 use atago_admit::lookup_cert::read_latest_cert;
 use atago_admit::lookup_device::read_device;
-use atago_admit::lookup_event::read_event_in_ledger;
+use atago_admit::lookup_event::{read_event_already_recorded, read_event_in_ledger};
 use atago_admit::lookup_parent::read_parent_evidence;
 use atago_admit::outcome::ApplyOutcome;
 use atago_admit::process::apply_event_with_retry;
@@ -710,5 +710,195 @@ fn event_of_another_tenant_is_not_visible() -> TestResult {
 
     assert!(event_in_ledger(&mut worker, &first, &applied.event_id)?);
     assert!(!event_in_ledger(&mut worker, &second, &applied.event_id)?);
+    Ok(())
+}
+
+// ---------- event already recorded: ledger, pending, quarantine (Step 6F-2c) ----------
+
+fn event_already_recorded(
+    worker: &mut Client,
+    session: &WorkerSession,
+    event_id: &[u8; 16],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut tx = begin_worker_tx(worker, session)?;
+    let found = read_event_already_recorded(&mut tx, event_id)?;
+    tx.rollback()?;
+    Ok(found)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn event_pending_is_recorded_and_reading_writes_nothing() -> TestResult {
+    let t = 0x35;
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    let mut worker = connect_worker()?;
+    let waiting = inbox_row(t, 1);
+    let pending = AdmittedEvent {
+        decision: Decision::PendingCausal,
+        inbox: &waiting,
+        new_device_head: Some(Hash32::from_bytes([1; 32])),
+        reversal_of: Some(EventId::from_bytes(id(KIND_EVENT, t, 0, 99))),
+        quarantine_reason: None,
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &session, &pending)?,
+        ApplyOutcome::PendingRecorded
+    );
+
+    let before = total_rows(&mut admin, t)?;
+    assert!(event_already_recorded(
+        &mut worker,
+        &session,
+        &waiting.event_id
+    )?);
+    assert_eq!(total_rows(&mut admin, t)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn event_quarantined_is_recorded_and_reading_writes_nothing() -> TestResult {
+    let t = 0x36;
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    let mut worker = connect_worker()?;
+    let held = inbox_row(t, 1);
+    let quarantined = AdmittedEvent {
+        decision: Decision::Quarantine,
+        inbox: &held,
+        new_device_head: Some(Hash32::from_bytes([1; 32])),
+        reversal_of: None,
+        quarantine_reason: Some(QuarantineReason::RevokedOrStaleDevice),
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &session, &quarantined)?,
+        ApplyOutcome::Quarantined
+    );
+
+    let before = total_rows(&mut admin, t)?;
+    assert!(event_already_recorded(
+        &mut worker,
+        &session,
+        &held.event_id
+    )?);
+    assert_eq!(total_rows(&mut admin, t)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn absent_event_is_false_even_with_ledger_pending_and_quarantine_rows() -> TestResult {
+    let t = 0x37;
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    let mut worker = connect_worker()?;
+
+    let applied = inbox_row(t, 1);
+    applied_to_ledger(&mut worker, &session, &applied, &journal(t, 1))?;
+
+    let held = inbox_row(t, 2);
+    let quarantined = AdmittedEvent {
+        decision: Decision::Quarantine,
+        inbox: &held,
+        new_device_head: Some(Hash32::from_bytes([2; 32])),
+        reversal_of: None,
+        quarantine_reason: Some(QuarantineReason::RevokedOrStaleDevice),
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &session, &quarantined)?,
+        ApplyOutcome::Quarantined
+    );
+
+    let waiting = inbox_row(t, 3);
+    let pending = AdmittedEvent {
+        decision: Decision::PendingCausal,
+        inbox: &waiting,
+        new_device_head: Some(Hash32::from_bytes([3; 32])),
+        reversal_of: Some(EventId::from_bytes(id(KIND_EVENT, t, 0, 99))),
+        quarantine_reason: None,
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &session, &pending)?,
+        ApplyOutcome::PendingRecorded
+    );
+
+    let missing = id(KIND_EVENT, t, 0, 77);
+    assert!(event_already_recorded(
+        &mut worker,
+        &session,
+        &applied.event_id
+    )?);
+    assert!(event_already_recorded(
+        &mut worker,
+        &session,
+        &held.event_id
+    )?);
+    assert!(event_already_recorded(
+        &mut worker,
+        &session,
+        &waiting.event_id
+    )?);
+    assert!(!event_already_recorded(&mut worker, &session, &missing)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn pending_and_quarantined_events_of_another_tenant_are_not_visible() -> TestResult {
+    let (t1, t2) = (0x38, 0x39);
+    let mut admin = connect_superuser()?;
+    let first = seed_tenant(&mut admin, t1)?;
+    let second = seed_tenant(&mut admin, t2)?;
+    let mut worker = connect_worker()?;
+
+    let waiting = inbox_row(t1, 1);
+    let pending = AdmittedEvent {
+        decision: Decision::PendingCausal,
+        inbox: &waiting,
+        new_device_head: Some(Hash32::from_bytes([1; 32])),
+        reversal_of: Some(EventId::from_bytes(id(KIND_EVENT, t1, 0, 99))),
+        quarantine_reason: None,
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &first, &pending)?,
+        ApplyOutcome::PendingRecorded
+    );
+
+    let held = inbox_row(t1, 2);
+    let quarantined = AdmittedEvent {
+        decision: Decision::Quarantine,
+        inbox: &held,
+        new_device_head: Some(Hash32::from_bytes([2; 32])),
+        reversal_of: None,
+        quarantine_reason: Some(QuarantineReason::RevokedOrStaleDevice),
+        rows: &[],
+    };
+    assert_eq!(
+        apply(&mut worker, &first, &quarantined)?,
+        ApplyOutcome::Quarantined
+    );
+
+    assert!(event_already_recorded(
+        &mut worker,
+        &first,
+        &waiting.event_id
+    )?);
+    assert!(event_already_recorded(&mut worker, &first, &held.event_id)?);
+    assert!(!event_already_recorded(
+        &mut worker,
+        &second,
+        &waiting.event_id
+    )?);
+    assert!(!event_already_recorded(
+        &mut worker,
+        &second,
+        &held.event_id
+    )?);
     Ok(())
 }

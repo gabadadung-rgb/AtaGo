@@ -15,7 +15,7 @@ use crate::batch_ports::{RejectLog, ServerClock};
 use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
 use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
-use crate::lookup_event::read_event_in_ledger;
+use crate::lookup_event::read_event_already_recorded;
 use crate::owner_keys::TrustedOwnerKeys;
 use crate::pending_reprocess::reprocess_pendings_for;
 use crate::pending_sweep::{sweep_orphan_pendings, SweepReport};
@@ -127,7 +127,7 @@ fn decide_and_finish(
     row: &InboxRow,
     deps: &BatchDeps<'_>,
 ) -> Result<EventResult, WorkerError> {
-    if let Some(done) = finish_if_already_in_ledger(client, session, worker_id, row, deps)? {
+    if let Some(done) = finish_if_already_recorded(client, session, worker_id, row, deps)? {
         return Ok(done);
     }
     let material = match read_material(client, session, row, deps.owner_keys)? {
@@ -149,17 +149,18 @@ fn decide_and_finish(
     }
 }
 
-/// SAD 7.3 item 5 before `admit()` (ADR-0090). A row whose event is already in the ledger was
-/// applied by a worker that stopped before marking it. It is finished as `AlreadyApplied`:
-/// no `admit()`, no seal, no apply, no reject log. A failing lookup is never read as "absent".
-fn finish_if_already_in_ledger(
+/// SAD 7.3 item 5 before `admit()` (ADR-0090). A row whose event is already in the ledger,
+/// pending causal queue, or quarantine was recorded by a worker that stopped before marking it.
+/// It is finished as `AlreadyApplied`: no `admit()`, no seal, no apply, no reject log. A failing
+/// lookup is never read as "absent".
+fn finish_if_already_recorded(
     client: &mut Client,
     session: &WorkerSession,
     worker_id: &str,
     row: &InboxRow,
     deps: &BatchDeps<'_>,
 ) -> Result<Option<EventResult>, WorkerError> {
-    match event_already_in_ledger(client, session, row)? {
+    match event_already_recorded(client, session, row)? {
         Ok(false) => Ok(None),
         Ok(true) => {
             let mark = mark_done(client, session, worker_id, row, deps.clock)?;
@@ -175,13 +176,13 @@ fn finish_if_already_in_ledger(
 }
 
 /// Read-only lookup in a fresh transaction, with the same error split as `read_material`.
-fn event_already_in_ledger(
+fn event_already_recorded(
     client: &mut Client,
     session: &WorkerSession,
     row: &InboxRow,
 ) -> Result<Result<bool, WorkerError>, WorkerError> {
     let mut tx = begin_worker_tx(client, session)?;
-    let result = read_event_in_ledger(&mut tx, &row.event_id);
+    let result = read_event_already_recorded(&mut tx, &row.event_id);
     match &result {
         Ok(_) => tx.commit()?,
         Err(_) => tx.rollback()?,

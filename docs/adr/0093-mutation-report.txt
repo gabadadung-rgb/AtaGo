@@ -1,0 +1,17 @@
+=== Laporan Uji Mutasi atago-vault-sql (ADR-0093, Irisan 4E-3b) ===
+[VSQ01] KILLED        | crates/atago-vault-sql/src/guarded.rs | record() menghapus DB dan kunci saat vault terkunci
+[VSQ02] KILLED        | crates/atago-vault-sql/src/guarded.rs | purge_secrets() ikut menghapus kunci aktor dan ML-DSA dari RAM
+[VSQ03] KILLED        | crates/atago-vault-sql/src/guarded.rs | open_verified() menginisialisasi dan memverifikasi device_id di local_meta
+[VSQ04] KILLED        | crates/atago-vault-sql/src/guarded.rs | sync_lock() menutup koneksi, kunci aktor, dan ML-DSA saat terkunci
+[VSQ05] KILLED        | crates/atago-vault-sql/src/record.rs | validate_step_up_actor() menolak approver sama dengan aktor
+[VSQ06] KILLED        | crates/atago-vault-sql/src/record.rs | verify_stored_device_id() menolak device_id berbeda dari local_meta
+[VSQ07] KILLED        | crates/atago-vault-sql/src/record.rs | record_signed() menolak timestamp negatif
+[VSQ08] KILLED        | crates/atago-vault-sql/src/record.rs | commit_records() memperbarui device_head di local_meta
+[VSQ09] KILLED        | crates/atago-vault-sql/src/record.rs | commit_records() menambahkan antrean ke sync_outbox
+[VSQ10] KILLED        | crates/atago-vault-sql/src/lib.rs | LocalDb::open() menerapkan kunci enkripsi SQLCipher
+[VSQ11] KILLED        | crates/atago-vault-sql/src/guarded.rs | GuardedDb::open() menolak device_id ML-DSA berbeda dari device_id sesi
+[VSQ12] KILLED        | crates/atago-vault-sql/src/record.rs | encode_envelope() menyandikan sig_mldsa65 nyata, bukan nol
+[VSQ13] KILLED        | crates/atago-vault-sql/src/record.rs | sign_all() menandatangani preimage perangkat dengan ML-DSA-65 + entropi
+[VSQ14] KILLED        | crates/atago-vault-sql/src/record.rs | load_existing_mldsa_signer() gagal tertutup dengan DeviceMldsaKeyUnavailable saat blob hilang
+[VSQ15] KILLED        | crates/atago-vault-sql/src/record.rs | provision_mldsa_signer() menyimpan blob ML-DSA-65 terbungkus DEK ke local_meta
+TOTAL=15 KILLED=15 SURVIVED=0 COMPILE_ERROR=0

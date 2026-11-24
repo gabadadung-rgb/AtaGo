@@ -162,7 +162,8 @@ fn note_if_stuck(
     if !matches!(result, PendingResult::Stuck(_)) {
         return Ok(None);
     }
-    match note_attempt(client, session, &row.event_id, deps.clock.now_micros()) {
+    let now = deps.clock.now_micros()?;
+    match note_attempt(client, session, &row.event_id, now) {
         Ok(()) => Ok(None),
         Err(error) if is_batch_fatal(&error) => Err(error),
         Err(error) => Ok(Some(error)),
@@ -235,7 +236,7 @@ fn reprocess_one(
     };
     let ctx = AdmitContext {
         registry: deps.registry,
-        clock_now_micros: deps.clock.now_micros(),
+        clock_now_micros: deps.clock.now_micros()?,
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     match plan_disposition_for_reprocess(decision, &inbox) {

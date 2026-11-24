@@ -277,8 +277,8 @@ fn signer() -> TestSigner {
 struct FixedClock(Cell<i64>);
 
 impl ServerClock for FixedClock {
-    fn now_micros(&self) -> i64 {
-        self.0.get()
+    fn now_micros(&self) -> Result<i64, atago_admit::error::WorkerError> {
+        Ok(self.0.get())
     }
 }
 

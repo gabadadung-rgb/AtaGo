@@ -293,8 +293,8 @@ impl SealSigner for TestSigner {
 struct FixedClock(Cell<i64>);
 
 impl ServerClock for FixedClock {
-    fn now_micros(&self) -> i64 {
-        self.0.get()
+    fn now_micros(&self) -> Result<i64, atago_admit::error::WorkerError> {
+        Ok(self.0.get())
     }
 }
 
@@ -1054,4 +1054,188 @@ fn the_sweep_ignores_an_orphan_when_only_some_other_event_is_in_the_ledger() -> 
     assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 1);
     assert_eq!(attempt_marks(&mut admin)?, vec![None]);
     Ok(())
+}
+
+/// A clock that fails on exactly one read (counted from 1) and answers `now` on every other.
+/// Failing on one read only matters: a swallowed error at that read cannot hide behind a
+/// later failure (ADR-0088).
+struct FlakyClock {
+    now: i64,
+    fail_at: Option<usize>,
+    reads: Cell<usize>,
+}
+
+impl ServerClock for FlakyClock {
+    fn now_micros(&self) -> Result<i64, WorkerError> {
+        let read = self.reads.get() + 1;
+        self.reads.set(read);
+        if self.fail_at == Some(read) {
+            return Err(WorkerError::ClockUnavailable);
+        }
+        Ok(self.now)
+    }
+}
+
+type ClockSetup = fn(
+    &mut Client,
+    &mut Client,
+    &WorkerSession,
+    &Harness,
+) -> Result<i64, Box<dyn std::error::Error>>;
+
+type ClockCheck = fn(&mut Client, &atago_admit::process_batch::BatchReport) -> TestResult;
+
+struct PassRun {
+    outcome: Result<atago_admit::process_batch::BatchReport, WorkerError>,
+    reads: usize,
+    admin: Client,
+}
+
+fn run_pass_with_clock(
+    tag: u8,
+    setup: ClockSetup,
+    fail_at: Option<usize>,
+) -> Result<PassRun, Box<dyn std::error::Error>> {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, tag)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    let now = setup(&mut admin, &mut worker, &session, &h)?;
+    let clock = FlakyClock {
+        now,
+        fail_at,
+        reads: Cell::new(0),
+    };
+    let deps = BatchDeps {
+        owner_keys: &h.keys,
+        signer: &h.signer,
+        registry: &h.registry,
+        clock: &clock,
+        log: &h.log,
+    };
+    let outcome = process_batch(&mut worker, &session, WORKER_ID, &deps);
+    Ok(PassRun {
+        outcome,
+        reads: clock.reads.get(),
+        admin,
+    })
+}
+
+/// Runs the scenario once with a healthy clock, then once per clock read with exactly that
+/// read failing. Every one of those passes must stop with `ClockUnavailable`.
+fn every_clock_read_is_batch_fatal(
+    tag: u8,
+    min_reads: usize,
+    setup: ClockSetup,
+    check: ClockCheck,
+) -> TestResult {
+    let mut base = run_pass_with_clock(tag, setup, None)?;
+    let report = base
+        .outcome
+        .map_err(|error| format!("the baseline pass failed: {error:?}"))?;
+    check(&mut base.admin, &report)?;
+    let reads = base.reads;
+    assert!(
+        reads >= min_reads,
+        "the scenario must reach every clock reader: {reads} reads, expected at least {min_reads}"
+    );
+    for k in 1..=reads {
+        let run = run_pass_with_clock(tag, setup, Some(k))?;
+        match run.outcome {
+            Err(WorkerError::ClockUnavailable) => {}
+            other => {
+                return Err(format!(
+                    "a failing clock read {k} of {reads} must stop the pass, got {other:?}"
+                )
+                .into())
+            }
+        }
+    }
+    Ok(())
+}
+
+fn setup_applicable_orphan(
+    admin: &mut Client,
+    worker: &mut Client,
+    session: &WorkerSession,
+    h: &Harness,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    park_r91(admin, worker, session, h)?;
+    seed_ledger_event(admin, worker, session, h, parent_id()?, None, 8)?;
+    Ok(h.clock.0.get())
+}
+
+fn setup_stuck_orphan(
+    admin: &mut Client,
+    worker: &mut Client,
+    session: &WorkerSession,
+    h: &Harness,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    park_r91(admin, worker, session, h)?;
+    seed_ledger_event(admin, worker, session, h, parent_id()?, None, 9)?;
+    Ok(production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US)
+}
+
+fn setup_new_inbox_row(
+    admin: &mut Client,
+    _worker: &mut Client,
+    _session: &WorkerSession,
+    h: &Harness,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    insert_inbox_row(admin, &r91_inbox()?, RECEIVED_US)?;
+    Ok(h.clock.0.get())
+}
+
+fn check_orphan_applied(
+    _admin: &mut Client,
+    report: &atago_admit::process_batch::BatchReport,
+) -> TestResult {
+    assert_eq!(report.sweep.reports.len(), 1);
+    assert_eq!(report.sweep.reports[0].result, PendingResult::Applied);
+    Ok(())
+}
+
+fn check_orphan_marked(
+    admin: &mut Client,
+    report: &atago_admit::process_batch::BatchReport,
+) -> TestResult {
+    assert_eq!(report.sweep.reports.len(), 1);
+    assert_eq!(report.sweep.reports[0].mark_error, None);
+    let at = production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US;
+    assert_eq!(attempt_marks(admin)?, vec![Some(at)]);
+    Ok(())
+}
+
+fn check_new_row_parked(
+    _admin: &mut Client,
+    report: &atago_admit::process_batch::BatchReport,
+) -> TestResult {
+    assert_eq!(report.claimed, 1);
+    assert!(matches!(
+        report.events.first().map(|event| &event.result),
+        Some(EventResult::Done {
+            completion: Completion::PendingRecorded,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn every_clock_read_is_batch_fatal_when_an_orphan_is_applied() -> TestResult {
+    every_clock_read_is_batch_fatal(48, 3, setup_applicable_orphan, check_orphan_applied)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn every_clock_read_is_batch_fatal_when_an_orphan_stays_stuck() -> TestResult {
+    every_clock_read_is_batch_fatal(49, 4, setup_stuck_orphan, check_orphan_marked)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn every_clock_read_is_batch_fatal_when_a_new_inbox_row_is_processed() -> TestResult {
+    every_clock_read_is_batch_fatal(50, 4, setup_new_inbox_row, check_new_row_parked)
 }

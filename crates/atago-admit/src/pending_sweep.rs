@@ -115,7 +115,8 @@ pub fn sweep_orphan_pendings(
         reports: Vec::new(),
         sweep_error: None,
     };
-    let Some(cutoff) = sweep_cutoff(deps.clock.now_micros()) else {
+    let now = deps.clock.now_micros()?;
+    let Some(cutoff) = sweep_cutoff(now) else {
         return Ok(none);
     };
     let pending = match list_due(client, session, cutoff) {

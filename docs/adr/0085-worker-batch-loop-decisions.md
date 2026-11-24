@@ -64,3 +64,5 @@ nasib baris yang tidak dapat diselesaikan dan tidak menetapkan tempat kode tolak
   konkuren tetap hijau). Penjaganya aturan SAD 7.2 (satu proses per tenant), bukan SQL.
 - Segel (SAD 4.4) tidak mencakup `p_new_device_head`; worker yang diambil alih dapat
   menggeser kepala perangkat. Dicatat, tidak diubah (kontrak beku).
+
+Diperbarui oleh ADR-0088: `ClockUnavailable` ditambahkan ke daftar galat batch-fatal (butir 6), dan implementasi produksi `RejectLog` dan `ServerClock` tersedia (belum dipasang oleh biner mana pun).

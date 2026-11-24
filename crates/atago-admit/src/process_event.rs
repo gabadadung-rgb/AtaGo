@@ -161,5 +161,6 @@ pub fn is_batch_fatal(error: &WorkerError) -> bool {
             | WorkerError::InvalidWorkerId
             | WorkerError::DatabaseUnavailable
             | WorkerError::DatabasePermissionDenied
+            | WorkerError::ClockUnavailable
     )
 }

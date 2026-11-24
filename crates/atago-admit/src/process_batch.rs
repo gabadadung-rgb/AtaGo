@@ -93,7 +93,7 @@ fn claim_step(
     worker_id: &str,
     clock: &dyn ServerClock,
 ) -> Result<Vec<InboxRow>, WorkerError> {
-    let now = clock.now_micros();
+    let now = clock.now_micros()?;
     let stale = stale_before_micros(now).ok_or(WorkerError::InvalidDatabaseValue)?;
     let mut tx = begin_worker_tx(client, session)?;
     let rows = claim_batch(&mut tx, worker_id, now, stale)?;
@@ -132,7 +132,7 @@ fn decide_and_finish(
     };
     let ctx = AdmitContext {
         registry: deps.registry,
-        clock_now_micros: deps.clock.now_micros(),
+        clock_now_micros: deps.clock.now_micros()?,
     };
     let decision = admit(&build_admit_input(row, &material, &ctx));
     let disposition = match plan_disposition(decision, row) {
@@ -262,7 +262,7 @@ fn mark_done(
     row: &InboxRow,
     clock: &dyn ServerClock,
 ) -> Result<MarkOutcome, WorkerError> {
-    let now = clock.now_micros();
+    let now = clock.now_micros()?;
     let mut tx = begin_worker_tx(client, session)?;
     let outcome = mark_processed(&mut tx, &row.event_id, worker_id, now)?;
     tx.commit()?;

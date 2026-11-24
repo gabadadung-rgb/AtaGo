@@ -30,6 +30,11 @@ pub enum WorkerError {
     AdmissionInconsistent,
     /// Pending-causal reprocessing exceeded `MAX_REPROCESS_DEPTH` (ADR-0078).
     ReprocessDepthExceeded,
+    /// The server clock could not be read as microseconds since the Unix epoch (ADR-0088).
+    /// Every decision depends on the clock, so this halts the whole batch.
+    ClockUnavailable,
+    /// The reject code could not be written to the log (ADR-0085 D1). The row is not marked.
+    RejectLogFailed,
 }
 
 impl fmt::Display for WorkerError {
@@ -92,6 +97,14 @@ impl fmt::Display for WorkerError {
             Self::ReprocessDepthExceeded => write!(
                 f,
                 "Proses ulang event pending melebihi batas kedalaman. Sebagian event pending tetap menunggu."
+            ),
+            Self::ClockUnavailable => write!(
+                f,
+                "Waktu dari jam server belum dapat dibaca, sehingga proses dihentikan. Silakan coba lagi."
+            ),
+            Self::RejectLogFailed => write!(
+                f,
+                "Kode penolakan belum dapat dicatat, sehingga event belum ditandai selesai. Silakan coba lagi."
             ),
         }
     }

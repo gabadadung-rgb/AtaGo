@@ -34,6 +34,7 @@ pub mod pg_error;
 pub mod process;
 pub mod process_batch;
 pub mod process_event;
+pub mod reject_log;
 pub mod retry;
 pub mod session;
 pub mod signer;

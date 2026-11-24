@@ -3,12 +3,14 @@
 
 use atago_core::decision::RejectCode;
 
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
+
 use crate::error::WorkerError;
 
 /// Wall clock for `claimed_at`, the stale cutoff, `processed_at`, and `clock_now_micros`.
 /// Production must supply server time only (SAD 5 #9, SAD 5.5).
 pub trait ServerClock {
-    fn now_micros(&self) -> i64;
+    fn now_micros(&self) -> Result<i64, WorkerError>;
 }
 
 /// Records a reject code before the row is marked processed (SAD 7.3 item 2, keputusan 1 = A).
@@ -28,10 +30,17 @@ pub trait RejectLog {
 pub struct SystemClock;
 
 impl ServerClock for SystemClock {
-    fn now_micros(&self) -> i64 {
-        let elapsed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
+    fn now_micros(&self) -> Result<i64, WorkerError> {
+        micros_from_system_time(SystemTime::now().duration_since(UNIX_EPOCH))
     }
+}
+
+/// Converts the time since the Unix epoch into microseconds. A clock before the epoch, or one
+/// beyond `i64`, is an error: an invented value would make `CLOCK_DRIFT` reject valid events
+/// for good (SAD 7.3 item 2). Never clamps and never falls back to zero (ADR-0088).
+pub fn micros_from_system_time(
+    since_epoch: Result<Duration, SystemTimeError>,
+) -> Result<i64, WorkerError> {
+    let elapsed = since_epoch.map_err(|_| WorkerError::ClockUnavailable)?;
+    i64::try_from(elapsed.as_micros()).map_err(|_| WorkerError::ClockUnavailable)
 }

@@ -49,7 +49,9 @@ pub struct AdmittedEvent<'a> {
     pub decision: Decision,
     pub inbox: &'a InboxRow,
     /// `next_device_head` of this event (ADR-0004), sent as `p_new_device_head`.
-    pub new_device_head: Hash32,
+    /// `Some` on the normal path; `None` during pending-causal reprocess (ADR-0078),
+    /// where the device head is already at its final position and must not be written.
+    pub new_device_head: Option<Hash32>,
     pub reversal_of: Option<EventId>,
     /// `Some` exactly when `decision` is `Quarantine`.
     pub quarantine_reason: Option<QuarantineReason>,
@@ -128,7 +130,10 @@ fn call_apply_admitted(
     let event_id: &[u8] = &inbox.event_id;
     let prev: &[u8] = sealed.prev.as_bytes();
     let hash: &[u8] = sealed.hash.as_bytes();
-    let head: &[u8] = event.new_device_head.as_bytes();
+    let head: Option<&[u8]> = event
+        .new_device_head
+        .as_ref()
+        .map(|h| h.as_bytes().as_slice());
     let payload: &[u8] = &inbox.payload;
     let reversal: Option<&[u8]> = event
         .reversal_of

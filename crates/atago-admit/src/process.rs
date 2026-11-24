@@ -5,11 +5,15 @@
 
 use postgres::Client;
 
-use crate::apply::{apply_once, AdmittedEvent};
+use crate::apply::{apply_once, AdmittedEvent, QuarantineReason};
+use crate::apply_plan::{plan_as_quarantine, ApplyPlan, Disposition};
+use crate::inbox::InboxRow;
 use crate::outcome::{ApplyFailure, ApplyOutcome};
+use crate::process_event::StuckReason;
 use crate::retry::apply_with_retry;
 use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
+use crate::unique::UniqueViolationKind;
 
 fn attempt_in_new_tx(
     client: &mut Client,
@@ -40,4 +44,31 @@ pub fn apply_event_with_retry(
     signer: &dyn SealSigner,
 ) -> Result<ApplyOutcome, ApplyFailure> {
     apply_with_retry(|_retries_done| attempt_in_new_tx(client, session, event, signer))
+}
+
+/// The plan that was finally applied, and what applying it returned.
+pub type FallbackOutcome = (Disposition, Result<ApplyOutcome, ApplyFailure>);
+
+/// Applies `plan`; a second reversal of one parent is retried once as QUARANTINE with reason
+/// `DUPLICATE_REVERSAL` (ADR-0041). It never enters the chain-fork retry loop. Shared by the
+/// normal path and pending-causal reprocessing so the rule lives in one place.
+pub fn apply_with_duplicate_reversal_fallback(
+    client: &mut Client,
+    session: &WorkerSession,
+    inbox: &InboxRow,
+    plan: &ApplyPlan,
+    signer: &dyn SealSigner,
+) -> Result<FallbackOutcome, StuckReason> {
+    let first = apply_event_with_retry(client, session, &plan.as_admitted(inbox), signer);
+    let is_duplicate = matches!(
+        &first,
+        Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal))
+    );
+    if !is_duplicate {
+        return Ok((Disposition::Apply(plan.clone()), first));
+    }
+    let quarantine = plan_as_quarantine(plan, QuarantineReason::DuplicateReversal)
+        .map_err(|_| StuckReason::AdmissionInconsistent)?;
+    let retried = apply_event_with_retry(client, session, &quarantine.as_admitted(inbox), signer);
+    Ok((Disposition::Apply(quarantine), retried))
 }

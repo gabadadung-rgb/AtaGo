@@ -59,7 +59,7 @@ fn optional_array<const N: usize>(
     bytes.map(fixed_bytes::<N>).transpose()
 }
 
-fn decode_inbox_row(row: &Row) -> Result<InboxRow, WorkerError> {
+pub(crate) fn decode_inbox_row(row: &Row) -> Result<InboxRow, WorkerError> {
     let tenant_id = required_array::<16>(row, 0)?;
     let event_id = required_array::<16>(row, 1)?;
     let device_id = required_array::<16>(row, 2)?;
@@ -271,5 +271,35 @@ pub fn mark_processed(
         Ok(MarkOutcome::Marked)
     } else {
         Ok(MarkOutcome::NotUpdated)
+    }
+}
+
+/// Reads the full inbox row of one event in the verified tenant. `None` means "not found".
+/// Used by pending-causal reprocessing (ADR-0078) to recover the original signatures.
+pub fn read_inbox_by_event_id(
+    tx: &mut VerifiedTx<'_>,
+    event_id: &[u8; 16],
+) -> Result<Option<InboxRow>, WorkerError> {
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let event_bytes: &[u8] = event_id;
+
+    let row = tx
+        .transaction()
+        .query_opt(
+            "SELECT uuid_send(tenant_id), uuid_send(event_id), uuid_send(device_id), \
+                    device_prev_hash, occurred_at_us, payload, \
+                    sig_ed25519, sig_mldsa65, sig_actor_ed25519, \
+                    uuid_send(approver_actor_id), sig_approver_ed25519 \
+             FROM atago.sync_inbox \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&tenant_bytes, &event_bytes],
+        )
+        .map_err(|error| map_pg_error(&error))?;
+
+    match row {
+        Some(row) => decode_inbox_row(&row).map(Some),
+        None => Ok(None),
     }
 }

@@ -129,7 +129,7 @@ fn admit_ledger_fills_rows_and_the_device_head() -> TestResult {
     let inbox = inbox_with(payload(None, true)?);
     let plan = plan_of(Decision::AdmitLedger, &inbox)?;
     assert_eq!(plan.decision, Decision::AdmitLedger);
-    assert_eq!(plan.new_device_head, expected_head(&inbox)?);
+    assert_eq!(plan.new_device_head, Some(expected_head(&inbox)?));
     assert_eq!(plan.reversal_of, None);
     assert_eq!(plan.quarantine_reason, None);
     assert_eq!(
@@ -205,7 +205,7 @@ fn pending_causal_keeps_the_parent_and_no_rows() -> TestResult {
     assert_eq!(plan.reversal_of, Some(EventId::from_bytes(PARENT)));
     assert!(plan.rows.is_empty());
     assert_eq!(plan.quarantine_reason, None);
-    assert_eq!(plan.new_device_head, expected_head(&inbox)?);
+    assert_eq!(plan.new_device_head, Some(expected_head(&inbox)?));
     Ok(())
 }
 
@@ -229,7 +229,7 @@ fn quarantine_has_the_device_reason_and_no_rows() -> TestResult {
         Some(QuarantineReason::RevokedOrStaleDevice)
     );
     assert!(plan.rows.is_empty());
-    assert_eq!(plan.new_device_head, expected_head(&inbox)?);
+    assert_eq!(plan.new_device_head, Some(expected_head(&inbox)?));
     Ok(())
 }
 

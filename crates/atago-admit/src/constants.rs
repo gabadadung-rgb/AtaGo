@@ -21,3 +21,13 @@ pub const MAX_CHAIN_RETRIES: u8 = 8;
 /// Wait between polls when the inbox is empty, in milliseconds.
 /// TODO(spec): the SAD gives no number. A starting value, to be tuned with real load.
 pub const POLL_INTERVAL_MS: u64 = 1_000;
+
+/// Most nested pending-causal reprocessings triggered by one `Applied` event (ADR-0078).
+/// A real chain is 2-3 levels; 8 is a safety bound against a pathological loop.
+pub const MAX_REPROCESS_DEPTH: u8 = 8;
+
+/// True while a reprocess chain may go one level deeper. Levels 0 to `MAX_REPROCESS_DEPTH - 1`
+/// are allowed, so a chain has at most `MAX_REPROCESS_DEPTH` levels (ADR-0078).
+pub const fn depth_allowed(depth: u8) -> bool {
+    depth < MAX_REPROCESS_DEPTH
+}

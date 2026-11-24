@@ -317,7 +317,7 @@ fn applied_to_ledger(
     let event = AdmittedEvent {
         decision: Decision::AdmitLedger,
         inbox,
-        new_device_head: Hash32::from_bytes([inbox.event_id[15]; 32]),
+        new_device_head: Some(Hash32::from_bytes([inbox.event_id[15]; 32])),
         reversal_of: None,
         quarantine_reason: None,
         rows,
@@ -552,7 +552,7 @@ fn parent_only_quarantined_or_only_pending_is_not_found() -> TestResult {
     let quarantined = AdmittedEvent {
         decision: Decision::Quarantine,
         inbox: &held,
-        new_device_head: Hash32::from_bytes([1; 32]),
+        new_device_head: Some(Hash32::from_bytes([1; 32])),
         reversal_of: None,
         quarantine_reason: Some(QuarantineReason::RevokedOrStaleDevice),
         rows: &[],
@@ -566,7 +566,7 @@ fn parent_only_quarantined_or_only_pending_is_not_found() -> TestResult {
     let pending = AdmittedEvent {
         decision: Decision::PendingCausal,
         inbox: &waiting,
-        new_device_head: Hash32::from_bytes([2; 32]),
+        new_device_head: Some(Hash32::from_bytes([2; 32])),
         reversal_of: Some(EventId::from_bytes(id(KIND_EVENT, t, 0, 99))),
         quarantine_reason: None,
         rows: &[],

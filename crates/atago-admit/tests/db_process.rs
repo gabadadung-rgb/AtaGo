@@ -431,6 +431,7 @@ fn reject_unregistered_type_logs_then_marks() -> TestResult {
         EventResult::Done {
             completion: Completion::Rejected(RejectCode::UnknownType),
             mark: MarkOutcome::Marked,
+            ..
         } => {}
         other => return Err(format!("unexpected: {other:?}").into()),
     }
@@ -510,6 +511,7 @@ fn c1_success_applies_and_moves_both_heads() -> TestResult {
         EventResult::Done {
             completion: Completion::Applied,
             mark: MarkOutcome::Marked,
+            ..
         } => {}
         other => return Err(format!("unexpected: {other:?}").into()),
     }
@@ -591,6 +593,7 @@ fn r91_pending_recorded_and_head_moved() -> TestResult {
         EventResult::Done {
             completion: Completion::PendingRecorded,
             mark: MarkOutcome::Marked,
+            ..
         } => {}
         other => return Err(format!("unexpected: {other:?}").into()),
     }
@@ -679,6 +682,7 @@ fn c1_quarantined_when_device_revoked_and_head_moved() -> TestResult {
         EventResult::Done {
             completion: Completion::Quarantined,
             mark: MarkOutcome::Marked,
+            ..
         } => {}
         other => return Err(format!("unexpected: {other:?}").into()),
     }

@@ -20,6 +20,25 @@ pub enum Completion {
     Quarantined,
 }
 
+/// Result of one pending-causal reprocessing (ADR-0078).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingResult {
+    Applied,
+    Quarantined,
+    Stuck(StuckReason),
+}
+
+/// Report of one pending, with any nested pendings it triggered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEventReport {
+    pub event_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub result: PendingResult,
+    pub cascaded: Vec<PendingEventReport>,
+    /// Why the cascade below this pending could not be completed (never swallowed).
+    pub cascade_error: Option<WorkerError>,
+}
+
 /// Why the row was not finished and must not be marked processed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StuckReason {
@@ -31,8 +50,6 @@ pub enum StuckReason {
     NoJournalRows,
     /// `entry_id` collides across events (ADR-0040 item 3, keputusan 7).
     EntryIdCollision,
-    /// A second reversal of one parent (ADR-0041, out of this slice; classified for 6E).
-    DuplicateReversal,
     /// Every chain retry ended in a fork (SAD 7.3 item 4).
     RetriesExhausted,
     /// The worker refused the event before the database (`validate_event`).
@@ -43,6 +60,10 @@ pub enum StuckReason {
     ApplyOther,
     /// The reject log failed, so the row was not marked processed.
     LogFailed(WorkerError),
+    /// A pending event was rejected when reprocessed (ADR-0078, keputusan Celah 2 = A). The
+    /// pending row stays and nothing is logged as a final reject: a permanent REJECT here
+    /// would break the device chain, which already moved past this event (ADR-0083).
+    ReprocessRejected(RejectCode),
 }
 
 /// Result of one inbox row.
@@ -52,6 +73,11 @@ pub enum EventResult {
     Done {
         completion: Completion,
         mark: MarkOutcome,
+        /// Pendings reprocessed because this event became `Applied` (ADR-0078).
+        /// Empty for every non-`Applied` result.
+        replayed_pending: Vec<PendingEventReport>,
+        /// Why the reprocessing of pendings could not run at all (never swallowed).
+        reprocess_error: Option<WorkerError>,
     },
     /// The row is stuck and was not marked. Its device is halted for the rest of the pass.
     Stuck(StuckReason),
@@ -99,7 +125,9 @@ pub fn completion_from_apply(
             Err(StuckReason::EntryIdCollision)
         }
         Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal)) => {
-            Err(StuckReason::DuplicateReversal)
+            // finish_apply in process_batch retries this as QUARANTINE before calling us.
+            // Reaching here means the retry failed; treat as inconsistent.
+            Err(StuckReason::AdmissionInconsistent)
         }
         Err(ApplyFailure::Unique(UniqueViolationKind::ChainFork)) => {
             Err(StuckReason::AdmissionInconsistent)

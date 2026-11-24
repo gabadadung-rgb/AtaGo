@@ -16,9 +16,11 @@ use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
 use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
 use crate::owner_keys::TrustedOwnerKeys;
-use crate::process::apply_event_with_retry;
+use crate::pending_reprocess::reprocess_pendings_for;
+use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_event::{
-    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult, StuckReason,
+    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult,
+    PendingEventReport, StuckReason,
 };
 use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
@@ -46,6 +48,9 @@ pub struct BatchReport {
     pub claimed: usize,
     pub events: Vec<EventReport>,
 }
+
+/// Pendings reprocessed after an `Applied` event, and why that could not run, if it could not.
+type Replay = (Vec<PendingEventReport>, Option<WorkerError>);
 
 /// One pass: claim up to `CLAIM_BATCH_LIMIT` rows and process them. `Err` means the batch
 /// was aborted at the session or connection level; the caller retries after `POLL_INTERVAL_MS`.
@@ -132,7 +137,7 @@ fn decide_and_finish(
 
 /// Read-only pass: gather via a fresh transaction. On `Err` from begin/commit/rollback the
 /// session is broken and the whole batch aborts. On `Err` from gather, only this event is stuck.
-fn read_material(
+pub(crate) fn read_material(
     client: &mut Client,
     session: &WorkerSession,
     row: &InboxRow,
@@ -179,6 +184,8 @@ fn finish_reject(
     Ok(EventResult::Done {
         completion: Completion::Rejected(code),
         mark,
+        replayed_pending: Vec::new(),
+        reprocess_error: None,
     })
 }
 
@@ -199,14 +206,43 @@ fn finish_apply(
     if let Err(reason) = check_journal_rows(disposition) {
         return Ok(EventResult::Stuck(reason));
     }
-    let event = plan.as_admitted(row);
-    let result = apply_event_with_retry(client, session, &event, deps.signer);
-    let completion = match completion_from_apply(disposition, result) {
+    let applied = apply_with_duplicate_reversal_fallback(client, session, row, plan, deps.signer);
+    let (effective, result) = match applied {
+        Ok(pair) => pair,
+        Err(reason) => return Ok(EventResult::Stuck(reason)),
+    };
+    let completion = match completion_from_apply(&effective, result) {
         Ok(c) => c,
         Err(reason) => return stuck_from_reason(reason),
     };
     let mark = mark_done(client, session, worker_id, row, deps.clock)?;
-    Ok(EventResult::Done { completion, mark })
+    let (replayed_pending, reprocess_error) =
+        replay_pendings(client, session, deps, &row.event_id, completion)?;
+    Ok(EventResult::Done {
+        completion,
+        mark,
+        replayed_pending,
+        reprocess_error,
+    })
+}
+
+/// ADR-0078: only an `Applied` event can release pendings. A batch-fatal error stops the pass;
+/// any other error is returned to the caller in the report instead of being dropped.
+fn replay_pendings(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    event_id: &[u8; 16],
+    completion: Completion,
+) -> Result<Replay, WorkerError> {
+    if !matches!(completion, Completion::Applied) {
+        return Ok((Vec::new(), None));
+    }
+    match reprocess_pendings_for(client, session, deps, event_id, 0) {
+        Ok(list) => Ok((list, None)),
+        Err(error) if is_batch_fatal(&error) => Err(error),
+        Err(error) => Ok((Vec::new(), Some(error))),
+    }
 }
 
 fn mark_done(

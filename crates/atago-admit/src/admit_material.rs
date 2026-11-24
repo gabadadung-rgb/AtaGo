@@ -11,7 +11,7 @@
 
 use atago_core::actor_record::ActorRecord;
 use atago_core::admit_stages_decide::ParentEvidence;
-use atago_core::ids::{ActorId, DeviceId, EventId};
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::payload_shape::decode_payload;
 use atago_core::reversal_check::extract_reversal_parent;
 
@@ -118,4 +118,15 @@ pub fn gather_material(
         approver,
         parent,
     })
+}
+
+/// Rule K1 (ADR-0078): a pending event passed check #8 when it was parked, and the stored device
+/// head has moved past it since (ADR-0083). Reprocessing must therefore give `admit()` the
+/// event's own `device_prev_hash` as the head, or #8 would reject a sound event for good.
+/// Only call this for an event listed in `pending_causal_events`.
+pub fn for_pending_reprocess(mut material: AdmitMaterial, inbox: &InboxRow) -> AdmitMaterial {
+    if let Some(found) = material.device.as_mut() {
+        found.head = Hash32::from_bytes(inbox.prev_hash);
+    }
+    material
 }

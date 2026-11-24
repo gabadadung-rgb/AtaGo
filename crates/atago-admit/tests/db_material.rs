@@ -327,7 +327,7 @@ fn applied_to_ledger(
     let event = AdmittedEvent {
         decision: Decision::AdmitLedger,
         inbox,
-        new_device_head: Hash32::from_bytes([inbox.event_id[15]; 32]),
+        new_device_head: Some(Hash32::from_bytes([inbox.event_id[15]; 32])),
         reversal_of: None,
         quarantine_reason: None,
         rows,

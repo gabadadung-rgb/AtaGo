@@ -23,8 +23,9 @@ use crate::inbox::InboxRow;
 pub struct ApplyPlan {
     /// Never `Decision::Reject`.
     pub decision: Decision,
-    /// `next_device_head` of this event (ADR-0004).
-    pub new_device_head: Hash32,
+    /// `Some` on the normal path. `None` during pending-causal reprocess (ADR-0078),
+    /// where the device head is already correct and must not be written again.
+    pub new_device_head: Option<Hash32>,
     pub reversal_of: Option<EventId>,
     /// `Some` exactly when `decision` is `Quarantine`.
     pub quarantine_reason: Option<QuarantineReason>,
@@ -93,11 +94,19 @@ fn rows_for(decision: Decision, root: &CborValue<'_>) -> Result<Vec<JournalRow>,
     extract_journal_rows(root).map_err(|_| inconsistent())
 }
 
-fn plan_apply(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, WorkerError> {
+fn plan_apply(
+    decision: Decision,
+    inbox: &InboxRow,
+    compute_head: bool,
+) -> Result<ApplyPlan, WorkerError> {
     let (root, _view) = decode_payload(&inbox.payload).map_err(|_| inconsistent())?;
     Ok(ApplyPlan {
         decision,
-        new_device_head: device_head_of(inbox)?,
+        new_device_head: if compute_head {
+            Some(device_head_of(inbox)?)
+        } else {
+            None
+        },
         reversal_of: reversal_for(decision, &root)?,
         quarantine_reason: (decision == Decision::Quarantine)
             .then_some(QuarantineReason::RevokedOrStaleDevice),
@@ -109,8 +118,44 @@ fn plan_apply(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, WorkerE
 // TODO(spec): `DUPLICATE_REVERSAL` is not detected here (ADR-0084 D2); an `ADMIT_LEDGER` with no
 // `body.entries` yields no rows and the database refuses it (ADR-0084 D5, handled in 6D-3).
 pub fn plan_disposition(decision: Decision, inbox: &InboxRow) -> Result<Disposition, WorkerError> {
+    plan_disposition_with_head(decision, inbox, true)
+}
+
+/// Pending-causal reprocess path (ADR-0078). `new_device_head` is always `None`: the device
+/// head is already correct, and writing it could regress it.
+pub fn plan_disposition_for_reprocess(
+    decision: Decision,
+    inbox: &InboxRow,
+) -> Result<Disposition, WorkerError> {
+    plan_disposition_with_head(decision, inbox, false)
+}
+
+fn plan_disposition_with_head(
+    decision: Decision,
+    inbox: &InboxRow,
+    compute_head: bool,
+) -> Result<Disposition, WorkerError> {
     match decision {
         Decision::Reject(code) => Ok(Disposition::Reject(code)),
-        applicable => plan_apply(applicable, inbox).map(Disposition::Apply),
+        applicable => plan_apply(applicable, inbox, compute_head).map(Disposition::Apply),
     }
+}
+
+/// Build a QUARANTINE plan for an event whose `ADMIT_LEDGER` attempt failed with
+/// `DuplicateReversal` (ADR-0041). Preserves `new_device_head` and `reversal_of`.
+/// Journal rows are dropped; quarantine never carries journal.
+pub fn plan_as_quarantine(
+    plan: &ApplyPlan,
+    reason: QuarantineReason,
+) -> Result<ApplyPlan, WorkerError> {
+    if plan.decision != Decision::AdmitLedger {
+        return Err(inconsistent());
+    }
+    Ok(ApplyPlan {
+        decision: Decision::Quarantine,
+        new_device_head: plan.new_device_head,
+        reversal_of: plan.reversal_of,
+        quarantine_reason: Some(reason),
+        rows: Vec::new(),
+    })
 }

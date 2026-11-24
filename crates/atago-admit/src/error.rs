@@ -28,6 +28,8 @@ pub enum WorkerError {
     /// A state that `admit()` and the payload readers should make impossible (ADR-0084 D6).
     /// The event must not be marked processed.
     AdmissionInconsistent,
+    /// Pending-causal reprocessing exceeded `MAX_REPROCESS_DEPTH` (ADR-0078).
+    ReprocessDepthExceeded,
 }
 
 impl fmt::Display for WorkerError {
@@ -86,6 +88,10 @@ impl fmt::Display for WorkerError {
             Self::AdmissionInconsistent => write!(
                 f,
                 "Hasil pemeriksaan event tidak konsisten dengan isinya. Event belum ditandai selesai dan proses belum dilanjutkan."
+            ),
+            Self::ReprocessDepthExceeded => write!(
+                f,
+                "Proses ulang event pending melebihi batas kedalaman. Sebagian event pending tetap menunggu."
             ),
         }
     }

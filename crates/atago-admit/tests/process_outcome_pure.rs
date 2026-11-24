@@ -47,7 +47,7 @@ fn two_rows() -> Vec<JournalRow> {
 fn plan(decision: Decision, rows: Vec<JournalRow>) -> ApplyPlan {
     ApplyPlan {
         decision,
-        new_device_head: Hash32::from_bytes([0x55; 32]),
+        new_device_head: Some(Hash32::from_bytes([0x55; 32])),
         reversal_of: if matches!(decision, Decision::PendingCausal) {
             Some(EventId::from_bytes(PARENT))
         } else {
@@ -219,13 +219,17 @@ fn entry_id_collision_becomes_stuck() {
 }
 
 #[test]
-fn duplicate_reversal_becomes_stuck() {
+fn duplicate_reversal_reaching_completion_is_inconsistent() {
+    // ADR-0078: finish_apply and reprocess_one retry DuplicateReversal as
+    // QUARANTINE with reason DUPLICATE_REVERSAL before completion_from_apply
+    // is ever reached. If the retry itself failed, we fall here, and the
+    // result is AdmissionInconsistent, not a dedicated StuckReason.
     assert_eq!(
         completion_from_apply(
             &apply_disposition(Decision::AdmitLedger),
             Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal))
         ),
-        Err(StuckReason::DuplicateReversal)
+        Err(StuckReason::AdmissionInconsistent)
     );
 }
 
@@ -372,6 +376,8 @@ fn event_result_variants_are_distinct() {
     let done = EventResult::Done {
         completion: Completion::Applied,
         mark: MarkOutcome::Marked,
+        replayed_pending: Vec::new(),
+        reprocess_error: None,
     };
     let stuck = EventResult::Stuck(StuckReason::NoJournalRows);
     let skipped = EventResult::SkippedDeviceHalted;

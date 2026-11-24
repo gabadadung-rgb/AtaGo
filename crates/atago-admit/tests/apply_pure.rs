@@ -36,7 +36,7 @@ fn event<'a>(
     AdmittedEvent {
         decision,
         inbox: row,
-        new_device_head: Hash32::ZERO,
+        new_device_head: Some(Hash32::ZERO),
         reversal_of: None,
         quarantine_reason: reason,
         rows: &[],

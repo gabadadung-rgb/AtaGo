@@ -148,8 +148,8 @@ mutants = [
     (
         "VSQ14",
         "crates/atago-vault-sql/src/record.rs",
-        "let stored = read_meta_text(&tx, META_KEY_MLDSA_BLOB)?\n        .ok_or(DomainError::DeviceMldsaKeyUnavailable)?;",
-        "let stored = read_meta_text(&tx, META_KEY_MLDSA_BLOB)?\n        .ok_or(DomainError::VaultLocked)?;",
+        "let stored =\n        read_meta_text(&tx, META_KEY_MLDSA_BLOB)?.ok_or(DomainError::DeviceMldsaKeyUnavailable)?;",
+        "let stored =\n        read_meta_text(&tx, META_KEY_MLDSA_BLOB)?.ok_or(DomainError::VaultLocked)?;",
         "load_existing_mldsa_signer() gagal tertutup dengan DeviceMldsaKeyUnavailable saat blob hilang",
     ),
     (

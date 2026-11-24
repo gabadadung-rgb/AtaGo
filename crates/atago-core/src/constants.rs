@@ -174,3 +174,22 @@ pub const KEY_SIG_MLDSA65: &str = "sig_mldsa65";
 pub const KEY_SIG_ACTOR_ED25519: &str = "sig_actor_ed25519";
 pub const KEY_SIG_APPROVER_ED25519: &str = "sig_approver_ed25519";
 pub const KEY_APPROVER_ACTOR_ID: &str = "approver_actor_id";
+
+/// ML-DSA-65 private seed length in bytes (FIPS 204).
+pub const MLDSA65_SEED_LEN: usize = 32;
+/// ML-DSA-65 hedged signing randomness length in bytes (FIPS 204).
+pub const MLDSA65_RND_LEN: usize = 32;
+/// FIPS 204 domain separator for pure ML-DSA with empty context: mode 0x00 || ctx_len 0x00.
+pub const MLDSA65_EMPTY_CTX_PREFIX: [u8; 2] = [0x00, 0x00];
+
+/// DEK-wrapped ML-DSA-65 seed blob (ADR-0093): 1 version + 24 nonce + 32 ct + 16 tag = 73 bytes.
+pub const MLDSA_BLOB_LEN: usize = 73;
+pub const MLDSA_BLOB_VERSION: u8 = 1;
+pub const MLDSA_WRAP_KEY_CONTEXT: &str = "ATAGO_MLDSA65_WRAP_V1";
+pub const MLDSA_BLOB_AAD_PREFIX: &[u8] = b"ATAGO_MLDSA65_BLOB_V1:";
+pub const MLDSA_BLOB_OFF_VERSION: usize = 0;
+pub const MLDSA_BLOB_NONCE_OFF: usize = 1;
+pub const MLDSA_BLOB_NONCE_LEN: usize = VAULT_NONCE_LEN;
+pub const MLDSA_BLOB_CT_OFF: usize = MLDSA_BLOB_NONCE_OFF + MLDSA_BLOB_NONCE_LEN;
+pub const MLDSA_BLOB_TAG_OFF: usize = MLDSA_BLOB_CT_OFF + MLDSA65_SEED_LEN;
+pub const MLDSA_BLOB_TAG_LEN: usize = VAULT_TAG_LEN;

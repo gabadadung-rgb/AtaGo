@@ -14,10 +14,10 @@ foundation-ed25519 = []
 [dependencies]
 blake3 = "1.8.7"
 ed25519-dalek = "3.0.0"
-# ADR-0034, ADR-0035: verification only, pinned exactly (pre-1.0, not independently audited).
-# No getrandom, no pkcs8, no signing in production code. Not optional: the production
-# profile must always have check #5 (ADR-0035 item 9).
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+# ADR-0034, ADR-0035, ADR-0093: verification and client hedged signing, pinned exactly (pre-1.0).
+# No getrandom, no pkcs8. Entropy enters via EntropyPort; zeroize clears SigningKey/ExpandedSigningKey.
+# Not optional: the production profile must always have check #5 (ADR-0035 item 9).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 
 # ADR-0060 P1-B, ADR-0061: Argon2id derivation (K4-A). No getrandom,
 # no signing. Verification path (admit()) unchanged. zeroize feature

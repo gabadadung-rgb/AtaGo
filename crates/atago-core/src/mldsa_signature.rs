@@ -10,12 +10,12 @@ use crate::constants::{MLDSA65_PUBKEY_LEN, MLDSA65_RHO_LEN, MLDSA65_SIG_LEN};
 use crate::error::DomainError;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey};
 
-fn is_all_zero(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte == 0)
 }
 
-/// True when the `t1` part of the key (everything after `rho`) is all zero (ADR-0035 item 7a).
-fn has_degenerate_t1(public_key: &[u8; MLDSA65_PUBKEY_LEN]) -> bool {
+/// True when the `t1` part of the key (everything after `rho`) is all zero (ADR-0035 item 7a, 8.1).
+pub fn is_degenerate_mldsa65_pubkey(public_key: &[u8; MLDSA65_PUBKEY_LEN]) -> bool {
     match public_key.get(MLDSA65_RHO_LEN..) {
         Some(t1) => is_all_zero(t1),
         None => true,
@@ -43,7 +43,7 @@ pub fn verify_mldsa65(
     message: &[u8],
     signature: &[u8; MLDSA65_SIG_LEN],
 ) -> Result<(), DomainError> {
-    if has_degenerate_t1(public_key) {
+    if is_degenerate_mldsa65_pubkey(public_key) {
         return Err(DomainError::InvalidPublicKey);
     }
     if is_all_zero(signature) {

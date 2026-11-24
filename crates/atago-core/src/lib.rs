@@ -40,6 +40,7 @@ pub mod error;
 pub mod idle_lock;
 pub mod ids;
 pub mod journal_check;
+pub mod mldsa_blob;
 pub mod mldsa_signature;
 pub mod payload;
 pub mod payload_shape;

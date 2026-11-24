@@ -75,7 +75,9 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::LocalDeviceIdMismatch
         | DomainError::ActorKeyUnavailable
         | DomainError::SameActorAndApprover
-        | DomainError::InvalidTimestamp => FORBIDDEN,
+        | DomainError::InvalidTimestamp
+        | DomainError::DeviceMldsaKeyUnavailable
+        | DomainError::MldsaSigningFailed => FORBIDDEN,
     }
 }
 

@@ -75,6 +75,10 @@ pub enum DomainError {
     SameActorAndApprover,
     /// Event timestamp is negative (before Unix epoch 1970-01-01T00:00:00Z) (SAD 4.1, 5).
     InvalidTimestamp,
+    /// No unlocked device ML-DSA-65 key is bound to the active session (SAD 4.10, ADR-0093).
+    DeviceMldsaKeyUnavailable,
+    /// Device ML-DSA-65 signature generation failed (SAD 4.10, ADR-0093).
+    MldsaSigningFailed,
 }
 
 impl fmt::Display for DomainError {
@@ -193,7 +197,15 @@ impl fmt::Display for DomainError {
                 f,
                 "Waktu kejadian event belum valid, sehingga event belum dapat dicatat. Silakan periksa pengaturan waktu perangkat."
             ),
-}
+            Self::DeviceMldsaKeyUnavailable => write!(
+                f,
+                "Kunci perangkat ML-DSA-65 belum tersedia pada sesi aktif, sehingga event belum disimpan. Silakan buka kunci vault terlebih dahulu."
+            ),
+            Self::MldsaSigningFailed => write!(
+                f,
+                "Tanda tangan perangkat ML-DSA-65 belum dapat dibuat, sehingga event belum disimpan. Silakan coba lagi."
+            ),
+        }
     }
 }
 

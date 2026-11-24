@@ -138,7 +138,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::LocalDeviceIdMismatch
         | DomainError::ActorKeyUnavailable
         | DomainError::SameActorAndApprover
-        | DomainError::InvalidTimestamp => RejectCode::Malformed,
+        | DomainError::InvalidTimestamp
+        | DomainError::DeviceMldsaKeyUnavailable
+        | DomainError::MldsaSigningFailed => RejectCode::Malformed,
     }
 }
 

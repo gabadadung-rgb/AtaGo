@@ -243,5 +243,6 @@ cargo test -p atago-admit --test db_lookup -- --ignored --nocapture
 cargo test -p atago-admit --test db_material -- --ignored --nocapture
 cargo test -p atago-admit --test db_process -- --ignored --nocapture --test-threads=1
 cargo test -p atago-admit --test db_pending_causal -- --ignored --nocapture --test-threads=1
+cargo test -p atago-admit --test db_pending_sweep -- --ignored --nocapture --test-threads=1
 
 printf '\n=== WORKER DATABASE TEST PASSED ===\n'

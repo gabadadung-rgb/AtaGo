@@ -107,3 +107,5 @@ Dua cacat ditemukan saat meninjau rancangan awal dan diperbaiki sebelum ADR ini 
 - `AdmittedEvent.new_device_head` menjadi `Option<Hash32>`. `EventResult::Done` mendapat
   `reprocess_error`, `PendingEventReport` mendapat `cascade_error`.
 - Uji baru: `db_pending_causal.rs` (10), `pending_reprocess_pure.rs`. Skrip: `scripts/mut6e.sh`.
+
+Diselesaikan oleh ADR-0087 (butir D4): sapuan pending yatim dan jeda ulang.

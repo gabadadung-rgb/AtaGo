@@ -37,6 +37,8 @@ pub struct PendingEventReport {
     pub cascaded: Vec<PendingEventReport>,
     /// Why the cascade below this pending could not be completed (never swallowed).
     pub cascade_error: Option<WorkerError>,
+    /// Why this pending's attempt time could not be recorded (never swallowed).
+    pub mark_error: Option<WorkerError>,
 }
 
 /// Why the row was not finished and must not be marked processed.

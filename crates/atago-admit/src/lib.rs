@@ -29,6 +29,7 @@ pub mod lookup_parent;
 pub mod outcome;
 pub mod owner_keys;
 pub mod pending_reprocess;
+pub mod pending_sweep;
 pub mod pg_error;
 pub mod process;
 pub mod process_batch;

@@ -31,3 +31,10 @@ pub const MAX_REPROCESS_DEPTH: u8 = 8;
 pub const fn depth_allowed(depth: u8) -> bool {
     depth < MAX_REPROCESS_DEPTH
 }
+
+/// Orphan-pending sweep: at most this many pendings are examined per pass (ADR-0087).
+pub const SWEEP_LIMIT: usize = CLAIM_BATCH_LIMIT;
+
+/// A pending whose last reprocess attempt is younger than this is skipped (ADR-0087).
+/// Two minutes in microseconds, the same span as the stale-claim bound of SAD 7.2.
+pub const SWEEP_RETRY_AFTER_MICROS: i64 = 2 * 60 * 1_000_000;

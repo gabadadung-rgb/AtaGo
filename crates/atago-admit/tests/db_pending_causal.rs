@@ -10,12 +10,13 @@ mod production_fixture;
 
 use atago_admit::apply::{AdmittedEvent, QuarantineReason};
 use atago_admit::batch_ports::{RejectLog, ServerClock};
-use atago_admit::constants::MAX_REPROCESS_DEPTH;
+use atago_admit::constants::{MAX_REPROCESS_DEPTH, SWEEP_LIMIT, SWEEP_RETRY_AFTER_MICROS};
 use atago_admit::error::WorkerError;
 use atago_admit::inbox::InboxRow;
 use atago_admit::outcome::ApplyOutcome;
 use atago_admit::owner_keys::TrustedOwnerKeys;
 use atago_admit::pending_reprocess::reprocess_pendings_for;
+use atago_admit::pending_sweep::sweep_orphan_pendings;
 use atago_admit::process::apply_event_with_retry;
 use atago_admit::process_batch::{process_batch, BatchDeps};
 use atago_admit::process_event::{Completion, EventResult, PendingResult, StuckReason};
@@ -790,5 +791,267 @@ fn a_quarantine_with_a_null_head_and_no_pending_row_is_refused() -> TestResult {
         "NULL head without a pending row: {result:?}"
     );
     assert_eq!(count_rows(&mut admin, "quarantined_deltas")?, 0);
+    Ok(())
+}
+
+// ---------- orphan sweep (ADR-0087) ----------
+
+/// `last_attempt_at_us` of every pending of the fixture tenant, oldest parked first.
+fn attempt_marks(admin: &mut Client) -> Result<Vec<Option<i64>>, Box<dyn std::error::Error>> {
+    let tenant = hex_array::<16>(production_fixture::TENANT_ID_HEX)?;
+    let t: &[u8] = &tenant;
+    let rows = admin.query(
+        "SELECT last_attempt_at_us FROM atago.pending_causal_events \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid ORDER BY parked_at, event_id",
+        &[&t],
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(row.try_get(0)?);
+    }
+    Ok(out)
+}
+
+/// Inserts a pending whose inbox row does not exist, parked `n` seconds from now, waiting on
+/// the fixture parent. A sweep can only leave it `Stuck(Lookup)`: enough to test scheduling.
+fn insert_fake_pending(admin: &mut Client, n: usize) -> TestResult {
+    let tenant = hex_array::<16>(production_fixture::TENANT_ID_HEX)?;
+    let device = hex_array::<16>(production_fixture::DEVICE_ID_HEX)?;
+    let parent = parent_id()?;
+    let mut event = [0x77u8; 16];
+    event[15] = u8::try_from(n)?;
+    let offset = i32::try_from(n)?;
+    let (t, d, e, p): (&[u8], &[u8], &[u8], &[u8]) = (&tenant, &device, &event, &parent);
+    let payload: &[u8] = &[1u8];
+    let seal_sig: &[u8] = &[0u8; 64];
+    admin.execute(
+        "INSERT INTO atago.pending_causal_events \
+            (tenant_id, event_id, device_id, reversal_of, occurred_at_us, payload, \
+             seal_key_id, seal_sig, parked_at) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                 encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, \
+                 $5, $6, $7, $8, now() + ($9::int * interval '1 second'))",
+        &[
+            &t,
+            &e,
+            &d,
+            &p,
+            &RECEIVED_US,
+            &payload,
+            &SEAL_KEY_ID,
+            &seal_sig,
+            &offset,
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn the_sweep_applies_an_orphan_whose_parent_is_already_in_the_ledger() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 41)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    let r91 = park_r91(&mut admin, &mut worker, &session, &h)?;
+    seed_ledger_event(&mut admin, &mut worker, &session, &h, parent_id()?, None, 3)?;
+
+    let swept = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+
+    assert_eq!(swept.sweep_error, None);
+    assert_eq!(swept.reports.len(), 1);
+    assert_eq!(swept.reports[0].result, PendingResult::Applied);
+    assert_eq!(swept.reports[0].mark_error, None);
+    assert_eq!(count_rows(&mut admin, "append_only_ledger")?, 2);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 0);
+    assert_eq!(
+        device_head_hash(&mut admin)?,
+        expected_device_head(&r91)?.as_bytes().to_vec(),
+        "the sweep must leave the head where parking put it (rule K1)"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn the_sweep_ignores_a_pending_whose_parent_is_not_in_the_ledger() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 42)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    park_r91(&mut admin, &mut worker, &session, &h)?;
+
+    let swept = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+
+    assert!(swept.reports.is_empty());
+    assert_eq!(swept.sweep_error, None);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 1);
+    assert_eq!(attempt_marks(&mut admin)?, vec![None]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn a_sweep_with_nothing_to_do_reports_nothing() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 43)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+
+    let swept = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+
+    assert!(swept.reports.is_empty());
+    assert_eq!(swept.sweep_error, None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn a_stuck_orphan_is_marked_and_then_left_alone_until_the_cooldown_passes() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 44)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    park_r91(&mut admin, &mut worker, &session, &h)?;
+    seed_ledger_event(&mut admin, &mut worker, &session, &h, parent_id()?, None, 4)?;
+
+    let t0 = production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US;
+    h.clock.0.set(t0);
+    let first = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+    assert_eq!(first.reports.len(), 1);
+    assert_eq!(
+        first.reports[0].result,
+        PendingResult::Stuck(StuckReason::ReprocessRejected(RejectCode::ClockDrift))
+    );
+    assert_eq!(first.reports[0].mark_error, None);
+    assert_eq!(attempt_marks(&mut admin)?, vec![Some(t0)]);
+
+    h.clock.0.set(t0 + SWEEP_RETRY_AFTER_MICROS - 1);
+    let early = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+    assert!(
+        early.reports.is_empty(),
+        "inside the cooldown nothing is swept"
+    );
+    assert_eq!(attempt_marks(&mut admin)?, vec![Some(t0)]);
+
+    let t1 = t0 + SWEEP_RETRY_AFTER_MICROS;
+    h.clock.0.set(t1);
+    let due = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+    assert_eq!(
+        due.reports.len(),
+        1,
+        "exactly one cooldown later it is swept again"
+    );
+    assert_eq!(attempt_marks(&mut admin)?, vec![Some(t1)]);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 1);
+    assert_eq!(
+        h.reject_log_len(),
+        0,
+        "a stuck reprocess never reaches the reject log"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn the_sweep_is_bounded_and_a_never_tried_pending_goes_before_retried_ones() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 45)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    seed_ledger_event(&mut admin, &mut worker, &session, &h, parent_id()?, None, 5)?;
+    for n in 0..=SWEEP_LIMIT {
+        insert_fake_pending(&mut admin, n)?;
+    }
+
+    let t0 = production_fixture::OCCURRED_AT_US;
+    let first = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+    assert_eq!(
+        first.reports.len(),
+        SWEEP_LIMIT,
+        "one pass examines at most SWEEP_LIMIT"
+    );
+    let marks = attempt_marks(&mut admin)?;
+    assert_eq!(marks.len(), SWEEP_LIMIT + 1);
+    assert_eq!(
+        marks.last(),
+        Some(&None),
+        "the newest pending was left for the next pass"
+    );
+    assert!(marks.iter().take(SWEEP_LIMIT).all(|m| *m == Some(t0)));
+
+    let t1 = t0 + SWEEP_RETRY_AFTER_MICROS;
+    h.clock.0.set(t1);
+    sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+    let after = attempt_marks(&mut admin)?;
+    assert_eq!(
+        after.last(),
+        Some(&Some(t1)),
+        "the never-tried pending must not starve behind retried ones"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn one_pass_sweeps_an_orphan_before_claiming() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 46)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    park_r91(&mut admin, &mut worker, &session, &h)?;
+    seed_ledger_event(&mut admin, &mut worker, &session, &h, parent_id()?, None, 6)?;
+
+    let report = process_batch(&mut worker, &session, WORKER_ID, &h.deps())?;
+
+    assert_eq!(
+        report.claimed, 0,
+        "no new inbox row exists, so nothing is claimed"
+    );
+    assert!(report.events.is_empty());
+    assert_eq!(report.sweep.sweep_error, None);
+    assert_eq!(
+        report.sweep.reports.len(),
+        1,
+        "the orphan is swept inside the same pass"
+    );
+    assert_eq!(report.sweep.reports[0].result, PendingResult::Applied);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 0);
+    assert_eq!(count_rows(&mut admin, "append_only_ledger")?, 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn the_sweep_ignores_an_orphan_when_only_some_other_event_is_in_the_ledger() -> TestResult {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, 47)?;
+    let h = Harness::new()?;
+    let mut worker = connect_worker()?;
+    park_r91(&mut admin, &mut worker, &session, &h)?;
+    let other_event = [0x55u8; 16];
+    assert_ne!(
+        other_event,
+        parent_id()?,
+        "the ledger event must not be the awaited parent"
+    );
+    seed_ledger_event(&mut admin, &mut worker, &session, &h, other_event, None, 7)?;
+
+    let swept = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
+
+    assert!(
+        swept.reports.is_empty(),
+        "a ledger that holds some other event does not release a pending waiting for its parent"
+    );
+    assert_eq!(swept.sweep_error, None);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events")?, 1);
+    assert_eq!(attempt_marks(&mut admin)?, vec![None]);
     Ok(())
 }

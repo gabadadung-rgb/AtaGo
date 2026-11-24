@@ -11,7 +11,7 @@
 
 use atago_core::admit::admit;
 use atago_core::decision::Decision;
-use postgres::Client;
+use postgres::{Client, Row};
 
 use crate::admit_input::{build_admit_input, AdmitContext};
 use crate::admit_material::for_pending_reprocess;
@@ -19,6 +19,7 @@ use crate::apply_plan::{plan_disposition_for_reprocess, ApplyPlan, Disposition};
 use crate::constants::depth_allowed;
 use crate::error::WorkerError;
 use crate::inbox::{read_inbox_by_event_id, InboxRow};
+use crate::pending_sweep::note_attempt;
 use crate::pg_error::map_pg_error;
 use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_batch::{read_material, BatchDeps};
@@ -64,8 +65,13 @@ pub fn list_pending_for_parent(
         )
         .map_err(|error| map_pg_error(&error))?;
 
+    decode_pending_rows(&rows)
+}
+
+/// Decodes rows of `SELECT tenant_id, event_id, device_id, reversal_of` (each via `uuid_send`).
+pub(crate) fn decode_pending_rows(rows: &[Row]) -> Result<Vec<PendingRow>, WorkerError> {
     let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         out.push(PendingRow {
             tenant_id: fixed(
                 row.try_get(0)
@@ -120,7 +126,7 @@ pub fn reprocess_pendings_for(
     Ok(reports)
 }
 
-fn report_for(
+pub(crate) fn report_for(
     client: &mut Client,
     session: &WorkerSession,
     deps: &BatchDeps<'_>,
@@ -132,6 +138,7 @@ fn report_for(
         Err(error) if is_batch_fatal(&error) => return Err(error),
         Err(error) => PendingResult::Stuck(StuckReason::Lookup(error)),
     };
+    let mark_error = note_if_stuck(client, session, deps, row, &result)?;
     let (cascaded, cascade_error) = cascade_after(client, session, deps, row, &result, depth)?;
     Ok(PendingEventReport {
         event_id: row.event_id,
@@ -139,7 +146,27 @@ fn report_for(
         result,
         cascaded,
         cascade_error,
+        mark_error,
     })
+}
+
+/// A pending left `Stuck` gets its attempt time recorded (ADR-0087), so a sweep can rotate
+/// and rest it. A recording failure is carried in the report; only a batch-fatal one stops.
+fn note_if_stuck(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    row: &PendingRow,
+    result: &PendingResult,
+) -> Result<Option<WorkerError>, WorkerError> {
+    if !matches!(result, PendingResult::Stuck(_)) {
+        return Ok(None);
+    }
+    match note_attempt(client, session, &row.event_id, deps.clock.now_micros()) {
+        Ok(()) => Ok(None),
+        Err(error) if is_batch_fatal(&error) => Err(error),
+        Err(error) => Ok(Some(error)),
+    }
 }
 
 type Cascade = (Vec<PendingEventReport>, Option<WorkerError>);

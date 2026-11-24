@@ -107,6 +107,7 @@ fn reports_carry_the_errors_instead_of_hiding_them() {
         result: PendingResult::Stuck(StuckReason::ReprocessRejected(RejectCode::ClockDrift)),
         cascaded: Vec::new(),
         cascade_error: Some(WorkerError::ReprocessDepthExceeded),
+        mark_error: None,
     };
     assert_eq!(
         report.cascade_error,

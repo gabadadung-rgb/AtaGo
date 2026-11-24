@@ -17,6 +17,7 @@ use crate::error::WorkerError;
 use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
 use crate::owner_keys::TrustedOwnerKeys;
 use crate::pending_reprocess::reprocess_pendings_for;
+use crate::pending_sweep::{sweep_orphan_pendings, SweepReport};
 use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_event::{
     check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult,
@@ -47,6 +48,8 @@ pub struct EventReport {
 pub struct BatchReport {
     pub claimed: usize,
     pub events: Vec<EventReport>,
+    /// Orphaned pendings swept at the start of the pass (ADR-0087).
+    pub sweep: SweepReport,
 }
 
 /// Pendings reprocessed after an `Applied` event, and why that could not run, if it could not.
@@ -60,6 +63,9 @@ pub fn process_batch(
     worker_id: &str,
     deps: &BatchDeps<'_>,
 ) -> Result<BatchReport, WorkerError> {
+    // Sweep first so an old orphan does not wait behind new inbox rows (ADR-0087). A
+    // batch-fatal error stops the pass; any other sweep error is carried in the report.
+    let sweep = sweep_orphan_pendings(client, session, deps)?;
     let rows = claim_step(client, session, worker_id, deps.clock)?;
     let claimed = rows.len();
     let mut halted_devices: BTreeSet<[u8; 16]> = BTreeSet::new();
@@ -74,7 +80,11 @@ pub fn process_batch(
         });
     }
 
-    Ok(BatchReport { claimed, events })
+    Ok(BatchReport {
+        claimed,
+        events,
+        sweep,
+    })
 }
 
 fn claim_step(

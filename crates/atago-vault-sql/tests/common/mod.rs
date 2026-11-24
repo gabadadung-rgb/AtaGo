@@ -1,4 +1,4 @@
-//! Shared helpers for Irisan 4E-3 integration tests.
+//! Shared helpers for Irisan 4E-3 / 4E-3b integration tests.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -13,14 +13,17 @@ use atago_core::argon2id::KdfParams;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::constants::{
     ED25519_SEED_LEN, IDLE_LOCK_TIMEOUT_SECS, KDF_MIN_M_COST_KIB, KDF_MIN_P_COST, KDF_MIN_T_COST,
-    KDF_SECRET_LEN, KEY_ACTOR_ID, MICROS_PER_SEC, UUID_LEN, VAULT_DEK_LEN, VAULT_ID_LEN,
+    KDF_SECRET_LEN, KEY_ACTOR_ID, MICROS_PER_SEC, MLDSA65_SEED_LEN, UUID_LEN, VAULT_DEK_LEN,
+    VAULT_ID_LEN,
 };
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
 use atago_core::ids::{ActorId, DeviceId};
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, EntropyPort};
-use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::signer::{
+    SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner, SoftwareMldsa65DeviceSigner,
+};
 use atago_core::vault_blob::{seal_vault, VaultBlob, VaultContext};
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_unlock::VaultSession;
@@ -31,6 +34,7 @@ pub const DEK: [u8; VAULT_DEK_LEN] = [0xD7; VAULT_DEK_LEN];
 pub const PIN: &[u8] = b"135790";
 pub const TIMEOUT_MICROS: u64 = IDLE_LOCK_TIMEOUT_SECS * MICROS_PER_SEC;
 pub const DEVICE_BYTE: u8 = 0x10;
+pub const TENANT_BYTE: u8 = 0x20;
 pub const ACTOR_BYTE: u8 = 0x30;
 pub const APPROVER_BYTE: u8 = 0x40;
 pub const OCCURRED_AT_MICROS: i64 = 1_700_000_000_000_000;
@@ -54,6 +58,11 @@ pub fn test_approver_id() -> ActorId {
 
 pub fn device_signer() -> SoftwareEd25519DeviceSigner {
     SoftwareEd25519DeviceSigner::new(test_device_id(), Zeroizing::new([0x51; ED25519_SEED_LEN]))
+}
+
+pub fn mldsa_signer() -> SoftwareMldsa65DeviceSigner {
+    SoftwareMldsa65DeviceSigner::new(test_device_id(), Zeroizing::new([0x81; MLDSA65_SEED_LEN]))
+        .unwrap()
 }
 
 pub fn actor_signer() -> SoftwareEd25519ActorSigner {
@@ -92,7 +101,7 @@ impl DeviceSecretPort for TestSecret {
     }
 }
 
-struct TestEntropy(u8);
+pub struct TestEntropy(pub u8);
 
 impl EntropyPort for TestEntropy {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), DomainError> {
@@ -104,6 +113,14 @@ impl EntropyPort for TestEntropy {
     }
 }
 
+pub struct FailingEntropy;
+
+impl EntropyPort for FailingEntropy {
+    fn fill(&mut self, _out: &mut [u8]) -> Result<(), DomainError> {
+        Err(DomainError::EntropyUnavailable)
+    }
+}
+
 pub struct Fixture {
     pub blob: VaultBlob,
     device_id: [u8; VAULT_ID_LEN],
@@ -112,7 +129,7 @@ pub struct Fixture {
 
 pub fn fixture() -> Result<Fixture, DomainError> {
     let device_id = [DEVICE_BYTE; VAULT_ID_LEN];
-    let tenant_id = [0x20; VAULT_ID_LEN];
+    let tenant_id = [TENANT_BYTE; VAULT_ID_LEN];
     let ctx = VaultContext {
         device_id: &device_id,
         tenant_id: &tenant_id,
@@ -191,6 +208,15 @@ pub fn stored_head(db: &TempDb) -> Option<String> {
         &db.0,
         &DEK,
         "SELECT value FROM local_meta WHERE key = 'device_head'",
+    )
+    .unwrap()
+}
+
+pub fn stored_mldsa_blob(db: &TempDb) -> Option<String> {
+    inspect_query_text(
+        &db.0,
+        &DEK,
+        "SELECT value FROM local_meta WHERE key = 'mldsa65_seed_blob'",
     )
     .unwrap()
 }

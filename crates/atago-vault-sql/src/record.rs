@@ -1,35 +1,40 @@
-//! Irisan 4E-3: signed atomic event recording (SAD sections 4.1, 4.2, 4.5, 4.6, 4.8, 6).
+//! Irisan 4E-3 / 4E-3b: signed atomic event recording (SAD 4.1, 4.2, 4.5, 4.6, 4.8, 4.10, 6).
 //!
 //! One `BEGIN IMMEDIATE` SQL transaction validates `device_id`, reads `device_head`, assembles
-//! the exact device preimage, signs with device and actor (+ optional approver), encodes the
-//! deterministic CBOR envelope, inserts `local_events`, moves `device_head`, and queues
-//! `sync_outbox`. Any failure drops the transaction untouched.
-//!
-//! `sig_mldsa65` is filled with 3309 zero bytes (`MLDSA65_SIG_LEN`) until client ML-DSA-65 key
-//! protection is specified in SAD section 14 (ADR-0034).
+//! the exact device preimage, signs with device Ed25519, hedged pure FIPS 204 ML-DSA-65, and
+//! actor (+ optional approver), encodes the deterministic CBOR envelope, inserts `local_events`,
+//! moves `device_head`, and queues `sync_outbox`. Any failure drops the transaction untouched.
 
 use crate::{map_statement_error, push_hex_digit, LocalDb};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::constants::{
     ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN, KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID,
     KEY_DEVICE_PREV_HASH, KEY_EVENT_ID, KEY_OCCURRED_AT, KEY_PAYLOAD, KEY_SIG_ACTOR_ED25519,
-    KEY_SIG_APPROVER_ED25519, KEY_SIG_ED25519, KEY_SIG_MLDSA65, MLDSA65_SIG_LEN, UUID_LEN,
+    KEY_SIG_APPROVER_ED25519, KEY_SIG_ED25519, KEY_SIG_MLDSA65, MLDSA65_SEED_LEN, MLDSA65_SIG_LEN,
+    MLDSA_BLOB_LEN, UUID_LEN, VAULT_DEK_LEN,
 };
 use atago_core::device_head::next_device_head;
 use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
+use atago_core::mldsa_blob::{open_mldsa_seed, seal_mldsa_seed};
 use atago_core::payload::encode_validated_payload;
+use atago_core::ports::EntropyPort;
 use atago_core::preimage::{approve_preimage, device_preimage};
-use atago_core::signer::{ActorSignerPort, DeviceSignerPort};
+use atago_core::signer::{
+    ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
+};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use zeroize::Zeroizing;
 
 const META_KEY_DEVICE_HEAD: &str = "device_head";
 const META_KEY_DEVICE_ID: &str = "device_id";
+const META_KEY_MLDSA_BLOB: &str = "mldsa65_seed_blob";
 const OUTBOX_STATUS_PENDING: i64 = 0;
 const OUTBOX_INITIAL_RETRY_COUNT: i64 = 0;
 const HEX_CHARS_PER_BYTE: usize = 2;
 const DEVICE_ID_HEX_CHARS: usize = UUID_LEN * HEX_CHARS_PER_BYTE;
 const HEAD_HEX_CHARS: usize = HASH_LEN * HEX_CHARS_PER_BYTE;
+const MLDSA_BLOB_HEX_CHARS: usize = MLDSA_BLOB_LEN * HEX_CHARS_PER_BYTE;
 const HEX_RADIX: u32 = 16;
 const NIBBLE_BITS: u32 = 4;
 const NIBBLE_MASK: u8 = 0x0f;
@@ -63,7 +68,8 @@ pub struct SignedRecordInput<'a> {
 }
 
 struct SignedSignatures {
-    device: [u8; ED25519_SIG_LEN],
+    device_ed25519: [u8; ED25519_SIG_LEN],
+    device_mldsa65: [u8; MLDSA65_SIG_LEN],
     actor: [u8; ED25519_SIG_LEN],
     approver: Option<(ActorId, [u8; ED25519_SIG_LEN])>,
 }
@@ -85,12 +91,72 @@ pub(crate) fn ensure_or_verify_device_id(
     tx.commit().map_err(map_statement_error)
 }
 
-/// Atomically assembles the preimage, signs with device and actor (+ optional approver),
-/// encodes the deterministic CBOR envelope, and commits event, device head, and outbox.
-pub(crate) fn record_signed<D: DeviceSignerPort, A: ActorSignerPort>(
+/// Loads the DEK-wrapped ML-DSA-65 seed from `local_meta`, or provisions one on initial open.
+pub(crate) fn load_or_provision_mldsa_signer(
+    db: &LocalDb,
+    dek: &[u8; VAULT_DEK_LEN],
+    device_id: &DeviceId,
+    entropy: &mut impl EntropyPort,
+) -> Result<SoftwareMldsa65DeviceSigner, DomainError> {
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let signer = match read_meta_text(&tx, META_KEY_MLDSA_BLOB)? {
+        None => provision_mldsa_signer(&tx, dek, device_id, entropy)?,
+        Some(stored) => open_stored_mldsa_signer(&stored, dek, device_id)?,
+    };
+    tx.commit().map_err(map_statement_error)?;
+    Ok(signer)
+}
+
+/// Loads an existing DEK-wrapped ML-DSA-65 seed on reopen. Fails closed if the blob is missing.
+pub(crate) fn load_existing_mldsa_signer(
+    db: &LocalDb,
+    dek: &[u8; VAULT_DEK_LEN],
+    device_id: &DeviceId,
+) -> Result<SoftwareMldsa65DeviceSigner, DomainError> {
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let stored =
+        read_meta_text(&tx, META_KEY_MLDSA_BLOB)?.ok_or(DomainError::DeviceMldsaKeyUnavailable)?;
+    let signer = open_stored_mldsa_signer(&stored, dek, device_id)?;
+    tx.commit().map_err(map_statement_error)?;
+    Ok(signer)
+}
+
+fn provision_mldsa_signer(
+    tx: &Transaction<'_>,
+    dek: &[u8; VAULT_DEK_LEN],
+    device_id: &DeviceId,
+    entropy: &mut impl EntropyPort,
+) -> Result<SoftwareMldsa65DeviceSigner, DomainError> {
+    let mut seed = Zeroizing::new([0u8; MLDSA65_SEED_LEN]);
+    entropy.fill(seed.as_mut_slice())?;
+    let blob = seal_mldsa_seed(&seed, dek, device_id, entropy)?;
+    let signer = SoftwareMldsa65DeviceSigner::new(*device_id, seed)?;
+    let blob_hex = encode_hex_lower(blob.as_bytes());
+    upsert_meta(tx, META_KEY_MLDSA_BLOB, &blob_hex)?;
+    Ok(signer)
+}
+
+fn open_stored_mldsa_signer(
+    stored_hex: &str,
+    dek: &[u8; VAULT_DEK_LEN],
+    device_id: &DeviceId,
+) -> Result<SoftwareMldsa65DeviceSigner, DomainError> {
+    let mut decoded = [0u8; MLDSA_BLOB_LEN];
+    decode_fixed_hex(stored_hex, MLDSA_BLOB_HEX_CHARS, &mut decoded)?;
+    let seed = open_mldsa_seed(&decoded, dek, device_id)?;
+    SoftwareMldsa65DeviceSigner::new(*device_id, seed)
+}
+
+/// Atomically assembles the preimage, signs with device Ed25519, hedged ML-DSA-65, and actor
+/// (+ optional approver), encodes the deterministic CBOR envelope, and commits everything.
+pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
     db: &LocalDb,
     device_signer: &D,
+    mldsa_signer: &M,
     actor_signer: &A,
+    entropy: &mut dyn EntropyPort,
     input: &SignedRecordInput<'_>,
 ) -> Result<(), DomainError> {
     let occurred_at_u64 =
@@ -103,6 +169,9 @@ pub(crate) fn record_signed<D: DeviceSignerPort, A: ActorSignerPort>(
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
         .map_err(map_statement_error)?;
     let device_id = device_signer.device_id();
+    if mldsa_signer.device_id() != device_id {
+        return Err(DomainError::LocalDeviceIdMismatch);
+    }
     verify_tx_device_id(&tx, &device_id)?;
     let prev_head = read_stored_head(&tx)?;
     let preimage = device_preimage(
@@ -115,7 +184,9 @@ pub(crate) fn record_signed<D: DeviceSignerPort, A: ActorSignerPort>(
     let next_head_hex = encode_hex_lower(next_device_head(&preimage)?.as_bytes());
     let sigs = sign_all(
         device_signer,
+        mldsa_signer,
         actor_signer,
+        entropy,
         input.step_up.as_ref(),
         &preimage,
     )?;
@@ -127,7 +198,6 @@ pub(crate) fn record_signed<D: DeviceSignerPort, A: ActorSignerPort>(
         &payload_cbor,
         &sigs,
     )?;
-
     commit_records(
         &tx,
         &input.event_id,
@@ -162,13 +232,16 @@ fn validate_step_up_actor(
     Ok(())
 }
 
-fn sign_all<D: DeviceSignerPort, A: ActorSignerPort>(
+fn sign_all<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
     device_signer: &D,
+    mldsa_signer: &M,
     actor_signer: &A,
+    entropy: &mut dyn EntropyPort,
     step_up: Option<&StepUpApproval<'_>>,
     preimage: &[u8],
 ) -> Result<SignedSignatures, DomainError> {
-    let device = device_signer.sign_device_preimage(preimage)?;
+    let device_ed25519 = device_signer.sign_device_preimage(preimage)?;
+    let device_mldsa65 = mldsa_signer.sign_device_preimage_mldsa65(preimage, entropy)?;
     let actor = actor_signer.sign_actor_preimage(preimage)?;
     let approver = match step_up {
         Some(approval) => {
@@ -179,7 +252,8 @@ fn sign_all<D: DeviceSignerPort, A: ActorSignerPort>(
         None => None,
     };
     Ok(SignedSignatures {
-        device,
+        device_ed25519,
+        device_mldsa65,
         actor,
         approver,
     })
@@ -193,7 +267,6 @@ fn encode_envelope(
     payload_cbor: &[u8],
     sigs: &SignedSignatures,
 ) -> Result<Vec<u8>, DomainError> {
-    let zero_mldsa = [0u8; MLDSA65_SIG_LEN];
     let mut fields = vec![
         (KEY_EVENT_ID, CborValue::Bytes(event_id.as_bytes())),
         (KEY_DEVICE_ID, CborValue::Bytes(device_id.as_bytes())),
@@ -203,8 +276,8 @@ fn encode_envelope(
         ),
         (KEY_OCCURRED_AT, CborValue::Uint(occurred_at)),
         (KEY_PAYLOAD, CborValue::Bytes(payload_cbor)),
-        (KEY_SIG_ED25519, CborValue::Bytes(&sigs.device)),
-        (KEY_SIG_MLDSA65, CborValue::Bytes(&zero_mldsa)),
+        (KEY_SIG_ED25519, CborValue::Bytes(&sigs.device_ed25519)),
+        (KEY_SIG_MLDSA65, CborValue::Bytes(&sigs.device_mldsa65)),
         (KEY_SIG_ACTOR_ED25519, CborValue::Bytes(&sigs.actor)),
     ];
     if let Some((approver_id, approver_sig)) = &sigs.approver {

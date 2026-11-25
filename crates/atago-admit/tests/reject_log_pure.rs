@@ -119,3 +119,43 @@ fn the_log_error_explains_itself_without_blame() {
     let text = WorkerError::RejectLogFailed.to_string();
     assert!(text.contains("dicatat"), "message: {text}");
 }
+
+/// A sink that unwinds inside `write`, so the lock is held while the thread panics.
+/// `resume_unwind` poisons the lock without printing a panic message.
+struct PanicsInWrite;
+
+impl Write for PanicsInWrite {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        std::panic::resume_unwind(Box::new("the sink panicked while the log lock was held"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_poisoned_sink_lock_is_a_log_failure_not_a_panic() -> TestResult {
+    let log = std::sync::Arc::new(WriterRejectLog::new(PanicsInWrite));
+    let in_thread = std::sync::Arc::clone(&log);
+    let outcome = std::thread::spawn(move || {
+        in_thread.record_reject(&TENANT, &EVENT, RejectCode::ClockDrift)
+    })
+    .join();
+    assert!(
+        outcome.is_err(),
+        "the sink must have unwound inside the thread"
+    );
+
+    assert_eq!(
+        log.record_reject(&TENANT, &EVENT, RejectCode::ClockDrift),
+        Err(WorkerError::RejectLogFailed),
+        "a poisoned lock is a log failure, never a panic and never a silent success"
+    );
+    let log = std::sync::Arc::try_unwrap(log).map_err(|_| "the log is still shared")?;
+    assert!(matches!(
+        log.into_inner(),
+        Err(WorkerError::RejectLogFailed)
+    ));
+    Ok(())
+}

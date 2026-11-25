@@ -2010,3 +2010,181 @@ fn two_worker_loops_race_one_chain() -> TestResult {
     }
     Ok(())
 }
+
+// ---------- 6F-5: the production clock and reject log through the loop (ADR-0095) ----------
+
+const REAL_PORTS_TAG: u8 = 80;
+const REAL_PORTS_WINDOW_TAG: u8 = 81;
+const REAL_PORTS_FAILING_TAG: u8 = 82;
+
+/// Independent of `format_reject_line`: the expected log line is built here, not by the code
+/// under test.
+fn lowercase_hex(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn micros_now() -> Result<i64, Box<dyn std::error::Error>> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(i64::try_from(since.as_micros())?)
+}
+
+fn processed_at_micros(
+    admin: &mut Client,
+    inbox: &InboxRow,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let t: &[u8] = &inbox.tenant_id;
+    let e: &[u8] = &inbox.event_id;
+    let row = admin.query_one(
+        "SELECT (extract(epoch FROM processed_at) * 1000000)::bigint FROM atago.sync_inbox \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+           AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&t, &e],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
+struct RealPass {
+    admin: Client,
+    inbox: InboxRow,
+    report: atago_admit::process_batch::BatchReport,
+    head_before: Vec<u8>,
+    clock_before: i64,
+    clock_after: i64,
+}
+
+/// One pass over the recorded Production genesis event with the real `SystemClock` and the
+/// caller's log. The fixture is dated 2026-11-01, so a real clock after that date rejects it
+/// with `CLOCK_DRIFT` (SAD 5 #9).
+fn pass_with_real_clock(
+    tag: u8,
+    log: &dyn RejectLog,
+) -> Result<RealPass, Box<dyn std::error::Error>> {
+    let mut admin = connect_superuser()?;
+    reset_fixture_tenant(&mut admin)?;
+    let session = seed_fixture_tenant(&mut admin, tag)?;
+    let inbox = c1_inbox()?;
+    insert_inbox_row(&mut admin, &inbox, DEFAULT_RECEIVED_US)?;
+    let head_before = device_head_hash(&mut admin, &inbox.tenant_id, &inbox.device_id)?;
+    let keys = fixture_owner_keys()?;
+    let registry = registry_sale()?;
+    let clock = atago_admit::batch_ports::SystemClock;
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer(),
+        registry: &registry,
+        clock: &clock,
+        log,
+    };
+    let mut worker = connect_worker()?;
+    let clock_before = micros_now()?;
+    let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
+    let clock_after = micros_now()?;
+    Ok(RealPass {
+        admin,
+        inbox,
+        report,
+        head_before,
+        clock_before,
+        clock_after,
+    })
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn real_clock_and_writer_log_reject_a_stale_fixture_event() -> TestResult {
+    let log =
+        atago_admit::reject_log::WriterRejectLog::new(std::io::BufWriter::new(Vec::<u8>::new()));
+    let mut run = pass_with_real_clock(REAL_PORTS_TAG, &log)?;
+
+    assert_eq!(run.report.claimed, 1);
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Rejected(RejectCode::ClockDrift),
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    let sink = log.into_inner().map_err(|e| format!("{e:?}"))?;
+    assert!(
+        sink.buffer().is_empty(),
+        "the line must have been flushed before the row was marked"
+    );
+    let expected = format!(
+        "REJECT tenant_id={} event_id={} code=CLOCK_DRIFT\n",
+        lowercase_hex(&run.inbox.tenant_id),
+        lowercase_hex(&run.inbox.event_id)
+    );
+    assert_eq!(String::from_utf8(sink.get_ref().clone())?, expected);
+    assert!(processed_at_is_set(&mut run.admin, &run.inbox)?);
+    assert_eq!(
+        count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?,
+        0,
+        "a rejected event writes no ledger row"
+    );
+    let head_after = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    assert_eq!(run.head_before, head_after, "the device head must not move");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn real_clock_stamps_processed_at_inside_the_pass_window() -> TestResult {
+    let log = RecordingLog::ok();
+    let mut run = pass_with_real_clock(REAL_PORTS_WINDOW_TAG, &log)?;
+
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Rejected(RejectCode::ClockDrift),
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    let processed = processed_at_micros(&mut run.admin, &run.inbox)?;
+    assert!(
+        run.clock_before <= processed && processed <= run.clock_after,
+        "processed_at {processed} must lie in [{}, {}]: a clock that returns zero, seconds, \
+         or milliseconds would also reject with CLOCK_DRIFT but fails here",
+        run.clock_before,
+        run.clock_after
+    );
+    Ok(())
+}
+
+struct AlwaysFailingSink;
+
+impl std::io::Write for AlwaysFailingSink {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("sink write failed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn a_failing_writer_leaves_the_row_unmarked() -> TestResult {
+    let log = atago_admit::reject_log::WriterRejectLog::new(AlwaysFailingSink);
+    let mut run = pass_with_real_clock(REAL_PORTS_FAILING_TAG, &log)?;
+
+    match &run.report.events[0].result {
+        EventResult::Stuck(StuckReason::LogFailed(WorkerError::RejectLogFailed)) => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    assert!(
+        !processed_at_is_set(&mut run.admin, &run.inbox)?,
+        "a code that never reached the sink must not let the row be marked (ADR-0085 D1)"
+    );
+    assert_eq!(
+        count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?,
+        0
+    );
+    Ok(())
+}

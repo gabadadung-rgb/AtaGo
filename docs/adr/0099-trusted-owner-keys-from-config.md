@@ -1,7 +1,9 @@
 # ADR-0099: Sumber kunci publik owner untuk worker (`TrustedOwnerKeys`)
 
-**Status:** Diusulkan (2026-11-25). Pemilik menyetujui arah (D2 = B: berkas konfigurasi
-read-only, tabel di skema menyusul). Rincian butir 2 sampai 6 menunggu persetujuan.
+**Status:** Diterima (2026-11-25). Pemilik menyetujui arah (D2 = B: berkas konfigurasi
+read-only, tabel di skema menyusul) dan seluruh butir 1 sampai 6. Belum ada kode: format
+fisik berkas dan nama varian galat diputuskan di irisan 6G-2. Butir 6 (hak ubah berkas hanya
+operator) tidak dapat dipaksa oleh kode; itu menjadi daftar periksa operasional saat deploy.
 **Konteks:** SAD v0.4.4 Bagian 5.5 butir 2, 7.3, 10, dan Bagian 14 (baris "Sumber kunci owner,
 pemilihan sertifikat, dan sesi worker").
 **Terkait:** ADR-0021, ADR-0073, ADR-0076, ADR-0097, ADR-0098.

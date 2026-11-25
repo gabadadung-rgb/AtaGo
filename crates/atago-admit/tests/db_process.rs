@@ -2188,3 +2188,319 @@ fn a_failing_writer_leaves_the_row_unmarked() -> TestResult {
     );
     Ok(())
 }
+
+// ==================== 6F-6 (ADR-0096) ====================
+// Fresh self-contained Production fixture signed at runtime with SystemClock. Covers the
+// success path through process_batch end-to-end without the recorded 2026-11-01 fixture.
+// Cert not_before/not_after, occurred_at_us, and the sale event signature are all anchored
+// to the real clock at test start, so the test stays valid on any future wall-clock date.
+
+const FRESH_FIXTURE_TAG: u8 = 0x90;
+const FRESH_OWNER_SEED: [u8; 32] = [0xA0; 32];
+const FRESH_DEVICE_ED25519_SEED: [u8; 32] = [0xA1; 32];
+const FRESH_DEVICE_MLDSA_SEED: [u8; 32] = [0xA2; 32];
+const FRESH_DEVICE_MLDSA_RND: [u8; MLDSA65_RND_LEN] = [0xA3; MLDSA65_RND_LEN];
+const FRESH_ACTOR_ED25519_SEED: [u8; 32] = [0xA4; 32];
+const FRESH_CERT_VALIDITY_US: i64 = 3_600_000_000;
+const FRESH_SALE_AMOUNT_MINOR: u64 = 2_500;
+const FRESH_TENANT_NAME: &str = "6F-6 fresh fixture tenant";
+const KIND_FRESH_TENANT: u8 = 0x54;
+const KIND_FRESH_DEVICE: u8 = 0xD4;
+const KIND_FRESH_ACTOR: u8 = 0xA4;
+const KIND_FRESH_CERT: u8 = 0xC6;
+const KIND_FRESH_SESSION: u8 = 0x5F;
+const KIND_FRESH_EVENT: u8 = 0xE4;
+const KIND_FRESH_ENTRY: u8 = 0xEE;
+const ATAGO_CAP_CERT_PREFIX: &[u8] = b"ATAGO_CAP_CERT_V1:";
+
+struct FreshFixture {
+    tenant_id: [u8; 16],
+    device_id: [u8; 16],
+    actor_id: [u8; 16],
+    cert_id: [u8; 16],
+    session_id: [u8; 16],
+    owner_pub: [u8; 32],
+    device_ed25519_pub: [u8; 32],
+    device_mldsa_pub: [u8; MLDSA65_PUBKEY_LEN],
+    actor_ed25519_pub: [u8; 32],
+    cert_cbor: Vec<u8>,
+    cert_sig: [u8; 64],
+    inbox: InboxRow,
+}
+
+fn truncate_shared_state(admin: &mut Client) -> TestResult {
+    admin.batch_execute(
+        "TRUNCATE atago.append_only_ledger, atago.ledger_entries, \
+         atago.pending_causal_events, atago.quarantined_deltas, \
+         atago.tenant_chain_heads, atago.sync_inbox, atago.capability_certs CASCADE",
+    )?;
+    admin
+        .batch_execute("UPDATE atago.tenant_devices SET device_head_hash = atago.zero_hash32()")?;
+    Ok(())
+}
+
+fn fresh_cert_payload(
+    tenant_id: &[u8; 16],
+    actor_id: &[u8; 16],
+    occurred_at_us: i64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let not_before = u64::try_from(occurred_at_us - FRESH_CERT_VALIDITY_US)?;
+    let not_after = u64::try_from(occurred_at_us + FRESH_CERT_VALIDITY_US)?;
+    let actions = CborValue::TextList(vec!["sale"]);
+    let cert = CborValue::Map(vec![
+        ("schema", CborValue::Uint(1)),
+        ("tenant_id", CborValue::Bytes(tenant_id)),
+        ("actor_id", CborValue::Bytes(actor_id)),
+        ("actions", actions),
+        ("not_before", CborValue::Uint(not_before)),
+        ("not_after", CborValue::Uint(not_after)),
+    ]);
+    Ok(encode(&cert)?)
+}
+
+fn fresh_sale_payload(
+    actor_id: &[u8; 16],
+    entry_debit: &[u8; 16],
+    entry_credit: &[u8; 16],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let entries = CborValue::MapList(vec![
+        vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(entry_debit)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(ACCOUNT_DEBIT)),
+            (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(FRESH_SALE_AMOUNT_MINOR)),
+        ],
+        vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(entry_credit)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(ACCOUNT_CREDIT)),
+            (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(FRESH_SALE_AMOUNT_MINOR)),
+        ],
+    ]);
+    let actor = ActorId::from_bytes(*actor_id);
+    let body = CborValue::Map(vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor_id)),
+        (KEY_ENTRIES, entries),
+    ]);
+    let body_cbor = encode(&body)?;
+    Ok(encode_validated_payload(
+        MIN_SCHEMA_VERSION,
+        EVENT_TYPE_SALE,
+        &body_cbor,
+        &actor,
+    )?)
+}
+
+fn prepare_fresh_fixture(now_us: i64) -> Result<FreshFixture, Box<dyn std::error::Error>> {
+    let tenant_id = unique_id(KIND_FRESH_TENANT, FRESH_FIXTURE_TAG, 0, 0);
+    let device_id = unique_id(KIND_FRESH_DEVICE, FRESH_FIXTURE_TAG, 0, 0);
+    let actor_id = unique_id(KIND_FRESH_ACTOR, FRESH_FIXTURE_TAG, 0, 0);
+    let cert_id = unique_id(KIND_FRESH_CERT, FRESH_FIXTURE_TAG, 0, 0);
+    let session_id = unique_id(KIND_FRESH_SESSION, FRESH_FIXTURE_TAG, 0, 0);
+    let event_id = unique_id(KIND_FRESH_EVENT, FRESH_FIXTURE_TAG, 0, 0);
+    let entry_debit = unique_id(KIND_FRESH_ENTRY, FRESH_FIXTURE_TAG, 0, 1);
+    let entry_credit = unique_id(KIND_FRESH_ENTRY, FRESH_FIXTURE_TAG, 0, 2);
+
+    let owner_key = SigningKey::from_bytes(&FRESH_OWNER_SEED);
+    let owner_pub = owner_key.verifying_key().to_bytes();
+    let dev_ed_key = SigningKey::from_bytes(&FRESH_DEVICE_ED25519_SEED);
+    let device_ed25519_pub = dev_ed_key.verifying_key().to_bytes();
+    let actor_ed_key = SigningKey::from_bytes(&FRESH_ACTOR_ED25519_SEED);
+    let actor_ed25519_pub = actor_ed_key.verifying_key().to_bytes();
+
+    let mldsa_signer = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(device_id),
+        Zeroizing::new(FRESH_DEVICE_MLDSA_SEED),
+    )?;
+    let device_mldsa_pub = mldsa_signer.public_key_bytes();
+
+    let cert_cbor = fresh_cert_payload(&tenant_id, &actor_id, now_us)?;
+    let mut cap_input = Vec::with_capacity(ATAGO_CAP_CERT_PREFIX.len() + cert_cbor.len());
+    cap_input.extend_from_slice(ATAGO_CAP_CERT_PREFIX);
+    cap_input.extend_from_slice(&cert_cbor);
+    let cert_sig = owner_key.sign(&cap_input).to_bytes();
+
+    let payload = fresh_sale_payload(&actor_id, &entry_debit, &entry_credit)?;
+    let preimage = device_preimage(
+        &DeviceId::from_bytes(device_id),
+        &EventId::from_bytes(event_id),
+        &Hash32::ZERO,
+        now_us,
+        &payload,
+    );
+    let sig_ed25519 = dev_ed_key.sign(&preimage).to_bytes();
+    let sig_actor = actor_ed_key.sign(&preimage).to_bytes();
+    let mut entropy = FixedEntropy(FRESH_DEVICE_MLDSA_RND);
+    let sig_mldsa = mldsa_signer.sign_device_preimage_mldsa65(&preimage, &mut entropy)?;
+
+    let inbox = InboxRow {
+        tenant_id,
+        event_id,
+        device_id,
+        prev_hash: [0u8; 32],
+        occurred_at_us: now_us,
+        payload,
+        sig_ed25519,
+        sig_mldsa65: sig_mldsa.to_vec(),
+        sig_actor_ed25519: sig_actor,
+        approver_actor_id: None,
+        sig_approver_ed25519: None,
+    };
+
+    Ok(FreshFixture {
+        tenant_id,
+        device_id,
+        actor_id,
+        cert_id,
+        session_id,
+        owner_pub,
+        device_ed25519_pub,
+        device_mldsa_pub,
+        actor_ed25519_pub,
+        cert_cbor,
+        cert_sig,
+        inbox,
+    })
+}
+
+fn install_fresh_fixture(
+    admin: &mut Client,
+    fresh: &FreshFixture,
+) -> Result<WorkerSession, Box<dyn std::error::Error>> {
+    let t: &[u8] = &fresh.tenant_id;
+    let d: &[u8] = &fresh.device_id;
+    let a: &[u8] = &fresh.actor_id;
+    let c: &[u8] = &fresh.cert_id;
+    let s: &[u8] = &fresh.session_id;
+    let dp: &[u8] = &fresh.device_ed25519_pub;
+    let mb: &[u8] = &fresh.device_mldsa_pub;
+    let ap: &[u8] = &fresh.actor_ed25519_pub;
+    let cc: &[u8] = &fresh.cert_cbor;
+    let cs: &[u8] = &fresh.cert_sig;
+
+    admin.execute(
+        "INSERT INTO atago.tenants (tenant_id, name) VALUES \
+         (encode($1::bytea, 'hex')::uuid, $2) ON CONFLICT (tenant_id) DO NOTHING",
+        &[&t, &FRESH_TENANT_NAME],
+    )?;
+
+    let seal_pub = SigningKey::from_bytes(&SEAL_SEED)
+        .verifying_key()
+        .to_bytes();
+    let spb: &[u8] = &seal_pub;
+    admin.execute(
+        "INSERT INTO atago.server_seal_keys (key_id, ed25519_pub) VALUES ($1, $2) \
+         ON CONFLICT (key_id) DO NOTHING",
+        &[&SEAL_KEY_ID, &spb],
+    )?;
+
+    admin.execute(
+        "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, mldsa65_pub, \
+         status, lease_expires_at) VALUES \
+         (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, $4, \
+          'ACTIVE', now() + interval '1 day') \
+         ON CONFLICT (tenant_id, device_id) DO UPDATE SET \
+             ed25519_pub = EXCLUDED.ed25519_pub, \
+             mldsa65_pub = EXCLUDED.mldsa65_pub, \
+             status = EXCLUDED.status, \
+             device_head_hash = EXCLUDED.device_head_hash",
+        &[&t, &d, &dp, &mb],
+    )?;
+
+    admin.execute(
+        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES \
+         (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE') \
+         ON CONFLICT (tenant_id, actor_id) DO UPDATE SET ed25519_pub = EXCLUDED.ed25519_pub",
+        &[&t, &a, &ap],
+    )?;
+
+    admin.execute(
+        "INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, \
+         cert_cbor, owner_sig_ed25519, issued_at) VALUES \
+         (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+          encode($3::bytea, 'hex')::uuid, $4, $5, now())",
+        &[&t, &c, &a, &cc, &cs],
+    )?;
+
+    admin.execute(
+        "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, \
+         role_name, expires_at) VALUES \
+         (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+          encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'WORKER', \
+          now() + interval '1 hour') ON CONFLICT (session_id) DO NOTHING",
+        &[&s, &t, &d, &a],
+    )?;
+
+    Ok(WorkerSession {
+        session_id: fresh.session_id,
+        tenant_id: fresh.tenant_id,
+    })
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn fresh_fixture_success_path_with_real_clock() -> TestResult {
+    let mut admin = connect_superuser()?;
+    truncate_shared_state(&mut admin)?;
+
+    let clock_before = micros_now()?;
+    let fresh = prepare_fresh_fixture(clock_before)?;
+    let session = install_fresh_fixture(&mut admin, &fresh)?;
+    insert_inbox_row(&mut admin, &fresh.inbox, clock_before)?;
+    let head_before = device_head_hash(&mut admin, &fresh.tenant_id, &fresh.device_id)?;
+
+    let keys = FixedOwnerKeys(fresh.owner_pub);
+    let registry = registry_sale()?;
+    let clock = atago_admit::batch_ports::SystemClock;
+    let log = RecordingLog::ok();
+    let seal = signer();
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &seal,
+        registry: &registry,
+        clock: &clock,
+        log: &log,
+    };
+    let mut worker = connect_worker()?;
+    let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
+    let clock_after = micros_now()?;
+
+    assert_eq!(report.claimed, 1);
+    assert_eq!(report.events.len(), 1);
+    match &report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Applied,
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("expected Applied+Marked, got {other:?}").into()),
+    }
+    assert!(
+        log.calls().is_empty(),
+        "a successful pass must not log a reject code"
+    );
+    assert!(processed_at_is_set(&mut admin, &fresh.inbox)?);
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", &fresh.tenant_id)?,
+        1,
+        "a successful pass writes exactly one ledger row"
+    );
+    let head_after = device_head_hash(&mut admin, &fresh.tenant_id, &fresh.device_id)?;
+    let expected = expected_device_head(&fresh.inbox)?.as_bytes().to_vec();
+    assert_eq!(head_after, expected, "device head follows next_device_head");
+    assert_ne!(head_before, head_after, "a successful pass moves the head");
+
+    // occurred_at_us and processed_at must both come from the real clock and stay within
+    // the +-15 minute normal drift window, proving the pass runs on SystemClock.
+    assert!(fresh.inbox.occurred_at_us <= clock_after);
+    assert!(
+        fresh.inbox.occurred_at_us + MAX_CLOCK_DRIFT_US >= clock_before,
+        "the pass must run within the +-15 minute drift window"
+    );
+    let processed = processed_at_micros(&mut admin, &fresh.inbox)?;
+    assert!(
+        clock_before <= processed && processed <= clock_after,
+        "processed_at {processed} must lie inside [{clock_before}, {clock_after}]"
+    );
+    Ok(())
+}

@@ -1,7 +1,8 @@
 # ADR-0100: Biner worker: konfigurasi, loop multi-tenant, dan kebijakan galat
 
-**Status:** Diterima (2026-11-25), setelah irisan 6G-1 terbukti hijau (lihat Bukti). Yang terbukti
-hanya penguraian konfigurasi (6G-1). Irisan 6G-2 sampai 6G-4 belum dikerjakan.
+**Status:** Diterima (2026-11-25). Irisan 6G-1 (penguraian konfigurasi), 6G-2 (pemuat kunci publik
+owner, ADR-0099), dan 6G-3 (loop multi-tenant berurutan dan kebijakan galat) terbukti hijau.
+Irisan 6G-4 (biner worker dan kunci segel uji) belum dikerjakan.
 **Konteks:** SAD v0.4.4 Bagian 4.4, 5.5, 7.2, 7.3, 12, dan Bagian 14; CLAUDE.md Bagian 1 sampai 3.
 **Terkait:** ADR-0085, ADR-0088, ADR-0095, ADR-0097, ADR-0098, ADR-0099.
 
@@ -107,11 +108,37 @@ keluar lewat tahap sapuan atau klaim. Klaim baris yang tertahan dilepas otomatis
 - Yang terbukti hanya penguraian teks. Pembacaan berkas, hak akses berkas, dan perilaku proses
   belum ada dan belum terbukti.
 
+## Bukti irisan 6G-3 (dijalankan pemilik di WSL, 2026-11-25)
+- `crates/atago-admit/src/tenant_loop.rs` (268 baris: `build_type_registry`,
+  `is_tenant_evictable`, `TenantEviction`, `TenantBatchOutcome`, `RoundReport`, `LoopStopError`,
+  `TenantLoopRunner` dengan `run_round`, `run_once`, `run_loop`, dan `run_polling_loop`) dan
+  satu baris `pub mod tenant_loop;` di `lib.rs`. Tanpa biner, database, perubahan `WorkerError`,
+  atau perubahan `Cargo.toml`.
+- Uji: `tenant_loop_pure` 9 uji hijau (dibuat merah lebih dulu sebelum modul produksi ditulis,
+  termasuk urutan berurutan antar-tenant, pengeluaran `SessionNotActive`/`SessionTenantMismatch`/
+  `InvalidWorkerId` tanpa coba ulang pada putaran berikutnya, penghentian seketika pada galat
+  non-evictable, kode keluar mode `--once`, pengamat `on_round`, serta penghentian loop saat
+  seluruh tenant habis dikeluarkan).
+- `cargo clippy -p atago-admit --all-targets -- -D warnings` bersih; `rustfmt` bersih.
+- `scripts/mut6g3.sh` (mode `100755`): BASE hijau, 12 mutan (M1 sampai M12) semuanya terbunuh
+  oleh uji yang dituju, 0 selamat, 0 tidak sah. `tenant_loop.rs` pulih utuh (`sha256`
+  `5ae86823...4e628`).
+- `scripts/gates.sh` 13/13 hijau (`OK gates`, kode keluar 0).
+
+## Batas bukti irisan 6G-3 (jujur)
+- Loop diuji memakai closure tiruan pengganti `process_batch` (murni), belum terhubung ke
+  koneksi PostgreSQL nyata maupun biner CLI (dikerjakan di irisan 6G-4).
+- `InvalidWorkerId` mengeluarkan tenant satu per satu sesuai pengelompokan butir 4, bukan
+  menghentikan seluruh proses pada tenant pertama.
+- Gangguan penanda tangan segel (`SealSignerUnavailable`) membuat baris berstatus `Stuck` di
+  dalam `BatchReport` dan tidak menghentikan putaran secara otomatis.
+- Mutasi dilakukan manual; `Display` pada `LoopStopError` tidak dimutasi.
+
 ## TODO(spec) yang tetap terbuka
-- Keputusan pemilik (2026-11-25): tenant yang dikeluarkan tidak dicoba lagi sampai proses
-  dimulai ulang, dan bila semua tenant sudah dikeluarkan, proses berhenti dengan kode keluar
-  bukan nol. Keduanya disetujui, belum diimplementasikan (irisan 6G-3). Mencoba ulang otomatis
-  hanya lewat ADR baru.
+- Keputusan pemilik (2026-11-25) sudah diimplementasikan pada irisan 6G-3 (`TenantLoopRunner`):
+  tenant yang dikeluarkan tidak dicoba lagi sampai proses dimulai ulang, dan bila semua tenant
+  sudah dikeluarkan, proses berhenti dengan `LoopStopError::AllTenantsEvicted`. Mencoba ulang
+  otomatis hanya lewat ADR baru.
 - Sumber sandi dan TLS untuk sambungan database biner, serta peran database yang boleh login.
 - Asal baris `server_seal_keys` untuk kunci uji di database nyata.
 - Tempat penyimpanan log kode tolak yang tahan lama, vendor penanda tangan segel, dan retensi

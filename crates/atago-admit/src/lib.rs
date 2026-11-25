@@ -41,5 +41,6 @@ pub mod reject_log;
 pub mod retry;
 pub mod session;
 pub mod signer;
+pub mod tenant_loop;
 pub mod unique;
 pub mod worker_config;

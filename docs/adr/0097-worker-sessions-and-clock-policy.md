@@ -1,81 +1,80 @@
-# ADR-0097: Kebijakan NTP dan sesi worker per tenant
+# ADR-0097: Kebijakan NTP dan sesi worker banyak tenant
 
-**Status:** Diusulkan (2026-11-25). Menunggu persetujuan pemilik.
-**Konteks:** SAD v0.4.4 Bagian 5 #9, 5.5, 7.2, 12, 14.
-**Terkait:** ADR-0085 (butir 6), ADR-0088, ADR-0095, ADR-0096, ADR-0098.
+**Status:** Diterima (2026-11-25). Pemilik menyetujui D1 (model sesi) dan D3 (NTP).
+**Konteks:** SAD v0.4.4 Bagian 5 #9, 5.5, 7.2, 7.3, 12, 14.
+**Terkait:** ADR-0039, ADR-0076, ADR-0082, ADR-0085 (butir 6), ADR-0088, ADR-0094, ADR-0095, ADR-0096, ADR-0098.
+
+## Revisi (2026-11-25)
+Draf awal ADR ini (status Diusulkan) diganti seluruhnya. Perubahan dan alasannya:
+- Draf awal menulis bahwa SAD 7.2 menetapkan "satu proses per tenant". Teks SAD 7.2 hanya
+  menulis bahwa satu proses tidak memproses tenant yang sama secara paralel. Frasa "satu proses
+  per tenant" di ADR-0085, ADR-0090, dan ADR-0092 adalah parafrase dan tidak dikutip lagi di sini.
+- Draf awal membolehkan beberapa koneksi paralel untuk tenant yang sama. Itu bertentangan dengan
+  SAD 7.2, sehingga dihapus.
+- Draf awal menunda satu proses untuk banyak tenant. Arah yang dicatat SAD Bagian 14 adalah daftar
+  `(tenant_id, session_id)` dari konfigurasi, jadi model banyak tenant menjadi keputusan di sini.
+- Angka `MAX_WORKER_CLOCK_SKEW_SECS = 60` dihapus. Angka itu tidak punya dasar di SAD.
 
 ## Konteks
-Dua butir Bagian 14 SAD v0.4.4 (`TODO(spec)`) dapat diputuskan tanpa bergantung pada
-vendor KMS atau konteks hukum: (1) kebijakan sinkronisasi jam (NTP), dan (2) daftar sesi
-worker per tenant. Keduanya adalah prasyarat biner worker (Langkah 6/7) dan tidak
-memerlukan perubahan kontrak byte, skema, atau perilaku `admit()`.
+Dua butir Bagian 14 SAD v0.4.4 dapat diputuskan tanpa bergantung pada vendor KMS atau konteks
+hukum: kebijakan sinkronisasi jam, dan sesi worker. Keduanya prasyarat biner worker dan tidak
+mengubah kontrak byte, skema, atau perilaku `admit()`.
 
-`atago-admit` saat ini sudah mendukung keduanya tanpa perubahan kode:
-- `SystemClock` (ADR-0088) satu-satunya implementasi `ServerClock` produksi; `ClockUnavailable`
-  sudah batch-fatal (ADR-0088, ADR-0085 butir 6).
-- `WorkerSession` (ADR-0076) memegang satu `tenant_id`; `VerifiedTx` memverifikasi tenant
-  sesi sebelum operasi apa pun (ADR-0076, ADR-0082).
+Jam server bukan urusan kecil. Pemeriksaan #9 membandingkan `occurred_at` dengan `clock_now`,
+dan `REJECT` bersifat permanen (SAD 7.3 butir 2). Jam server yang maju lebih dari 15 menit
+dapat menolak event sah secara permanen. Karena itu sinkronisasi jam adalah kontrol
+operasional yang penting, bukan sekadar kebiasaan.
+
+Yang sudah ada di `atago-admit` tanpa perubahan kode:
+- `SystemClock` (ADR-0088) adalah satu-satunya `ServerClock` produksi. `ClockUnavailable`
+  batch-fatal (ADR-0088, ADR-0085 butir 6).
+- `process_batch` menerima satu `WorkerSession` per panggilan, dan `VerifiedTx` memeriksa
+  tenant sesi sebelum operasi apa pun (ADR-0076, ADR-0082).
 - `claim_batch` menahan antrean per perangkat dengan `NOT EXISTS` (ADR-0085 butir 3).
 
-## Keputusan (usulan)
+## Keputusan
 
-### 1. Kebijakan NTP
-1. **Sumber waktu:** server memakai `chrony` sebagai daemon sinkronisasi utama. Konfigurasi
-   minimal: satu pool publik Indonesia (`id.pool.ntp.org`) dan satu sumber sekunder resmi
-   (PTB atau BMKG) bila tersedia. `systemd-timesyncd` boleh dipakai hanya bila `chrony` tidak
-   dapat dipasang.
-2. **Toleransi skew antar-worker:** `MAX_WORKER_CLOCK_SKEW_SECS = 60`. Ini nilai kebijakan,
-   bukan nilai baru di kode; #9 (drift 15 menit, SAD Bagian 5) sudah memberikan margin
-   jauh lebih besar. Pemeriksaan skew antar-worker tidak ditambahkan di `atago-admit` —
-   itu tugas operasional (monitoring NTP), bukan pekerjaan worker.
-3. **Jam yang gagal:** `SystemClock::now_micros()` yang gagal (`SystemTime` sebelum epoch
-   atau luapan `i64`) menghasilkan `WorkerError::ClockUnavailable` dan pass menjadi
-   **batch-fatal** (ADR-0088, ADR-0085 butir 6). Tidak ada fallback diam-diam ke `0` atau
-   `i64::MAX`; perilaku ini sudah dikunci oleh uji `every_clock_read_is_batch_fatal_*`
-   (ADR-0088) dan mutan W1/W2 (ADR-0095).
-4. **Alarm skew:** tanggung jawab operasional, bukan `atago-admit`. Biner worker yang
-   dibuat pada Langkah 6/7 cukup mencatat `SystemClock::now_micros()` di awal dan akhir
-   pass; pemantauan eksternal (mis. Prometheus, healthcheck) membaca `processed_at` di
-   `sync_inbox` untuk mendeteksi penyimpangan jam.
+### 1. Kebijakan NTP (D3)
+1. Server worker memakai `chrony` sebagai daemon sinkronisasi jam. Ini kebijakan operasional,
+   bukan perilaku kode.
+2. ADR ini tidak menetapkan angka batas skew. Angka diputuskan setelah ada data operasional.
+3. `SystemClock::now_micros()` yang gagal menghasilkan `ClockUnavailable` dan pass menjadi
+   batch-fatal. Tidak ada fallback diam-diam ke `0` atau `i64::MAX`. Perilaku ini sudah dikunci
+   oleh ADR-0088 dan mutan ADR-0095.
+4. Pemantauan penyimpangan jam adalah tanggung jawab operasional di luar `atago-admit`.
 
-### 2. Daftar sesi worker per tenant
-1. **Satu proses worker per tenant** adalah aturan produksi sesuai SAD Bagian 7.2. Skema
-   tetap menegakkan anti-fork struktural (`UNIQUE (tenant_id, prev_event_hash)`) bila
-   aturan ini dilanggar; ADR-0094 membuktikan jaring pengaman itu lewat
-   `two_worker_loops_race_one_chain`.
-2. **Satu proses boleh memakai beberapa koneksi paralel** untuk putaran berbeda (mis.
-   satu pass berjalan sementara sapuan pending berjalan di pass berikutnya), selama
-   `claim_batch` per perangkat menjamin disjoint (ADR-0085 butir 3) dan `WorkerSession`
-   memegang tenant yang sama.
-3. **Satu worker untuk banyak tenant ditunda.** Menjalankan satu proses untuk semua tenant
-   membutuhkan ADR baru yang membuktikan isolasi konteks tenant antar-loop (mis. bahwa
-   `WorkerSession` dan `VerifiedTx` tidak bocor lintas iterasi). Saat ini model
-   "satu proses satu tenant" adalah pilihan paling aman dan paling sederhana.
-4. **Konfigurasi:** biner worker membaca `tenant_id` dan koneksi database dari konfigurasi
-   (format belum ditentukan di sini; lihat ADR-0098 untuk sumber kunci dan biner worker).
-   Satu instans worker = satu `tenant_id` di konfigurasi.
+### 2. Sesi worker banyak tenant (D1)
+1. Satu proses worker boleh melayani banyak tenant dari daftar `(tenant_id, session_id)` yang
+   dibaca dari konfigurasi, sejalan dengan arah yang dicatat SAD Bagian 14.
+2. Tenant diproses berurutan. Dalam satu proses, tidak pernah ada dua pass untuk tenant yang
+   sama berjalan bersamaan (SAD 7.2).
+3. Setiap pass memakai tepat satu `WorkerSession`. `VerifiedTx` menolak sesi yang tenant-nya
+   tidak cocok (ADR-0076, ADR-0082).
+4. Menjalankan dua proses untuk tenant yang sama tidak dianjurkan. Jaring pengamannya adalah
+   anti-fork struktural (`UNIQUE (tenant_id, prev_event_hash)`), dibuktikan ADR-0094.
+5. Format konfigurasi (berkas, variabel lingkungan, atau secrets manager) ditunda ke ADR yang
+   menyertai biner worker.
 
 ## Konsekuensi
-- Biner worker dapat dibuat dengan `SystemClock` sebagai satu-satunya jam dan mode
-  "satu-proses-satu-tenant".
-- Tidak ada perubahan kontrak byte, skema, atau perilaku `admit()`.
-- Tidak ada perubahan kode `atago-admit`. Semua yang dibutuhkan sudah ada.
-- Pekerjaan berikutnya yang menjadi mungkin: biner worker (Langkah 6 atau 7) dengan
-  `SystemClock` + `WriterRejectLog` di `main`, satu per tenant, tanpa NTP custom.
+- Biner worker dapat dibuat dengan `SystemClock` dan daftar sesi dari konfigurasi.
+- Tidak ada perubahan kontrak byte, skema, atau perilaku `admit()`, dan tidak ada perubahan
+  kode `atago-admit`.
+- Isolasi antar tenant dalam satu proses berdasarkan desain (satu `WorkerSession` per pass).
+  Belum ada uji yang menjalankan dua tenant berurutan dalam satu proses. Uji itu wajib ada
+  sebelum biner worker dianggap selesai.
 
 ## Alternatif yang ditolak
-- **"Satu worker untuk semua tenant"** sebagai default: terlalu cepat. Butuh bukti
-  isolasi konteks tenant (ADR baru) sebelum diizinkan.
-- **"Pemeriksaan skew antar-worker di `atago-admit`"**: di luar tanggung jawab worker.
-  #9 sudah cukup; monitoring NTP adalah tugas operasional.
-- **"Fallback jam ke `0` saat `SystemClock` gagal"**: sudah ditolak oleh ADR-0088 dan
-  dikunci oleh uji `every_clock_read_is_batch_fatal_*`. Mengulanginya di sini akan
-  membuka kembali celah yang sudah ditutup.
+- Satu proses wajib satu tenant: lebih sederhana, tetapi menyimpang dari daftar sesi yang sudah
+  dicatat SAD Bagian 14 dan memaksa satu proses per tenant pada deployment kecil.
+- Beberapa koneksi paralel untuk tenant yang sama: bertentangan dengan SAD 7.2.
+- Angka skew di ADR: tidak berdasar data, dan menyalin kebijakan operasional ke kontrak.
+- Pemeriksaan skew antar-worker di `atago-admit`: di luar tanggung jawab worker.
+- Fallback jam ke `0` saat `SystemClock` gagal: sudah ditolak ADR-0088.
 
 ## TODO(spec) yang tetap terbuka
-- Sumber NTP sekunder resmi (PTB vs BMKG) — pilihan operasional, bukan arsitektur.
-- Batas skew antar-worker yang lebih ketat bila ditemukan kebutuhan produksi.
-- Kebijakan retensi log audit dan tempat penyimpanan (ADR-0098).
-- Sumber kunci owner produksi dan penanda tangan segel (ADR-0098).
-- Format konfigurasi biner worker (file vs env vs secrets manager) — ditunda ke ADR saat
-  biner worker dibuat.
+- Perilaku loop multi-tenant saat satu tenant mengalami galat batch-fatal (hentikan semua tenant
+  atau lanjutkan ke tenant berikutnya) belum diputuskan. Diputuskan di ADR biner worker.
+- Alarm dan jalur penanganan baris yang macet (ADR-0085).
+- Sumber kunci publik owner dan sesi `WORKER` per tenant yang diberikan dari luar (ADR-0099).
+- Sumber kunci privat owner, penanda tangan segel, dan retensi log (ADR-0098).
+- Format konfigurasi biner worker.

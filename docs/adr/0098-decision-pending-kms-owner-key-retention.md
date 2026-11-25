@@ -1,99 +1,107 @@
-# ADR-0098: Opsi terbuka untuk sumber kunci owner, penanda tangan segel, dan retensi log audit
+# ADR-0098: Opsi terbuka untuk kunci privat owner, penanda tangan segel, dan retensi log audit
 
-**Status:** Diusulkan (2026-11-25). **Menunggu keputusan pemilik** — tiga butir di bawah
-tidak dapat ditetapkan tanpa konteks infrastruktur (vendor KMS/HSM) dan konteks hukum
-(kewajiban retensi). Dokumen ini **tidak** memutuskan; ia menyajikan opsi, konsekuensi, dan
-rekomendasi.
-**Konteks:** SAD v0.4.4 Bagian 4.4, 4.7, 6, 8.1, 14.
-**Terkait:** ADR-0034, ADR-0035, ADR-0076, ADR-0088, ADR-0093, ADR-0095, ADR-0097.
+**Status:** Diusulkan (2026-11-25). **Menunggu keputusan pemilik.** Dokumen ini tidak memutuskan;
+ia menyajikan opsi, hasil verifikasi, dan hal yang belum terverifikasi.
+**Konteks:** SAD v0.4.4 Bagian 4.4, 4.7, 4.9, 14.
+**Terkait:** ADR-0076, ADR-0088, ADR-0097, ADR-0099.
+
+## Revisi (2026-11-25)
+Draf awal ADR ini diganti. Perubahan dan alasannya:
+- Kunci publik owner yang dibutuhkan worker dipindah ke ADR-0099. Worker dan `admit()` hanya
+  butuh kunci publik. Dokumen ini hanya membahas kunci privat owner (penerbitan sertifikat,
+  jalur B) dan penanda tangan segel.
+- Klaim vendor yang tidak diperiksa dihapus atau ditandai belum terverifikasi: latensi, biaya per
+  permintaan, FIPS, dan dukungan Ed25519 pada keystore perangkat, Vault, dan HSM.
+- Rekomendasi "arsip WORM 5 tahun" dihapus karena tidak punya dasar. Rujukan "UU KUP" ditandai
+  belum dikonfirmasi.
+- Ditambahkan temuan kata "digest" di SAD 4.4 (lihat Butir 2).
+
+## Tingkat bukti
+D = dibaca di dokumentasi resmi vendor pada 2026-11-25. U = diuji langsung. B = belum
+diverifikasi. Tidak ada klaim vendor di bawah yang berstatus U.
 
 ## Konteks
-Tiga `TODO(spec)` Bagian 14 SAD v0.4.4 tidak dapat diputuskan di dalam sesi kode karena
-bergantung pada keputusan non-teknis:
-1. **Sumber kunci owner produksi.** Port `TrustedOwnerKeys` sudah ada (ADR-0076); yang belum
-   adalah tempat penyimpanan kunci privat owner dan kebijakan rotasi.
-2. **Penanda tangan segel produksi.** `SealSigner` sudah ada (ADR-0076); implementasi
-   produksi (KMS/HSM) belum dipilih. SAD 4.4 melarang kunci privat segel di env, disk, atau
-   memori jangka panjang worker.
-3. **Retensi log kode tolak.** `WriterRejectLog` adalah log aplikasi (`std::io::Write`,
-   ADR-0088); tempat penyimpanan dan durasi retensi belum ditentukan. SAD Bagian 14 mencatat
-   ini sebagai `TODO(spec)`.
+Tiga `TODO(spec)` Bagian 14 SAD v0.4.4 bergantung pada keputusan non-teknis (vendor, hukum).
+Port `TrustedOwnerKeys` dan `SealSigner` sudah ada (ADR-0076). Yang belum ada adalah
+implementasi produksinya.
 
-Dokumen ini tidak mengubah kode, skema, atau kontrak byte apa pun.
+Fakta SAD yang membatasi pilihan:
+- Tanda tangan sertifikat dan segel adalah Ed25519 (SAD 4.7, 4.4) dan diverifikasi mode ketat
+  (SAD 4.9). Penanda tangan wajib menghasilkan Ed25519 murni (RFC 8032), bukan Ed25519ph.
+- Pesan segel paling besar 147 byte: 20 byte prefix `ATAGO_ADMIT_SEAL_V1:`, string keputusan
+  (paling panjang `PENDING_CAUSAL`, 14 byte), satu titik dua, tiga UUID, dan dua hash.
+  Batas ukuran pesan tiap vendor belum dicek (B).
+- Privat segel tidak boleh ada di env, disk, atau memori jangka panjang worker (SAD 4.4).
 
-## Butir 1 — Sumber kunci owner produksi
+## Butir 1: Kunci privat owner (penerbitan sertifikat, jalur B)
+Kunci publiknya masuk ke worker lewat ADR-0099. Dokumen ini hanya soal tempat kunci privat.
 
-| Opsi | Kelebihan | Kekurangan | Cocok untuk |
+| Opsi | Kelebihan | Kekurangan | Bukti |
 |---|---|---|---|
-| HSM on-prem (YubiHSM 2, Nitrokey HSM, atau appliance FIPS 140-3) | Kunci tidak pernah keluar perangkat; audit fisik | Biaya modal; butuh backup HSM; latensi per operasi | Satu lokasi owner |
-| Cloud KMS dengan kunci asimetris Ed25519 (AWS KMS, GCP KMS, Azure Key Vault) | Tanpa infrastruktur; SLA ketersediaan; rotasi terkelola | Kunci disimpan vendor; ketergantungan jaringan; vendor lock-in; **dukungan Ed25519 harus diverifikasi** | Deployment awal tanpa ops on-prem |
-| Keystore perangkat owner (Android Keystore, iOS Keychain, TPM 2.0) | Sudah tersedia di perangkat pemilik | Bergantung pada perangkat; sulit otomasi | Pemilik tunggal di UMKM |
-| HashiCorp Vault dengan auto-unseal KMS cloud | Self-hosted; kontrol penuh; transit engine | Operasional kompleks; butuh auto-unseal | Jaringan dengan tim ops |
+| Cloud KMS dengan kunci Ed25519 | Kunci tidak diekspor; tanpa infrastruktur sendiri | Kunci di vendor; butuh jaringan; ketergantungan vendor | AWS KMS dan Google Cloud KMS mendukung Ed25519 murni (D). Azure Key Vault belum diperiksa (B). |
+| HSM on-prem | Kunci tidak keluar perangkat | Biaya, backup, operasional | Dukungan Ed25519 per produk belum diperiksa (B) |
+| Keystore perangkat owner (Android Keystore, iOS Keychain, TPM 2.0) | Sudah ada di perangkat pemilik | Bergantung perangkat; sulit diotomasi | Dukungan Ed25519 belum diperiksa dan perlu dicek lebih dulu, karena tidak semua keystore perangkat mendukung kurva ini (B) |
+| HashiCorp Vault | Dikelola sendiri | Operasional rumit, butuh auto-unseal | Dukungan Ed25519 belum diperiksa (B) |
 
-**Rekomendasi:** untuk v0.4.4 (UMKM), **keystore perangkat owner** (Android Keystore / iOS
-Keychain / TPM) atau **cloud KMS dengan kunci asimetris**. HSM on-prem ditunda sampai ada
-kebutuhan audit formal.
+Yang wajib diputuskan pemilik: tempat penyimpanan, kebijakan rotasi, dan siapa yang menjalankan
+rotasi. Opsi keystore perangkat tidak boleh dipilih sebelum dukungan Ed25519-nya diverifikasi.
 
-**Yang wajib diputuskan pemilik:** pilihan penyimpanan, kebijakan rotasi (mis. setiap 12
-bulan), dan siapa yang menjalankan operasi rotasi.
+## Butir 2: Penanda tangan segel produksi
+Syarat yang wajib dipenuhi vendor:
+1. Ed25519 murni atas pesan mentah (bukan digest, bukan Ed25519ph).
+2. Batas ukuran pesan di atas 147 byte (B).
+3. Log audit per operasi sign (B).
+4. Throughput dan latensi cukup untuk satu segel per event (B, belum diukur).
 
-## Butir 2 — Penanda tangan segel produksi
+| Opsi | Hasil verifikasi |
+|---|---|
+| AWS KMS | Mendukung Ed25519 sejak 7 November 2025. Algoritma yang cocok: `ED25519_SHA_512` dengan `MessageType:RAW`. `ED25519_PH_SHA_512` tidak boleh dipakai karena menghasilkan tanda tangan Ed25519ph (D). |
+| Google Cloud KMS | `EC_SIGN_ED25519`, mode PureEdDSA, masukan data mentah (D). |
+| Azure Key Vault, HSM on-prem, Vault transit | Belum diperiksa (B). |
+| Kunci privat di memori worker | Melanggar SAD 4.4. Hanya untuk uji, dilarang produksi. |
 
-| Opsi | Kelebihan | Kekurangan | Cocok untuk |
-|---|---|---|---|
-| Cloud KMS dengan operasi Ed25519 Sign (preimage utuh, bukan digest) | Kunci tidak pernah keluar; FIPS 140-2/140-3; audit | Latensi ~10–50 ms per segel; biaya per permintaan; **dukungan Ed25519 belum merata antar vendor** | Produksi skala menengah ke atas |
-| HSM on-prem dengan PKCS#11 Ed25519 | Kunci on-prem; tidak ada biaya per permintaan | Butuh ops; throughput terbatas per perangkat | Produksi dengan volume tinggi |
-| HashiCorp Vault transit engine Ed25519 | Self-hosted; kontrol penuh | Butuh auto-unseal; throughput terbatas | Bila opsi 1 = Vault |
-| Kunci privat Ed25519 di memori proses worker | Sederhana; cepat | **Melanggar SAD 4.4** ("privat segel tidak ada di env, disk, atau memori jangka panjang worker") | **Hanya pengujian; dilarang produksi** |
+Temuan SAD yang perlu diputuskan pemilik (`TODO(spec)`): SAD 4.4 menulis "Worker mengirim digest
+ke KMS/HSM" dan Bagian 2 menulis "meminta KMS menandatangani digest". Padahal Postgres
+memverifikasi tanda tangan atas preimage segel utuh, dan Ed25519 murni menandatangani pesan,
+bukan digest. Bila "digest" berarti hash dari preimage, tanda tangan tidak akan lolos
+verifikasi di Postgres. Pembacaan yang konsisten dengan SAD 4.4 bagian verifikasi: yang dikirim
+ke KMS adalah preimage utuh. Kata "digest" perlu diluruskan di revisi SAD berikutnya.
 
-**Yang wajib diverifikasi vendor sebelum komitmen:**
-1. Dukungan **Ed25519 sign atas preimage utuh** (bukan digest), sesuai SAD 4.4.
-2. Mode **deterministik** Ed25519 (RFC 8032) atau penerimaan RNG dari klien.
-3. Audit log per operasi sign.
-4. FIPS 140-2/140-3 atau setara (kebutuhan audit).
+Yang wajib diputuskan pemilik: vendor, setelah butir B di atas dicek untuk vendor pilihan.
 
-**Rekomendasi:** verifikasi dukungan Ed25519 pada AWS KMS dan GCP KMS lebih dulu; jika tidak
-tersedia, **HashiCorp Vault transit** sebagai fallback self-hosted. HSM fisik ditunda sampai
-ada kebutuhan audit formal.
+## Butir 3: Retensi log kode tolak
+`WriterRejectLog` adalah log aplikasi (`std::io::Write`, ADR-0088). Isinya hanya `tenant_id`,
+`event_id`, dan kode tolak.
 
-**Yang wajib diputuskan pemilik:** vendor KMS/HSM, setelah verifikasi dukungan Ed25519.
+| Opsi | Kelebihan | Kekurangan |
+|---|---|---|
+| Berkas lokal dengan rotasi dan arsip tak-terhapus (object storage dengan penguncian retensi) | Sederhana; `WriterRejectLog` sudah ada | Butuh bucket terkunci |
+| Tabel database `reject_log` | Dapat di-query; cocok untuk `atago-auditor` | Mengubah skema; tidak bisa tak-terhapus |
+| Sistem log terpusat | Query dan alarm langsung | Operasional tambahan; tidak tak-terhapus |
 
-## Butir 3 — Retensi log kode tolak
+Yang wajib ditetapkan sebelum memilih:
+1. Kewajiban hukum retensi dokumen transaksi di Indonesia. Belum dikonfirmasi. Konsultan
+   hukum atau pajak perlu menjawab, termasuk apakah log kode tolak termasuk dokumen yang wajib
+   disimpan. ADR ini tidak menyebut angka tahun.
+2. Apakah log memuat data pribadi. Isi yang direncanakan tidak memuat data pribadi.
+3. Apakah auditor eksternal butuh bukti keutuhan log (misalnya checksum berantai).
 
-| Opsi | Kelebihan | Kekurangan | Cocok untuk |
-|---|---|---|---|
-| Log aplikasi ke berkas + rotasi 30 hari + arsip WORM (S3 Object Lock, GCS Retention) | Sederhana; `WriterRejectLog` sudah ada; WORM untuk audit | Butuh bucket WORM; biaya penyimpanan | Produksi awal |
-| Tabel database `reject_log` di samping `sync_inbox`, retensi 10 tahun | Query-able; integrasi `atago-auditor` | Mengubah skema; tidak bisa WORM | Auditor internal |
-| Log ke sistem terpusat (Loki, OpenSearch) dengan retensi 1 tahun | Query real-time; integrasi alert | Butuh ops tambahan; tidak WORM | Jaringan distribusi |
-
-**Yang wajib ditetapkan sebelum pilihan:**
-1. **Kewajiban hukum Indonesia:** retensi minimum dokumen transaksi ritel (UU KUP; perlu
-   konfirmasi konsultan pajak/hukum).
-2. **PDP:** apakah log memuat data pribadi? Saat ini tidak (hanya `tenant_id`, `event_id`,
-   `code`), jadi tidak termasuk data pribadi.
-3. **Format audit:** apakah auditor eksternal memerlukan checksum berantai (Merkle)?
-
-**Rekomendasi:** mulai dengan **berkas lokal + rotasi 30 hari + arsip WORM 5 tahun**. Setelah
-kewajiban retensi hukum dipastikan, naikkan retensi arsip ke angka yang sesuai. Skema tabel
-`reject_log` ditunda sampai `atago-auditor` resmi dibuat.
-
-**Yang wajib diputuskan pemilik:** opsi penyimpanan, durasi retensi, dan format audit.
+Yang wajib diputuskan pemilik: opsi penyimpanan, durasi retensi, dan format audit.
 
 ## Konsekuensi
 - Tidak ada perubahan kode, skema, atau kontrak byte.
-- Pilihan vendor KMS/HSM (butir 2) memblokir pembuatan biner worker produksi.
-- Pilihan retensi log (butir 3) memblokir konfigurasi `WriterRejectLog` produksi.
-- Butir 1, 2, dan 3 independen; masing-masing dapat diputuskan terpisah.
-- Butir 3 membutuhkan konsultan hukum/pajak sebelum dapat diputuskan.
+- Butir 2 memblokir biner worker produksi. Biner worker dengan kunci uji tidak diblokir, dan
+  harus bertanda jelas bukan untuk produksi (ADR sendiri).
+- Butir 3 memblokir konfigurasi `WriterRejectLog` produksi.
+- Ketiga butir independen dan dapat diputuskan terpisah.
 
 ## Keputusan yang diminta dari pemilik
-1. Pilihan sumber kunci owner produksi (Butir 1).
-2. Pilihan penanda tangan segel produksi (Butir 2), setelah verifikasi dukungan Ed25519 vendor.
-3. Kebijakan retensi log audit (Butir 3), setelah konfirmasi kewajiban hukum.
+1. Tempat kunci privat owner dan kebijakan rotasi (Butir 1).
+2. Vendor penanda tangan segel (Butir 2), setelah butir B vendor pilihan dicek.
+3. Penyimpanan, durasi, dan format audit log (Butir 3), setelah konfirmasi hukum.
 
 ## TODO(spec) yang tetap terbuka
-- Vendor KMS/HSM (Butir 2) — ditunda sampai keputusan pemilik.
-- Kebijakan rotasi kunci owner (Butir 1) — ditunda sampai keputusan pemilik.
-- Durasi retensi log audit (Butir 3) — ditunda sampai konfirmasi kewajiban hukum.
-- Format konfigurasi biner worker (file vs env vs secrets manager) — ditunda ke ADR saat
-  biner worker dibuat.
+- Vendor penanda tangan segel dan kebijakan rotasi kunci owner.
+- Arti kata "digest" pada SAD 4.4 dan Bagian 2 (lihat Butir 2).
+- Durasi retensi log audit.
+- Format konfigurasi biner worker (ADR biner worker).

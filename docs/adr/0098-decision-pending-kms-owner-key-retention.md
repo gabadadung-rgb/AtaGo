@@ -14,7 +14,9 @@ Draf awal ADR ini diganti. Perubahan dan alasannya:
   permintaan, FIPS, dan dukungan Ed25519 pada keystore perangkat, Vault, dan HSM.
 - Rekomendasi "arsip WORM 5 tahun" dihapus karena tidak punya dasar. Rujukan "UU KUP" ditandai
   belum dikonfirmasi.
-- Ditambahkan temuan kata "digest" di SAD 4.4 (lihat Butir 2).
+- Temuan kata "digest" pada draf revisi ini dicabut (2026-11-25): SAD v0.4.4 butir 4.4 sudah
+  menulis bahwa worker mengirim preimage utuh, bukan digest (Asal: ADR-0073). Temuan itu
+  berasal dari membaca teks v0.4.2.
 
 ## Tingkat bukti
 D = dibaca di dokumentasi resmi vendor pada 2026-11-25. U = diuji langsung. B = belum
@@ -60,12 +62,9 @@ Syarat yang wajib dipenuhi vendor:
 | Azure Key Vault, HSM on-prem, Vault transit | Belum diperiksa (B). |
 | Kunci privat di memori worker | Melanggar SAD 4.4. Hanya untuk uji, dilarang produksi. |
 
-Temuan SAD yang perlu diputuskan pemilik (`TODO(spec)`): SAD 4.4 menulis "Worker mengirim digest
-ke KMS/HSM" dan Bagian 2 menulis "meminta KMS menandatangani digest". Padahal Postgres
-memverifikasi tanda tangan atas preimage segel utuh, dan Ed25519 murni menandatangani pesan,
-bukan digest. Bila "digest" berarti hash dari preimage, tanda tangan tidak akan lolos
-verifikasi di Postgres. Pembacaan yang konsisten dengan SAD 4.4 bagian verifikasi: yang dikirim
-ke KMS adalah preimage utuh. Kata "digest" perlu diluruskan di revisi SAD berikutnya.
+SAD 4.4 sudah menetapkan bahwa worker mengirim preimage utuh (bukan digest) ke
+KMS/HSM dan menyimpan tanda tangan 64 byte yang kembali (Asal: ADR-0073). Syarat 1 di atas
+sejalan dengan itu.
 
 Yang wajib diputuskan pemilik: vendor, setelah butir B di atas dicek untuk vendor pilihan.
 
@@ -102,6 +101,5 @@ Yang wajib diputuskan pemilik: opsi penyimpanan, durasi retensi, dan format audi
 
 ## TODO(spec) yang tetap terbuka
 - Vendor penanda tangan segel dan kebijakan rotasi kunci owner.
-- Arti kata "digest" pada SAD 4.4 dan Bagian 2 (lihat Butir 2).
 - Durasi retensi log audit.
 - Format konfigurasi biner worker (ADR biner worker).

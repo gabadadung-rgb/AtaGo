@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# Production build gate (ADR-0036, ADR-0045).
-# The Foundation profile (cargo feature foundation-ed25519) must not exist in a production build.
+# Production build gate (ADR-0036, ADR-0045, ADR-0101).
+# Test-only features (foundation-ed25519 on atago-core, insecure-test-seal-key on atago-admit)
+# must never appear in a production build graph.
 #
 # Usage: scripts/check_no_foundation.sh [--fast]
 #   (no argument)  matcher self-test, feature-graph check, graph self-test, build, clippy
 #   --fast         same, but compiles nothing
 # Exit codes: 0 passed, 1 gate failed, 2 wrong usage.
-#
-# Known limits (ADR-0045): --all-features, RUSTFLAGS, and not running this script bypass the gate.
-# Only CI (SAD step 7) can enforce it.
 set -euo pipefail
 export LC_ALL=C
 
-readonly FORBIDDEN_FEATURE="foundation-ed25519"
-readonly GUARDED_PACKAGE="atago-core"
+readonly DEFAULT_FORBIDDEN_FEATURE="foundation-ed25519"
+readonly DEFAULT_GUARDED_PACKAGE="atago-core"
+readonly ADMIT_FORBIDDEN_FEATURE="insecure-test-seal-key"
+readonly ADMIT_GUARDED_PACKAGE="atago-admit"
 readonly TREE_FORMAT='{p} {f}'
-readonly GUARDED_LINE_PATTERN="^${GUARDED_PACKAGE} v[^ ]+ \\(.+\\)( [^ ]+)?\$"
 readonly EXIT_GATE_FAILED=1
 readonly EXIT_USAGE=2
 
@@ -27,24 +26,25 @@ fail() {
   echo "GAGAL: $*" >&2
 }
 
-# Return: 0 = forbidden feature present, 1 = absent, 2 = output cannot be trusted
-# (no guarded package line, or a guarded line in an unknown format).
 graph_has_forbidden() {
   local text=$1
+  local pkg=${2:-$DEFAULT_GUARDED_PACKAGE}
+  local forbidden=${3:-$DEFAULT_FORBIDDEN_FEATURE}
+  local line_pattern="^${pkg} v[^ ]+ \\(.+\\)( [^ ]+)?\$"
   local line features feature
   local seen=0 found=1
   local -a list
   while IFS= read -r line; do
-    [[ $line == "$GUARDED_PACKAGE "* ]] || continue
+    [[ $line == "$pkg "* ]] || continue
     line=${line%"${line##*[![:space:]]}"}
     line=${line% (\*)}
     line=${line% (proc-macro)}
-    [[ $line =~ $GUARDED_LINE_PATTERN ]] || return 2
+    [[ $line =~ $line_pattern ]] || return 2
     seen=1
     features=${BASH_REMATCH[1]# }
     IFS=',' read -r -a list <<<"$features"
     for feature in "${list[@]}"; do
-      if [[ $feature == "$FORBIDDEN_FEATURE" ]]; then
+      if [[ $feature == "$forbidden" ]]; then
         found=0
       fi
     done
@@ -55,9 +55,12 @@ graph_has_forbidden() {
   return "$found"
 }
 
-expect_matcher() { # expect_matcher <label> <want-code> <text>
-  local label=$1 want=$2 text=$3 got=0
-  graph_has_forbidden "$text" || got=$?
+expect_matcher() {
+  local label=$1 want=$2 text=$3
+  local pkg=${4:-$DEFAULT_GUARDED_PACKAGE}
+  local feature=${5:-$DEFAULT_FORBIDDEN_FEATURE}
+  local got=0
+  graph_has_forbidden "$text" "$pkg" "$feature" || got=$?
   if ((got != want)); then
     fail "uji diri pencocok '$label': diharapkan kode $want, didapat $got."
     return 1
@@ -65,11 +68,17 @@ expect_matcher() { # expect_matcher <label> <want-code> <text>
 }
 
 self_test_matcher() {
-  local base="${GUARDED_PACKAGE} v0.1.0 (/w/crates/${GUARDED_PACKAGE})"
-  expect_matcher "fitur aktif" 0 "$base $FORBIDDEN_FEATURE" || return 1
-  expect_matcher "fitur tidak ada" 1 "$base" || return 1
-  expect_matcher "nama mirip" 1 "$base ${FORBIDDEN_FEATURE}-extra" || return 1
+  local base_core="${DEFAULT_GUARDED_PACKAGE} v0.1.0 (/w/crates/${DEFAULT_GUARDED_PACKAGE})"
+  expect_matcher "fitur aktif core" 0 "$base_core $DEFAULT_FORBIDDEN_FEATURE" || return 1
+  expect_matcher "fitur tidak ada core" 1 "$base_core" || return 1
+  expect_matcher "nama mirip core" 1 "$base_core ${DEFAULT_FORBIDDEN_FEATURE}-extra" || return 1
   expect_matcher "keluaran kosong" 2 "" || return 1
+
+  local base_admit="${ADMIT_GUARDED_PACKAGE} v0.1.0 (/w/crates/${ADMIT_GUARDED_PACKAGE})"
+  expect_matcher "fitur aktif admit" 0 "$base_admit $ADMIT_FORBIDDEN_FEATURE" \
+    "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
+  expect_matcher "fitur tidak ada admit" 1 "$base_admit" \
+    "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
 }
 
 resolved_graph() {
@@ -77,41 +86,52 @@ resolved_graph() {
     --format "$TREE_FORMAT"
 }
 
-check_production_graph() {
-  local text status=0
-  echo "== graf fitur produksi (normal dan build, seluruh workspace)"
-  if ! text=$(resolved_graph); then
-    fail "cargo tree tidak dapat menghitung graf fitur. Periksa Cargo.toml dan Cargo.lock."
-    return "$EXIT_GATE_FAILED"
-  fi
-  grep "^${GUARDED_PACKAGE} " <<<"$text" | sort -u || true
-  graph_has_forbidden "$text" || status=$?
+check_one_pair() {
+  local text=$1 pkg=$2 feature=$3 adr=$4 status=0
+  grep "^${pkg} " <<<"$text" | sort -u || true
+  graph_has_forbidden "$text" "$pkg" "$feature" || status=$?
   case $status in
     0)
-      fail "$FORBIDDEN_FEATURE aktif pada graf build produksi (ADR-0036). Fitur ini hanya untuk profil uji."
+      fail "$feature aktif pada graf build produksi ($adr). Fitur ini hanya untuk profil uji."
       return "$EXIT_GATE_FAILED"
       ;;
     1) return 0 ;;
     *)
-      fail "keluaran cargo tree tidak dapat dipercaya (baris $GUARDED_PACKAGE tidak ada atau formatnya tidak dikenal)."
+      fail "keluaran cargo tree tidak dapat dipercaya (baris $pkg tidak ada atau formatnya tidak dikenal)."
       return "$EXIT_GATE_FAILED"
       ;;
   esac
 }
 
-self_test_graph() {
-  local text status=0
-  echo "== uji diri graf: fitur yang sengaja dinyalakan harus terdeteksi"
-  if ! text=$(cargo tree --package "$GUARDED_PACKAGE" --features "$FORBIDDEN_FEATURE" \
+check_production_graph() {
+  local text
+  echo "== graf fitur produksi (normal dan build, seluruh workspace)"
+  if ! text=$(resolved_graph); then
+    fail "cargo tree tidak dapat menghitung graf fitur. Periksa Cargo.toml dan Cargo.lock."
+    return "$EXIT_GATE_FAILED"
+  fi
+  check_one_pair "$text" "$DEFAULT_GUARDED_PACKAGE" "$DEFAULT_FORBIDDEN_FEATURE" "ADR-0036" || return "$EXIT_GATE_FAILED"
+  check_one_pair "$text" "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" "ADR-0101" || return "$EXIT_GATE_FAILED"
+}
+
+self_test_one_graph() {
+  local pkg=$1 feature=$2 text status=0
+  if ! text=$(cargo tree --package "$pkg" --features "$feature" \
     --edges normal,build --prefix none --no-dedupe --locked --format "$TREE_FORMAT"); then
-    fail "uji diri graf: cargo tree tidak dapat dijalankan."
+    fail "uji diri graf ($pkg/$feature): cargo tree tidak dapat dijalankan."
     return "$EXIT_GATE_FAILED"
   fi
-  graph_has_forbidden "$text" || status=$?
+  graph_has_forbidden "$text" "$pkg" "$feature" || status=$?
   if ((status != 0)); then
-    fail "uji diri graf: pemeriksaan tidak mendeteksi fitur yang sengaja dinyalakan (kode $status)."
+    fail "uji diri graf ($pkg/$feature): pemeriksaan tidak mendeteksi fitur yang sengaja dinyalakan (kode $status)."
     return "$EXIT_GATE_FAILED"
   fi
+}
+
+self_test_graph() {
+  echo "== uji diri graf: fitur yang sengaja dinyalakan harus terdeteksi"
+  self_test_one_graph "$DEFAULT_GUARDED_PACKAGE" "$DEFAULT_FORBIDDEN_FEATURE" || return "$EXIT_GATE_FAILED"
+  self_test_one_graph "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return "$EXIT_GATE_FAILED"
 }
 
 run_build_and_lint() {
@@ -151,7 +171,6 @@ main() {
   echo "OK check_no_foundation"
 }
 
-# Run only when executed; sourcing (the tests do this) just defines the functions.
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   main "$@"
 fi

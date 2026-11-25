@@ -53,6 +53,8 @@ refresh_lock() { # offline lockfile refresh inside the throwaway copy
 add_probe() { # add_probe <dir> <dependencies|build-dependencies|dev-dependencies>
   local dir=$1 section=$2
   mkdir -p "$dir/crates/probe/src"
+  if [[ -d crates/atago-core && ! -e "$dir/crates/atago-core" ]]; then cp -a crates/atago-core "$dir/crates/atago-core"; fi
+  if [[ -d crates/atago-admit && ! -e "$dir/crates/atago-admit" ]]; then cp -a crates/atago-admit "$dir/crates/atago-admit"; fi
   cat >"$dir/crates/probe/Cargo.toml" <<EOF
 [package]
 name = "probe"
@@ -65,8 +67,8 @@ atago-core = { path = "../atago-core", features = ["foundation-ed25519"] }
 EOF
   : >"$dir/crates/probe/src/lib.rs"
   printf 'fn main() {}\n' >"$dir/crates/probe/build.rs"
-  replace_once "$dir/Cargo.toml" 'members = ["crates/atago-core"]' \
-    'members = ["crates/atago-core", "crates/probe"]'
+  replace_once "$dir/Cargo.toml" '"crates/atago-admit"' \
+  '"crates/atago-admit", "crates/probe"'
 }
 
 run_gate() { # prints the exit code of the gate run inside <dir>
@@ -139,12 +141,23 @@ expect_gate "Cargo.lock usang menggagalkan gerbang, bukan meloloskan" "$dir" 1 -
 expect_log "Cargo.lock usang ditolak oleh --locked" "$dir" "tidak dapat menghitung graf fitur"
 
 dir=$(new_copy)
-rm -rf "$dir/crates/atago-core"
+# Graph without atago-core: every member that depends on it must go too, or cargo cannot even
+# load the workspace. Only the stand-alone probe stays, so the gate sees a graph with no core.
 mkdir -p "$dir/crates/probe/src"
 printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n' \
   >"$dir/crates/probe/Cargo.toml"
 : >"$dir/crates/probe/src/lib.rs"
-replace_once "$dir/Cargo.toml" 'members = ["crates/atago-core"]' 'members = ["crates/probe"]'
+for member in atago-core atago-vault-store atago-vault-platform atago-vault-sql atago-admit; do
+  rm -rf "$dir/crates/$member"
+done
+python3 - "$dir/Cargo.toml" <<'EOF_PY'
+import pathlib, sys
+cp = pathlib.Path(sys.argv[1])
+text = cp.read_text()
+start = text.index("members = [")
+end = text.index("]", start) + 1
+cp.write_text(text[:start] + 'members = ["crates/probe"]' + text[end:])
+EOF_PY
 refresh_lock "$dir"
 expect_gate "graf tanpa atago-core menggagalkan gerbang, bukan meloloskan" "$dir" 1 --fast
 expect_log "graf tanpa atago-core ditolak sebagai tidak dapat dipercaya" "$dir" "tidak dapat dipercaya"
@@ -191,6 +204,78 @@ matcher_case "keluaran kosong tidak dipercaya" 2 ""
 matcher_case "paket lain membawa nama fitur" 2 "blake3 v1.8.7 foundation-ed25519"
 matcher_case "baris atago-core tanpa jalur tidak dipercaya" 2 "atago-core v0.1.0 foundation-ed25519"
 matcher_case "paket bernama mirip bukan atago-core" 2 "atago-core-extra v0.1.0 (/x) foundation-ed25519"
+
+
+echo "== kasus graf fitur insecure-test-seal-key pada atago-admit (ADR-0101)"
+
+prepare_admit_copy() {
+  local d
+  d=$(new_copy)
+  mkdir -p "$d/crates"
+  cp -a crates/atago-admit "$d/crates/atago-admit"
+  if [[ -d crates/atago-core && ! -e "$d/crates/atago-core" ]]; then
+    cp -a crates/atago-core "$d/crates/atago-core"
+  fi
+  echo "$d"
+}
+
+dir=$(prepare_admit_copy)
+replace_once "$dir/crates/atago-admit/Cargo.toml" 'default = []' 'default = ["insecure-test-seal-key"]'
+expect_gate "insecure-test-seal-key masuk default gagal" "$dir" 1 --fast
+expect_log "insecure-test-seal-key masuk default mencetak GAGAL" "$dir" "GAGAL"
+
+dir=$(prepare_admit_copy)
+mkdir -p "$dir/crates/probe/src"
+if [[ -d crates/atago-core && ! -e "$dir/crates/atago-core" ]]; then cp -a crates/atago-core "$dir/crates/atago-core"; fi
+if [[ -d crates/atago-admit && ! -e "$dir/crates/atago-admit" ]]; then cp -a crates/atago-admit "$dir/crates/atago-admit"; fi
+cat >"$dir/crates/probe/Cargo.toml" <<EOF
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+atago-admit = { path = "../atago-admit", features = ["insecure-test-seal-key"] }
+EOF
+: >"$dir/crates/probe/src/lib.rs"
+replace_once "$dir/Cargo.toml" '"crates/atago-admit"' \
+  '"crates/atago-admit", "crates/probe"'
+refresh_lock "$dir"
+expect_gate "crate lain menyalakan insecure-test-seal-key lewat [dependencies] gagal" "$dir" 1 --fast
+
+dir=$(prepare_admit_copy)
+mkdir -p "$dir/crates/probe/src"
+if [[ -d crates/atago-core && ! -e "$dir/crates/atago-core" ]]; then cp -a crates/atago-core "$dir/crates/atago-core"; fi
+if [[ -d crates/atago-admit && ! -e "$dir/crates/atago-admit" ]]; then cp -a crates/atago-admit "$dir/crates/atago-admit"; fi
+cat >"$dir/crates/probe/Cargo.toml" <<EOF
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+atago-admit = { path = "../atago-admit", features = ["insecure-test-seal-key"] }
+EOF
+: >"$dir/crates/probe/src/lib.rs"
+replace_once "$dir/Cargo.toml" '"crates/atago-admit"' \
+  '"crates/atago-admit", "crates/probe"'
+refresh_lock "$dir"
+expect_gate "crate lain menyalakan insecure-test-seal-key hanya lewat [dev-dependencies] lolos" "$dir" 0 --fast
+
+admit_base="atago-admit v0.1.0 (/w/crates/atago-admit)"
+got=0
+bash -c 'source "$1" && graph_has_forbidden "$2" "atago-admit" "insecure-test-seal-key"' \
+  _ "$GATE_SCRIPT" "$admit_base insecure-test-seal-key" >/dev/null 2>&1 || got=$?
+if [[ $got == 0 ]]; then record "matcher admit: fitur aktif terdeteksi" ok
+else record "matcher admit: fitur aktif terdeteksi (didapat $got)" bad; fi
+
+got=0
+bash -c 'source "$1" && graph_has_forbidden "$2" "atago-admit" "insecure-test-seal-key"' \
+  _ "$GATE_SCRIPT" "$admit_base" >/dev/null 2>&1 || got=$?
+if [[ $got == 1 ]]; then record "matcher admit: tanpa fitur lolos" ok
+else record "matcher admit: tanpa fitur lolos (didapat $got)" bad; fi
 
 echo "== ringkasan: lolos $passed, gagal $failed"
 ((failed == 0))

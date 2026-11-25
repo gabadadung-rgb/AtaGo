@@ -3,14 +3,25 @@ name = "atago-admit"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending. Slice 6C-1: apply and chain retry"
+description = "AtaGO worker (SAD 7.2 to 7.4): claim, apply, retry, pending, binary"
+
+[[bin]]
+name = "atago-admit"
+path = "src/main.rs"
+
+[features]
+default = []
+# ADR-0100 item 6 / ADR-0101: test-only Ed25519 seal signer from an external seed file.
+# Forbidden on production build graphs (enforced by scripts/check_no_foundation.sh).
+insecure-test-seal-key = ["dep:ed25519-dalek", "dep:zeroize"]
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
 postgres = "=0.19.14"
+# ADR-0081 / ADR-0101: optional test-only seal key dependencies; versions match atago-core.
+ed25519-dalek = { version = "3.0.0", optional = true }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
-# ADR-0081: signs the test seal only. Same version as atago-core; already in the lockfile.
 ed25519-dalek = "3.0.0"
-# ADR-0094: wraps the test ML-DSA-65 seed for SoftwareMldsa65DeviceSigner. Same version/features as atago-core; already in Cargo.lock.
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

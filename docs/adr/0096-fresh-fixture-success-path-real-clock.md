@@ -94,3 +94,18 @@ tanpa irisan ini seluruh jalur sukses berbasis fixture akan mati pada tanggal te
 - Biner worker, sumber kunci owner produksi (ADR-0098), penanda tangan segel produksi
   (ADR-0098), sesi worker per tenant (ADR-0097), kebijakan NTP (ADR-0097), retensi log audit
   (ADR-0098).
+
+## Koreksi (2026-11-25)
+- Bagian Konteks menulis bahwa sertifikat fixture kedaluwarsa 2026-12-01 dan karenanya seluruh
+  jalur sukses berbasis fixture "akan mati". Itu keliru. `check_validity` di
+  `crates/atago-core/src/capability_check.rs` membandingkan `not_before <= occurred_at <= not_after`
+  dengan `occurred_at` event, bukan `clock_now` (SAD 4.7). Fixture lama ber-`occurred_at`
+  2026-11-01, tetap di dalam jendela sertifikat (2026-10-01 sampai 2026-12-01), sehingga
+  kedaluwarsa sertifikat tidak memengaruhi uji yang memakai `FixedClock`.
+- Alasan sebenarnya jalur sukses fixture lama tidak dapat dibuktikan dengan `SystemClock`: #9
+  membandingkan `occurred_at` dengan jam asli dan menolak selisih lebih dari 15 menit, sehingga
+  fixture lama ditolak `CLOCK_DRIFT` sejak 2026-11-01T00:15Z. Itulah yang diatasi uji
+  `fresh_fixture_success_path_with_real_clock` dengan `occurred_at` dan sertifikat yang
+  ditandatangani dari jam asli saat uji berjalan.
+- Keputusan, bukti, dan status ADR ini tidak berubah. Pesan commit `795bf31` memuat frasa lama
+  ("cert expires 2026-12-01") dan tidak diubah karena sudah di-push.

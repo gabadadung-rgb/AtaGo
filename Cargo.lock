@@ -83,6 +83,7 @@ name = "atago-vault-sql"
 version = "0.1.0"
 dependencies = [
  "atago-core",
+ "atago-vault-store",
  "ed25519-dalek",
  "rusqlite",
  "zeroize",

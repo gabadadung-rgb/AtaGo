@@ -1,6 +1,6 @@
 # ADR-0103: Fondasi TLS terpadu (`verify-full` PostgreSQL dan `https://` OpenBao Transit)
 
-**Status:** Diusulkan (2026-11-26). Menunggu persetujuan pemilik. Bagian dari Irisan 6G-5b.
+**Status:** Diterima (2026-11-26, disetujui pemilik). Bagian dari Irisan 6G-5b.
 **Konteks:** SAD v0.4.4 Bagian 4.4, 13, 14; CLAUDE.md Bagian 5.5.
 **Terkait:** ADR-0046, ADR-0077, ADR-0098, ADR-0100, ADR-0101, ADR-0102.
 

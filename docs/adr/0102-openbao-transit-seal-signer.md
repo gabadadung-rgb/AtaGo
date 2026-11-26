@@ -34,3 +34,8 @@ Sementara itu, `deny.toml` (ADR-0046, ADR-0079a) mengunci ketat rantai pasok wor
 ## Konsekuensi
 - Biner produksi `atago-admit` (tanpa fitur `insecure-test-seal-key`) dapat dijalankan dengan penanda tangan segel nyata pada deployment host-lokal tanpa menambah satu pun dependensi di `Cargo.lock`.
 - Irisan 6G-5b berikutnya akan merancang penambahan fondasi TLS untuk PostgreSQL `verify-full` dan endpoint OpenBao jarak jauh secara terpadu.
+
+## Koreksi (ADR-0105)
+Butir yang menyebut `zeroize` "dipindahkan dari `[dev-dependencies]`" keliru: `zeroize` ada di
+`[dependencies]` (`default-features = false`, fitur `alloc`) dan tetap ada di `[dev-dependencies]`.
+Pembaca respons Transit pada ADR ini diperketat oleh ADR-0105.

@@ -77,7 +77,13 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::SameActorAndApprover
         | DomainError::InvalidTimestamp
         | DomainError::DeviceMldsaKeyUnavailable
-        | DomainError::MldsaSigningFailed => FORBIDDEN,
+        | DomainError::MldsaSigningFailed
+        | DomainError::PinTooShort { .. }
+        | DomainError::HardwareKeystoreRequired
+        | DomainError::InsufficientDeviceMemory { .. }
+        | DomainError::DevicePasscodeRequired
+        | DomainError::ProtectionDowngradeRejected
+        | DomainError::InvalidVaultMeta => FORBIDDEN,
     }
 }
 

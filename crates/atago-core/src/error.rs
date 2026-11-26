@@ -79,6 +79,23 @@ pub enum DomainError {
     DeviceMldsaKeyUnavailable,
     /// Device ML-DSA-65 signature generation failed (SAD 4.10, ADR-0093).
     MldsaSigningFailed,
+    /// New vault PIN is shorter than `MIN_VAULT_PIN_LEN` (ADR-0104).
+    PinTooShort { min_len: usize, actual_len: usize },
+    /// Platform lacks required hardware-backed keystore or failed to report (SAD 6, ADR-0104).
+    HardwareKeystoreRequired,
+    /// Device RAM is below the mandatory threshold for software-tier Argon2id (ADR-0104).
+    InsufficientDeviceMemory {
+        required_total_mib: u64,
+        required_avail_mib: u64,
+        actual_total_mib: u64,
+        actual_avail_mib: u64,
+    },
+    /// Device screen-lock passcode is required on this platform (SAD 6, ADR-0060 P4).
+    DevicePasscodeRequired,
+    /// Wrapped DEK blob KDF tier does not match the active device protection policy (ADR-0104).
+    ProtectionDowngradeRejected,
+    /// Pre-login vault metadata file is missing, malformed, or failed authentication (ADR-0104).
+    InvalidVaultMeta,
 }
 
 impl fmt::Display for DomainError {
@@ -204,6 +221,38 @@ impl fmt::Display for DomainError {
             Self::MldsaSigningFailed => write!(
                 f,
                 "Tanda tangan perangkat ML-DSA-65 belum dapat dibuat, sehingga event belum disimpan. Silakan coba lagi."
+            ),
+            Self::PinTooShort {
+                min_len,
+                actual_len,
+            } => write!(
+                f,
+                "Panjang PIN minimal {min_len} karakter (diterima {actual_len} karakter), sehingga penyiapan vault belum dilanjutkan."
+            ),
+            Self::HardwareKeystoreRequired => write!(
+                f,
+                "Perangkat ini belum menyediakan penyimpanan kunci berbasis perangkat keras yang diwajibkan, sehingga vault tidak dapat dibuka."
+            ),
+            Self::InsufficientDeviceMemory {
+                required_total_mib,
+                required_avail_mib,
+                actual_total_mib,
+                actual_avail_mib,
+            } => write!(
+                f,
+                "Kapasitas memori perangkat belum mencukupi untuk perlindungan vault (dibutuhkan total {required_total_mib} MiB dan tersedia {required_avail_mib} MiB; terbaca {actual_total_mib} MiB / {actual_avail_mib} MiB)."
+            ),
+            Self::DevicePasscodeRequired => write!(
+                f,
+                "Kunci layar perangkat (passcode) wajib diaktifkan terlebih dahulu sebelum menggunakan vault di perangkat ini."
+            ),
+            Self::ProtectionDowngradeRejected => write!(
+                f,
+                "Tingkat perlindungan berkas vault tidak sesuai dengan kebijakan keamanan perangkat ini, sehingga pembukaan vault ditolak."
+            ),
+            Self::InvalidVaultMeta => write!(
+                f,
+                "Metadata tingkat perlindungan vault tidak utuh atau belum sesuai konteks perangkat, sehingga proses belum dilanjutkan."
             ),
         }
     }

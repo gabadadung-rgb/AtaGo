@@ -1,0 +1,293 @@
+//! Pure unit tests for device protection policy, RAM thresholds, anti-downgrade,
+//! minimum PIN length, and `VaultSession::unlock_with_policy` pre-flight (ADR-0104).
+
+use atago_core::argon2id::KdfParams;
+use atago_core::constants::{
+    IDLE_LOCK_TIMEOUT_SECS, KDF_SECRET_LEN, MIN_SOFTWARE_VAULT_AVAIL_RAM_MIB,
+    MIN_SOFTWARE_VAULT_RAM_MIB, MIN_VAULT_PIN_LEN, VAULT_DEK_LEN,
+};
+use atago_core::error::DomainError;
+use atago_core::idle_lock::{LockState, MonotonicMicros};
+use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
+use atago_core::vault_blob::{seal_vault, VaultContext};
+use atago_core::vault_gate::SubmitPinOutcome;
+use atago_core::vault_policy::{
+    evaluate_device_protection, validate_new_pin_length, verify_blob_kdf_matches_policy,
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+};
+use atago_core::vault_unlock::{VaultSession, VaultSessionPort};
+use zeroize::Zeroizing;
+
+struct StubSecurity {
+    platform: VaultPlatform,
+    level: ProtectionLevel,
+    passcode: DevicePasscodeStatus,
+    memory: Option<DeviceMemoryMib>,
+}
+
+impl DeviceSecurityPort for StubSecurity {
+    fn platform(&self) -> VaultPlatform {
+        self.platform
+    }
+
+    fn protection_level(&self) -> ProtectionLevel {
+        self.level
+    }
+
+    fn passcode_status(&self) -> DevicePasscodeStatus {
+        self.passcode
+    }
+
+    fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+        self.memory
+    }
+}
+
+struct FixedSecret([u8; KDF_SECRET_LEN]);
+
+impl DeviceSecretPort for FixedSecret {
+    fn device_secret(&self) -> Result<Zeroizing<[u8; KDF_SECRET_LEN]>, DomainError> {
+        Ok(Zeroizing::new(self.0))
+    }
+}
+
+struct CounterEntropy(u8);
+
+impl EntropyPort for CounterEntropy {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), DomainError> {
+        for byte in out.iter_mut() {
+            self.0 = self.0.wrapping_add(1);
+            *byte = self.0;
+        }
+        Ok(())
+    }
+}
+
+struct MemStore {
+    failures: Option<u8>,
+}
+
+impl PinAttemptStore for MemStore {
+    fn load(&self) -> Result<StoredPinState, DomainError> {
+        Ok(match self.failures {
+            None => StoredPinState::NotProvisioned,
+            Some(f) => StoredPinState::Provisioned { failures: f },
+        })
+    }
+
+    fn persist(&mut self, failures: u8) -> Result<(), DomainError> {
+        self.failures = Some(failures);
+        Ok(())
+    }
+}
+
+#[test]
+fn new_pin_length_enforces_minimum() {
+    assert_eq!(
+        validate_new_pin_length(b""),
+        Err(DomainError::PinTooShort {
+            min_len: MIN_VAULT_PIN_LEN,
+            actual_len: 0,
+        })
+    );
+    assert_eq!(
+        validate_new_pin_length(b"12345"),
+        Err(DomainError::PinTooShort {
+            min_len: MIN_VAULT_PIN_LEN,
+            actual_len: 5,
+        })
+    );
+    assert!(validate_new_pin_length(b"123456").is_ok());
+    assert!(validate_new_pin_length(b"98765432").is_ok());
+}
+
+#[test]
+fn android_requires_hardware_keystore() {
+    let hw = StubSecurity {
+        platform: VaultPlatform::Android,
+        level: ProtectionLevel::Hardware,
+        passcode: DevicePasscodeStatus::Disabled,
+        memory: None,
+    };
+    let res = evaluate_device_protection(&hw).expect("android hardware should succeed");
+    assert!(!res.is_casual_protection);
+    assert_eq!(res.required_kdf, KdfParams::hardware_tier());
+
+    for bad_level in [ProtectionLevel::Software, ProtectionLevel::Unavailable] {
+        let bad = StubSecurity {
+            platform: VaultPlatform::Android,
+            level: bad_level,
+            passcode: DevicePasscodeStatus::Enabled,
+            memory: Some(DeviceMemoryMib {
+                total_mib: 4096,
+                available_mib: 2048,
+            }),
+        };
+        assert_eq!(
+            evaluate_device_protection(&bad),
+            Err(DomainError::HardwareKeystoreRequired)
+        );
+    }
+}
+
+#[test]
+fn ios_requires_hardware_and_enabled_passcode() {
+    let ok_ios = StubSecurity {
+        platform: VaultPlatform::Ios,
+        level: ProtectionLevel::Hardware,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: None,
+    };
+    let res = evaluate_device_protection(&ok_ios).expect("ios hardware + passcode ok");
+    assert!(!res.is_casual_protection);
+    assert_eq!(res.required_kdf, KdfParams::hardware_tier());
+
+    for bad_passcode in [
+        DevicePasscodeStatus::Disabled,
+        DevicePasscodeStatus::Unknown,
+    ] {
+        let no_pass = StubSecurity {
+            platform: VaultPlatform::Ios,
+            level: ProtectionLevel::Hardware,
+            passcode: bad_passcode,
+            memory: None,
+        };
+        assert_eq!(
+            evaluate_device_protection(&no_pass),
+            Err(DomainError::DevicePasscodeRequired)
+        );
+    }
+
+    let sw_ios = StubSecurity {
+        platform: VaultPlatform::Ios,
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 2048,
+        }),
+    };
+    assert_eq!(
+        evaluate_device_protection(&sw_ios),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+}
+
+#[test]
+fn windows_software_checks_ram_thresholds_and_marks_casual() {
+    let ok_win = StubSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Unknown,
+        memory: Some(DeviceMemoryMib {
+            total_mib: MIN_SOFTWARE_VAULT_RAM_MIB,
+            available_mib: MIN_SOFTWARE_VAULT_AVAIL_RAM_MIB,
+        }),
+    };
+    let res = evaluate_device_protection(&ok_win).expect("windows 1536/256 MiB ok");
+    assert!(res.is_casual_protection);
+    assert_eq!(res.required_kdf, KdfParams::software_tier());
+
+    let low_total = StubSecurity {
+        memory: Some(DeviceMemoryMib {
+            total_mib: MIN_SOFTWARE_VAULT_RAM_MIB - 1,
+            available_mib: 512,
+        }),
+        ..ok_win
+    };
+    assert!(matches!(
+        evaluate_device_protection(&low_total),
+        Err(DomainError::InsufficientDeviceMemory { .. })
+    ));
+
+    let low_avail = StubSecurity {
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: MIN_SOFTWARE_VAULT_AVAIL_RAM_MIB - 1,
+        }),
+        ..ok_win
+    };
+    assert!(matches!(
+        evaluate_device_protection(&low_avail),
+        Err(DomainError::InsufficientDeviceMemory { .. })
+    ));
+
+    let no_mem = StubSecurity {
+        memory: None,
+        ..ok_win
+    };
+    assert!(matches!(
+        evaluate_device_protection(&no_mem),
+        Err(DomainError::InsufficientDeviceMemory { .. })
+    ));
+}
+
+#[test]
+fn preflight_policy_and_downgrade_never_burn_pin_attempts() {
+    let ctx = VaultContext {
+        device_id: &[0x11; 16],
+        tenant_id: &[0x22; 16],
+    };
+    let secret = FixedSecret([0x33; KDF_SECRET_LEN]);
+    let mut entropy = CounterEntropy(0);
+    let dek = [0x44; VAULT_DEK_LEN];
+
+    let win_sw = StubSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 2048,
+            available_mib: 512,
+        }),
+    };
+    let assessment = evaluate_device_protection(&win_sw).expect("assessment");
+    let sw_blob = seal_vault(
+        &dek,
+        b"654321",
+        &ctx,
+        assessment.required_kdf,
+        &secret,
+        &mut entropy,
+    )
+    .expect("seal sw");
+    let hw_blob = seal_vault(
+        &dek,
+        b"654321",
+        &ctx,
+        KdfParams::hardware_tier(),
+        &secret,
+        &mut entropy,
+    )
+    .expect("seal hw");
+
+    assert_eq!(
+        verify_blob_kdf_matches_policy(KdfParams::hardware_tier(), &assessment),
+        Err(DomainError::ProtectionDowngradeRejected)
+    );
+
+    let mut session = VaultSession::open(MemStore { failures: None }, IDLE_LOCK_TIMEOUT_SECS)
+        .expect("open session");
+    let now = MonotonicMicros(1_000_000);
+
+    // 10 kegagalan downgrade tidak boleh menghabiskan jatah 5 PIN (ADR-0065).
+    for _ in 0..10 {
+        let err = session
+            .unlock_with_policy(hw_blob.as_bytes(), b"654321", &ctx, &secret, &win_sw, now)
+            .expect_err("downgrade rejected");
+        assert_eq!(err, DomainError::ProtectionDowngradeRejected);
+    }
+    assert!(!session.is_wipe_required());
+
+    // PIN benar setelahnya tetap membuka vault.
+    let (outcome, out_assessment) = session
+        .unlock_with_policy(sw_blob.as_bytes(), b"654321", &ctx, &secret, &win_sw, now)
+        .expect("unlock succeeds");
+    assert_eq!(outcome, SubmitPinOutcome::Unlocked);
+    assert!(out_assessment.is_casual_protection);
+    assert_eq!(
+        VaultSessionPort::state(&mut session, now),
+        LockState::Unlocked
+    );
+}

@@ -140,7 +140,13 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::SameActorAndApprover
         | DomainError::InvalidTimestamp
         | DomainError::DeviceMldsaKeyUnavailable
-        | DomainError::MldsaSigningFailed => RejectCode::Malformed,
+        | DomainError::MldsaSigningFailed
+        | DomainError::PinTooShort { .. }
+        | DomainError::HardwareKeystoreRequired
+        | DomainError::InsufficientDeviceMemory { .. }
+        | DomainError::DevicePasscodeRequired
+        | DomainError::ProtectionDowngradeRejected
+        | DomainError::InvalidVaultMeta => RejectCode::Malformed,
     }
 }
 

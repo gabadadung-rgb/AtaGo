@@ -3,6 +3,7 @@
 //! two traits. Real adapters are TODO(spec) (ADR-0060 syarat penutup #1 to #3).
 
 use crate::error::DomainError;
+use crate::vault_policy::{DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform};
 use zeroize::Zeroizing;
 
 /// A 32-byte secret bound to this device (ADR-0060 K1-A). The core uses it only as the Argon2id
@@ -21,4 +22,12 @@ pub trait DeviceSecretPort {
 /// the AEAD; the core cannot detect that. Failure is an `Err` (`EntropyUnavailable`).
 pub trait EntropyPort {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), DomainError>;
+}
+
+/// Reports the platform's hardware/software protection tier, passcode status, and RAM (ADR-0104).
+pub trait DeviceSecurityPort {
+    fn platform(&self) -> VaultPlatform;
+    fn protection_level(&self) -> ProtectionLevel;
+    fn passcode_status(&self) -> DevicePasscodeStatus;
+    fn memory_stats(&self) -> Option<DeviceMemoryMib>;
 }

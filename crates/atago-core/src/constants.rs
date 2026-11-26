@@ -193,3 +193,9 @@ pub const MLDSA_BLOB_NONCE_LEN: usize = VAULT_NONCE_LEN;
 pub const MLDSA_BLOB_CT_OFF: usize = MLDSA_BLOB_NONCE_OFF + MLDSA_BLOB_NONCE_LEN;
 pub const MLDSA_BLOB_TAG_OFF: usize = MLDSA_BLOB_CT_OFF + MLDSA65_SEED_LEN;
 pub const MLDSA_BLOB_TAG_LEN: usize = VAULT_TAG_LEN;
+
+// --- Vault protection policy (ADR-0104, SAD 6, ADR-0060) ---
+pub const MIN_VAULT_PIN_LEN: usize = 6;
+pub const MIN_SOFTWARE_VAULT_RAM_MIB: u64 = 1_536;
+pub const MIN_SOFTWARE_VAULT_AVAIL_RAM_MIB: u64 = 256;
+pub const CASUAL_PROTECTION_LABEL_ID: &str = "perlindungan kasual";

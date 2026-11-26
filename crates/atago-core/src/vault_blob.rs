@@ -82,6 +82,12 @@ pub(crate) struct ParsedBlob {
     tag: [u8; VAULT_TAG_LEN],
 }
 
+impl ParsedBlob {
+    pub(crate) fn params(&self) -> KdfParams {
+        self.params
+    }
+}
+
 fn field<const N: usize>(blob: &[u8], start: usize) -> Result<[u8; N], DomainError> {
     let end = start.checked_add(N).ok_or(DomainError::InvalidVaultBlob)?;
     blob.get(start..end)

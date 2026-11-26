@@ -24,9 +24,12 @@ use crate::constants::{KDF_SECRET_LEN, VAULT_DEK_LEN};
 use crate::error::DomainError;
 use crate::idle_lock::{LockState, MonotonicMicros};
 use crate::pin_attempt_store::PinAttemptStore;
-use crate::ports::DeviceSecretPort;
+use crate::ports::{DeviceSecretPort, DeviceSecurityPort};
 use crate::vault_blob::{open_parsed, parse_vault_blob, OpenOutcome, ParsedBlob, VaultContext};
 use crate::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
+use crate::vault_policy::{
+    evaluate_device_protection, verify_blob_kdf_matches_policy, ProtectionAssessment,
+};
 
 type Dek = Zeroizing<[u8; VAULT_DEK_LEN]>;
 
@@ -92,12 +95,65 @@ impl<S: PinAttemptStore> VaultSession<S> {
         now: MonotonicMicros,
     ) -> Result<SubmitPinOutcome, DomainError> {
         let (parsed, secret) = self.preflight(blob, secret_port, now)?;
+        self.run_gate_with_parsed(parsed, pin, ctx, &secret, now)
+    }
+
+    /// Evaluates device protection and anti-downgrade policy during pre-flight (ADR-0104),
+    /// then runs `submit_pin`. Platform or downgrade failures never spend a PIN attempt.
+    pub fn unlock_with_policy(
+        &mut self,
+        blob: &[u8],
+        pin: &[u8],
+        ctx: &VaultContext<'_>,
+        secret_port: &impl DeviceSecretPort,
+        security_port: &impl DeviceSecurityPort,
+        now: MonotonicMicros,
+    ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
+        let (parsed, secret, assessment) =
+            self.preflight_with_policy(blob, secret_port, security_port, now)?;
+        let outcome = self.run_gate_with_parsed(parsed, pin, ctx, &secret, now)?;
+        Ok((outcome, assessment))
+    }
+
+    fn run_gate_with_parsed(
+        &mut self,
+        parsed: ParsedBlob,
+        pin: &[u8],
+        ctx: &VaultContext<'_>,
+        secret: &Zeroizing<[u8; KDF_SECRET_LEN]>,
+        now: MonotonicMicros,
+    ) -> Result<SubmitPinOutcome, DomainError> {
         let mut opened: Option<Dek> = None;
         let result = self.gate.submit_pin(
-            || open_parsed(parsed, pin, ctx, &secret).map(|o| judge(o, &mut opened)),
+            || open_parsed(parsed, pin, ctx, secret).map(|o| judge(o, &mut opened)),
             now,
         );
         self.settle(result, opened, now)
+    }
+
+    fn preflight_with_policy(
+        &mut self,
+        blob: &[u8],
+        secret_port: &impl DeviceSecretPort,
+        security_port: &impl DeviceSecurityPort,
+        now: MonotonicMicros,
+    ) -> Result<
+        (
+            ParsedBlob,
+            Zeroizing<[u8; KDF_SECRET_LEN]>,
+            ProtectionAssessment,
+        ),
+        DomainError,
+    > {
+        self.drop_dek_if_locked(now);
+        if self.gate.is_wipe_required() {
+            return Err(DomainError::PinWipeRequired);
+        }
+        let assessment = evaluate_device_protection(security_port)?;
+        let parsed = parse_vault_blob(blob)?;
+        verify_blob_kdf_matches_policy(parsed.params(), &assessment)?;
+        let secret = secret_port.device_secret()?;
+        Ok((parsed, secret, assessment))
     }
 
     /// Everything that runs before PIN material is used, in this order (ADR-0065 item 2):
@@ -227,5 +283,49 @@ impl<S: PinAttemptStore> VaultSession<S> {
     #[doc(hidden)]
     pub fn has_dek(&self) -> bool {
         self.dek.is_some()
+    }
+}
+
+/// Session interface implemented by `VaultSession` and durable wrappers such as `DiskVault`.
+pub trait VaultSessionPort {
+    fn with_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError>;
+    fn state(&mut self, now: MonotonicMicros) -> LockState;
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError>;
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError>;
+    fn lock_on_shift_change(&mut self);
+    fn take_key_wipe_request(&mut self) -> bool;
+}
+
+impl<S: PinAttemptStore> VaultSessionPort for VaultSession<S> {
+    fn with_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        VaultSession::with_dek(self, now, f)
+    }
+
+    fn state(&mut self, now: MonotonicMicros) -> LockState {
+        VaultSession::state(self, now)
+    }
+
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        VaultSession::require_unlocked(self, now)
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        VaultSession::touch(self, now)
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        VaultSession::lock_on_shift_change(self);
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        VaultSession::take_key_wipe_request(self)
     }
 }

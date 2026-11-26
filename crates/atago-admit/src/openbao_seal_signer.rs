@@ -1,0 +1,523 @@
+//! Production `SealSigner` adapter for local OpenBao Transit (Step 6G-5a, ADR-0098, ADR-0102).
+
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+use zeroize::Zeroizing;
+
+use crate::error::WorkerError;
+use crate::signer::SealSigner;
+
+const DEFAULT_TRANSIT_MOUNT: &str = "transit";
+const DEFAULT_HTTP_PORT: u16 = 80;
+const MIN_TCP_PORT: u16 = 1;
+const SIGNATURE_BYTE_LEN: usize = 64;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BYTES: usize = 65_536;
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Validated loopback endpoint for local OpenBao Transit communication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalOpenBaoEndpoint {
+    pub connect_target: String,
+    pub host_header: String,
+}
+
+/// Configuration validated at startup for `OpenBaoSealSigner`.
+#[derive(Clone)]
+pub struct OpenBaoConfig {
+    pub endpoint: LocalOpenBaoEndpoint,
+    pub mount: String,
+    pub key_id: String,
+    pub token: Zeroizing<String>,
+}
+
+impl fmt::Debug for OpenBaoConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenBaoConfig")
+            .field("endpoint", &self.endpoint)
+            .field("mount", &self.mount)
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Startup validation errors for OpenBao Transit configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenBaoInitError {
+    EmptyBaseUrl,
+    InsecureRemoteOrHttpsNotYetEnabled,
+    InvalidEndpointUrl,
+    InvalidMountName,
+    EmptyKeyId,
+    TokenReadFailed { io_kind: ErrorKind },
+    InvalidTokenFile,
+}
+
+impl fmt::Display for OpenBaoInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBaseUrl => write!(
+                f,
+                "Alamat --openbao-url tidak boleh kosong. Proses belum dimulai."
+            ),
+            Self::InsecureRemoteOrHttpsNotYetEnabled => write!(
+                f,
+                "Pada Irisan 6G-5a, --openbao-url hanya mendukung http:// pada host lokal (127.0.0.1, [::1], localhost). Proses belum dimulai."
+            ),
+            Self::InvalidEndpointUrl => write!(
+                f,
+                "Format alamat --openbao-url tidak valid. Proses belum dimulai."
+            ),
+            Self::InvalidMountName => write!(
+                f,
+                "Nama mount OpenBao Transit tidak valid. Proses belum dimulai."
+            ),
+            Self::EmptyKeyId => write!(
+                f,
+                "Pengaturan seal_key_id tidak boleh kosong. Proses belum dimulai."
+            ),
+            Self::TokenReadFailed { io_kind } => write!(
+                f,
+                "Berkas token OpenBao gagal dibaca ({io_kind:?}). Proses belum dimulai."
+            ),
+            Self::InvalidTokenFile => write!(
+                f,
+                "Berkas token OpenBao kosong atau memuat lebih dari satu baris. Proses belum dimulai."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OpenBaoInitError {}
+
+/// Abstraction over HTTP POST to OpenBao Transit for deterministic unit testing.
+pub trait TransitHttpTransport: Send + Sync {
+    fn post_sign(
+        &self,
+        endpoint: &LocalOpenBaoEndpoint,
+        request_path: &str,
+        token: &str,
+        body_json: &str,
+    ) -> Result<String, TransitTransportError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitTransportError {
+    NetworkOrTimeout,
+    HttpStatus { status: u16 },
+    ResponseTooLarge,
+    MalformedHttpResponse,
+}
+
+/// Synchronous `std::net::TcpStream` transport for local OpenBao Transit (ADR-0102).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TcpTransitTransport;
+
+impl TransitHttpTransport for TcpTransitTransport {
+    fn post_sign(
+        &self,
+        endpoint: &LocalOpenBaoEndpoint,
+        request_path: &str,
+        token: &str,
+        body_json: &str,
+    ) -> Result<String, TransitTransportError> {
+        let mut stream = connect_loopback(&endpoint.connect_target)?;
+        let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+
+        let request = format!(
+            "POST {request_path} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             X-Vault-Token: {token}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body_json}",
+            endpoint.host_header,
+            body_json.len(),
+        );
+
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+        stream
+            .flush()
+            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+
+        let raw = read_bounded_response(&mut stream)?;
+        parse_http_ok_body(&raw)
+    }
+}
+
+fn connect_loopback(target: &str) -> Result<TcpStream, TransitTransportError> {
+    let addrs = target
+        .to_socket_addrs()
+        .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+    for addr in addrs {
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT) {
+            return Ok(stream);
+        }
+    }
+    Err(TransitTransportError::NetworkOrTimeout)
+}
+
+fn read_bounded_response(stream: &mut TcpStream) -> Result<Vec<u8>, TransitTransportError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+            return Err(TransitTransportError::ResponseTooLarge);
+        }
+        let slice = chunk
+            .get(..n)
+            .ok_or(TransitTransportError::MalformedHttpResponse)?;
+        buf.extend_from_slice(slice);
+    }
+    Ok(buf)
+}
+
+fn parse_http_ok_body(raw: &[u8]) -> Result<String, TransitTransportError> {
+    let text =
+        std::str::from_utf8(raw).map_err(|_| TransitTransportError::MalformedHttpResponse)?;
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or(TransitTransportError::MalformedHttpResponse)?;
+
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or(TransitTransportError::MalformedHttpResponse)?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or(TransitTransportError::MalformedHttpResponse)?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(TransitTransportError::MalformedHttpResponse);
+    }
+    let status_str = parts
+        .next()
+        .ok_or(TransitTransportError::MalformedHttpResponse)?;
+    let status: u16 = status_str
+        .parse()
+        .map_err(|_| TransitTransportError::MalformedHttpResponse)?;
+    if status != 200 {
+        return Err(TransitTransportError::HttpStatus { status });
+    }
+
+    let is_chunked = lines.any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+
+    if is_chunked {
+        decode_chunked_body(body)
+    } else {
+        Ok(body.to_owned())
+    }
+}
+
+fn decode_chunked_body(mut rest: &str) -> Result<String, TransitTransportError> {
+    let mut out = String::new();
+    loop {
+        let (size_line, after_size) = rest
+            .split_once("\r\n")
+            .ok_or(TransitTransportError::MalformedHttpResponse)?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| TransitTransportError::MalformedHttpResponse)?;
+        if chunk_len == 0 {
+            break;
+        }
+        let chunk_data = after_size
+            .get(..chunk_len)
+            .ok_or(TransitTransportError::MalformedHttpResponse)?;
+        out.push_str(chunk_data);
+        let after_data = after_size
+            .get(chunk_len..)
+            .ok_or(TransitTransportError::MalformedHttpResponse)?;
+        rest = after_data
+            .strip_prefix("\r\n")
+            .ok_or(TransitTransportError::MalformedHttpResponse)?;
+    }
+    Ok(out)
+}
+
+/// Production `SealSigner` backed by local OpenBao Transit Ed25519.
+pub struct OpenBaoSealSigner<T: TransitHttpTransport = TcpTransitTransport> {
+    config: OpenBaoConfig,
+    request_path: String,
+    transport: T,
+}
+
+impl OpenBaoSealSigner<TcpTransitTransport> {
+    pub fn from_paths(
+        base_url: &str,
+        mount: Option<&str>,
+        key_id: &str,
+        token_path: &Path,
+    ) -> Result<Self, OpenBaoInitError> {
+        let cfg = load_openbao_config(base_url, mount, key_id, token_path)?;
+        Ok(Self::with_transport(cfg, TcpTransitTransport))
+    }
+}
+
+impl<T: TransitHttpTransport> OpenBaoSealSigner<T> {
+    pub fn with_transport(config: OpenBaoConfig, transport: T) -> Self {
+        let request_path = format!("/v1/{}/sign/{}", config.mount, config.key_id);
+        Self {
+            config,
+            request_path,
+            transport,
+        }
+    }
+}
+
+impl<T: TransitHttpTransport> SealSigner for OpenBaoSealSigner<T> {
+    fn key_id(&self) -> &str {
+        &self.config.key_id
+    }
+
+    fn sign_seal(&self, preimage: &[u8]) -> Result<[u8; SIGNATURE_BYTE_LEN], WorkerError> {
+        let encoded_input = encode_base64_standard(preimage);
+        let payload = format!(r#"{{"input":"{encoded_input}","prehashed":false}}"#);
+
+        let raw_resp = self
+            .transport
+            .post_sign(
+                &self.config.endpoint,
+                &self.request_path,
+                &self.config.token,
+                &payload,
+            )
+            .map_err(|_| WorkerError::SealSignerUnavailable)?;
+
+        parse_transit_signature_response(&raw_resp).ok_or(WorkerError::SealSignerUnavailable)
+    }
+}
+
+/// Validates local OpenBao endpoint URL and reads the single-line token secret.
+pub fn load_openbao_config(
+    base_url: &str,
+    mount: Option<&str>,
+    key_id: &str,
+    token_path: &Path,
+) -> Result<OpenBaoConfig, OpenBaoInitError> {
+    let url = base_url.trim();
+    if url.is_empty() {
+        return Err(OpenBaoInitError::EmptyBaseUrl);
+    }
+    let endpoint = parse_local_openbao_url(url)?;
+
+    if key_id.is_empty()
+        || !key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(OpenBaoInitError::EmptyKeyId);
+    }
+
+    let mount_name = mount.unwrap_or(DEFAULT_TRANSIT_MOUNT);
+    if mount_name.is_empty()
+        || !mount_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(OpenBaoInitError::InvalidMountName);
+    }
+
+    let raw_token =
+        std::fs::read_to_string(token_path).map_err(|err| OpenBaoInitError::TokenReadFailed {
+            io_kind: err.kind(),
+        })?;
+    let wrapped = Zeroizing::new(raw_token);
+    let mut lines = wrapped.lines();
+    let first = lines.next().ok_or(OpenBaoInitError::InvalidTokenFile)?;
+    if first.trim().is_empty()
+        || first.bytes().any(|b| b.is_ascii_control())
+        || lines.next().is_some()
+    {
+        return Err(OpenBaoInitError::InvalidTokenFile);
+    }
+
+    Ok(OpenBaoConfig {
+        endpoint,
+        mount: mount_name.to_owned(),
+        key_id: key_id.to_owned(),
+        token: Zeroizing::new(first.to_owned()),
+    })
+}
+
+/// Parses and validates `http://127.0.0.1[:port]`, `http://[::1][:port]`, or `http://localhost[:port]`.
+pub fn parse_local_openbao_url(url: &str) -> Result<LocalOpenBaoEndpoint, OpenBaoInitError> {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
+    };
+    let authority = match rest.split_once('/') {
+        Some((auth, "")) => auth,
+        Some(_) => return Err(OpenBaoInitError::InvalidEndpointUrl),
+        None => rest,
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('?') {
+        return Err(OpenBaoInitError::InvalidEndpointUrl);
+    }
+
+    if let Some(after_ipv6) = authority.strip_prefix("[::1]") {
+        let port = parse_optional_port(after_ipv6)?;
+        let addr = format!("[::1]:{port}");
+        return Ok(LocalOpenBaoEndpoint {
+            connect_target: addr.clone(),
+            host_header: addr,
+        });
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_raw)) => (h, parse_explicit_port(port_raw)?),
+        None => (authority, DEFAULT_HTTP_PORT),
+    };
+
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
+    }
+
+    let addr = format!("{host}:{port}");
+    Ok(LocalOpenBaoEndpoint {
+        connect_target: addr.clone(),
+        host_header: addr,
+    })
+}
+
+fn parse_optional_port(suffix: &str) -> Result<u16, OpenBaoInitError> {
+    if suffix.is_empty() {
+        return Ok(DEFAULT_HTTP_PORT);
+    }
+    let port_raw = suffix
+        .strip_prefix(':')
+        .ok_or(OpenBaoInitError::InvalidEndpointUrl)?;
+    parse_explicit_port(port_raw)
+}
+
+fn parse_explicit_port(raw: &str) -> Result<u16, OpenBaoInitError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(OpenBaoInitError::InvalidEndpointUrl);
+    }
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| OpenBaoInitError::InvalidEndpointUrl)?;
+    if port < MIN_TCP_PORT {
+        return Err(OpenBaoInitError::InvalidEndpointUrl);
+    }
+    Ok(port)
+}
+
+/// Extracts `"signature":"vault:v<N>:<base64>"` and decodes exact 64-byte Ed25519 signature.
+pub fn parse_transit_signature_response(json_body: &str) -> Option<[u8; SIGNATURE_BYTE_LEN]> {
+    let marker = "\"signature\"";
+    let (_, after_key) = json_body.split_once(marker)?;
+    let (_, after_colon) = after_key.split_once(':')?;
+    let trimmed = after_colon.trim_start();
+    let without_open_quote = trimmed.strip_prefix('"')?;
+    let (sig_str, _) = without_open_quote.split_once('"')?;
+
+    let after_vault = sig_str.strip_prefix("vault:v")?;
+    let (version_part, b64_sig) = after_vault.split_once(':')?;
+    if version_part.is_empty() || !version_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let decoded = decode_base64_standard(b64_sig)?;
+    <[u8; SIGNATURE_BYTE_LEN]>::try_from(decoded.as_slice()).ok()
+}
+
+fn encode_base64_standard(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        push_b64_char(&mut out, ((n >> 18) & 0x3F) as usize);
+        push_b64_char(&mut out, ((n >> 12) & 0x3F) as usize);
+        push_b64_char(&mut out, ((n >> 6) & 0x3F) as usize);
+        push_b64_char(&mut out, (n & 0x3F) as usize);
+    }
+    match *remainder {
+        [b0] => {
+            let n = u32::from(b0) << 16;
+            push_b64_char(&mut out, ((n >> 18) & 0x3F) as usize);
+            push_b64_char(&mut out, ((n >> 12) & 0x3F) as usize);
+            out.push_str("==");
+        }
+        [b0, b1] => {
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+            push_b64_char(&mut out, ((n >> 18) & 0x3F) as usize);
+            push_b64_char(&mut out, ((n >> 12) & 0x3F) as usize);
+            push_b64_char(&mut out, ((n >> 6) & 0x3F) as usize);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn push_b64_char(out: &mut String, idx: usize) {
+    if let Some(&ch) = B64_ALPHABET.get(idx) {
+        out.push(char::from(ch));
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let (quads, _) = bytes.as_chunks::<4>();
+    let mut out = Vec::with_capacity(quads.len() * 3);
+    let total_chunks = quads.len();
+    for (idx, &[c0, c1, c2, c3]) in quads.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = decode_b64_sextet(c0)?;
+        let v1 = decode_b64_sextet(c1)?;
+        match (c2, c3) {
+            (b'=', b'=') if is_last => {
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            (_, b'=') if is_last => {
+                let v2 = decode_b64_sextet(c2)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            _ => {
+                let v2 = decode_b64_sextet(c2)?;
+                let v3 = decode_b64_sextet(c3)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_b64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}

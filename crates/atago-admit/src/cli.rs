@@ -1,5 +1,5 @@
-//! CLI parsing and runtime wiring for the `atago-admit` worker binary (Step 6G-4, ADR-0097,
-//! ADR-0099, ADR-0100, ADR-0101).
+//! CLI parsing and runtime wiring for the `atago-admit` worker binary (Step 6G-4, Step 6G-5a,
+//! ADR-0097, ADR-0099, ADR-0100, ADR-0101, ADR-0102).
 
 use std::fmt;
 use std::io::{ErrorKind, Write};
@@ -10,8 +10,10 @@ use postgres::{Client, NoTls};
 use crate::batch_ports::SystemClock;
 use crate::config_error::ConfigError;
 use crate::file_owner_keys::{FileOwnerKeys, OwnerKeyLoadError};
+use crate::openbao_seal_signer::{OpenBaoInitError, OpenBaoSealSigner};
 use crate::process_batch::{process_batch, BatchDeps};
 use crate::reject_log::WriterRejectLog;
+use crate::signer::SealSigner;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
 use crate::test_seal_signer::{open_configured_seal_signer, SealSignerError};
 use crate::worker_config::parse_worker_config;
@@ -32,6 +34,9 @@ const FLAG_HELP_SHORT: &str = "-h";
 const FLAG_ONCE: &str = "--once";
 const FLAG_CONFIG: &str = "--config";
 const FLAG_OWNER_KEYS: &str = "--owner-keys";
+const FLAG_OPENBAO_URL: &str = "--openbao-url";
+const FLAG_OPENBAO_TOKEN_FILE: &str = "--openbao-token-file";
+const FLAG_OPENBAO_MOUNT: &str = "--openbao-mount";
 const FLAG_TEST_SEAL_KEY: &str = "--test-seal-key-file";
 const FLAG_DB_HOST: &str = "--db-host";
 const FLAG_DB_PORT: &str = "--db-port";
@@ -50,6 +55,9 @@ Opsi wajib:\n\
   --db-user <USER>             Nama peran database runtime (misal atago_admit)\n\
 \n\
 Opsi tambahan:\n\
+  --openbao-url <URL>          Alamat OpenBao Transit lokal (http://127.0.0.1:<PORT>)\n\
+  --openbao-token-file <PATH>  Berkas satu baris berisi token OpenBao Transit\n\
+  --openbao-mount <NAME>       Nama mount Transit OpenBao (bawaan: transit)\n\
   --db-port <PORT>             Port PostgreSQL (bawaan: 5432)\n\
   --db-password-file <PATH>    Berkas satu baris berisi kata sandi database\n\
   --test-seal-key-file <PATH>  Berkas benih segel uji 32-byte (hanya build fitur uji)\n\
@@ -73,11 +81,20 @@ pub struct DbCliParams {
     pub password_file: Option<PathBuf>,
 }
 
+/// OpenBao Transit connection parameters supplied on the command line (ADR-0102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenBaoCliParams {
+    pub url: String,
+    pub token_file: PathBuf,
+    pub mount: Option<String>,
+}
+
 /// Validated command-line arguments for the worker binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerCliArgs {
     pub config_path: PathBuf,
     pub owner_keys_path: PathBuf,
+    pub openbao: Option<Box<OpenBaoCliParams>>,
     pub test_seal_key_file: Option<PathBuf>,
     pub db: DbCliParams,
     pub mode: RunMode,
@@ -100,6 +117,7 @@ pub enum CliParseError {
     InvalidPort { raw: String },
     UnexpectedPositional { arg: String },
     MissingRequiredFlag { flag: &'static str },
+    ConflictingSealSigners,
 }
 
 impl fmt::Display for CliParseError {
@@ -137,6 +155,10 @@ impl fmt::Display for CliParseError {
                     "Opsi wajib {flag} belum diberikan. Proses belum dimulai."
                 )
             }
+            Self::ConflictingSealSigners => write!(
+                f,
+                "Opsi --test-seal-key-file tidak dapat digabung dengan opsi OpenBao. Proses belum dimulai."
+            ),
         }
     }
 }
@@ -150,6 +172,7 @@ pub enum BinaryError {
     ConfigReadFailed { io_kind: ErrorKind },
     ConfigInvalid(ConfigError),
     OwnerKeys(OwnerKeyLoadError),
+    OpenBaoInit(OpenBaoInitError),
     SealSigner(SealSignerError),
     PasswordReadFailed { io_kind: ErrorKind },
     InvalidPasswordFile,
@@ -158,7 +181,7 @@ pub enum BinaryError {
 }
 
 impl BinaryError {
-    /// Exit code matching ADR-0100 item 4/5 and ADR-0101.
+    /// Exit code matching ADR-0100 item 4/5, ADR-0101, and ADR-0102.
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::LoopStopped(_) | Self::DatabaseConnectFailed => EXIT_RUNTIME_ERROR,
@@ -166,6 +189,7 @@ impl BinaryError {
             | Self::ConfigReadFailed { .. }
             | Self::ConfigInvalid(_)
             | Self::OwnerKeys(_)
+            | Self::OpenBaoInit(_)
             | Self::SealSigner(_)
             | Self::PasswordReadFailed { .. }
             | Self::InvalidPasswordFile => EXIT_CONFIG_OR_USAGE,
@@ -183,6 +207,7 @@ impl fmt::Display for BinaryError {
             ),
             Self::ConfigInvalid(err) => write!(f, "{err}"),
             Self::OwnerKeys(err) => write!(f, "{err}"),
+            Self::OpenBaoInit(err) => write!(f, "{err}"),
             Self::SealSigner(err) => write!(f, "{err}"),
             Self::PasswordReadFailed { io_kind } => write!(
                 f,
@@ -212,6 +237,9 @@ pub const fn format_usage_text() -> &'static str {
 struct CliBuilder {
     config_path: Option<PathBuf>,
     owner_keys_path: Option<PathBuf>,
+    openbao_url: Option<String>,
+    openbao_token_file: Option<PathBuf>,
+    openbao_mount: Option<String>,
     test_seal_key_file: Option<PathBuf>,
     db_host: Option<String>,
     db_port: Option<u16>,
@@ -240,6 +268,41 @@ impl CliBuilder {
         let user = self
             .db_user
             .ok_or(CliParseError::MissingRequiredFlag { flag: FLAG_DB_USER })?;
+
+        let has_any_openbao = self.openbao_url.is_some()
+            || self.openbao_token_file.is_some()
+            || self.openbao_mount.is_some();
+
+        if self.test_seal_key_file.is_some() && has_any_openbao {
+            return Err(CliParseError::ConflictingSealSigners);
+        }
+
+        let openbao = match (self.openbao_url, self.openbao_token_file) {
+            (Some(url), Some(token_file)) => Some(Box::new(OpenBaoCliParams {
+                url,
+                token_file,
+                mount: self.openbao_mount,
+            })),
+            (Some(_), None) => {
+                return Err(CliParseError::MissingRequiredFlag {
+                    flag: FLAG_OPENBAO_TOKEN_FILE,
+                });
+            }
+            (None, Some(_)) => {
+                return Err(CliParseError::MissingRequiredFlag {
+                    flag: FLAG_OPENBAO_URL,
+                });
+            }
+            (None, None) => {
+                if self.openbao_mount.is_some() {
+                    return Err(CliParseError::MissingRequiredFlag {
+                        flag: FLAG_OPENBAO_URL,
+                    });
+                }
+                None
+            }
+        };
+
         let mode = if self.once {
             RunMode::Once
         } else {
@@ -248,6 +311,7 @@ impl CliBuilder {
         Ok(WorkerCliArgs {
             config_path,
             owner_keys_path,
+            openbao,
             test_seal_key_file: self.test_seal_key_file,
             db: DbCliParams {
                 host,
@@ -298,6 +362,13 @@ where
     match arg {
         FLAG_CONFIG => set_path(&mut builder.config_path, FLAG_CONFIG, iter),
         FLAG_OWNER_KEYS => set_path(&mut builder.owner_keys_path, FLAG_OWNER_KEYS, iter),
+        FLAG_OPENBAO_URL => set_string(&mut builder.openbao_url, FLAG_OPENBAO_URL, iter),
+        FLAG_OPENBAO_TOKEN_FILE => set_path(
+            &mut builder.openbao_token_file,
+            FLAG_OPENBAO_TOKEN_FILE,
+            iter,
+        ),
+        FLAG_OPENBAO_MOUNT => set_string(&mut builder.openbao_mount, FLAG_OPENBAO_MOUNT, iter),
         FLAG_TEST_SEAL_KEY => set_path(&mut builder.test_seal_key_file, FLAG_TEST_SEAL_KEY, iter),
         FLAG_DB_HOST => set_string(&mut builder.db_host, FLAG_DB_HOST, iter),
         FLAG_DB_PORT => set_port(&mut builder.db_port, iter),
@@ -400,8 +471,22 @@ fn read_single_line_secret(path: &Path) -> Result<String, BinaryError> {
     Ok(first.to_owned())
 }
 
+fn resolve_seal_signer(
+    key_id: &str,
+    args: &WorkerCliArgs,
+) -> Result<Box<dyn SealSigner>, BinaryError> {
+    if let Some(bao) = &args.openbao {
+        let signer =
+            OpenBaoSealSigner::from_paths(&bao.url, bao.mount.as_deref(), key_id, &bao.token_file)
+                .map_err(BinaryError::OpenBaoInit)?;
+        return Ok(Box::new(signer));
+    }
+    open_configured_seal_signer(key_id, args.test_seal_key_file.as_deref())
+        .map_err(BinaryError::SealSigner)
+}
+
 /// Loads configuration, owner keys, seal signer, and registry, connects to PostgreSQL, and runs
-/// the worker loop in `--once` or continuous polling mode (ADR-0100, ADR-0101).
+/// the worker loop in `--once` or continuous polling mode (ADR-0100, ADR-0101, ADR-0102).
 pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<(), BinaryError> {
     let config_text = std::fs::read_to_string(&args.config_path).map_err(|err| {
         BinaryError::ConfigReadFailed {
@@ -411,9 +496,7 @@ pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<
     let config = parse_worker_config(&config_text).map_err(BinaryError::ConfigInvalid)?;
     let owner_keys = FileOwnerKeys::load_from_path(&args.owner_keys_path, &config.tenants)
         .map_err(BinaryError::OwnerKeys)?;
-    let signer =
-        open_configured_seal_signer(&config.seal_key_id, args.test_seal_key_file.as_deref())
-            .map_err(BinaryError::SealSigner)?;
+    let signer = resolve_seal_signer(&config.seal_key_id, args)?;
     let registry = build_type_registry(&config).map_err(BinaryError::ConfigInvalid)?;
     let mut runner = TenantLoopRunner::from_config(&config).map_err(BinaryError::ConfigInvalid)?;
 

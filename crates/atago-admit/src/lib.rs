@@ -30,6 +30,7 @@ pub mod lookup_cert;
 pub mod lookup_device;
 pub mod lookup_event;
 pub mod lookup_parent;
+pub mod openbao_seal_signer;
 pub mod outcome;
 pub mod owner_keys;
 pub mod pending_reprocess;

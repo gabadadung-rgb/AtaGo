@@ -13,6 +13,8 @@ use crate::error::WorkerError;
 use crate::http_response::{parse_http_ok_body, read_bounded_response};
 use crate::signer::SealSigner;
 use crate::tls_config::{build_openbao_https_connector, TlsConfigError};
+pub use crate::transit_response::parse_transit_signature_response;
+use crate::transit_response::SIGNATURE_BYTE_LEN;
 
 const DEFAULT_TRANSIT_MOUNT: &str = "transit";
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -20,7 +22,6 @@ const DEFAULT_HTTPS_PORT: u16 = 443;
 /// Hosts accepted for plain `http://` (ADR-0103 item 4).
 const LOOPBACK_HTTP_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const MIN_TCP_PORT: u16 = 1;
-const SIGNATURE_BYTE_LEN: usize = 64;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -496,25 +497,6 @@ fn parse_explicit_port(raw: &str) -> Result<u16, OpenBaoInitError> {
     Ok(port)
 }
 
-/// Extracts `"signature":"vault:v<N>:<base64>"` and decodes exact 64-byte Ed25519 signature.
-pub fn parse_transit_signature_response(json_body: &str) -> Option<[u8; SIGNATURE_BYTE_LEN]> {
-    let marker = "\"signature\"";
-    let (_, after_key) = json_body.split_once(marker)?;
-    let (_, after_colon) = after_key.split_once(':')?;
-    let trimmed = after_colon.trim_start();
-    let without_open_quote = trimmed.strip_prefix('"')?;
-    let (sig_str, _) = without_open_quote.split_once('"')?;
-
-    let after_vault = sig_str.strip_prefix("vault:v")?;
-    let (version_part, b64_sig) = after_vault.split_once(':')?;
-    if version_part.is_empty() || !version_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-
-    let decoded = decode_base64_standard(b64_sig)?;
-    <[u8; SIGNATURE_BYTE_LEN]>::try_from(decoded.as_slice()).ok()
-}
-
 fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, remainder) = input.as_chunks::<3>();
@@ -547,49 +529,5 @@ fn encode_base64_standard(input: &[u8]) -> String {
 fn push_b64_char(out: &mut String, idx: usize) {
     if let Some(&ch) = B64_ALPHABET.get(idx) {
         out.push(char::from(ch));
-    }
-}
-
-fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let (quads, _) = bytes.as_chunks::<4>();
-    let mut out = Vec::with_capacity(quads.len() * 3);
-    let total_chunks = quads.len();
-    for (idx, &[c0, c1, c2, c3]) in quads.iter().enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let v0 = decode_b64_sextet(c0)?;
-        let v1 = decode_b64_sextet(c1)?;
-        match (c2, c3) {
-            (b'=', b'=') if is_last => {
-                out.push((v0 << 2) | (v1 >> 4));
-            }
-            (_, b'=') if is_last => {
-                let v2 = decode_b64_sextet(c2)?;
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-            }
-            _ => {
-                let v2 = decode_b64_sextet(c2)?;
-                let v3 = decode_b64_sextet(c3)?;
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-                out.push((v2 << 6) | v3);
-            }
-        }
-    }
-    Some(out)
-}
-
-fn decode_b64_sextet(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
     }
 }

@@ -47,5 +47,6 @@ pub mod signer;
 pub mod tenant_loop;
 pub mod test_seal_signer;
 pub mod tls_config;
+pub mod transit_response;
 pub mod unique;
 pub mod worker_config;

@@ -55,49 +55,39 @@ pub enum SealSignerError {
     AllZeroSeed,
 }
 
+const MSG_PRODUCTION_UNAVAILABLE: &str =
+    "Penanda tangan segel produksi (KMS/HSM, ADR-0098) belum tersedia. Proses belum dimulai.";
+const MSG_FLAG_FORBIDDEN: &str = "Opsi --test-seal-key-file tidak diizinkan pada build produksi tanpa fitur uji. Proses belum dimulai.";
+const MSG_MISSING_PATH: &str =
+    "Opsi --test-seal-key-file wajib diisi saat fitur uji segel aktif. Proses belum dimulai.";
+const MSG_EMPTY_KEY_ID: &str = "Pengaturan seal_key_id tidak boleh kosong. Proses belum dimulai.";
+const MSG_EMPTY_SEED_FILE: &str = "Berkas benih segel uji kosong. Proses belum dimulai.";
+const MSG_MULTIPLE_SEED_LINES: &str =
+    "Berkas benih segel uji hanya boleh memuat satu baris benih. Proses belum dimulai.";
+const MSG_INVALID_HEX_CHARACTER: &str =
+    "Benih segel uji memuat karakter bukan heksadesimal. Proses belum dimulai.";
+const MSG_ALL_ZERO_SEED: &str =
+    "Benih segel uji bernilai nol seluruhnya dan ditolak. Proses belum dimulai.";
+
 impl fmt::Display for SealSignerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ProductionSignerUnavailable => write!(
-                f,
-                "Penanda tangan segel produksi (KMS/HSM, ADR-0098) belum tersedia. Proses belum dimulai."
-            ),
-            Self::TestSealKeyFlagForbiddenWithoutFeature => write!(
-                f,
-                "Opsi --test-seal-key-file tidak diizinkan pada build produksi tanpa fitur uji. Proses belum dimulai."
-            ),
-            Self::MissingTestSealKeyPath => write!(
-                f,
-                "Opsi --test-seal-key-file wajib diisi saat fitur uji segel aktif. Proses belum dimulai."
-            ),
-            Self::EmptyKeyId => write!(
-                f,
-                "Pengaturan seal_key_id tidak boleh kosong. Proses belum dimulai."
-            ),
+            Self::ProductionSignerUnavailable => f.write_str(MSG_PRODUCTION_UNAVAILABLE),
+            Self::TestSealKeyFlagForbiddenWithoutFeature => f.write_str(MSG_FLAG_FORBIDDEN),
+            Self::MissingTestSealKeyPath => f.write_str(MSG_MISSING_PATH),
+            Self::EmptyKeyId => f.write_str(MSG_EMPTY_KEY_ID),
             Self::ReadFailed { io_kind } => write!(
                 f,
                 "Berkas benih segel uji gagal dibaca ({io_kind:?}). Proses belum dimulai."
             ),
-            Self::EmptySeedFile => write!(
-                f,
-                "Berkas benih segel uji kosong. Proses belum dimulai."
-            ),
-            Self::MultipleSeedLines => write!(
-                f,
-                "Berkas benih segel uji hanya boleh memuat satu baris benih. Proses belum dimulai."
-            ),
+            Self::EmptySeedFile => f.write_str(MSG_EMPTY_SEED_FILE),
+            Self::MultipleSeedLines => f.write_str(MSG_MULTIPLE_SEED_LINES),
             Self::InvalidHexLength { actual_chars } => write!(
                 f,
                 "Benih segel uji harus 64 karakter heksadesimal (32 byte), ditemukan {actual_chars} karakter. Proses belum dimulai."
             ),
-            Self::InvalidHexCharacter => write!(
-                f,
-                "Benih segel uji memuat karakter bukan heksadesimal. Proses belum dimulai."
-            ),
-            Self::AllZeroSeed => write!(
-                f,
-                "Benih segel uji bernilai nol seluruhnya dan ditolak. Proses belum dimulai."
-            ),
+            Self::InvalidHexCharacter => f.write_str(MSG_INVALID_HEX_CHARACTER),
+            Self::AllZeroSeed => f.write_str(MSG_ALL_ZERO_SEED),
         }
     }
 }

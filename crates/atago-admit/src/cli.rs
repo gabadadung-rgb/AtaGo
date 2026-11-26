@@ -1,27 +1,27 @@
 //! CLI parsing and runtime wiring for the `atago-admit` worker binary (Step 6G-4, Step 6G-5a,
 //! ADR-0097, ADR-0099, ADR-0100, ADR-0101, ADR-0102).
 
-use std::fmt;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use postgres::config::SslMode;
 use postgres::{Client, NoTls};
 
 use crate::batch_ports::SystemClock;
-use crate::config_error::ConfigError;
-use crate::file_owner_keys::{FileOwnerKeys, OwnerKeyLoadError};
-use crate::openbao_seal_signer::{OpenBaoInitError, OpenBaoSealSigner};
+use crate::file_owner_keys::FileOwnerKeys;
+use crate::openbao_seal_signer::OpenBaoSealSigner;
 use crate::process_batch::{process_batch, BatchDeps};
 use crate::reject_log::WriterRejectLog;
 use crate::signer::SealSigner;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
-use crate::test_seal_signer::{open_configured_seal_signer, SealSignerError};
+use crate::test_seal_signer::open_configured_seal_signer;
 use crate::tls_config::{
     build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
     DbSslMode, DbTlsCliParams, TlsConfigError,
 };
 use crate::worker_config::parse_worker_config;
+
+pub use crate::cli_error::{BinaryError, CliParseError};
 
 /// Default PostgreSQL TCP port when `--db-port` is omitted.
 pub const DEFAULT_DB_PORT: u16 = 5432;
@@ -120,132 +120,6 @@ pub enum CliOutcome {
     Parsed(Box<WorkerCliArgs>),
 }
 
-/// Neutral Indonesian CLI parsing error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliParseError {
-    UnknownFlag { flag: String },
-    MissingValue { flag: &'static str },
-    DuplicateFlag { flag: &'static str },
-    EmptyValue { flag: &'static str },
-    InvalidPort { raw: String },
-    UnexpectedPositional { arg: String },
-    MissingRequiredFlag { flag: &'static str },
-    ConflictingSealSigners,
-    InvalidTls(TlsConfigError),
-}
-
-impl fmt::Display for CliParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownFlag { flag } => {
-                write!(f, "Opsi {flag} tidak dikenal. Proses belum dimulai.")
-            }
-            Self::MissingValue { flag } => {
-                write!(f, "Opsi {flag} memerlukan nilai. Proses belum dimulai.")
-            }
-            Self::DuplicateFlag { flag } => {
-                write!(
-                    f,
-                    "Opsi {flag} hanya boleh diberikan satu kali. Proses belum dimulai."
-                )
-            }
-            Self::EmptyValue { flag } => {
-                write!(
-                    f,
-                    "Nilai untuk opsi {flag} tidak boleh kosong. Proses belum dimulai."
-                )
-            }
-            Self::InvalidPort { raw } => write!(
-                f,
-                "Port database '{raw}' tidak valid (harus 1..=65535). Proses belum dimulai."
-            ),
-            Self::UnexpectedPositional { arg } => write!(
-                f,
-                "Argumen posisi '{arg}' tidak didukung. Proses belum dimulai."
-            ),
-            Self::MissingRequiredFlag { flag } => {
-                write!(
-                    f,
-                    "Opsi wajib {flag} belum diberikan. Proses belum dimulai."
-                )
-            }
-            Self::InvalidTls(err) => write!(f, "{err}"),
-            Self::ConflictingSealSigners => write!(
-                f,
-                "Opsi --test-seal-key-file tidak dapat digabung dengan opsi OpenBao. Proses belum dimulai."
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CliParseError {}
-
-/// Startup or runtime failure of the worker binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BinaryError {
-    Cli(CliParseError),
-    ConfigReadFailed { io_kind: ErrorKind },
-    ConfigInvalid(ConfigError),
-    OwnerKeys(OwnerKeyLoadError),
-    OpenBaoInit(OpenBaoInitError),
-    Tls(TlsConfigError),
-    SealSigner(SealSignerError),
-    PasswordReadFailed { io_kind: ErrorKind },
-    InvalidPasswordFile,
-    DatabaseConnectFailed,
-    LoopStopped(LoopStopError),
-}
-
-impl BinaryError {
-    /// Exit code matching ADR-0100 item 4/5, ADR-0101, and ADR-0102.
-    pub const fn exit_code(&self) -> u8 {
-        match self {
-            Self::LoopStopped(_) | Self::DatabaseConnectFailed => EXIT_RUNTIME_ERROR,
-            Self::Cli(_)
-            | Self::ConfigReadFailed { .. }
-            | Self::ConfigInvalid(_)
-            | Self::OwnerKeys(_)
-            | Self::OpenBaoInit(_)
-            | Self::Tls(_)
-            | Self::SealSigner(_)
-            | Self::PasswordReadFailed { .. }
-            | Self::InvalidPasswordFile => EXIT_CONFIG_OR_USAGE,
-        }
-    }
-}
-
-impl fmt::Display for BinaryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cli(err) => write!(f, "{err}"),
-            Self::ConfigReadFailed { io_kind } => write!(
-                f,
-                "Berkas konfigurasi worker gagal dibaca ({io_kind:?}). Proses belum dimulai."
-            ),
-            Self::ConfigInvalid(err) => write!(f, "{err}"),
-            Self::OwnerKeys(err) => write!(f, "{err}"),
-            Self::OpenBaoInit(err) => write!(f, "{err}"),
-            Self::Tls(err) => write!(f, "{err}"),
-            Self::SealSigner(err) => write!(f, "{err}"),
-            Self::PasswordReadFailed { io_kind } => write!(
-                f,
-                "Berkas kata sandi database gagal dibaca ({io_kind:?}). Proses belum dimulai."
-            ),
-            Self::InvalidPasswordFile => write!(
-                f,
-                "Berkas kata sandi database kosong atau memuat lebih dari satu baris. Proses belum dimulai."
-            ),
-            Self::DatabaseConnectFailed => write!(
-                f,
-                "Sambungan ke database PostgreSQL gagal dibuka. Proses belum dimulai."
-            ),
-            Self::LoopStopped(err) => write!(f, "{err}"),
-        }
-    }
-}
-
-impl std::error::Error for BinaryError {}
-
 /// Returns the Indonesian usage text for `--help`.
 pub const fn format_usage_text() -> &'static str {
     USAGE_TEXT
@@ -286,81 +160,87 @@ struct CliBuilder {
     once: bool,
 }
 
-impl CliBuilder {
-    fn finish(self) -> Result<WorkerCliArgs, CliParseError> {
-        let config_path = self
-            .config_path
-            .ok_or(CliParseError::MissingRequiredFlag { flag: FLAG_CONFIG })?;
-        let owner_keys_path = self
-            .owner_keys_path
-            .ok_or(CliParseError::MissingRequiredFlag {
-                flag: FLAG_OWNER_KEYS,
-            })?;
-        let host = self
-            .db_host
-            .ok_or(CliParseError::MissingRequiredFlag { flag: FLAG_DB_HOST })?;
-        let dbname = self
-            .db_name
-            .ok_or(CliParseError::MissingRequiredFlag { flag: FLAG_DB_NAME })?;
-        let user = self
-            .db_user
-            .ok_or(CliParseError::MissingRequiredFlag { flag: FLAG_DB_USER })?;
+/// Unwraps a required flag value or names the missing flag.
+fn require<T>(slot: Option<T>, flag: &'static str) -> Result<T, CliParseError> {
+    slot.ok_or(CliParseError::MissingRequiredFlag { flag })
+}
 
-        let has_any_openbao = self.openbao_url.is_some()
+/// Builds the OpenBao parameters. An incomplete set names its missing partner (ADR-0102,
+/// ADR-0103).
+fn resolve_openbao(
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+    mount: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> Result<Option<Box<OpenBaoCliParams>>, CliParseError> {
+    match (url, token_file) {
+        (Some(url), Some(token_file)) => Ok(Some(Box::new(OpenBaoCliParams {
+            url,
+            token_file,
+            mount,
+            ca_cert,
+        }))),
+        (Some(_), None) => Err(CliParseError::MissingRequiredFlag {
+            flag: FLAG_OPENBAO_TOKEN_FILE,
+        }),
+        (None, Some(_)) => Err(CliParseError::MissingRequiredFlag {
+            flag: FLAG_OPENBAO_URL,
+        }),
+        (None, None) if mount.is_some() || ca_cert.is_some() => {
+            Err(CliParseError::MissingRequiredFlag {
+                flag: FLAG_OPENBAO_URL,
+            })
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+impl CliBuilder {
+    fn has_any_openbao(&self) -> bool {
+        self.openbao_url.is_some()
             || self.openbao_token_file.is_some()
             || self.openbao_mount.is_some()
-            || self.openbao_ca_cert.is_some();
+            || self.openbao_ca_cert.is_some()
+    }
 
+    /// Error priority (locked by `cli_priority_pure`): required flags in order, signer
+    /// conflict, incomplete OpenBao, then TLS.
+    fn finish(self) -> Result<WorkerCliArgs, CliParseError> {
+        let has_any_openbao = self.has_any_openbao();
+        let config_path = require(self.config_path, FLAG_CONFIG)?;
+        let owner_keys_path = require(self.owner_keys_path, FLAG_OWNER_KEYS)?;
+        let host = require(self.db_host, FLAG_DB_HOST)?;
+        let dbname = require(self.db_name, FLAG_DB_NAME)?;
+        let user = require(self.db_user, FLAG_DB_USER)?;
         if self.test_seal_key_file.is_some() && has_any_openbao {
             return Err(CliParseError::ConflictingSealSigners);
         }
-
-        let openbao = match (self.openbao_url, self.openbao_token_file) {
-            (Some(url), Some(token_file)) => Some(Box::new(OpenBaoCliParams {
-                url,
-                token_file,
-                mount: self.openbao_mount,
-                ca_cert: self.openbao_ca_cert,
-            })),
-            (Some(_), None) => {
-                return Err(CliParseError::MissingRequiredFlag {
-                    flag: FLAG_OPENBAO_TOKEN_FILE,
-                });
-            }
-            (None, Some(_)) => {
-                return Err(CliParseError::MissingRequiredFlag {
-                    flag: FLAG_OPENBAO_URL,
-                });
-            }
-            (None, None) => {
-                if self.openbao_mount.is_some() || self.openbao_ca_cert.is_some() {
-                    return Err(CliParseError::MissingRequiredFlag {
-                        flag: FLAG_OPENBAO_URL,
-                    });
-                }
-                None
-            }
-        };
-
+        let openbao = resolve_openbao(
+            self.openbao_url,
+            self.openbao_token_file,
+            self.openbao_mount,
+            self.openbao_ca_cert,
+        )?;
         let tls = resolve_db_tls(&host, self.db_ssl_mode.as_deref(), self.db_ssl_root_cert)?;
         let mode = if self.once {
             RunMode::Once
         } else {
             RunMode::Polling
         };
+        let db = DbCliParams {
+            host,
+            port: self.db_port.unwrap_or(DEFAULT_DB_PORT),
+            dbname,
+            user,
+            password_file: self.db_password_file,
+            tls,
+        };
         Ok(WorkerCliArgs {
             config_path,
             owner_keys_path,
             openbao,
             test_seal_key_file: self.test_seal_key_file,
-            db: DbCliParams {
-                host,
-                port: self.db_port.unwrap_or(DEFAULT_DB_PORT),
-                dbname,
-                user,
-                password_file: self.db_password_file,
-                tls,
-            },
+            db,
             mode,
         })
     }

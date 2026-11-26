@@ -66,7 +66,7 @@ run_mutant() {
 }
 
 echo "=== BASE ==="
-cargo test -p atago-admit --test test_seal_signer_pure --test cli_args_pure --test binary_cli >/dev/null 2>&1 || exit "$EXIT_FAILED"
+cargo test -p atago-admit --test test_seal_signer_pure --test cli_args_pure --test cli_priority_pure --test binary_cli >/dev/null 2>&1 || exit "$EXIT_FAILED"
 cargo test -p atago-admit --features insecure-test-seal-key --test test_seal_signer_pure >/dev/null 2>&1 || exit "$EXIT_FAILED"
 echo "  [BASE] hijau"
 
@@ -134,6 +134,26 @@ run_mutant "M10 CLI mengabaikan --once" "$SRC_CLI" \
   'let mode = if self.once {' \
   'let mode = if false && self.once {' \
   cargo test -p atago-admit --test cli_args_pure
+
+run_mutant "M11 konflik penanda tangan tidak diperiksa" "$SRC_CLI" \
+  'if self.test_seal_key_file.is_some() && has_any_openbao {' \
+  'if false && self.test_seal_key_file.is_some() && has_any_openbao {' \
+  cargo test -p atago-admit --test cli_priority_pure
+
+run_mutant "M12 --openbao-ca-cert tidak dihitung sebagai opsi OpenBao" "$SRC_CLI" \
+  '|| self.openbao_ca_cert.is_some()' \
+  '|| false' \
+  cargo test -p atago-admit --test cli_priority_pure
+
+run_mutant "M13 OpenBao tidak lengkap tanpa URL diterima" "$SRC_CLI" \
+  '(None, None) if mount.is_some() || ca_cert.is_some()' \
+  '(None, None) if false' \
+  cargo test -p atago-admit --test cli_priority_pure
+
+run_mutant "M14 urutan --db-host dan --db-name tertukar" "$SRC_CLI" \
+  $'let host = require(self.db_host, FLAG_DB_HOST)?;\n        let dbname = require(self.db_name, FLAG_DB_NAME)?;' \
+  $'let dbname = require(self.db_name, FLAG_DB_NAME)?;\n        let host = require(self.db_host, FLAG_DB_HOST)?;' \
+  cargo test -p atago-admit --test cli_priority_pure
 
 echo "=== Verifikasi pemulihan ==="
 if cmp -s "$SRC_SIGNER" "$TMP/signer.orig.rs" && cmp -s "$SRC_CLI" "$TMP/cli.orig.rs"; then

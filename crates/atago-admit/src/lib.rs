@@ -19,6 +19,7 @@ pub mod apply_plan;
 pub mod batch_ports;
 pub mod chain_head;
 pub mod cli;
+pub mod cli_error;
 pub mod config_error;
 pub mod constants;
 pub mod entries_json;

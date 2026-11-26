@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use postgres::config::SslMode;
 use postgres::{Client, NoTls};
 
 use crate::batch_ports::SystemClock;
@@ -16,6 +17,10 @@ use crate::reject_log::WriterRejectLog;
 use crate::signer::SealSigner;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
 use crate::test_seal_signer::{open_configured_seal_signer, SealSignerError};
+use crate::tls_config::{
+    build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
+    DbSslMode, DbTlsCliParams, TlsConfigError,
+};
 use crate::worker_config::parse_worker_config;
 
 /// Default PostgreSQL TCP port when `--db-port` is omitted.
@@ -43,6 +48,8 @@ const FLAG_DB_PORT: &str = "--db-port";
 const FLAG_DB_NAME: &str = "--db-name";
 const FLAG_DB_USER: &str = "--db-user";
 const FLAG_DB_PASSWORD_FILE: &str = "--db-password-file";
+const FLAG_DB_SSL_MODE: &str = "--db-ssl-mode";
+const FLAG_DB_SSL_ROOT_CERT: &str = "--db-ssl-root-cert";
 
 const USAGE_TEXT: &str = "\
 Pemakaian: atago-admit --config <PATH> --owner-keys <PATH> --db-host <HOST> --db-name <DBNAME> --db-user <USER> [OPSI]\n\
@@ -60,6 +67,8 @@ Opsi tambahan:\n\
   --openbao-mount <NAME>       Nama mount Transit OpenBao (bawaan: transit)\n\
   --db-port <PORT>             Port PostgreSQL (bawaan: 5432)\n\
   --db-password-file <PATH>    Berkas satu baris berisi kata sandi database\n\
+  --db-ssl-mode <MODE>         TLS database: disable (bawaan, hanya host lokal) atau verify-full\n\
+  --db-ssl-root-cert <PATH>    Berkas CA root untuk verify-full\n\
   --test-seal-key-file <PATH>  Berkas benih segel uji 32-byte (hanya build fitur uji)\n\
   --once                       Jalankan satu putaran untuk semua tenant lalu keluar\n\
   -h, --help                   Tampilkan bantuan ini\n";
@@ -79,6 +88,7 @@ pub struct DbCliParams {
     pub dbname: String,
     pub user: String,
     pub password_file: Option<PathBuf>,
+    pub tls: DbTlsCliParams,
 }
 
 /// OpenBao Transit connection parameters supplied on the command line (ADR-0102).
@@ -104,7 +114,7 @@ pub struct WorkerCliArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliOutcome {
     HelpPrinted,
-    Parsed(WorkerCliArgs),
+    Parsed(Box<WorkerCliArgs>),
 }
 
 /// Neutral Indonesian CLI parsing error.
@@ -118,6 +128,7 @@ pub enum CliParseError {
     UnexpectedPositional { arg: String },
     MissingRequiredFlag { flag: &'static str },
     ConflictingSealSigners,
+    InvalidTls(TlsConfigError),
 }
 
 impl fmt::Display for CliParseError {
@@ -155,6 +166,7 @@ impl fmt::Display for CliParseError {
                     "Opsi wajib {flag} belum diberikan. Proses belum dimulai."
                 )
             }
+            Self::InvalidTls(err) => write!(f, "{err}"),
             Self::ConflictingSealSigners => write!(
                 f,
                 "Opsi --test-seal-key-file tidak dapat digabung dengan opsi OpenBao. Proses belum dimulai."
@@ -173,6 +185,7 @@ pub enum BinaryError {
     ConfigInvalid(ConfigError),
     OwnerKeys(OwnerKeyLoadError),
     OpenBaoInit(OpenBaoInitError),
+    Tls(TlsConfigError),
     SealSigner(SealSignerError),
     PasswordReadFailed { io_kind: ErrorKind },
     InvalidPasswordFile,
@@ -190,6 +203,7 @@ impl BinaryError {
             | Self::ConfigInvalid(_)
             | Self::OwnerKeys(_)
             | Self::OpenBaoInit(_)
+            | Self::Tls(_)
             | Self::SealSigner(_)
             | Self::PasswordReadFailed { .. }
             | Self::InvalidPasswordFile => EXIT_CONFIG_OR_USAGE,
@@ -208,6 +222,7 @@ impl fmt::Display for BinaryError {
             Self::ConfigInvalid(err) => write!(f, "{err}"),
             Self::OwnerKeys(err) => write!(f, "{err}"),
             Self::OpenBaoInit(err) => write!(f, "{err}"),
+            Self::Tls(err) => write!(f, "{err}"),
             Self::SealSigner(err) => write!(f, "{err}"),
             Self::PasswordReadFailed { io_kind } => write!(
                 f,
@@ -233,6 +248,22 @@ pub const fn format_usage_text() -> &'static str {
     USAGE_TEXT
 }
 
+/// Validates the TLS mode, root certificate, and host together (ADR-0103 item 3).
+fn resolve_db_tls(
+    host: &str,
+    mode_raw: Option<&str>,
+    root_cert: Option<PathBuf>,
+) -> Result<DbTlsCliParams, CliParseError> {
+    let mode = match mode_raw {
+        Some(raw) => DbSslMode::parse(raw),
+        None => Ok(DbSslMode::default()),
+    }
+    .map_err(CliParseError::InvalidTls)?;
+    validate_db_tls_params(mode, root_cert.as_deref()).map_err(CliParseError::InvalidTls)?;
+    check_db_host_for_mode(host, mode).map_err(CliParseError::InvalidTls)?;
+    Ok(DbTlsCliParams { mode, root_cert })
+}
+
 #[derive(Default)]
 struct CliBuilder {
     config_path: Option<PathBuf>,
@@ -246,6 +277,8 @@ struct CliBuilder {
     db_name: Option<String>,
     db_user: Option<String>,
     db_password_file: Option<PathBuf>,
+    db_ssl_mode: Option<String>,
+    db_ssl_root_cert: Option<PathBuf>,
     once: bool,
 }
 
@@ -303,6 +336,7 @@ impl CliBuilder {
             }
         };
 
+        let tls = resolve_db_tls(&host, self.db_ssl_mode.as_deref(), self.db_ssl_root_cert)?;
         let mode = if self.once {
             RunMode::Once
         } else {
@@ -319,6 +353,7 @@ impl CliBuilder {
                 dbname,
                 user,
                 password_file: self.db_password_file,
+                tls,
             },
             mode,
         })
@@ -348,7 +383,9 @@ where
         apply_value_flag(&mut builder, &arg, &mut iter)?;
     }
 
-    builder.finish().map(CliOutcome::Parsed)
+    builder
+        .finish()
+        .map(|args| CliOutcome::Parsed(Box::new(args)))
 }
 
 fn apply_value_flag<I>(
@@ -370,6 +407,10 @@ where
         ),
         FLAG_OPENBAO_MOUNT => set_string(&mut builder.openbao_mount, FLAG_OPENBAO_MOUNT, iter),
         FLAG_TEST_SEAL_KEY => set_path(&mut builder.test_seal_key_file, FLAG_TEST_SEAL_KEY, iter),
+        FLAG_DB_SSL_MODE => set_string(&mut builder.db_ssl_mode, FLAG_DB_SSL_MODE, iter),
+        FLAG_DB_SSL_ROOT_CERT => {
+            set_path(&mut builder.db_ssl_root_cert, FLAG_DB_SSL_ROOT_CERT, iter)
+        }
         FLAG_DB_HOST => set_string(&mut builder.db_host, FLAG_DB_HOST, iter),
         FLAG_DB_PORT => set_port(&mut builder.db_port, iter),
         FLAG_DB_NAME => set_string(&mut builder.db_name, FLAG_DB_NAME, iter),
@@ -485,6 +526,25 @@ fn resolve_seal_signer(
         .map_err(BinaryError::SealSigner)
 }
 
+/// Opens the PostgreSQL connection: no TLS only for `disable`, and full chain plus host name
+/// verification for `verify-full` (ADR-0103). `Require` stops a silent fall back to plaintext.
+fn connect_postgres(db: &DbCliParams) -> Result<Client, BinaryError> {
+    let mut pg_cfg = build_postgres_config(db)?;
+    let connected = match (db.tls.mode, db.tls.root_cert.as_deref()) {
+        (DbSslMode::Disable, _) => pg_cfg.connect(NoTls),
+        (DbSslMode::VerifyFull, Some(root_cert)) => {
+            let connector =
+                build_postgres_verify_full_connector(root_cert).map_err(BinaryError::Tls)?;
+            pg_cfg.ssl_mode(SslMode::Require);
+            pg_cfg.connect(connector)
+        }
+        (DbSslMode::VerifyFull, None) => {
+            return Err(BinaryError::Tls(TlsConfigError::MissingDbSslRootCert));
+        }
+    };
+    connected.map_err(|_| BinaryError::DatabaseConnectFailed)
+}
+
 /// Loads configuration, owner keys, seal signer, and registry, connects to PostgreSQL, and runs
 /// the worker loop in `--once` or continuous polling mode (ADR-0100, ADR-0101, ADR-0102).
 pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<(), BinaryError> {
@@ -500,10 +560,7 @@ pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<
     let registry = build_type_registry(&config).map_err(BinaryError::ConfigInvalid)?;
     let mut runner = TenantLoopRunner::from_config(&config).map_err(BinaryError::ConfigInvalid)?;
 
-    let pg_cfg = build_postgres_config(&args.db)?;
-    let mut client = pg_cfg
-        .connect(NoTls)
-        .map_err(|_| BinaryError::DatabaseConnectFailed)?;
+    let mut client = connect_postgres(&args.db)?;
 
     let clock = SystemClock;
     let reject_log = WriterRejectLog::new(reject_sink);

@@ -21,6 +21,8 @@ postgres = "=0.19.14"
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 # ADR-0081 / ADR-0101: optional test-only seal key dependency; version matches atago-core.
 ed25519-dalek = { version = "3.0.0", optional = true }
+postgres-openssl = "0.5.3"
+openssl = "0.10.82"
 
 [dev-dependencies]
 ed25519-dalek = "3.0.0"

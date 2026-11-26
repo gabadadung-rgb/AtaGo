@@ -24,6 +24,7 @@ pub mod constants;
 pub mod entries_json;
 pub mod error;
 pub mod file_owner_keys;
+pub mod http_response;
 pub mod inbox;
 pub mod lookup_actor;
 pub mod lookup_cert;

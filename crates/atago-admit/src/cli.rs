@@ -42,6 +42,7 @@ const FLAG_OWNER_KEYS: &str = "--owner-keys";
 const FLAG_OPENBAO_URL: &str = "--openbao-url";
 const FLAG_OPENBAO_TOKEN_FILE: &str = "--openbao-token-file";
 const FLAG_OPENBAO_MOUNT: &str = "--openbao-mount";
+const FLAG_OPENBAO_CA_CERT: &str = "--openbao-ca-cert";
 const FLAG_TEST_SEAL_KEY: &str = "--test-seal-key-file";
 const FLAG_DB_HOST: &str = "--db-host";
 const FLAG_DB_PORT: &str = "--db-port";
@@ -62,9 +63,10 @@ Opsi wajib:\n\
   --db-user <USER>             Nama peran database runtime (misal atago_admit)\n\
 \n\
 Opsi tambahan:\n\
-  --openbao-url <URL>          Alamat OpenBao Transit lokal (http://127.0.0.1:<PORT>)\n\
+  --openbao-url <URL>          Alamat OpenBao Transit (http:// hanya host lokal; https:// untuk host lain)\n\
   --openbao-token-file <PATH>  Berkas satu baris berisi token OpenBao Transit\n\
   --openbao-mount <NAME>       Nama mount Transit OpenBao (bawaan: transit)\n\
+  --openbao-ca-cert <PATH>     Berkas CA untuk https:// OpenBao (wajib untuk https, dilarang untuk http)\n\
   --db-port <PORT>             Port PostgreSQL (bawaan: 5432)\n\
   --db-password-file <PATH>    Berkas satu baris berisi kata sandi database\n\
   --db-ssl-mode <MODE>         TLS database: disable (bawaan, hanya host lokal) atau verify-full\n\
@@ -97,6 +99,7 @@ pub struct OpenBaoCliParams {
     pub url: String,
     pub token_file: PathBuf,
     pub mount: Option<String>,
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Validated command-line arguments for the worker binary.
@@ -271,6 +274,7 @@ struct CliBuilder {
     openbao_url: Option<String>,
     openbao_token_file: Option<PathBuf>,
     openbao_mount: Option<String>,
+    openbao_ca_cert: Option<PathBuf>,
     test_seal_key_file: Option<PathBuf>,
     db_host: Option<String>,
     db_port: Option<u16>,
@@ -304,7 +308,8 @@ impl CliBuilder {
 
         let has_any_openbao = self.openbao_url.is_some()
             || self.openbao_token_file.is_some()
-            || self.openbao_mount.is_some();
+            || self.openbao_mount.is_some()
+            || self.openbao_ca_cert.is_some();
 
         if self.test_seal_key_file.is_some() && has_any_openbao {
             return Err(CliParseError::ConflictingSealSigners);
@@ -315,6 +320,7 @@ impl CliBuilder {
                 url,
                 token_file,
                 mount: self.openbao_mount,
+                ca_cert: self.openbao_ca_cert,
             })),
             (Some(_), None) => {
                 return Err(CliParseError::MissingRequiredFlag {
@@ -327,7 +333,7 @@ impl CliBuilder {
                 });
             }
             (None, None) => {
-                if self.openbao_mount.is_some() {
+                if self.openbao_mount.is_some() || self.openbao_ca_cert.is_some() {
                     return Err(CliParseError::MissingRequiredFlag {
                         flag: FLAG_OPENBAO_URL,
                     });
@@ -406,6 +412,7 @@ where
             iter,
         ),
         FLAG_OPENBAO_MOUNT => set_string(&mut builder.openbao_mount, FLAG_OPENBAO_MOUNT, iter),
+        FLAG_OPENBAO_CA_CERT => set_path(&mut builder.openbao_ca_cert, FLAG_OPENBAO_CA_CERT, iter),
         FLAG_TEST_SEAL_KEY => set_path(&mut builder.test_seal_key_file, FLAG_TEST_SEAL_KEY, iter),
         FLAG_DB_SSL_MODE => set_string(&mut builder.db_ssl_mode, FLAG_DB_SSL_MODE, iter),
         FLAG_DB_SSL_ROOT_CERT => {
@@ -517,9 +524,14 @@ fn resolve_seal_signer(
     args: &WorkerCliArgs,
 ) -> Result<Box<dyn SealSigner>, BinaryError> {
     if let Some(bao) = &args.openbao {
-        let signer =
-            OpenBaoSealSigner::from_paths(&bao.url, bao.mount.as_deref(), key_id, &bao.token_file)
-                .map_err(BinaryError::OpenBaoInit)?;
+        let signer = OpenBaoSealSigner::from_paths(
+            &bao.url,
+            bao.mount.as_deref(),
+            key_id,
+            &bao.token_file,
+            bao.ca_cert.as_deref(),
+        )
+        .map_err(BinaryError::OpenBaoInit)?;
         return Ok(Box::new(signer));
     }
     open_configured_seal_signer(key_id, args.test_seal_key_file.as_deref())

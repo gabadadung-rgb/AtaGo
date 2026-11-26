@@ -61,7 +61,7 @@ fn live_openbao_signs_all_canonical_seal_preimages_and_verifies_ed25519() -> Tes
     let pubkey_bytes = decode_b64_32(&pubkey_b64)?;
     let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)?;
 
-    let signer = OpenBaoSealSigner::from_paths(&url, None, &key_id, &token_file)?;
+    let signer = OpenBaoSealSigner::from_paths(&url, None, &key_id, &token_file, None)?;
     assert_eq!(signer.key_id(), key_id);
 
     let tenant_id = [0x11u8; 16];

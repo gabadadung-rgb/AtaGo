@@ -6,31 +6,55 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use openssl::ssl::SslConnector;
 use zeroize::Zeroizing;
 
 use crate::error::WorkerError;
+use crate::http_response::{parse_http_ok_body, read_bounded_response};
 use crate::signer::SealSigner;
+use crate::tls_config::{build_openbao_https_connector, TlsConfigError};
 
 const DEFAULT_TRANSIT_MOUNT: &str = "transit";
 const DEFAULT_HTTP_PORT: u16 = 80;
+const DEFAULT_HTTPS_PORT: u16 = 443;
+/// Hosts accepted for plain `http://` (ADR-0103 item 4).
+const LOOPBACK_HTTP_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const MIN_TCP_PORT: u16 = 1;
 const SIGNATURE_BYTE_LEN: usize = 64;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_RESPONSE_BYTES: usize = 65_536;
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Validated loopback endpoint for local OpenBao Transit communication.
+/// URL scheme of the OpenBao endpoint (ADR-0103 item 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointScheme {
+    Http,
+    Https,
+}
+
+impl EndpointScheme {
+    const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => DEFAULT_HTTP_PORT,
+            Self::Https => DEFAULT_HTTPS_PORT,
+        }
+    }
+}
+
+/// Validated OpenBao Transit endpoint. `tls_server_name` is the host without port and without
+/// IPv6 brackets, as required for certificate host name verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalOpenBaoEndpoint {
+pub struct OpenBaoEndpoint {
+    pub scheme: EndpointScheme,
     pub connect_target: String,
     pub host_header: String,
+    pub tls_server_name: String,
 }
 
 /// Configuration validated at startup for `OpenBaoSealSigner`.
 #[derive(Clone)]
 pub struct OpenBaoConfig {
-    pub endpoint: LocalOpenBaoEndpoint,
+    pub endpoint: OpenBaoEndpoint,
     pub mount: String,
     pub key_id: String,
     pub token: Zeroizing<String>,
@@ -56,6 +80,7 @@ pub enum OpenBaoInitError {
     EmptyKeyId,
     TokenReadFailed { io_kind: ErrorKind },
     InvalidTokenFile,
+    Tls(TlsConfigError),
 }
 
 impl fmt::Display for OpenBaoInitError {
@@ -67,7 +92,7 @@ impl fmt::Display for OpenBaoInitError {
             ),
             Self::InsecureRemoteOrHttpsNotYetEnabled => write!(
                 f,
-                "Pada Irisan 6G-5a, --openbao-url hanya mendukung http:// pada host lokal (127.0.0.1, [::1], localhost). Proses belum dimulai."
+                "Alamat --openbao-url dengan http:// hanya diterima untuk host lokal (127.0.0.1, [::1], localhost). Untuk host lain gunakan https:// bersama --openbao-ca-cert. Proses belum dimulai."
             ),
             Self::InvalidEndpointUrl => write!(
                 f,
@@ -89,6 +114,7 @@ impl fmt::Display for OpenBaoInitError {
                 f,
                 "Berkas token OpenBao kosong atau memuat lebih dari satu baris. Proses belum dimulai."
             ),
+            Self::Tls(err) => write!(f, "{err}"),
         }
     }
 }
@@ -99,7 +125,7 @@ impl std::error::Error for OpenBaoInitError {}
 pub trait TransitHttpTransport: Send + Sync {
     fn post_sign(
         &self,
-        endpoint: &LocalOpenBaoEndpoint,
+        endpoint: &OpenBaoEndpoint,
         request_path: &str,
         token: &str,
         body_json: &str,
@@ -112,167 +138,159 @@ pub enum TransitTransportError {
     HttpStatus { status: u16 },
     ResponseTooLarge,
     MalformedHttpResponse,
+    TlsHandshakeFailed,
 }
 
-/// Synchronous `std::net::TcpStream` transport for local OpenBao Transit (ADR-0102).
+/// Plain TCP transport. It accepts only `http://` endpoints (ADR-0102).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TcpTransitTransport;
 
 impl TransitHttpTransport for TcpTransitTransport {
     fn post_sign(
         &self,
-        endpoint: &LocalOpenBaoEndpoint,
+        endpoint: &OpenBaoEndpoint,
         request_path: &str,
         token: &str,
         body_json: &str,
     ) -> Result<String, TransitTransportError> {
-        let mut stream = connect_loopback(&endpoint.connect_target)?;
-        let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-
-        let request = format!(
-            "POST {request_path} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             X-Vault-Token: {token}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n\
-             {body_json}",
-            endpoint.host_header,
-            body_json.len(),
-        );
-
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
-        stream
-            .flush()
-            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
-
-        let raw = read_bounded_response(&mut stream)?;
-        parse_http_ok_body(&raw)
+        if endpoint.scheme != EndpointScheme::Http {
+            // Plain TCP must never carry the token to an https endpoint.
+            return Err(TransitTransportError::NetworkOrTimeout);
+        }
+        let mut stream = connect_tcp(&endpoint.connect_target)?;
+        exchange(&mut stream, endpoint, request_path, token, body_json)
     }
 }
 
-fn connect_loopback(target: &str) -> Result<TcpStream, TransitTransportError> {
+/// TLS transport. The connector verifies the certificate chain against the configured CA and
+/// the host name against `tls_server_name`; the token is written only after the handshake
+/// succeeded (ADR-0103 item 4).
+pub struct TlsTransitTransport {
+    connector: SslConnector,
+}
+
+impl TlsTransitTransport {
+    /// Loads the CA file once, at startup. Fails closed when it cannot be used.
+    pub fn new(ca_cert: &Path) -> Result<Self, TlsConfigError> {
+        Ok(Self {
+            connector: build_openbao_https_connector(ca_cert)?,
+        })
+    }
+}
+
+impl TransitHttpTransport for TlsTransitTransport {
+    fn post_sign(
+        &self,
+        endpoint: &OpenBaoEndpoint,
+        request_path: &str,
+        token: &str,
+        body_json: &str,
+    ) -> Result<String, TransitTransportError> {
+        if endpoint.scheme != EndpointScheme::Https {
+            return Err(TransitTransportError::NetworkOrTimeout);
+        }
+        let tcp = connect_tcp(&endpoint.connect_target)?;
+        let mut stream = self
+            .connector
+            .connect(&endpoint.tls_server_name, tcp)
+            .map_err(|_| TransitTransportError::TlsHandshakeFailed)?;
+        exchange(&mut stream, endpoint, request_path, token, body_json)
+    }
+}
+
+/// Transport chosen at startup from the endpoint scheme (see `OpenBaoSealSigner::from_paths`).
+pub enum SelectedTransport {
+    Tcp(TcpTransitTransport),
+    Tls(TlsTransitTransport),
+}
+
+impl TransitHttpTransport for SelectedTransport {
+    fn post_sign(
+        &self,
+        endpoint: &OpenBaoEndpoint,
+        request_path: &str,
+        token: &str,
+        body_json: &str,
+    ) -> Result<String, TransitTransportError> {
+        match self {
+            Self::Tcp(transport) => transport.post_sign(endpoint, request_path, token, body_json),
+            Self::Tls(transport) => transport.post_sign(endpoint, request_path, token, body_json),
+        }
+    }
+}
+
+/// Writes one `POST` request and reads the complete response over an established stream.
+fn exchange<S: Read + Write>(
+    stream: &mut S,
+    endpoint: &OpenBaoEndpoint,
+    request_path: &str,
+    token: &str,
+    body_json: &str,
+) -> Result<String, TransitTransportError> {
+    let request = format!(
+        "POST {request_path} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         X-Vault-Token: {token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body_json}",
+        endpoint.host_header,
+        body_json.len(),
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+    stream
+        .flush()
+        .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+    let raw = read_bounded_response(stream)?;
+    parse_http_ok_body(&raw)
+}
+
+/// Connects and sets read and write timeouts before any bytes (or TLS handshake) are exchanged.
+fn connect_tcp(target: &str) -> Result<TcpStream, TransitTransportError> {
     let addrs = target
         .to_socket_addrs()
         .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
     for addr in addrs {
         if let Ok(stream) = TcpStream::connect_timeout(&addr, HTTP_CONNECT_TIMEOUT) {
+            stream
+                .set_read_timeout(Some(HTTP_IO_TIMEOUT))
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+            stream
+                .set_write_timeout(Some(HTTP_IO_TIMEOUT))
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
             return Ok(stream);
         }
     }
     Err(TransitTransportError::NetworkOrTimeout)
 }
 
-fn read_bounded_response(stream: &mut TcpStream) -> Result<Vec<u8>, TransitTransportError> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len().saturating_add(n) > MAX_RESPONSE_BYTES {
-            return Err(TransitTransportError::ResponseTooLarge);
-        }
-        let slice = chunk
-            .get(..n)
-            .ok_or(TransitTransportError::MalformedHttpResponse)?;
-        buf.extend_from_slice(slice);
-    }
-    Ok(buf)
-}
-
-fn parse_http_ok_body(raw: &[u8]) -> Result<String, TransitTransportError> {
-    let text =
-        std::str::from_utf8(raw).map_err(|_| TransitTransportError::MalformedHttpResponse)?;
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or(TransitTransportError::MalformedHttpResponse)?;
-
-    let mut lines = head.lines();
-    let status_line = lines
-        .next()
-        .ok_or(TransitTransportError::MalformedHttpResponse)?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts
-        .next()
-        .ok_or(TransitTransportError::MalformedHttpResponse)?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(TransitTransportError::MalformedHttpResponse);
-    }
-    let status_str = parts
-        .next()
-        .ok_or(TransitTransportError::MalformedHttpResponse)?;
-    let status: u16 = status_str
-        .parse()
-        .map_err(|_| TransitTransportError::MalformedHttpResponse)?;
-    if status != 200 {
-        return Err(TransitTransportError::HttpStatus { status });
-    }
-
-    let is_chunked = lines.any(|line| {
-        if let Some((name, val)) = line.split_once(':') {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
-        }
-    });
-
-    if is_chunked {
-        decode_chunked_body(body)
-    } else {
-        Ok(body.to_owned())
-    }
-}
-
-fn decode_chunked_body(mut rest: &str) -> Result<String, TransitTransportError> {
-    let mut out = String::new();
-    loop {
-        let (size_line, after_size) = rest
-            .split_once("\r\n")
-            .ok_or(TransitTransportError::MalformedHttpResponse)?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| TransitTransportError::MalformedHttpResponse)?;
-        if chunk_len == 0 {
-            break;
-        }
-        let chunk_data = after_size
-            .get(..chunk_len)
-            .ok_or(TransitTransportError::MalformedHttpResponse)?;
-        out.push_str(chunk_data);
-        let after_data = after_size
-            .get(chunk_len..)
-            .ok_or(TransitTransportError::MalformedHttpResponse)?;
-        rest = after_data
-            .strip_prefix("\r\n")
-            .ok_or(TransitTransportError::MalformedHttpResponse)?;
-    }
-    Ok(out)
-}
-
 /// Production `SealSigner` backed by local OpenBao Transit Ed25519.
-pub struct OpenBaoSealSigner<T: TransitHttpTransport = TcpTransitTransport> {
+pub struct OpenBaoSealSigner<T: TransitHttpTransport = SelectedTransport> {
     config: OpenBaoConfig,
     request_path: String,
     transport: T,
 }
 
-impl OpenBaoSealSigner<TcpTransitTransport> {
+impl OpenBaoSealSigner<SelectedTransport> {
     pub fn from_paths(
         base_url: &str,
         mount: Option<&str>,
         key_id: &str,
         token_path: &Path,
+        ca_cert: Option<&Path>,
     ) -> Result<Self, OpenBaoInitError> {
-        let cfg = load_openbao_config(base_url, mount, key_id, token_path)?;
-        Ok(Self::with_transport(cfg, TcpTransitTransport))
+        let cfg = load_openbao_config(base_url, mount, key_id, token_path, ca_cert)?;
+        // The CA rule was checked above: a CA file is present exactly for `https://`.
+        let transport = match ca_cert {
+            Some(ca) => {
+                SelectedTransport::Tls(TlsTransitTransport::new(ca).map_err(OpenBaoInitError::Tls)?)
+            }
+            None => SelectedTransport::Tcp(TcpTransitTransport),
+        };
+        Ok(Self::with_transport(cfg, transport))
     }
 }
 
@@ -316,30 +334,44 @@ pub fn load_openbao_config(
     mount: Option<&str>,
     key_id: &str,
     token_path: &Path,
+    ca_cert: Option<&Path>,
 ) -> Result<OpenBaoConfig, OpenBaoInitError> {
     let url = base_url.trim();
     if url.is_empty() {
         return Err(OpenBaoInitError::EmptyBaseUrl);
     }
-    let endpoint = parse_local_openbao_url(url)?;
+    let endpoint = parse_openbao_url(url)?;
+    check_ca_cert_rule(endpoint.scheme, ca_cert)?;
 
-    if key_id.is_empty()
-        || !key_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !is_valid_identifier(key_id) {
         return Err(OpenBaoInitError::EmptyKeyId);
     }
 
     let mount_name = mount.unwrap_or(DEFAULT_TRANSIT_MOUNT);
-    if mount_name.is_empty()
-        || !mount_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !is_valid_identifier(mount_name) {
         return Err(OpenBaoInitError::InvalidMountName);
     }
 
+    let token = read_token_line(token_path)?;
+
+    Ok(OpenBaoConfig {
+        endpoint,
+        mount: mount_name.to_owned(),
+        key_id: key_id.to_owned(),
+        token,
+    })
+}
+
+/// Non-empty and only ASCII letters, digits, `-` and `_` (used for key id and mount name).
+fn is_valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Reads the single-line token file. The whole file buffer is zeroized when dropped.
+fn read_token_line(token_path: &Path) -> Result<Zeroizing<String>, OpenBaoInitError> {
     let raw_token =
         std::fs::read_to_string(token_path).map_err(|err| OpenBaoInitError::TokenReadFailed {
             io_kind: err.kind(),
@@ -353,57 +385,97 @@ pub fn load_openbao_config(
     {
         return Err(OpenBaoInitError::InvalidTokenFile);
     }
+    Ok(Zeroizing::new(first.to_owned()))
+}
 
-    Ok(OpenBaoConfig {
-        endpoint,
-        mount: mount_name.to_owned(),
-        key_id: key_id.to_owned(),
-        token: Zeroizing::new(first.to_owned()),
+/// `https://` needs a CA file and `http://` forbids one (ADR-0103 item 4). The file itself is
+/// read later, when the TLS connector is built.
+fn check_ca_cert_rule(
+    scheme: EndpointScheme,
+    ca_cert: Option<&Path>,
+) -> Result<(), OpenBaoInitError> {
+    match (scheme, ca_cert) {
+        (EndpointScheme::Https, None) => Err(OpenBaoInitError::Tls(
+            TlsConfigError::MissingOpenBaoCaCertForHttps,
+        )),
+        (EndpointScheme::Http, Some(_)) => Err(OpenBaoInitError::Tls(
+            TlsConfigError::UnexpectedOpenBaoCaCertForHttp,
+        )),
+        (EndpointScheme::Https, Some(_)) | (EndpointScheme::Http, None) => Ok(()),
+    }
+}
+
+/// Parses `https://host[:port]` (any valid host) or `http://host[:port]` (loopback only).
+pub fn parse_openbao_url(url: &str) -> Result<OpenBaoEndpoint, OpenBaoInitError> {
+    let (scheme, rest) = split_scheme(url)?;
+    let authority = authority_of(rest)?;
+    let (host, port) = split_host_port(authority, scheme.default_port())?;
+    if scheme == EndpointScheme::Http && !LOOPBACK_HTTP_HOSTS.contains(&host) {
+        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
+    }
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let addr = format!("{bracketed}:{port}");
+    Ok(OpenBaoEndpoint {
+        scheme,
+        connect_target: addr.clone(),
+        host_header: addr,
+        tls_server_name: host.to_owned(),
     })
 }
 
-/// Parses and validates `http://127.0.0.1[:port]`, `http://[::1][:port]`, or `http://localhost[:port]`.
-pub fn parse_local_openbao_url(url: &str) -> Result<LocalOpenBaoEndpoint, OpenBaoInitError> {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
-    };
+fn split_scheme(url: &str) -> Result<(EndpointScheme, &str), OpenBaoInitError> {
+    if let Some(rest) = url.strip_prefix("https://") {
+        Ok((EndpointScheme::Https, rest))
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        Ok((EndpointScheme::Http, rest))
+    } else {
+        Err(OpenBaoInitError::InvalidEndpointUrl)
+    }
+}
+
+fn authority_of(rest: &str) -> Result<&str, OpenBaoInitError> {
     let authority = match rest.split_once('/') {
         Some((auth, "")) => auth,
         Some(_) => return Err(OpenBaoInitError::InvalidEndpointUrl),
         None => rest,
     };
-    if authority.is_empty() || authority.contains('@') || authority.contains('?') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
         return Err(OpenBaoInitError::InvalidEndpointUrl);
     }
-
-    if let Some(after_ipv6) = authority.strip_prefix("[::1]") {
-        let port = parse_optional_port(after_ipv6)?;
-        let addr = format!("[::1]:{port}");
-        return Ok(LocalOpenBaoEndpoint {
-            connect_target: addr.clone(),
-            host_header: addr,
-        });
-    }
-
-    let (host, port) = match authority.split_once(':') {
-        Some((h, port_raw)) => (h, parse_explicit_port(port_raw)?),
-        None => (authority, DEFAULT_HTTP_PORT),
-    };
-
-    if host != "127.0.0.1" && host != "localhost" {
-        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
-    }
-
-    let addr = format!("{host}:{port}");
-    Ok(LocalOpenBaoEndpoint {
-        connect_target: addr.clone(),
-        host_header: addr,
-    })
+    Ok(authority)
 }
 
-fn parse_optional_port(suffix: &str) -> Result<u16, OpenBaoInitError> {
+/// Splits host and port. Only the literal `[::1]` is accepted as an IPv6 host; other host
+/// characters are limited to letters, digits, `.` and `-` (nothing that could alter the Host header).
+fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), OpenBaoInitError> {
+    if let Some(after_ipv6) = authority.strip_prefix("[::1]") {
+        return Ok(("::1", parse_optional_port(after_ipv6, default_port)?));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_raw)) => (h, parse_explicit_port(port_raw)?),
+        None => (authority, default_port),
+    };
+    let valid_host = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err(OpenBaoInitError::InvalidEndpointUrl);
+    }
+    Ok((host, port))
+}
+
+fn parse_optional_port(suffix: &str, default_port: u16) -> Result<u16, OpenBaoInitError> {
     if suffix.is_empty() {
-        return Ok(DEFAULT_HTTP_PORT);
+        return Ok(default_port);
     }
     let port_raw = suffix
         .strip_prefix(':')

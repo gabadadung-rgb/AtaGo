@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use atago_admit::cli::{parse_cli_args, CliOutcome, CliParseError};
 use atago_admit::error::WorkerError;
 use atago_admit::openbao_seal_signer::{
-    load_openbao_config, parse_local_openbao_url, parse_transit_signature_response,
-    LocalOpenBaoEndpoint, OpenBaoConfig, OpenBaoInitError, OpenBaoSealSigner, TransitHttpTransport,
+    load_openbao_config, parse_openbao_url, parse_transit_signature_response, EndpointScheme,
+    OpenBaoConfig, OpenBaoEndpoint, OpenBaoInitError, OpenBaoSealSigner, TransitHttpTransport,
     TransitTransportError,
 };
 use atago_admit::signer::SealSigner;
@@ -49,7 +49,7 @@ impl MockTransport {
 impl TransitHttpTransport for MockTransport {
     fn post_sign(
         &self,
-        endpoint: &LocalOpenBaoEndpoint,
+        endpoint: &OpenBaoEndpoint,
         request_path: &str,
         token: &str,
         body_json: &str,
@@ -67,27 +67,23 @@ impl TransitHttpTransport for MockTransport {
 }
 
 #[test]
-fn validates_loopback_urls_and_rejects_remote_or_https_in_6g5a() -> TestResult {
+fn validates_loopback_urls_and_rejects_remote_http() -> TestResult {
     assert_eq!(
-        parse_local_openbao_url("http://10.0.0.5:8200").err(),
+        parse_openbao_url("http://10.0.0.5:8200").err(),
         Some(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled)
     );
     assert_eq!(
-        parse_local_openbao_url("https://127.0.0.1:8200").err(),
-        Some(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled)
-    );
-    assert_eq!(
-        parse_local_openbao_url("http://127.0.0.1:8200/v1").err(),
+        parse_openbao_url("http://127.0.0.1:8200/v1").err(),
         Some(OpenBaoInitError::InvalidEndpointUrl)
     );
 
-    let ipv4 = parse_local_openbao_url("http://127.0.0.1:8200/")?;
+    let ipv4 = parse_openbao_url("http://127.0.0.1:8200/")?;
     assert_eq!(ipv4.connect_target, "127.0.0.1:8200");
 
-    let ipv6 = parse_local_openbao_url("http://[::1]:8200")?;
+    let ipv6 = parse_openbao_url("http://[::1]:8200")?;
     assert_eq!(ipv6.connect_target, "[::1]:8200");
 
-    let localhost = parse_local_openbao_url("http://localhost:8200")?;
+    let localhost = parse_openbao_url("http://localhost:8200")?;
     assert_eq!(localhost.host_header, "localhost:8200");
     Ok(())
 }
@@ -100,14 +96,28 @@ fn validates_token_file_and_redacts_secret_in_debug() -> TestResult {
     let empty_path = tmp.join("empty.txt");
     std::fs::write(&empty_path, "\n")?;
     assert_eq!(
-        load_openbao_config("http://127.0.0.1:8200", None, "seal-prod-v1", &empty_path).err(),
+        load_openbao_config(
+            "http://127.0.0.1:8200",
+            None,
+            "seal-prod-v1",
+            &empty_path,
+            None
+        )
+        .err(),
         Some(OpenBaoInitError::InvalidTokenFile)
     );
 
     let multi_path = tmp.join("multi.txt");
     std::fs::write(&multi_path, "hvs.line1\nhvs.line2\n")?;
     assert_eq!(
-        load_openbao_config("http://127.0.0.1:8200", None, "seal-prod-v1", &multi_path).err(),
+        load_openbao_config(
+            "http://127.0.0.1:8200",
+            None,
+            "seal-prod-v1",
+            &multi_path,
+            None
+        )
+        .err(),
         Some(OpenBaoInitError::InvalidTokenFile)
     );
 
@@ -118,6 +128,7 @@ fn validates_token_file_and_redacts_secret_in_debug() -> TestResult {
         Some("custom_transit"),
         "seal-prod-v1",
         &valid_path,
+        None,
     )?;
     assert_eq!(cfg.mount, "custom_transit");
     let dbg = format!("{cfg:?}");
@@ -137,9 +148,11 @@ fn signs_147_byte_preimage_and_decodes_64_byte_signature() -> TestResult {
 
     let (transport, recorded) = MockTransport::ok(&mock_json);
     let cfg = OpenBaoConfig {
-        endpoint: LocalOpenBaoEndpoint {
+        endpoint: OpenBaoEndpoint {
+            scheme: EndpointScheme::Http,
             connect_target: "127.0.0.1:8200".to_owned(),
             host_header: "127.0.0.1:8200".to_owned(),
+            tls_server_name: "127.0.0.1".to_owned(),
         },
         mount: "transit".to_owned(),
         key_id: "seal-prod-v1".to_owned(),
@@ -176,9 +189,11 @@ fn rejects_malformed_or_wrong_length_transit_signatures() {
 #[test]
 fn maps_transport_failure_to_seal_signer_unavailable() {
     let cfg = OpenBaoConfig {
-        endpoint: LocalOpenBaoEndpoint {
+        endpoint: OpenBaoEndpoint {
+            scheme: EndpointScheme::Http,
             connect_target: "127.0.0.1:8200".to_owned(),
             host_header: "127.0.0.1:8200".to_owned(),
+            tls_server_name: "127.0.0.1".to_owned(),
         },
         mount: "transit".to_owned(),
         key_id: "seal-prod-v1".to_owned(),

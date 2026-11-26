@@ -99,6 +99,9 @@ e_pend = uuid.UUID("019a1101-0000-7000-8000-0000000000e7")
 e_quar = uuid.UUID("019a1101-0000-7000-8000-0000000000e8")
 print(f"SIG_PENDING={sign_seal('PENDING_CAUSAL', t1, d1, e_pend, zero32, zero32)}")
 print(f"SIG_QUARANTINE={sign_seal('QUARANTINE', t1, d1, e_quar, zero32, zero32)}")
+d2 = uuid.UUID("019a1101-0000-7000-8000-0000000000d2")
+e_iso = uuid.UUID("019a1101-0000-7000-8000-0000000000e9")
+print(f"SIG_ISO={sign_seal('QUARANTINE', t2, d2, e_iso, zero32, zero32)}")
 PY
 )"
 
@@ -359,5 +362,73 @@ SQL
 )
 HEAD_FINAL=$(printf '%s\n' "$HEAD_FINAL" | tail -n 1)
 [[ "$HEAD_FINAL" == "$QUAR_HEAD" ]] || { echo "GAGAL: ADR-0083, kepala perangkat tidak bergeser ($HEAD_FINAL)" >&2; exit 1; }
+
+# Uji 7: tenant isolation of apply_admitted(). The seal is valid and the device exists in
+# tenant 2, so only the session differs between the cases. No call is ever committed.
+ISO_OWNER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'apply_admitted' AND p.pronamespace = 'atago'::regnamespace;")
+[[ "$ISO_OWNER" == "atago_migrator|false|false" ]] || { echo "GAGAL: pemilik apply_admitted tidak sesuai ($ISO_OWNER)" >&2; exit 1; }
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000002', '019a1101-0000-7000-8000-0000000000d2', decode('${DEV_PUB}', 'hex'), 'ACTIVE', now() + interval '30 days');
+INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000202', '019a1101-0000-7000-8000-000000000002', '019a1101-0000-7000-8000-0000000000d2', '019a1101-0000-7000-8000-0000000000a2', 'WORKER', now() + interval '1 hour');
+SQL
+
+# iso_call <superuser setup sql> <session id, may be empty>: prints the psql output.
+iso_call() {
+  local setup=$1 session=$2 session_line=""
+  if [[ -n "$session" ]]; then
+    session_line="SET LOCAL app.current_session_id = '${session}';"
+  fi
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" 2>&1 <<SQL || true
+BEGIN;
+${setup}
+SET LOCAL ROLE atago_admit;
+${session_line}
+SELECT atago.apply_admitted(
+  '019a1101-0000-7000-8000-000000000002',
+  '019a1101-0000-7000-8000-0000000000d2',
+  '019a1101-0000-7000-8000-0000000000e9',
+  'QUARANTINE',
+  atago.zero_hash32(), atago.zero_hash32(),
+  decode('${QUAR_HEAD}', 'hex'),
+  1793491200000009,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  NULL,
+  'REVOKED_OR_STALE_DEVICE',
+  NULL,
+  'seal-v1-active',
+  decode('${SIG_ISO}', 'hex')
+);
+ROLLBACK;
+SQL
+}
+
+expect_output() {
+  local desc=$1 needle=$2 output=$3
+  [[ "$output" == *"$needle"* ]] || { echo "GAGAL: ${desc}; keluaran: ${output}" >&2; exit 1; }
+  echo "OK isolasi: ${desc}"
+}
+
+SESSION_T1='019a1101-0000-7000-8000-000000000102'
+SESSION_T2='019a1101-0000-7000-8000-000000000202'
+NO_FORCE_DEVICES='ALTER TABLE atago.tenant_devices NO FORCE ROW LEVEL SECURITY;'
+NO_FORCE_QUARANTINE='ALTER TABLE atago.quarantined_deltas NO FORCE ROW LEVEL SECURITY;'
+
+expect_output "sesi tenant 1 menulis ke tenant 2 ditolak" \
+  "does not belong to tenant" "$(iso_call '' "$SESSION_T1")"
+expect_output "tanpa sesi ditolak" \
+  "does not belong to tenant" "$(iso_call '' '')"
+expect_output "kontrol positif: sesi tenant 2 diterima" \
+  "QUARANTINED" "$(iso_call '' "$SESSION_T2")"
+expect_output "lapis kedua: tanpa FORCE di tenant_devices, INSERT tetap ditahan RLS" \
+  'row-level security policy for table "quarantined_deltas"' \
+  "$(iso_call "$NO_FORCE_DEVICES" "$SESSION_T1")"
+expect_output "sensitivitas: tanpa FORCE di kedua tabel, panggilan lintas tenant lolos" \
+  "QUARANTINED" "$(iso_call "${NO_FORCE_DEVICES} ${NO_FORCE_QUARANTINE}" "$SESSION_T1")"
+expect_output "FORCE pulih setelah ROLLBACK" \
+  "does not belong to tenant" "$(iso_call '' "$SESSION_T1")"
 
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, dan ADR-0083 lulus)"

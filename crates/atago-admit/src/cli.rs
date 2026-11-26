@@ -439,7 +439,11 @@ fn connect_postgres(db: &DbCliParams) -> Result<Client, BinaryError> {
 
 /// Loads configuration, owner keys, seal signer, and registry, connects to PostgreSQL, and runs
 /// the worker loop in `--once` or continuous polling mode (ADR-0100, ADR-0101, ADR-0102).
-pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<(), BinaryError> {
+pub fn execute_worker<W: Write, L: Write>(
+    args: &WorkerCliArgs,
+    reject_sink: W,
+    mut round_sink: L,
+) -> Result<(), BinaryError> {
     let config_text = std::fs::read_to_string(&args.config_path).map_err(|err| {
         BinaryError::ConfigReadFailed {
             io_kind: err.kind(),
@@ -464,21 +468,27 @@ pub fn execute_worker<W: Write>(args: &WorkerCliArgs, reject_sink: W) -> Result<
         log: &reject_log,
     };
 
-    run_mode(&mut runner, &mut client, &deps, &args.mode).map_err(BinaryError::LoopStopped)
+    run_mode(&mut runner, &mut client, &deps, &args.mode, &mut round_sink)
+        .map_err(BinaryError::LoopStopped)
 }
 
-fn run_mode(
+fn run_mode<W: Write>(
     runner: &mut TenantLoopRunner,
     client: &mut Client,
     deps: &BatchDeps<'_>,
     mode: &RunMode,
+    round_sink: &mut W,
 ) -> Result<(), LoopStopError> {
     let mut run_one = |session: &crate::session::WorkerSession, worker_id: &str| {
         process_batch(client, session, worker_id, deps)
     };
     match mode {
-        RunMode::Once => runner.run_once(&mut run_one).map(|_| ()),
-        RunMode::Polling => Err(runner.run_polling_loop(&mut run_one, |_| {})),
+        RunMode::Once => {
+            crate::round_log::log_once_outcome(runner.run_once(&mut run_one), round_sink)
+        }
+        RunMode::Polling => Err(runner.run_polling_loop(&mut run_one, |round| {
+            crate::round_log::write_round_log(round_sink, round)
+        })),
     }
 }
 
@@ -501,7 +511,7 @@ where
         }
     };
 
-    match execute_worker(&parsed, out) {
+    match execute_worker(&parsed, out, &mut *err_out) {
         Ok(()) => EXIT_OK,
         Err(err) => {
             let _ = writeln!(err_out, "{err}");

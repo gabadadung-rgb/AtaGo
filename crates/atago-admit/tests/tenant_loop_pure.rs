@@ -354,6 +354,7 @@ fn run_loop_sleeps_poll_interval_observes_rounds_and_stops_when_all_tenants_evic
         |round| {
             observed_evictions.push(round.evicted.len());
             round_num.set(round_num.get().saturating_add(1));
+            Ok(())
         },
         |duration| {
             sleeps.push(duration);

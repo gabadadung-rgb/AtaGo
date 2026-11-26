@@ -43,6 +43,7 @@ pub mod process_batch;
 pub mod process_event;
 pub mod reject_log;
 pub mod retry;
+pub mod round_log;
 pub mod session;
 pub mod signer;
 pub mod tenant_loop;

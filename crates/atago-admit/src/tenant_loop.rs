@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use atago_core::error::DomainError;
@@ -16,6 +17,7 @@ use crate::config_error::ConfigError;
 use crate::constants::POLL_INTERVAL_MS;
 use crate::error::WorkerError;
 use crate::process_batch::BatchReport;
+use crate::round_log::RoundLogError;
 use crate::session::WorkerSession;
 use crate::worker_config::{EventTypeEntry, TenantEntry, WorkerConfig};
 
@@ -105,6 +107,8 @@ pub enum LoopStopError {
     EvictedInOnceMode { round: RoundReport },
     /// Polling loop mode stopped because every configured tenant has been evicted.
     AllTenantsEvicted { last_round: RoundReport },
+    /// Writing or flushing the round log to stderr failed (ADR-0107, D3).
+    RoundLogFailed { io_kind: ErrorKind },
 }
 
 impl fmt::Display for LoopStopError {
@@ -122,11 +126,23 @@ impl fmt::Display for LoopStopError {
                 f,
                 "Semua tenant telah dikeluarkan karena sesi atau identitas tidak valid. Proses dihentikan."
             ),
+            Self::RoundLogFailed { io_kind } => write!(
+                f,
+                "Log putaran worker gagal ditulis ({io_kind:?}). Proses dihentikan."
+            ),
         }
     }
 }
 
 impl std::error::Error for LoopStopError {}
+
+impl From<RoundLogError> for LoopStopError {
+    fn from(error: RoundLogError) -> Self {
+        match error {
+            RoundLogError::WriteFailed { io_kind } => Self::RoundLogFailed { io_kind },
+        }
+    }
+}
 
 /// Sequential multi-tenant runner. Evicted tenants stay removed until process restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +254,7 @@ impl TenantLoopRunner {
     ) -> LoopStopError
     where
         F: FnMut(&WorkerSession, &str) -> Result<BatchReport, WorkerError>,
-        O: FnMut(&RoundReport),
+        O: FnMut(&RoundReport) -> Result<(), RoundLogError>,
         S: FnMut(Duration),
     {
         loop {
@@ -246,7 +262,9 @@ impl TenantLoopRunner {
                 Ok(round) => round,
                 Err(stop) => return stop,
             };
-            on_round(&round);
+            if let Err(error) = on_round(&round) {
+                return LoopStopError::from(error);
+            }
             if self.active_tenants.is_empty() {
                 return LoopStopError::AllTenantsEvicted { last_round: round };
             }
@@ -258,7 +276,7 @@ impl TenantLoopRunner {
     pub fn run_polling_loop<F, O>(&mut self, run_batch: F, on_round: O) -> LoopStopError
     where
         F: FnMut(&WorkerSession, &str) -> Result<BatchReport, WorkerError>,
-        O: FnMut(&RoundReport),
+        O: FnMut(&RoundReport) -> Result<(), RoundLogError>,
     {
         self.run_loop(run_batch, on_round, std::thread::sleep)
     }

@@ -10,7 +10,7 @@ use crate::batch_ports::RejectLog;
 use crate::error::WorkerError;
 
 /// Lowercase hex of a 16-byte id. Carries ids only: no payload, signature, or key.
-fn hex16(bytes: &[u8; 16]) -> String {
+pub(crate) fn hex16(bytes: &[u8; 16]) -> String {
     bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))

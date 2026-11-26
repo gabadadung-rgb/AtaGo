@@ -13,3 +13,5 @@ bertanda `TODO(spec)` mencatat perilaku saat ini.
 
 ## Konsekuensi
 - Pemilik SAD memutuskan. Pondasi tidak menebak.
+
+Diselesaikan oleh ADR-0106: tipe bernama `approve` dilarang di `TypeRegistry`.

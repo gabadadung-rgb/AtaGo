@@ -19,7 +19,6 @@ use crate::process_batch::BatchReport;
 use crate::session::WorkerSession;
 use crate::worker_config::{EventTypeEntry, TenantEntry, WorkerConfig};
 
-const RESERVED_TYPE_NAME: &str = "approve";
 const MIN_SCHEMA_VERSION: u64 = 1;
 
 /// Builds a `TypeRegistry` from validated worker configuration entries (ADR-0100 item 2).
@@ -35,9 +34,6 @@ pub fn build_type_registry(config: &WorkerConfig) -> Result<TypeRegistry, Config
 }
 
 fn register_entry(registry: &mut TypeRegistry, entry: &EventTypeEntry) -> Result<(), ConfigError> {
-    if entry.name == RESERVED_TYPE_NAME {
-        return Err(ConfigError::ReservedEventTypeName { line: 0 });
-    }
     if entry.schemas.is_empty()
         || entry
             .schemas
@@ -59,6 +55,7 @@ fn register_entry(registry: &mut TypeRegistry, entry: &EventTypeEntry) -> Result
 fn map_registry_error(error: DomainError) -> ConfigError {
     match error {
         DomainError::DuplicateTypeRegistration => ConfigError::DuplicateEventType { line: 0 },
+        DomainError::ReservedEventType => ConfigError::ReservedEventTypeName { line: 0 },
         _ => ConfigError::InvalidEventType { line: 0 },
     }
 }

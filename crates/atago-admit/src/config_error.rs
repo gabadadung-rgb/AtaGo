@@ -33,7 +33,7 @@ pub enum ConfigError {
     InvalidEventType { line: usize },
     /// The same event type name written twice.
     DuplicateEventType { line: usize },
-    /// The name `approve` is not usable until the SAD decides its namespace (SAD 14).
+    /// The name `approve` is reserved for the approver capability (ADR-0106).
     ReservedEventTypeName { line: usize },
 }
 
@@ -71,7 +71,7 @@ impl ConfigError {
             Self::DuplicateTenant { .. } => "tenant_id ini sudah tertulis di baris sebelumnya. Proses belum dimulai.",
             Self::InvalidEventType { .. } => "nilai event_type belum lengkap: nama, schemas=, dan step_up=yes atau step_up=no wajib ada. Proses belum dimulai.",
             Self::DuplicateEventType { .. } => "nama tipe event ini sudah tertulis sebelumnya. Proses belum dimulai.",
-            Self::ReservedEventTypeName { .. } => "nama tipe approve belum dapat dipakai sampai ruang namanya diputuskan. Proses belum dimulai.",
+            Self::ReservedEventTypeName { .. } => "nama tipe approve dicadangkan untuk hak persetujuan. Proses belum dimulai.",
         }
     }
 }

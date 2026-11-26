@@ -86,6 +86,7 @@ pub const KEY_NOT_AFTER: &str = "not_after";
 
 /// Capability action that lets an actor approve a step-up event (SAD 5.2). Name is a fixture
 /// until SAD fixes action names (SAD 14, ADR-0022).
+/// Also refused as an event type name by `TypeRegistry` (ADR-0106).
 pub const APPROVE_ACTION: &str = "approve";
 /// Domain-separation prefix of the approver signature (SAD 4.8, ADR-0007, frozen contract, 17 bytes).
 pub const APPROVE_SIGNATURE_PREFIX: &[u8] = b"ATAGO_APPROVE_V1:";

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::constants::APPROVE_ACTION;
 use crate::decision::RejectCode;
 use crate::error::DomainError;
 use crate::payload_shape::PayloadView;
@@ -47,6 +48,11 @@ impl TypeRegistry {
     ) -> Result<(), DomainError> {
         if event_type.is_empty() {
             return Err(DomainError::EmptyEventType);
+        }
+        // The required action equals the type name (ADR-0021), so this name would merge
+        // the right to issue the event with the right to approve (ADR-0106).
+        if event_type == APPROVE_ACTION {
+            return Err(DomainError::ReservedEventType);
         }
         if schema_versions.is_empty() {
             return Err(DomainError::EmptySchemaVersions);

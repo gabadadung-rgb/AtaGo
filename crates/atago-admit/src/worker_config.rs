@@ -5,6 +5,7 @@
 //! starting with `#` are ignored. Line numbers in errors start at 1.
 
 use crate::config_error::ConfigError;
+use atago_core::constants::APPROVE_ACTION as RESERVED_TYPE_NAME;
 
 const KEY_WORKER_ID: &str = "worker_id";
 const KEY_SEAL_KEY_ID: &str = "seal_key_id";
@@ -14,8 +15,6 @@ const SCHEMAS_PREFIX: &str = "schemas=";
 const STEP_UP_PREFIX: &str = "step_up=";
 const STEP_UP_YES: &str = "yes";
 const STEP_UP_NO: &str = "no";
-/// Not usable until the SAD decides the namespace of action names (SAD 14, ADR-0100 item 2).
-const RESERVED_TYPE_NAME: &str = "approve";
 const COMMENT_PREFIX: char = '#';
 const SEPARATOR: char = '=';
 const SCHEMA_SEPARATOR: char = ',';

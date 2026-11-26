@@ -114,6 +114,7 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::DuplicateTypeRegistration
         | DomainError::EmptySchemaVersions
         | DomainError::EmptyEventType
+        | DomainError::ReservedEventType
         // Vault errors (ADR-0054) never come from the decoder either.
         | DomainError::VaultLocked
         | DomainError::InvalidIdleTimeout

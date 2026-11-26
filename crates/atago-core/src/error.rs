@@ -28,6 +28,8 @@ pub enum DomainError {
     EmptySchemaVersions,
     /// An event type name is empty.
     EmptyEventType,
+    /// An event type name is reserved for a capability action (ADR-0106).
+    ReservedEventType,
     /// The vault is locked: idle timeout, shift change, backwards clock, or not yet unlocked
     /// (ADR-0054, SAD 6).
     VaultLocked,
@@ -130,6 +132,10 @@ impl fmt::Display for DomainError {
                 "Daftar versi skema untuk tipe ini masih kosong; isi setidaknya satu versi."
             ),
             Self::EmptyEventType => write!(f, "Nama tipe event belum diisi."),
+            Self::ReservedEventType => write!(
+                f,
+                "Nama tipe ini dicadangkan untuk hak persetujuan; gunakan nama lain."
+            ),
             Self::VaultLocked => write!(
                 f,
                 "Vault sedang terkunci. Silakan buka kunci dengan PIN untuk melanjutkan."

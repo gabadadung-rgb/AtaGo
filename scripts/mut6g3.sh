@@ -84,7 +84,7 @@ fi
 run_mutant "M1 registry menerima daftar tipe kosong" \
   'if config.event_types.is_empty() {' 'if false && config.event_types.is_empty() {'
 run_mutant "M2 registry menerima nama tercadang approve" \
-  'if entry.name == RESERVED_TYPE_NAME {' 'if false && entry.name == RESERVED_TYPE_NAME {'
+  'DomainError::ReservedEventType => ConfigError::ReservedEventTypeName { line: 0 },' 'DomainError::ReservedEventType => ConfigError::InvalidEventType { line: 0 },'
 run_mutant "M3 registry menerima versi skema 0" \
   'version < MIN_SCHEMA_VERSION' 'false && version < MIN_SCHEMA_VERSION'
 run_mutant "M4 registry mengabaikan kebijakan step_up" \

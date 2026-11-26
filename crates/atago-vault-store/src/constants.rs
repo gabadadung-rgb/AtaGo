@@ -36,3 +36,16 @@ pub const FILE_MODE_UNIX: u32 = 0o600;
 
 /// Re-export for callers that want the wipe length without importing `atago_core`.
 pub const WIPE_LEN: usize = VAULT_BLOB_LEN;
+
+/// File name of the pre-login device protection metadata (ADR-0104).
+pub const VAULT_META_FILE_NAME: &str = "vault_meta.bin";
+/// Magic bytes for `vault_meta.bin` (8 bytes).
+pub const VAULT_META_MAGIC: [u8; 8] = *b"ATAGOMTA";
+/// Format version for `vault_meta.bin`.
+pub const VAULT_META_VERSION: u8 = 1;
+/// Domain separation prefix for the BLAKE3 tag in `vault_meta.bin` (19 bytes).
+pub const VAULT_META_HASH_DOMAIN: &[u8; 19] = b"ATAGO_VAULT_META_1:";
+/// Header length: magic (8) + version (1) + platform (1) + level (1) + passcode (1) = 12.
+pub const VAULT_META_HEADER_LEN: usize = 12;
+/// Total length of `vault_meta.bin`: header (12) + BLAKE3 tag (32) = 44.
+pub const VAULT_META_LEN: usize = VAULT_META_HEADER_LEN + SLOT_HASH_LEN;

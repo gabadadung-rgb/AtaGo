@@ -12,13 +12,15 @@
 use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ports::DeviceSecretPort;
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
-use atago_core::vault_unlock::VaultSession;
+use atago_core::vault_policy::{evaluate_device_protection, ProtectionAssessment};
+use atago_core::vault_unlock::{VaultSession, VaultSessionPort};
 
 use crate::io::StoreIo;
 use crate::state_store::FilePinStateStore;
+use crate::vault_meta::VaultProtectionMeta;
 
 /// Durable vault orchestrator over `pin_state.bin` and `vault_dek.blob`.
 #[derive(Debug)]
@@ -32,6 +34,14 @@ impl<I: StoreIo> DiskVault<I> {
     pub fn open(store: FilePinStateStore<I>, timeout_secs: u64) -> Result<Self, DomainError> {
         let session = VaultSession::open(store.clone(), timeout_secs)?;
         Ok(Self { store, session })
+    }
+
+    /// Reads and verifies the pre-login protection metadata (`vault_meta.bin`) for lock-screen UI.
+    pub fn read_protection_meta(
+        &self,
+        ctx: &VaultContext<'_>,
+    ) -> Result<VaultProtectionMeta, DomainError> {
+        self.store.read_vault_meta(ctx)
     }
 
     /// Attempts to unlock the vault with `pin`. Automatically wipes `vault_dek.blob` when the
@@ -52,6 +62,46 @@ impl<I: StoreIo> DiskVault<I> {
             .session
             .unlock_with_pin(blob.as_bytes(), pin, ctx, secret_port, now);
         self.handle_unlock_outcome(outcome)
+    }
+
+    /// Policy-enforced unlock (ADR-0104): verifies `vault_meta.bin`, active device protection,
+    /// and anti-downgrade KDF parity during pre-flight before spending any PIN attempt.
+    pub fn unlock_with_policy<S: DeviceSecretPort, P: DeviceSecurityPort>(
+        &mut self,
+        pin: &[u8],
+        ctx: &VaultContext<'_>,
+        secret_port: &S,
+        security_port: &P,
+        now: MonotonicMicros,
+    ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
+        if self.session.is_wipe_required() {
+            self.store.reconcile_blob_wipe()?;
+            return Err(DomainError::PinWipeRequired);
+        }
+        let meta = self.store.read_vault_meta(ctx)?;
+        let assessment = evaluate_device_protection(security_port)?;
+        if meta.platform != assessment.platform || meta.level != assessment.level {
+            return Err(DomainError::ProtectionDowngradeRejected);
+        }
+        let blob = self.store.read_dek_blob()?;
+        let outcome = self.session.unlock_with_policy(
+            blob.as_bytes(),
+            pin,
+            ctx,
+            secret_port,
+            security_port,
+            now,
+        );
+        match outcome {
+            Ok((submit_outcome, out_assessment)) => {
+                let settled = self.handle_unlock_outcome(Ok(submit_outcome))?;
+                Ok((settled, out_assessment))
+            }
+            Err(err) => {
+                let settled = self.handle_unlock_outcome(Err(err))?;
+                Ok((settled, assessment))
+            }
+        }
     }
 
     fn handle_unlock_outcome(
@@ -114,5 +164,35 @@ impl<I: StoreIo> DiskVault<I> {
     /// Explicitly reconciles deletion of `vault_dek.blob` on disk (idempotent).
     pub fn reconcile_wipe(&self) -> Result<(), DomainError> {
         self.store.reconcile_blob_wipe()
+    }
+}
+
+impl<I: StoreIo> VaultSessionPort for DiskVault<I> {
+    fn with_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        DiskVault::with_dek(self, now, f)
+    }
+
+    fn state(&mut self, now: MonotonicMicros) -> LockState {
+        DiskVault::state(self, now)
+    }
+
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        DiskVault::require_unlocked(self, now)
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        DiskVault::touch(self, now)
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        DiskVault::lock_on_shift_change(self);
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        DiskVault::take_key_wipe_request(self)
     }
 }

@@ -13,11 +13,15 @@ use atago_core::argon2id::KdfParams;
 use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
-use atago_core::ports::{DeviceSecretPort, EntropyPort};
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::{seal_vault, VaultBlob, VaultContext};
+use atago_core::vault_policy::{
+    evaluate_device_protection, validate_new_pin_length, ProtectionAssessment,
+};
 
 use crate::io::StoreIo;
 use crate::state_store::FilePinStateStore;
+use crate::vault_meta::VaultProtectionMeta;
 
 /// Cryptographic and context inputs for [`provision_vault`].
 pub struct ProvisionParams<'a, S: DeviceSecretPort, E: EntropyPort> {
@@ -67,4 +71,37 @@ pub fn provision_vault<I: StoreIo, S: DeviceSecretPort, E: EntropyPort>(
     }
     store.write_dek_blob(&blob)?;
     Ok(blob)
+}
+
+/// Policy-enforced vault provisioning (ADR-0104):
+/// 1. Enforces `MIN_VAULT_PIN_LEN` and evaluates `DeviceSecurityPort`.
+/// 2. Persists `pin_state.bin` (`failures = 0`) first if fresh.
+/// 3. Persists authenticated pre-login `vault_meta.bin`.
+/// 4. Persists `vault_dek.blob`.
+pub fn provision_vault_with_policy<I, S, P, E>(
+    store: &mut FilePinStateStore<I>,
+    dek: &[u8; VAULT_DEK_LEN],
+    pin: &[u8],
+    ctx: &VaultContext<'_>,
+    secret_port: &S,
+    security_port: &P,
+    entropy: &mut E,
+) -> Result<(VaultBlob, ProtectionAssessment), DomainError>
+where
+    I: StoreIo,
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    E: EntropyPort,
+{
+    validate_new_pin_length(pin)?;
+    let assessment = evaluate_device_protection(security_port)?;
+    let action = decide_provision(store)?;
+    let blob = seal_vault(dek, pin, ctx, assessment.required_kdf, secret_port, entropy)?;
+    if matches!(action, ProvisionAction::FreshProvision) {
+        store.persist(0)?;
+    }
+    let meta = VaultProtectionMeta::from_assessment(&assessment);
+    store.write_vault_meta(&meta, ctx)?;
+    store.write_dek_blob(&blob)?;
+    Ok((blob, assessment))
 }

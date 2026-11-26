@@ -8,10 +8,10 @@
 use crate::{map_statement_error, push_hex_digit, LocalDb};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::constants::{
-    ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN, KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID,
-    KEY_DEVICE_PREV_HASH, KEY_EVENT_ID, KEY_OCCURRED_AT, KEY_PAYLOAD, KEY_SIG_ACTOR_ED25519,
-    KEY_SIG_APPROVER_ED25519, KEY_SIG_ED25519, KEY_SIG_MLDSA65, MLDSA65_SEED_LEN, MLDSA65_SIG_LEN,
-    MLDSA_BLOB_LEN, UUID_LEN, VAULT_DEK_LEN,
+    CASUAL_PROTECTION_LABEL_ID, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
+    KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID, KEY_DEVICE_PREV_HASH, KEY_EVENT_ID, KEY_OCCURRED_AT,
+    KEY_PAYLOAD, KEY_SIG_ACTOR_ED25519, KEY_SIG_APPROVER_ED25519, KEY_SIG_ED25519, KEY_SIG_MLDSA65,
+    MLDSA65_SEED_LEN, MLDSA65_SIG_LEN, MLDSA_BLOB_LEN, UUID_LEN, VAULT_DEK_LEN,
 };
 use atago_core::device_head::next_device_head;
 use atago_core::error::DomainError;
@@ -23,12 +23,19 @@ use atago_core::preimage::{approve_preimage, device_preimage};
 use atago_core::signer::{
     ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
 };
+use atago_core::vault_policy::{
+    DevicePasscodeStatus, ProtectionAssessment, ProtectionLevel, VaultPlatform,
+};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
 
 const META_KEY_DEVICE_HEAD: &str = "device_head";
 const META_KEY_DEVICE_ID: &str = "device_id";
 const META_KEY_MLDSA_BLOB: &str = "mldsa65_seed_blob";
+const META_KEY_PROTECTION_PLATFORM: &str = "protection_platform";
+const META_KEY_PROTECTION_LEVEL: &str = "protection_level";
+const META_KEY_PROTECTION_CASUAL_LABEL: &str = "protection_casual_label";
+const META_KEY_DEVICE_PASSCODE: &str = "device_passcode_status";
 const OUTBOX_STATUS_PENDING: i64 = 0;
 const OUTBOX_INITIAL_RETRY_COUNT: i64 = 0;
 const HEX_CHARS_PER_BYTE: usize = 2;
@@ -74,10 +81,69 @@ struct SignedSignatures {
     approver: Option<(ActorId, [u8; ED25519_SIG_LEN])>,
 }
 
-/// Ensures `local_meta.device_id` is initialized on first open or matches `expected` thereafter.
-pub(crate) fn ensure_or_verify_device_id(
+/// Stored device protection report persisted in `local_meta` (SAD section 6, ADR-0104).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProtectionReport {
+    pub platform: String,
+    pub level: String,
+    pub casual_label: Option<String>,
+    pub passcode_status: String,
+}
+
+fn platform_label(platform: VaultPlatform) -> &'static str {
+    match platform {
+        VaultPlatform::Android => "android",
+        VaultPlatform::Ios => "ios",
+        VaultPlatform::Windows => "windows",
+        _ => "unknown",
+    }
+}
+
+fn level_label(level: ProtectionLevel) -> &'static str {
+    match level {
+        ProtectionLevel::Hardware => "hardware",
+        ProtectionLevel::Software => "software",
+        _ => "unavailable",
+    }
+}
+
+fn passcode_label(passcode: DevicePasscodeStatus) -> &'static str {
+    match passcode {
+        DevicePasscodeStatus::Enabled => "enabled",
+        DevicePasscodeStatus::Disabled => "disabled",
+        DevicePasscodeStatus::Unknown => "unknown",
+    }
+}
+
+fn write_protection_meta(
+    tx: &Transaction<'_>,
+    assessment: &ProtectionAssessment,
+) -> Result<(), DomainError> {
+    let casual = if assessment.is_casual_protection {
+        CASUAL_PROTECTION_LABEL_ID
+    } else {
+        ""
+    };
+    upsert_meta(
+        tx,
+        META_KEY_PROTECTION_PLATFORM,
+        platform_label(assessment.platform),
+    )?;
+    upsert_meta(tx, META_KEY_PROTECTION_LEVEL, level_label(assessment.level))?;
+    upsert_meta(tx, META_KEY_PROTECTION_CASUAL_LABEL, casual)?;
+    upsert_meta(
+        tx,
+        META_KEY_DEVICE_PASSCODE,
+        passcode_label(assessment.passcode),
+    )
+}
+
+/// Ensures `local_meta.device_id` is initialized or verified, optionally persisting
+/// `ProtectionAssessment` atomically in the same SQL transaction (ADR-0104).
+pub(crate) fn ensure_or_verify_device_id_with_policy(
     db: &LocalDb,
     expected: &DeviceId,
+    assessment: Option<&ProtectionAssessment>,
 ) -> Result<(), DomainError> {
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
         .map_err(map_statement_error)?;
@@ -88,7 +154,32 @@ pub(crate) fn ensure_or_verify_device_id(
         }
         Some(stored) => verify_stored_device_id(&stored, expected)?,
     }
+    if let Some(report) = assessment {
+        write_protection_meta(&tx, report)?;
+    }
     tx.commit().map_err(map_statement_error)
+}
+
+/// Reads the persisted protection report from `local_meta` if present.
+pub(crate) fn read_protection_report(
+    db: &LocalDb,
+) -> Result<Option<StoredProtectionReport>, DomainError> {
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let platform = read_meta_text(&tx, META_KEY_PROTECTION_PLATFORM)?;
+    let level = read_meta_text(&tx, META_KEY_PROTECTION_LEVEL)?;
+    let casual = read_meta_text(&tx, META_KEY_PROTECTION_CASUAL_LABEL)?;
+    let passcode = read_meta_text(&tx, META_KEY_DEVICE_PASSCODE)?;
+    tx.commit().map_err(map_statement_error)?;
+    match (platform, level, passcode) {
+        (Some(platform), Some(level), Some(passcode_status)) => Ok(Some(StoredProtectionReport {
+            platform,
+            level,
+            casual_label: casual.filter(|s| !s.is_empty()),
+            passcode_status,
+        })),
+        _ => Ok(None),
+    }
 }
 
 /// Loads the DEK-wrapped ML-DSA-65 seed from `local_meta`, or provisions one on initial open.

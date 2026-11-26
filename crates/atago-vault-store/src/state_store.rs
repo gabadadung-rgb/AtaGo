@@ -15,12 +15,13 @@ use std::rc::Rc;
 
 use atago_core::error::DomainError;
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
-use atago_core::vault_blob::VaultBlob;
+use atago_core::vault_blob::{VaultBlob, VaultContext};
 
-use crate::constants::{PIN_STATE_FILE_LEN, SLOT_STRIDE};
+use crate::constants::{PIN_STATE_FILE_LEN, SLOT_STRIDE, VAULT_META_FILE_NAME, VAULT_META_LEN};
 use crate::dek_file;
 use crate::io::StoreIo;
 use crate::slot::Slot;
+use crate::vault_meta::VaultProtectionMeta;
 use crate::wipe;
 
 const _: () = assert!(PIN_STATE_FILE_LEN == SLOT_STRIDE * 2);
@@ -44,6 +45,7 @@ impl SlotIndex {
 struct StoreInner<I: StoreIo> {
     pin_state_path: PathBuf,
     dek_blob_path: PathBuf,
+    meta_path: PathBuf,
     io: RefCell<I>,
 }
 
@@ -69,13 +71,32 @@ impl<I: StoreIo> std::fmt::Debug for FilePinStateStore<I> {
     }
 }
 
+fn default_meta_path(pin_state_path: &Path) -> PathBuf {
+    match pin_state_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(VAULT_META_FILE_NAME),
+        _ => PathBuf::from(VAULT_META_FILE_NAME),
+    }
+}
+
 impl<I: StoreIo> FilePinStateStore<I> {
-    /// Wraps the paths. No mutating I/O here: `load` decides the state.
+    /// Wraps the paths and derives `vault_meta.bin` beside `pin_state_path`.
     pub fn open(pin_state_path: PathBuf, dek_blob_path: PathBuf, io: I) -> Self {
+        let meta_path = default_meta_path(&pin_state_path);
+        Self::open_with_meta_path(pin_state_path, dek_blob_path, meta_path, io)
+    }
+
+    /// Wraps explicit paths for counter, DEK blob, and pre-login protection metadata.
+    pub fn open_with_meta_path(
+        pin_state_path: PathBuf,
+        dek_blob_path: PathBuf,
+        meta_path: PathBuf,
+        io: I,
+    ) -> Self {
         Self {
             inner: Rc::new(StoreInner {
                 pin_state_path,
                 dek_blob_path,
+                meta_path,
                 io: RefCell::new(io),
             }),
         }
@@ -87,6 +108,50 @@ impl<I: StoreIo> FilePinStateStore<I> {
 
     pub fn dek_blob_path(&self) -> &Path {
         &self.inner.dek_blob_path
+    }
+
+    pub fn meta_path(&self) -> &Path {
+        &self.inner.meta_path
+    }
+
+    pub fn has_vault_meta(&self) -> bool {
+        let mut io = self.inner.io.borrow_mut();
+        io.exists(&self.inner.meta_path)
+    }
+
+    pub fn read_vault_meta(
+        &self,
+        ctx: &VaultContext<'_>,
+    ) -> Result<VaultProtectionMeta, DomainError> {
+        let mut io = self.inner.io.borrow_mut();
+        if !io.exists(&self.inner.meta_path) {
+            return Err(DomainError::InvalidVaultMeta);
+        }
+        let len = io
+            .len(&self.inner.meta_path)
+            .map_err(|_| DomainError::InvalidVaultMeta)?;
+        if len != VAULT_META_LEN as u64 {
+            return Err(DomainError::InvalidVaultMeta);
+        }
+        let mut buf = [0u8; VAULT_META_LEN];
+        io.read_exact_at(&self.inner.meta_path, &mut buf, 0)
+            .map_err(|_| DomainError::InvalidVaultMeta)?;
+        VaultProtectionMeta::decode(&buf, ctx)
+    }
+
+    pub fn write_vault_meta(
+        &self,
+        meta: &VaultProtectionMeta,
+        ctx: &VaultContext<'_>,
+    ) -> Result<(), DomainError> {
+        let encoded = meta.encode(ctx)?;
+        let mut io = self.inner.io.borrow_mut();
+        io.write_all_at(&self.inner.meta_path, &encoded, 0)
+            .map_err(|_| DomainError::VaultSealFailed)?;
+        io.sync_all(&self.inner.meta_path)
+            .map_err(|_| DomainError::VaultSealFailed)?;
+        io.sync_parent_dir(&self.inner.meta_path)
+            .map_err(|_| DomainError::VaultSealFailed)
     }
 
     pub fn has_dek_blob(&self) -> bool {

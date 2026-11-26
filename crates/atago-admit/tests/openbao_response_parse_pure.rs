@@ -205,3 +205,52 @@ fn invalid_json_in_an_unrelated_field_is_refused() {
     assert_refused(&with_extra(r#""n":01"#), "leading zero number");
     assert_refused(&with_extra(r#""s":'x'"#), "single quotes");
 }
+
+#[test]
+fn an_escaped_key_at_the_root_is_refused() {
+    let disguised_errors = with_extra(r#""err\u006frs":["x"]"#);
+    assert_refused(&disguised_errors, "escaped errors key");
+    let disguised_data = with_extra(r#""d\u0061ta":{"signature":"x"}"#);
+    assert_refused(&disguised_data, "escaped second data key");
+}
+
+#[test]
+fn an_escaped_key_inside_data_is_refused() {
+    let s = valid_sig();
+    let body = data_only(&format!(r#""signature":"{s}","sign\u0061ture":"{s}""#));
+    assert_refused(&body, "escaped second signature key");
+}
+
+#[test]
+fn a_signature_of_the_wrong_length_is_refused() {
+    for quads in [FULL_QUADS, FULL_QUADS + 1] {
+        let body = body_with(&sig_string("1", &"q6ur".repeat(quads)));
+        assert_refused(&body, &format!("{quads} full quads"));
+    }
+}
+
+#[test]
+fn a_raw_control_character_inside_a_string_is_refused() {
+    assert_refused(&with_extra("\"w\":\"a\nb\""), "raw newline in a string");
+}
+
+#[test]
+fn invalid_escapes_in_an_unrelated_string_are_refused() {
+    assert_refused(&with_extra(r#""w":"\q""#), "unknown escape");
+    assert_refused(&with_extra(r#""w":"\u12G4""#), "bad unicode digits");
+}
+
+#[test]
+fn a_member_without_a_colon_is_refused() {
+    assert_refused(&with_extra(r#""a" 1"#), "missing colon");
+}
+
+#[test]
+fn a_second_data_object_with_its_own_valid_signature_is_refused() {
+    let first = valid_sig();
+    let second = sig_string("1", &zero_b64());
+    let body = format!(r#"{{"data":{{"signature":"{first}"}},"data":{{"signature":"{second}"}}}}"#);
+    assert_refused(&body, "second data object carries a valid signature");
+    let same = format!(r#"{{"data":{{"signature":"{first}"}},"data":{{"signature":"{first}"}}}}"#);
+    assert_refused(&same, "identical second data object");
+}

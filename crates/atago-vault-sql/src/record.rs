@@ -30,15 +30,20 @@ use atago_core::vault_policy::{
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
 
-const META_KEY_DEVICE_HEAD: &str = "device_head";
+pub(crate) const META_KEY_DEVICE_HEAD: &str = "device_head";
 const META_KEY_DEVICE_ID: &str = "device_id";
 const META_KEY_MLDSA_BLOB: &str = "mldsa65_seed_blob";
 const META_KEY_PROTECTION_PLATFORM: &str = "protection_platform";
 const META_KEY_PROTECTION_LEVEL: &str = "protection_level";
 const META_KEY_PROTECTION_CASUAL_LABEL: &str = "protection_casual_label";
 const META_KEY_DEVICE_PASSCODE: &str = "device_passcode_status";
-const META_KEY_LAST_LOCAL_OCCURRED_AT: &str = "last_local_occurred_at";
-const OUTBOX_STATUS_PENDING: i64 = 0;
+pub(crate) const META_KEY_LAST_LOCAL_OCCURRED_AT: &str = "last_local_occurred_at";
+pub(crate) const OUTBOX_STATUS_PENDING: i64 = 0;
+pub(crate) const OUTBOX_STATUS_SENT: i64 = 1;
+pub(crate) const OUTBOX_STATUS_ACKED: i64 = 2;
+pub(crate) const OUTBOX_STATUS_REJECTED: i64 = 3;
+pub(crate) const OUTBOX_STATUS_SUPERSEDED: i64 = 4;
+pub(crate) const OUTBOX_STATUS_NEEDS_RECOVERY: i64 = 5;
 const OUTBOX_INITIAL_RETRY_COUNT: i64 = 0;
 const HEX_CHARS_PER_BYTE: usize = 2;
 const DEVICE_ID_HEX_CHARS: usize = UUID_LEN * HEX_CHARS_PER_BYTE;
@@ -78,7 +83,7 @@ pub struct SignedRecordInput<'a> {
     pub step_up: Option<StepUpApproval<'a>>,
 }
 
-struct SignedSignatures {
+pub(crate) struct SignedSignatures {
     device_ed25519: [u8; ED25519_SIG_LEN],
     device_mldsa65: [u8; MLDSA65_SIG_LEN],
     actor: [u8; ED25519_SIG_LEN],
@@ -269,6 +274,9 @@ pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Ac
         return Err(DomainError::LocalDeviceIdMismatch);
     }
     verify_tx_device_id(&tx, &device_id)?;
+    if has_blocking_recovery_rows(&tx)? {
+        return Err(DomainError::LocalChainRecoveryRequired);
+    }
     let effective_occurred_at = sign_and_commit_event(
         &tx,
         device_signer,
@@ -331,7 +339,7 @@ fn sign_and_commit_event<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Actor
     Ok(effective)
 }
 
-fn commit_records(
+pub(crate) fn commit_records(
     tx: &Transaction<'_>,
     event_id: &EventId,
     envelope_cbor: &[u8],
@@ -353,7 +361,9 @@ pub(crate) fn read_db_last_local_occurred_at(db: &LocalDb) -> Result<Option<i64>
     Ok(val)
 }
 
-fn read_last_local_occurred_at(tx: &Transaction<'_>) -> Result<Option<i64>, DomainError> {
+pub(crate) fn read_last_local_occurred_at(
+    tx: &Transaction<'_>,
+) -> Result<Option<i64>, DomainError> {
     match read_meta_text(tx, META_KEY_LAST_LOCAL_OCCURRED_AT)? {
         None => Ok(None),
         Some(text) => {
@@ -368,7 +378,7 @@ fn read_last_local_occurred_at(tx: &Transaction<'_>) -> Result<Option<i64>, Doma
     }
 }
 
-fn validate_step_up_actor(
+pub(crate) fn validate_step_up_actor(
     actor_id: &ActorId,
     step_up: Option<&StepUpApproval<'_>>,
 ) -> Result<(), DomainError> {
@@ -380,7 +390,7 @@ fn validate_step_up_actor(
     Ok(())
 }
 
-fn sign_all<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
+pub(crate) fn sign_all<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
     device_signer: &D,
     mldsa_signer: &M,
     actor_signer: &A,
@@ -407,7 +417,7 @@ fn sign_all<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
     })
 }
 
-fn encode_envelope(
+pub(crate) fn encode_envelope(
     event_id: &EventId,
     device_id: &DeviceId,
     device_prev_hash: &Hash32,
@@ -438,7 +448,10 @@ fn encode_envelope(
     encode(&CborValue::Map(fields))
 }
 
-fn verify_tx_device_id(tx: &Transaction<'_>, expected: &DeviceId) -> Result<(), DomainError> {
+pub(crate) fn verify_tx_device_id(
+    tx: &Transaction<'_>,
+    expected: &DeviceId,
+) -> Result<(), DomainError> {
     let stored =
         read_meta_text(tx, META_KEY_DEVICE_ID)?.ok_or(DomainError::LocalDeviceIdMismatch)?;
     verify_stored_device_id(&stored, expected)
@@ -453,7 +466,7 @@ fn verify_stored_device_id(stored_hex: &str, expected: &DeviceId) -> Result<(), 
     Ok(())
 }
 
-fn read_stored_head(tx: &Transaction<'_>) -> Result<Hash32, DomainError> {
+pub(crate) fn read_stored_head(tx: &Transaction<'_>) -> Result<Hash32, DomainError> {
     match read_meta_text(tx, META_KEY_DEVICE_HEAD)? {
         None => Ok(Hash32::from_bytes(GENESIS_DEVICE_HEAD)),
         Some(text) => {
@@ -464,7 +477,10 @@ fn read_stored_head(tx: &Transaction<'_>) -> Result<Hash32, DomainError> {
     }
 }
 
-fn read_meta_text(tx: &Transaction<'_>, key: &str) -> Result<Option<String>, DomainError> {
+pub(crate) fn read_meta_text(
+    tx: &Transaction<'_>,
+    key: &str,
+) -> Result<Option<String>, DomainError> {
     tx.query_row(SQL_SELECT_META, params![key], |row| row.get(0))
         .optional()
         .map_err(map_statement_error)
@@ -498,7 +514,7 @@ fn nibble(byte: u8) -> Option<u8> {
         .and_then(|digit| u8::try_from(digit).ok())
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * HEX_CHARS_PER_BYTE);
     for byte in bytes {
         push_hex_digit(&mut hex, byte >> NIBBLE_BITS);
@@ -525,7 +541,7 @@ fn insert_event(
     .map_err(map_statement_error)
 }
 
-fn upsert_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<(), DomainError> {
+pub(crate) fn upsert_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<(), DomainError> {
     tx.execute(SQL_UPSERT_META, params![key, value])
         .map(|_| ())
         .map_err(map_statement_error)
@@ -542,4 +558,20 @@ fn insert_outbox(tx: &Transaction<'_>, event_id: &EventId) -> Result<(), DomainE
     )
     .map(|_| ())
     .map_err(map_statement_error)
+}
+
+fn has_blocking_recovery_rows(tx: &Transaction<'_>) -> Result<bool, DomainError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sync_outbox              WHERE status = ?1 OR (status = ?2 AND reject_code = ?3)              LIMIT 1",
+            params![
+                OUTBOX_STATUS_NEEDS_RECOVERY,
+                OUTBOX_STATUS_REJECTED,
+                atago_core::decision::RejectCode::DeviceChainGap.name(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_statement_error)?;
+    Ok(found.is_some())
 }

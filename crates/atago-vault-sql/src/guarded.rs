@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ids::DeviceId;
+use atago_core::ids::{DeviceId, EventId};
 use atago_core::ports::EntropyPort;
 use atago_core::signer::{
     ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
@@ -23,6 +23,10 @@ use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
     load_or_provision_mldsa_signer, read_db_last_local_occurred_at, read_protection_report,
     record_signed, SignedRecordInput, StoredProtectionReport,
+};
+use crate::recovery::{
+    abandon_recovery_event, read_outbox_entry, reconcile_sync_status, resign_after_reject,
+    OutboxEntry, ReconcileReport, ResignInput, SyncStatusReply,
 };
 use crate::LocalDb;
 
@@ -197,6 +201,100 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
             self.purge_secrets();
         }
         Ok(occurred_at)
+    }
+
+    /// Reconciles a Jalur A `SyncStatusReply` into local state (`sync_outbox`, `device_head`, HLC).
+    pub fn reconcile_sync_status<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        reply: &SyncStatusReply,
+    ) -> Result<ReconcileReport, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let report = reconcile_sync_status(db, &self.device_id, reply)?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(report)
+    }
+
+    /// Re-signs a single `NEEDS_RECOVERY` or `REJECTED(DEVICE_CHAIN_GAP)` event onto the repaired chain.
+    pub fn resign_after_reject<V: VaultSessionPort, D: DeviceSignerPort>(
+        &mut self,
+        session: &mut V,
+        device_signer: &D,
+        entropy: &mut dyn EntropyPort,
+        now: MonotonicMicros,
+        input: &ResignInput<'_>,
+    ) -> Result<i64, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        if device_signer.device_id() != self.device_id {
+            return Err(DomainError::LocalDeviceIdMismatch);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let actor = self
+            .actor
+            .as_ref()
+            .ok_or(DomainError::ActorKeyUnavailable)?;
+        let mldsa = self
+            .mldsa
+            .as_ref()
+            .ok_or(DomainError::DeviceMldsaKeyUnavailable)?;
+        if mldsa.device_id() != self.device_id {
+            return Err(DomainError::LocalDeviceIdMismatch);
+        }
+        let occurred_at = resign_after_reject(db, device_signer, mldsa, actor, entropy, input)?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(occurred_at)
+    }
+
+    /// Abandons a `NEEDS_RECOVERY` or `REJECTED(DEVICE_CHAIN_GAP)` outbox event by marking it `SUPERSEDED`.
+    pub fn abandon_recovery_event<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        event_id: EventId,
+    ) -> Result<(), DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        abandon_recovery_event(db, &self.device_id, &event_id)?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(())
+    }
+
+    /// Reads one `sync_outbox` entry if present.
+    pub fn outbox_entry(&self, event_id: &EventId) -> Result<Option<OutboxEntry>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_outbox_entry(db, event_id)
     }
 
     /// Reads the persisted local HLC high-water mark from `local_meta`.

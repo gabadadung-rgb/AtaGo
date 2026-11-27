@@ -4,6 +4,7 @@
 //! transaction; callers cannot supply a tenant ID.
 
 use atago_core::constants::MLDSA65_SIG_LEN;
+use atago_core::decision::RejectCode;
 use postgres::Row;
 
 use crate::constants::CLAIM_BATCH_LIMIT;
@@ -271,6 +272,52 @@ pub fn mark_processed(
         Ok(MarkOutcome::Marked)
     } else {
         Ok(MarkOutcome::NotUpdated)
+    }
+}
+
+/// Atomically records a terminal `REJECT` in `atago.inbox_rejections` and sets
+/// `sync_inbox.processed_at` while this worker still holds the unclaimed processed lock (ADR-0112).
+pub fn mark_reject_processed(
+    tx: &mut VerifiedTx<'_>,
+    event_id: &[u8; 16],
+    device_id: &[u8; 16],
+    reject_code: RejectCode,
+    worker_id: &str,
+    processed_at_micros: i64,
+) -> Result<MarkOutcome, WorkerError> {
+    if worker_id.trim().is_empty() {
+        return Err(WorkerError::InvalidWorkerId);
+    }
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let event_bytes: &[u8] = event_id;
+    let device_bytes: &[u8] = device_id;
+    let code_name = reject_code.name();
+    let row = tx
+        .transaction()
+        .query_one(
+            "SELECT atago.record_inbox_reject(\
+                encode($1::bytea, 'hex')::uuid, \
+                encode($2::bytea, 'hex')::uuid, \
+                encode($3::bytea, 'hex')::uuid, \
+                $4, $5, $6)",
+            &[
+                &tenant_bytes,
+                &event_bytes,
+                &device_bytes,
+                &code_name,
+                &worker_id,
+                &processed_at_micros,
+            ],
+        )
+        .map_err(|error| map_pg_error(&error))?;
+    let status: String = row
+        .try_get(0)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    match status.as_str() {
+        "MARKED" => Ok(MarkOutcome::Marked),
+        "NOT_UPDATED" => Ok(MarkOutcome::NotUpdated),
+        _ => Err(WorkerError::InvalidDatabaseValue),
     }
 }
 

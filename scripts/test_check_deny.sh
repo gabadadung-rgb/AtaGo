@@ -53,7 +53,7 @@ expect_false "lisensi tidak dikenal ditolak" audit '{"packages":[{"name":"x","ve
 expect_false "lisensi kosong pada paket registry ditolak" audit '{"packages":[{"name":"x","version":"1.0.0",'"$REG"',"license":null}]}'
 expect_false "huruf kecil ditolak (pencocokan persis)" audit '{"packages":[{"name":"x","version":"1.0.0",'"$REG"',"license":"mit"}]}'
 expect_false "ekspresi diperluas ditolak" audit '{"packages":[{"name":"x","version":"1.0.0",'"$REG"',"license":"MIT OR Apache-2.0 OR GPL-3.0-only"}]}'
-expect_false "crate lokal baru ditolak" audit '{"packages":[{"name":"atago-server","version":"0.1.0","source":null,"license":null}]}'
+expect_false "crate lokal baru ditolak" audit '{"packages":[{"name":"atago-unregistered-local","version":"0.1.0","source":null,"license":null}]}'
 expect_false "daftar paket kosong ditolak" audit '{"packages":[]}'
 expect_false "JSON rusak ditolak" audit 'bukan json'
 expect_false "masukan kosong ditolak" audit ''

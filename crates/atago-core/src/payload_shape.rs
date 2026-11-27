@@ -151,7 +151,11 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidOfflinePolicy
         | DomainError::EmptyReleaseEventList
         | DomainError::OutsideCertificateWindow
-        | DomainError::LocalClockSkewTooLarge => RejectCode::Malformed,
+        | DomainError::LocalClockSkewTooLarge
+        | DomainError::LocalChainRecoveryRequired
+        | DomainError::LocalChainRecoveryMismatch
+        | DomainError::RecoveryReversalTargetRejected
+        | DomainError::RecoverySourceNotRecoverable => RejectCode::Malformed,
     }
 }
 

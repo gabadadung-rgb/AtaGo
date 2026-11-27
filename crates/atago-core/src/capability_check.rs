@@ -89,7 +89,11 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::InvalidOfflinePolicy
         | DomainError::EmptyReleaseEventList
         | DomainError::OutsideCertificateWindow
-        | DomainError::LocalClockSkewTooLarge => FORBIDDEN,
+        | DomainError::LocalClockSkewTooLarge
+        | DomainError::LocalChainRecoveryRequired
+        | DomainError::LocalChainRecoveryMismatch
+        | DomainError::RecoveryReversalTargetRejected
+        | DomainError::RecoverySourceNotRecoverable => FORBIDDEN,
     }
 }
 

@@ -1,0 +1,15 @@
+[package]
+name = "atago-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO Jalur A sync ingest and post-REJECT recovery protocol (SAD 7.1, ADR-0112)"
+
+[dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }
+postgres = "=0.19.14"
+
+[dev-dependencies]
+atago-admit = { path = "../atago-admit", version = "0.1.0" }
+ed25519-dalek = "3.0.0"
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

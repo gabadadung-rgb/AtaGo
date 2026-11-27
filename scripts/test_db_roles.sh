@@ -644,4 +644,227 @@ SQL
 )
 [[ "$REL_CROSS_ROWS" == *"0"* ]] || { echo "GAGAL: kebocoran RLS lintas-tenant pada quarantine_resolutions ($REL_CROSS_ROWS)" >&2; exit 1; }
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, dan ADR-0111 0014 lulus)"
+# Uji 9: Migrasi 0015 — inbox_rejections, record_inbox_reject, current_api_session, read_device_horizon, read_device_event_statuses (ADR-0112)
+REJ_TABLE_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = 'inbox_rejections';")
+[[ "$REJ_TABLE_RLS" == "true|true" ]] || { echo "GAGAL: inbox_rejections tidak ENABLE+FORCE RLS ($REJ_TABLE_RLS)" >&2; exit 1; }
+
+API_SESS_OWNER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'current_api_session' AND p.pronamespace = 'atago'::regnamespace;")
+[[ "$API_SESS_OWNER" == "atago_rls_resolver|false|true" ]] || { echo "GAGAL: pemilik current_api_session tidak sesuai ($API_SESS_OWNER)" >&2; exit 1; }
+
+for fn in record_inbox_reject read_device_horizon read_device_event_statuses; do
+  FN_OWNER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = '${fn}' AND p.pronamespace = 'atago'::regnamespace;")
+  [[ "$FN_OWNER" == "atago_migrator|false|false" ]] || { echo "GAGAL: pemilik ${fn} tidak sesuai ($FN_OWNER)" >&2; exit 1; }
+done
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d3', decode('${DEV_PUB}', 'hex'), 'ACTIVE', now() + interval '30 days');
+INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000105', '019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d3', '019a1101-0000-7000-8000-0000000000a1', 'API', now() + interval '1 hour'),
+  ('019a1101-0000-7000-8000-000000000203', '019a1101-0000-7000-8000-000000000002', '019a1101-0000-7000-8000-0000000000d2', '019a1101-0000-7000-8000-0000000000a2', 'API', now() + interval '1 hour');
+SQL
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101';
+INSERT INTO atago.sync_inbox (
+  tenant_id, event_id, device_id, device_prev_hash, occurred_at_us,
+  payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519
+) VALUES
+(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000f1',
+  '019a1101-0000-7000-8000-0000000000d1',
+  atago.zero_hash32(),
+  1793491200000025,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  decode('7f7e33fc95aca3c41b9cf38a455e8987ea82fb8163f7d14c6b00d7706fb085b3b177d80ff90ef538e744b40f782719ae7ce36126041430f120d3ff2681bc5801', 'hex'),
+  decode(repeat('00', 3309), 'hex'),
+  decode('a1133cd36f909130478ed195b7a43211534d46c93db06cfd01d04ec03cc694eac151fb8629d8f1ddeff6ff2360e6b12eb9f2476232b5199cb6f28ea9d8e7d206', 'hex')
+),
+(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000f2',
+  '019a1101-0000-7000-8000-0000000000d1',
+  atago.zero_hash32(),
+  1793491200000026,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  decode('7f7e33fc95aca3c41b9cf38a455e8987ea82fb8163f7d14c6b00d7706fb085b3b177d80ff90ef538e744b40f782719ae7ce36126041430f120d3ff2681bc5801', 'hex'),
+  decode(repeat('00', 3309), 'hex'),
+  decode('a1133cd36f909130478ed195b7a43211534d46c93db06cfd01d04ec03cc694eac151fb8629d8f1ddeff6ff2360e6b12eb9f2476232b5199cb6f28ea9d8e7d206', 'hex')
+);
+COMMIT;
+SQL
+
+run_expect_fail "atago_api_user SELECT inbox_rejections ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.inbox_rejections; COMMIT;"
+
+run_expect_fail "atago_api_user SELECT tenant_devices ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.tenant_devices; COMMIT;"
+
+run_expect_fail "atago_api_user memanggil record_inbox_reject ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT atago.record_inbox_reject('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000f1', '019a1101-0000-7000-8000-0000000000d1', 'CLOCK_DRIFT', 'worker-uji9', 1793491200000030); COMMIT;"
+
+run_expect_fail "atago_admit INSERT mentah ke inbox_rejections ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.inbox_rejections (tenant_id, event_id, device_id, reject_code) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000f1', '019a1101-0000-7000-8000-0000000000d1', 'CLOCK_DRIFT'); COMMIT;"
+
+REJ_CROSS_OUT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" 2>&1 <<SQL || true
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.record_inbox_reject(
+  '019a1101-0000-7000-8000-000000000002',
+  '019a1101-0000-7000-8000-0000000000f1',
+  '019a1101-0000-7000-8000-0000000000d2',
+  'CLOCK_DRIFT',
+  'worker-uji9',
+  1793491200000030
+);
+ROLLBACK;
+SQL
+)
+expect_output "record_inbox_reject lintas tenant ditolak gerbang sesi" \
+  "tenant does not match the session" "$REJ_CROSS_OUT"
+
+RES_MARK_REJ=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+UPDATE atago.sync_inbox
+SET claimed_at = now(), claimed_by = 'worker-uji9'
+WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid
+  AND event_id = '019a1101-0000-7000-8000-0000000000f1'::uuid;
+SELECT atago.record_inbox_reject(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000f1',
+  '019a1101-0000-7000-8000-0000000000d1',
+  'CLOCK_DRIFT',
+  'worker-uji9',
+  1793491200000030
+);
+COMMIT;
+SQL
+)
+[[ "$RES_MARK_REJ" == *"MARKED"* ]] || { echo "GAGAL: record_inbox_reject tidak mengembalikan MARKED ($RES_MARK_REJ)" >&2; exit 1; }
+
+RES_MARK_REJ_DUP=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.record_inbox_reject(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000f1',
+  '019a1101-0000-7000-8000-0000000000d1',
+  'CLOCK_DRIFT',
+  'worker-uji9',
+  1793491200000031
+);
+COMMIT;
+SQL
+)
+[[ "$RES_MARK_REJ_DUP" == *"NOT_UPDATED"* ]] || { echo "GAGAL: replay record_inbox_reject tidak mengembalikan NOT_UPDATED ($RES_MARK_REJ_DUP)" >&2; exit 1; }
+
+run_expect_fail "record_inbox_reject atas event yang sudah di ledger ditolak" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; UPDATE atago.sync_inbox SET processed_at = NULL, claimed_by = 'worker-uji9' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid AND event_id = '019a1101-0000-7000-8000-0000000000e1'::uuid; SELECT atago.record_inbox_reject('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', 'MALFORMED', 'worker-uji9', 1793491200000032); COMMIT;"
+
+run_expect_fail "inbox_rejections menolak UPDATE (append-only)" \
+  "UPDATE atago.inbox_rejections SET reject_code = 'MALFORMED' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
+
+run_expect_fail "inbox_rejections menolak DELETE (append-only)" \
+  "DELETE FROM atago.inbox_rejections WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
+
+AUD_T1_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9]+$' | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_auditor;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000104';
+SELECT COUNT(*) FROM atago.inbox_rejections;
+COMMIT;
+SQL
+)
+[[ "$AUD_T1_ROWS" == "1" ]] || { echo "GAGAL: atago_auditor tenant 1 tidak melihat 1 baris inbox_rejections ($AUD_T1_ROWS)" >&2; exit 1; }
+
+AUD_T2_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9]+$' | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_auditor;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000201';
+SELECT COUNT(*) FROM atago.inbox_rejections;
+COMMIT;
+SQL
+)
+[[ "$AUD_T2_ROWS" == "0" ]] || { echo "GAGAL: kebocoran RLS inbox_rejections ke tenant 2 ($AUD_T2_ROWS)" >&2; exit 1; }
+
+run_expect_fail "atago_api_user ditolak memakai sesi OWNER pada read_device_horizon" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000104'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
+
+run_expect_fail "atago_api_user ditolak memakai sesi WORKER pada read_device_horizon" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
+
+run_expect_fail "atago_api_user tenant 2 ditolak membaca horizon tenant 1" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000203'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
+
+run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_horizon" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000105'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
+
+run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_event_statuses" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000105'; SELECT * FROM atago.read_device_event_statuses('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', ARRAY['019a1101-0000-7000-8000-0000000000f1'::uuid]); COMMIT;"
+
+HORIZON_ROW=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9a-f]{64}\|[0-9]+$' | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101';
+SELECT encode(device_head_hash, 'hex') || '|' || COALESCE(last_accepted_occurred_at::text, '')
+FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1');
+COMMIT;
+SQL
+)
+[[ "$HORIZON_ROW" == "${QUAR_HEAD_OW}|1793491200000010" ]] || { echo "GAGAL: read_device_horizon tidak sesuai ($HORIZON_ROW)" >&2; exit 1; }
+
+STATUS_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^019a1101-'
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101';
+SELECT event_id::text || '|' || status || '|' || COALESCE(reject_code, '')
+FROM atago.read_device_event_statuses(
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000d1',
+  ARRAY[
+    '019a1101-0000-7000-8000-0000000000e1'::uuid,
+    '019a1101-0000-7000-8000-0000000000f1'::uuid,
+    '019a1101-0000-7000-8000-0000000000f2'::uuid,
+    '019a1101-0000-7000-8000-0000000000f4'::uuid
+  ]
+)
+ORDER BY event_id;
+COMMIT;
+SQL
+)
+EXPECTED_STATUSES=$'019a1101-0000-7000-8000-0000000000e1|ACKED|\n019a1101-0000-7000-8000-0000000000f1|REJECTED|CLOCK_DRIFT\n019a1101-0000-7000-8000-0000000000f2|PENDING|\n019a1101-0000-7000-8000-0000000000f4|MISSING|'
+[[ "$STATUS_ROWS" == "$EXPECTED_STATUSES" ]] || { echo "GAGAL: read_device_event_statuses tidak sesuai:
+$STATUS_ROWS" >&2; exit 1; }
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.sync_inbox (
+  tenant_id, event_id, device_id, device_prev_hash, occurred_at_us,
+  payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519, processed_at
+) VALUES (
+  '019a1101-0000-7000-8000-000000000001',
+  '019a1101-0000-7000-8000-0000000000f3',
+  '019a1101-0000-7000-8000-0000000000d1',
+  atago.zero_hash32(),
+  1793491200000027,
+  decode('${PAYLOAD_HEX}', 'hex'),
+  decode('7f7e33fc95aca3c41b9cf38a455e8987ea82fb8163f7d14c6b00d7706fb085b3b177d80ff90ef538e744b40f782719ae7ce36126041430f120d3ff2681bc5801', 'hex'),
+  decode(repeat('00', 3309), 'hex'),
+  decode('a1133cd36f909130478ed195b7a43211534d46c93db06cfd01d04ec03cc694eac151fb8629d8f1ddeff6ff2360e6b12eb9f2476232b5199cb6f28ea9d8e7d206', 'hex'),
+  now()
+);
+SQL
+
+run_expect_fail "fail-closed jika processed_at terisi tanpa hasil terminal" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT * FROM atago.read_device_event_statuses('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', ARRAY['019a1101-0000-7000-8000-0000000000f3'::uuid]); COMMIT;"
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, dan ADR-0112 0015 lulus)"

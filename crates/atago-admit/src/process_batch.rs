@@ -15,7 +15,7 @@ use crate::apply_plan::{plan_disposition, Disposition};
 use crate::batch_ports::{RejectLog, ServerClock};
 use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
-use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
+use crate::inbox::{claim_batch, mark_processed, mark_reject_processed, InboxRow, MarkOutcome};
 use crate::lookup_event::read_event_already_recorded;
 use crate::owner_keys::TrustedOwnerKeys;
 use crate::pending_alarm::{read_pending_stats, PendingStats};
@@ -264,7 +264,7 @@ fn finish_reject(
     if let Err(error) = deps.log.record_reject(&row.tenant_id, &row.event_id, code) {
         return Ok(EventResult::Stuck(StuckReason::LogFailed(error)));
     }
-    let mark = mark_done(client, session, worker_id, row, deps.clock)?;
+    let mark = mark_reject_done(client, session, worker_id, row, deps.clock, code)?;
     Ok(EventResult::Done {
         completion: Completion::Rejected(code),
         mark,
@@ -339,6 +339,22 @@ fn mark_done(
     let now = clock.now_micros()?;
     let mut tx = begin_worker_tx(client, session)?;
     let outcome = mark_processed(&mut tx, &row.event_id, worker_id, now)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+fn mark_reject_done(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    row: &InboxRow,
+    clock: &dyn ServerClock,
+    code: RejectCode,
+) -> Result<MarkOutcome, WorkerError> {
+    let now = clock.now_micros()?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let outcome =
+        mark_reject_processed(&mut tx, &row.event_id, &row.device_id, code, worker_id, now)?;
     tx.commit()?;
     Ok(outcome)
 }

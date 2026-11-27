@@ -69,6 +69,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-server"
+version = "0.1.0"
+dependencies = [
+ "atago-admit",
+ "atago-core",
+ "ed25519-dalek",
+ "postgres",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-vault-platform"
 version = "0.1.0"
 dependencies = [

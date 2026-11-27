@@ -48,6 +48,23 @@ impl RejectCode {
             RejectCode::StepUpRequired => "STEP_UP_REQUIRED",
         }
     }
+
+    /// Canonical parser matching `RejectCode::name()` 1-to-1 (ADR-0112 B1).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "MALFORMED" => Some(RejectCode::Malformed),
+            "UNKNOWN_TYPE" => Some(RejectCode::UnknownType),
+            "BAD_DEVICE_SIG" => Some(RejectCode::BadDeviceSig),
+            "BAD_ACTOR_SIG" => Some(RejectCode::BadActorSig),
+            "UNKNOWN_DEVICE" => Some(RejectCode::UnknownDevice),
+            "DEVICE_CHAIN_GAP" => Some(RejectCode::DeviceChainGap),
+            "CLOCK_DRIFT" => Some(RejectCode::ClockDrift),
+            "UNBALANCED" => Some(RejectCode::Unbalanced),
+            "FORBIDDEN_CAPABILITY" => Some(RejectCode::ForbiddenCapability),
+            "STEP_UP_REQUIRED" => Some(RejectCode::StepUpRequired),
+            _ => None,
+        }
+    }
 }
 
 /// Closed result of `admit()` (ADR-0005).
@@ -85,4 +102,19 @@ pub enum QuarantineReason {
 pub struct AdmitOutcome {
     pub decision: Decision,
     pub quarantine_reason: Option<QuarantineReason>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RejectCode;
+
+    #[test]
+    fn reject_code_name_round_trips() {
+        for code in RejectCode::ALL {
+            assert_eq!(RejectCode::from_name(code.name()), Some(code));
+        }
+        assert_eq!(RejectCode::from_name("UNKNOWN"), None);
+        assert_eq!(RejectCode::from_name("clock_drift"), None);
+        assert_eq!(RejectCode::from_name("CLOCK_DRIFT "), None);
+    }
 }

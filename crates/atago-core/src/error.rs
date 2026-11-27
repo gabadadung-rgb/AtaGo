@@ -106,6 +106,14 @@ pub enum DomainError {
     OutsideCertificateWindow,
     /// Local device clock rolled back more than 15 minutes behind the last recorded event (ADR-0111 A5).
     LocalClockSkewTooLarge,
+    /// Downstream local events await recovery after a server REJECT before recording new events (ADR-0112).
+    LocalChainRecoveryRequired,
+    /// Server recovery horizon does not match the local event chain history (ADR-0112).
+    LocalChainRecoveryMismatch,
+    /// A downstream reversal targets an event that was rejected or superseded (ADR-0112).
+    RecoveryReversalTargetRejected,
+    /// The selected local outbox event is not eligible for automatic post-REJECT resigning (ADR-0112).
+    RecoverySourceNotRecoverable,
 }
 
 impl fmt::Display for DomainError {
@@ -283,6 +291,22 @@ impl fmt::Display for DomainError {
             Self::LocalClockSkewTooLarge => write!(
                 f,
                 "Jam perangkat tercatat mundur lebih dari 15 menit dari transaksi terakhir, sehingga pencatatan ditahan sementara. Silakan cocokkan tanggal dan waktu perangkat lalu coba lagi."
+            ),
+            Self::LocalChainRecoveryRequired => write!(
+                f,
+                "Rantai transaksi lokal perlu dipulihkan terlebih dahulu setelah ada transaksi yang ditolak server, sehingga transaksi baru ditahan sementara."
+            ),
+            Self::LocalChainRecoveryMismatch => write!(
+                f,
+                "Data pemulihan rantai dari server tidak cocok dengan riwayat transaksi lokal perangkat ini, sehingga pemulihan tidak dijalankan."
+            ),
+            Self::RecoveryReversalTargetRejected => write!(
+                f,
+                "Transaksi pembatalan ini merujuk transaksi sebelumnya yang ditolak server, sehingga tidak dapat ditandatangani ulang secara otomatis."
+            ),
+            Self::RecoverySourceNotRecoverable => write!(
+                f,
+                "Transaksi lokal yang dipilih tidak termasuk transaksi yang dapat dipulihkan ulang."
             ),
         }
     }

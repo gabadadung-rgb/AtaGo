@@ -19,7 +19,9 @@ pub const CREATE_OUTBOX: &str = "
     CREATE TABLE IF NOT EXISTS sync_outbox (
         event_id BLOB PRIMARY KEY,
         status INTEGER NOT NULL,
-        retry_count INTEGER NOT NULL DEFAULT 0
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        reject_code TEXT,
+        superseded_by BLOB
     );
 ";
 

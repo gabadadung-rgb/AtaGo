@@ -13,6 +13,7 @@
 
 pub mod guarded;
 pub mod record;
+pub mod recovery;
 pub mod schema;
 
 use atago_core::constants::VAULT_DEK_LEN;
@@ -122,6 +123,34 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::TRIGGER_NO_DELETE,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
+    }
+    migrate_outbox_columns(conn)
+}
+
+fn migrate_outbox_columns(conn: &Connection) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(sync_outbox)")
+        .map_err(map_statement_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_statement_error)?;
+    let mut has_reject_code = false;
+    let mut has_superseded_by = false;
+    for col_res in rows {
+        let name = col_res.map_err(map_statement_error)?;
+        if name == "reject_code" {
+            has_reject_code = true;
+        } else if name == "superseded_by" {
+            has_superseded_by = true;
+        }
+    }
+    if !has_reject_code {
+        conn.execute_batch("ALTER TABLE sync_outbox ADD COLUMN reject_code TEXT;")
+            .map_err(map_statement_error)?;
+    }
+    if !has_superseded_by {
+        conn.execute_batch("ALTER TABLE sync_outbox ADD COLUMN superseded_by BLOB;")
+            .map_err(map_statement_error)?;
     }
     Ok(())
 }

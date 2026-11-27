@@ -4,8 +4,8 @@
 
 **Versi dokumen:** 0.4.5 (terintegrasi, berdiri sendiri)
 **Menggantikan:** SAD v0.4.3 sebagai acuan arsitektur tunggal. Berkas `docs/SAD-v0.4.3.md` dan `docs/SAD-v0.4.2.md` tidak diubah dan dipertahankan sebagai riwayat.
-**Status:** Berlaku. Meratifikasi ADR-0073 dan ADR-0074 (Langkah 5 selesai) di atas v0.4.3. Dokumen ini memuat seluruh isi v0.4.3 dan dapat dibaca tanpa merujuk berkas lain.
-**Terakhir diperbarui:** 22 November 2026
+**Status:** Berlaku. Meratifikasi `ADR-0073`–`ADR-0074` (Langkah 5 selesai), konsolidasi `ADR-0110` (Langkah 4 & 6), dan `ADR-0111` (Paket A: jendela *offline*, karantina usia/*rollback*, pelepasan karantina bersegel, serta penjaga jam lokal klien). Dokumen ini memuat seluruh isi v0.4.3–v0.4.4 dan dapat dibaca tanpa merujuk berkas lain.
+**Terakhir diperbarui:** 27 November 2026
 
 Dokumen ini adalah satu-satunya sumber arsitektur. Modul POS (layar kasir, katalog, diskon, shift, QRIS, bagan akun toko, laporan bisnis) tidak didefinisikan di sini. Modul nanti hanya menambah event_type, isi body, dan template jurnal.
 
@@ -25,6 +25,7 @@ Dokumen ini menurunkan langsung `docs/SAD-v0.4.4.md` dengan mengonsolidasikan ke
 - **Kontrak klaim, idempotensi, dan logging worker (`Bagian 7.2`, `7.3` — `U1`, `U2`, `U3`, `entry_id`):** klaim berurutan per perangkat dengan penahanan saat ada baris macet (`U3`); pemeriksaan baca-saja `ALREADY_APPLIED` pada ledger, pending, dan karantina sebelum `admit()` (`U1`); penulisan kode tolak ke `stdout` sebelum mengisi `processed_at` (`U2`); serta status terimplementasi untuk larangan *retry* rantai pada `EntryIdCollision` (Asal: `ADR-0080`, `ADR-0085`, `ADR-0088`, `ADR-0090`, `ADR-0092`).
 - **Pemrosesan ulang kausal, sapuan yatim, alarm pending, dan migrasi `0010`–`0013` (`Bagian 7.4`, `7.5` — `U4`):** pembaruan `device_head_hash` untuk cabang `PENDING_CAUSAL` dan `QUARANTINE` ketika `ROW_COUNT = 1` (`0010`), `p_new_device_head` nullable khusus *reprocess* (`0011`), `last_attempt_at_us` dan `atago.note_pending_attempt` (`0012`), validasi gerbang `p_tenant_id = atago.current_tenant()` di `apply_admitted()` (`0013`), sapuan hingga `32` pending yatim dengan jeda 2 menit, dan alarm peringatan ke `stderr` per tenant saat transisi status `Normal` <-> `Alarm` (Asal: `ADR-0078`, `ADR-0083`, `ADR-0087`, `ADR-0108`, `ADR-0109`).
 - **Konfigurasi sesi dan kunci owner worker (`Bagian 14` — `U5`):** worker memproses daftar `(tenant_id, session_id)` secara berurutan dari konfigurasi dan memuat kunci publik owner dari berkas konfigurasi *read-only* saat mulai dengan perilaku gagal-tertutup (Asal: `ADR-0097`, `ADR-0099`).
+- **Jendela *offline*, karantina usia/*rollback*, pelepasan karantina bersegel, dan penjaga jam lokal klien (`Bagian 4.7`, `5`, `6`, `7.3`–`7.5`, `9`, `14`):** `TimePolicy` (`StrictLww`/`OfflinePos`), `OfflinePolicy` (`15 menit`..`7 hari`, baku `24 jam`; toleransi mundur `0`..`15 menit`, baku `60 detik`), `AdmissionMode` (`Initial`/`PendingReprocess`), urutan `#14a`/`#14b`/`#14c` dan `AdmitOutcome` tanpa mengubah enum tertutup `Decision`, perintah rilis karantina bertanda tangan Ed25519 *owner* (`ATAGO_QUARANTINE_RELEASE_V1:`), migrasi `0014` (`quarantine_resolutions`, `last_accepted_occurred_at`, `atago.release_quarantined_to_ledger()`), serta penjaga HLC dan jendela sertifikat di `atago-vault-sql`. Seluruh kontrak byte Bagian 4 dan segel `ATAGO_ADMIT_SEAL_V1:` tidak berubah (Asal: `ADR-0039`, `ADR-0111`).
 
 ### 0.1 Apa yang berubah dari v0.4.3
 
@@ -237,7 +238,7 @@ Tanda tangan owner tenant (Ed25519) dihitung atas: UTF-8 "ATAGO_CAP_CERT_V1:" ||
 
 Tipe nilai: `schema` integer, `tenant_id` dan `actor_id` bstr 16 byte, `actions` daftar teks, `not_before` dan `not_after` mikrodetik Unix UTC. Prefix `ATAGO_CAP_CERT_V1:` hanya berlaku pada tanda tangan sertifikat.
 
-Masa berlaku: `not_before <= occurred_at <= not_after`, kedua batas inklusif. Pembandingnya adalah `occurred_at` event, bukan `clock_now`, supaya event offline yang sah tidak ditolak karena telat diproses. Batas `occurred_at` dijaga oleh pemeriksaan drift (#9): pada mode normal berlaku batas 15 menit, sedangkan arah kebijakan ADR-0039 (**diputuskan, belum diimplementasikan**) mengarahkan event offline lama yang melewati jendela normal ke karantina—yang tidak berarti sah atau masuk buku besar—alih-alih ditolak permanen oleh #9. (Asal: ADR-0006, 0039)
+Masa berlaku: `not_before <= occurred_at <= not_after`, kedua batas inklusif. Pembandingnya adalah `occurred_at` event, bukan `clock_now`, supaya event *offline* yang sah tidak ditolak karena telat diproses. Pada `#9`, `occurred_at < 0` dan `occurred_at > clock_now + 15 menit` selalu ditolak `CLOCK_DRIFT`, sedangkan event *offline* masa lalu yang melewati jendela normal (`TimePolicy`/`OfflinePolicy`) diarahkan ke karantina (`#14b`/`#14c`)—yang tidak berarti sah atau masuk buku besar—alih-alih ditolak permanen oleh `#9`. Di sisi klien (`atago-vault-sql`), penulisan event baru juga ditahan bila waktu lokal berada di luar jendela sertifikat `[not_before, not_after]` (Asal: `ADR-0006`, `ADR-0039`, `ADR-0111`).
 
 Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku menghasilkan `FORBIDDEN_CAPABILITY`. Tidak ada kode baru.
 
@@ -288,11 +289,11 @@ Murni. Tanpa SQL, tanpa jaringan, tanpa jam tersembunyi. Jam adalah argumen cloc
 
 Masukan: amplop, publik perangkat, publik aktor, sertifikat kapabilitas mentah (payload CBOR dan tanda tangan owner) beserta kunci publik owner tenant, status perangkat, kepala rantai perangkat, keberadaan induk reversal, clock_now. Untuk event step-up, masukan juga memuat kunci publik approver beserta sertifikat mentah approver. (Asal: ADR-0006; sertifikat dan kunci approver adalah konsekuensi logis ADR-0007, tanpa byte tambahan)
 
-Masukan tambahan (v0.4.2): registri tipe (daftar tipe yang dikenal beserta versi `schema` yang didukung), `tenant_id` dari sesi, dan profil `admit()` (bagian 5.4). Rekaman perangkat memuat kunci publik Ed25519 dan ML-DSA-65. (Asal: 0013, 0021, 0036)
+Masukan tambahan (v0.4.2 & `ADR-0111`): registri tipe (daftar tipe yang dikenal beserta versi `schema` dan `TimePolicy`: `StrictLww` atau `OfflinePos`), `OfflinePolicy` per tenant (`max_normal_age_micros` `15 menit`..`7 hari`, baku `24 jam`; `rollback_tolerance_micros` `0`..`15 menit`, baku `60 detik`), `AdmissionMode` (`Initial { prev_device_occurred_at }` untuk `sync_inbox` atau `PendingReprocess { parked_at_micros }` untuk pemrosesan ulang anak `PENDING_CAUSAL`), `tenant_id` dari sesi, dan profil `admit()` (bagian 5.4). Rekaman perangkat memuat kunci publik Ed25519 dan ML-DSA-65. (Asal: `0013`, `0021`, `0036`, `ADR-0111`)
 
 Sertifikat kapabilitas bukan field yang boleh dikarang event. Ia diterbitkan jalur B, ditandatangani kunci owner tenant (bagian 4.7), dan berisi actor_id, daftar aksi yang diizinkan, dan masa berlaku. admit() memverifikasi sendiri tanda tangan owner pada sertifikat mentah. Sertifikat yang tanda tangannya salah, bertenant salah, atau di luar masa berlaku (`not_before <= occurred_at <= not_after`) menghasilkan REJECT/FORBIDDEN_CAPABILITY. Masa berlaku dibandingkan dengan occurred_at, bukan clock_now. (Asal: ADR-0006)
 
-Hasil admit() adalah enum tertutup Decision: ADMIT_LEDGER, PENDING_CAUSAL, QUARANTINE, atau REJECT dengan satu kode. (Asal: ADR-0005)
+Hasil `admit()` tetap enum tertutup `Decision`: `ADMIT_LEDGER`, `PENDING_CAUSAL`, `QUARANTINE`, atau `REJECT` dengan satu kode (Asal: `ADR-0005`). Pendampingnya `admit_with_outcome(&AdmitInput) -> AdmitOutcome` mengembalikan `decision` beserta `quarantine_reason: Option<QuarantineReason>` (`RevokedOrStaleDevice`, `ClockRollbackSuspected`, `OfflineWindowExceeded`) tanpa mengubah enum tertutup `Decision` maupun label segel `"QUARANTINE"` (Asal: `ADR-0111`).
 
 Urutan, berhenti pada kegagalan pertama:
 
@@ -306,19 +307,21 @@ Urutan, berhenti pada kegagalan pertama:
 | 6 | Ed25519 aktor sah atas preimage yang sama (mode ketat) | REJECT/BAD_ACTOR_SIG |
 | 7 | Perangkat terdaftar pada tenant | REJECT/UNKNOWN_DEVICE |
 | 8 | device_prev_hash menyambung (bagian 4.2 dan 4.6) | REJECT/DEVICE_CHAIN_GAP |
-| 9 | Drift > 15 menit (mode normal); event offline lama melewati jendela normal → karantina (arah kebijakan ADR-0039: **diputuskan, belum diimplementasikan**) | REJECT/CLOCK_DRIFT (mode normal) |
+| 9 | `occurred_at < 0` atau `occurred_at > clock_now + 15 menit`; untuk masa lalu, evaluasi kandidat *rollback* (`AdmissionMode::Initial`) dan batas usia (`TimePolicy`) ke bukti internal tanpa me-`REJECT` event *offline* lama | REJECT/CLOCK_DRIFT |
 | 10 | Jurnal, jika ada, seimbang dan amount > 0 | REJECT/UNBALANCED |
 | 11 | Sertifikat aktor sah (tanda tangan owner, tenant, masa berlaku) dan mencakup aksi tipe ini | REJECT/FORBIDDEN_CAPABILITY |
 | 12 | Tipe step-up tanpa tanda tangan approver yang berkapabilitas approve, atau approver sama dengan aktor | REJECT/STEP_UP_REQUIRED |
-| 13 | Reversal yang induknya belum ada, dari perangkat ACTIVE | PENDING_CAUSAL |
-| 14 | Perangkat REVOKED atau STALE, kripto, jurnal, kapabilitas, dan step-up sudah lulus | QUARANTINE |
+| 13 | Reversal yang induknya belum ada, dari perangkat ACTIVE yang lulus #14a–#14c | PENDING_CAUSAL |
+| 14a | Perangkat REVOKED atau STALE (kripto, jurnal, kapabilitas, dan step-up sudah lulus) | QUARANTINE (`REVOKED_OR_STALE_DEVICE`) |
+| 14b | `occurred_at < prev_device_occurred_at - rollback_tolerance_micros` pada `AdmissionMode::Initial` | QUARANTINE (`CLOCK_ROLLBACK_SUSPECTED`) |
+| 14c | Usia masa lalu melebihi jendela (`15 menit` untuk `StrictLww`, atau `OfflinePolicy.max_normal_age_micros` untuk `OfflinePos`); pada `PendingReprocess`, dihitung terhadap `parked_at_micros` | QUARANTINE (`OFFLINE_WINDOW_EXCEEDED`) |
 | 15 | Lulus | ADMIT_LEDGER |
 
-Urutan eksekusi: 1, 2, 3, 7, 4, 5, 6, 8, 9, 10, 11, 12, 14, 13, 15. Nomor di tabel tidak diubah demi keterbacaan. Rekaman perangkat dicari sebelum #4, karena kunci publik perangkat berasal dari rekaman itu. Perangkat tanpa rekaman, atau dengan rekaman milik perangkat lain, ditolak UNKNOWN_DEVICE (#7) sebelum tanda tangan apa pun diverifikasi. #14 berjalan sebelum #13: perangkat REVOKED atau STALE langsung QUARANTINE tanpa melihat induk reversal. REVOKED dengan kripto rusak tetap REJECT karena #4 sampai #6 berjalan lebih dulu. (Asal: 0027, 0025)
+Urutan eksekusi: 1, 2, 3, 7, 4, 5, 6, 8, 9 (tolak negatif & masa depan > 15 menit; catat kandidat rollback/usia), 10, 11, 12, 14a, 14b, 14c, 13, 15. Nomor di tabel tidak diubah demi keterbacaan. Rekaman perangkat dicari sebelum #4, karena kunci publik perangkat berasal dari rekaman itu. Perangkat tanpa rekaman, atau dengan rekaman milik perangkat lain, ditolak UNKNOWN_DEVICE (#7) sebelum tanda tangan apa pun diverifikasi. #14 berjalan sebelum #13: perangkat REVOKED atau STALE langsung QUARANTINE tanpa melihat induk reversal. REVOKED dengan kripto rusak tetap REJECT karena #4 sampai #6 berjalan lebih dulu. (Asal: 0027, 0025)
 
 occurred_at negatif ditolak oleh #9 sebagai CLOCK_DRIFT, apa pun nilai clock_now. Pengodean preimage tidak memeriksanya. (Asal: ADR-0008, diperjelas oleh ADR-0018) Mode ketat pada #4, #6, serta tanda tangan approver dan sertifikat berasal dari ADR-0008.
 
-Pada pemeriksaan #9, `clock_now` hanya berasal dari waktu server (klien tidak pernah menentukan `clock_now`), dan batas drift 15 menit berlaku pada mode normal. Menurut arah kebijakan ADR-0039 (**diputuskan, belum diimplementasikan**), event offline lama yang kriptografi dan validasi lainnya sah diarahkan ke karantina alih-alih ditolak permanen (`REJECT/CLOCK_DRIFT`), sedangkan event dengan `occurred_at` lebih dari 15 menit di masa depan tetap ditolak `REJECT/CLOCK_DRIFT`; angka jendela offline normal dan posisi karantina usia pada urutan pemeriksaan tetap `TODO(spec)` di bagian 14, dan kode saat ini masih menerapkan batas 15 menit pada semua mode. (Asal: 0039)
+Pada pemeriksaan `#9`, `clock_now` hanya berasal dari waktu server (klien tidak pernah menentukan `clock_now`). `occurred_at < 0` serta `occurred_at > clock_now + 15 menit` (inklusif) selalu ditolak `#9` sebagai `REJECT/CLOCK_DRIFT`. Untuk arah masa lalu pada `TimePolicy::StrictLww` batas normal tetap `15 menit`, sedangkan pada `TimePolicy::OfflinePos` memakai `OfflinePolicy` per tenant (`15 menit`..`7 hari`, baku `24 jam`) tanpa batas atas `REJECT` agar transaksi *offline* berhari-hari tetap masuk karantina dan menjaga rantai perangkat. Kandidat `#14b` (`CLOCK_ROLLBACK_SUSPECTED`, saat `occurred_at < prev_device_occurred_at - rollback_tolerance_micros`) dan `#14c` (`OFFLINE_WINDOW_EXCEEDED`) dievaluasi di `#9` tetapi baru diputuskan setelah `#10`–`#12` dan `#14a`, sehingga event cacat kripto/jurnal/kapabilitas tetap di-`REJECT` dan perangkat `REVOKED`/`STALE` tetap diprioritaskan. Pada `AdmissionMode::PendingReprocess`, batas usia dihitung terhadap `parked_at_micros` dan tidak membandingkan ulang dengan `prev_device_occurred_at` baru. (Asal: `ADR-0039`, `ADR-0111`)
 
 REJECT tidak menulis ledger, karantina, maupun pending. Delta rusak dari perangkat cabut ditolak, bukan dikarantina.
 
@@ -418,6 +421,8 @@ record_* dalam satu transaksi lokal: tulis event, geser kepala perangkat (rumus 
 
 Kebijakan perangkat dan pra-login vault diatur melalui `VaultPlatform` (`Android`, `Ios`, `Windows`), `ProtectionLevel` (`Hardware`, `Software`, `Unavailable`), dan `DevicePasscodeStatus`, dengan ambang RAM minimum tingkat perangkat lunak `1.536 MiB` fisik total dan `256 MiB` tersedia, penolakan *anti-downgrade* KDF pada *pre-flight* sebelum `VaultGate::submit_pin`, panjang minimum PIN baru `6` byte, serta penyimpanan laporan pada berkas metadata pra-login terautentikasi `vault_meta.bin` (44 byte) dan `local_meta` SQLCipher (Asal: `ADR-0060`, `ADR-0065`, `ADR-0104`).
 
+Penjaga jam lokal di klien (`atago-vault-sql`, `ADR-0111` A5): sebelum menandatangani event di `record_signed`, klien mengevaluasi `resolve_local_occurred_at(physical_micros, last_local_occurred_at, cert_window)`. Waktu `< 0` ditolak (`InvalidTimestamp`); bila jam lokal mundur `<= 15 menit` dibanding `local_meta.last_local_occurred_at`, klien memajukan waktu menggunakan HLC monoton `last_local_occurred_at + 1`; bila mundur `> 15 menit`, penulisan ditahan (`LocalClockSkewTooLarge`) dengan panduan netral untuk mencocokkan jam perangkat; dan bila waktu efektif di luar `[cert.not_before, cert.not_after]` (`CertValidityWindow`), penulisan ditolak (`OutsideCertificateWindow`). Nilai `last_local_occurred_at` disimpan secara atomik di `local_meta` pada transaksi yang sama dengan penulisan event.
+
 
 ## 7. Server, inbox, rantai, pending
 
@@ -471,7 +476,7 @@ Skema Langkah 5 (**diimplementasikan**; migrasi `db/migrations/0001..0009.sql` d
 
 - Kepala rantai perangkat di sisi server: `atago.tenant_devices.device_head_hash` (`bytea`, 32 byte, default 32 byte nol). `apply_admitted()` memperbaruinya pada cabang `ADMIT_LEDGER` bersama `tenant_chain_heads`. Perilaku untuk `PENDING_CAUSAL` dan `QUARANTINE` ada di bagian 14. (Asal: 0004, 0074)
 - Keunikan `entry_id` antar-event: `uq_ledger_entries_tenant_entry_id UNIQUE (tenant_id, entry_id)` pada `atago.ledger_entries`, terpisah nama dan definisinya dari `uq_append_only_ledger_tenant_prev_hash UNIQUE (tenant_id, prev_event_hash)`, sehingga worker dapat membedakan keduanya. (Asal: 0040, 0074)
-- Reversal tunggal dan karantina: `uq_ledger_single_reversal_per_parent` pada `atago.append_only_ledger`; `atago.quarantined_deltas` memuat `quarantine_reason` (`REVOKED_OR_STALE_DEVICE` | `DUPLICATE_REVERSAL`), `reversal_of`, dan indeks `idx_quarantined_deltas_tenant_reversal_of`. (Asal: 0041, 0074)
+- Reversal tunggal dan karantina: `uq_ledger_single_reversal_per_parent` pada `atago.append_only_ledger`; `atago.quarantined_deltas` memuat `quarantine_reason` (`REVOKED_OR_STALE_DEVICE` | `DUPLICATE_REVERSAL`, dan sejak migrasi `0014` ditambah `CLOCK_ROLLBACK_SUSPECTED` | `OFFLINE_WINDOW_EXCEEDED`), `reversal_of`, dan indeks `idx_quarantined_deltas_tenant_reversal_of`. (Asal: `0041`, `0074`, `ADR-0111`)
 - Pemisahan proyeksi kasir dan harga pokok (bagian 8.2): `atago.cashier_catalog_projections` (`item_id`, `sku`, `item_name`, `selling_price_minor`, `stock_qty`) dapat dibaca `atago_cashier_reader` dan tidak memuat harga pokok, margin, atau payout. `atago.item_cost_projections` (`cost_price_minor`, `margin_minor`, `payout_minor`) hanya dapat dibaca `atago_owner_reader` dan `atago_auditor`; sesi kasir tidak punya `SELECT` sama sekali pada tabel ini. Keduanya memakai `FORCE ROW LEVEL SECURITY`. (Asal: 0074)
 
 ---
@@ -483,7 +488,8 @@ Skema Langkah 5 (**diimplementasikan**; migrasi `db/migrations/0001..0009.sql` d
 - **Urutan log tolak sebelum `processed_at` (`Bagian 7.3`, U2):** kode tolak ditulis ke log aplikasi (`stdout`, tanpa payload/kunci) sebelum `processed_at` diisi; bila gagal, baris tidak ditandai selesai dan diklaim ulang setelah batas klaim 2 menit, dengan log wajib toleran pencatatan ganda (Asal: `ADR-0085`).
 - **Kontrak `entry_id` ganda & karantina `DUPLICATE_REVERSAL` (`Bagian 7.3`–`7.4`):** larangan *retry* rantai saat `EntryIdCollision` (menahan baris sebagai macet tanpa memicu *retry* rantai) serta eksekusi penyimpanan karantina `DUPLICATE_REVERSAL` di worker telah **diimplementasikan** pada Langkah 6 (Asal: `ADR-0041`, `ADR-0088`).
 - **Pemrosesan ulang kausal, sapuan yatim, & alarm (`Bagian 7.4`):** setelah induk masuk ledger, worker memproses ulang anak pending dengan membaca baris asli dari `sync_inbox`, memanggil `admit()` memakai `device_prev_hash` event pending itu sendiri (aturan K1), lalu memanggil `apply_admitted()` dengan `p_new_device_head = NULL` (kedalaman berjenjang maksimum `8`; `REJECT` ditahan sebagai macet tanpa `RejectLog`). Awal tiap *pass* menyapu hingga `32` pending yatim dengan jeda minimal 2 menit (`SWEEP_RETRY_AFTER_MICROS`) dan mencatat percobaan via `atago.note_pending_attempt()`. Akhir tiap *pass* per tenant mengecek `pending_alarm_max_count` dan `pending_alarm_max_age_secs` di `worker.conf` dan menulis peringatan ke `stderr` hanya saat status berubah (`Normal` <-> `Alarm`) (Asal: `ADR-0078`, `ADR-0087`, `ADR-0108`).
-- **Migrasi `0010`–`0013` (`Bagian 7.5`, U4):** `0010_apply_admitted_device_head.sql` memperbarui `tenant_devices.device_head_hash` untuk `PENDING_CAUSAL` dan `QUARANTINE` dari `p_new_device_head` hanya saat `ROW_COUNT = 1` (`ADR-0083`); `0011_apply_admitted_nullable_device_head.sql` mengizinkan `p_new_device_head` `NULL` khusus pemrosesan ulang event pending tanpa mengubah kepala (`ADR-0078`); `0012_pending_last_attempt.sql` menambah `last_attempt_at_us bigint NULL` dan `atago.note_pending_attempt` (`SECURITY DEFINER`, `GREATEST`, cek sesi tenant) (`ADR-0087`); `0013_apply_admitted_session_tenant.sql` menambah penjagaan `p_tenant_id IS DISTINCT FROM atago.current_tenant()` (`ERRCODE = 'P0001'`) di gerbang paling atas `atago.apply_admitted()` (Asal: `ADR-0109`).
+- **Migrasi `0010`–`0014` (`Bagian 7.5`, U4, `ADR-0111`):** `0010_apply_admitted_device_head.sql` memperbarui `tenant_devices.device_head_hash` untuk `PENDING_CAUSAL` dan `QUARANTINE` dari `p_new_device_head` hanya saat `ROW_COUNT = 1` (`ADR-0083`); `0011_apply_admitted_nullable_device_head.sql` mengizinkan `p_new_device_head` `NULL` khusus pemrosesan ulang event pending tanpa mengubah kepala (`ADR-0078`); `0012_pending_last_attempt.sql` menambah `last_attempt_at_us bigint NULL` dan `atago.note_pending_attempt` (`SECURITY DEFINER`, `GREATEST`, cek sesi tenant) (`ADR-0087`); `0013_apply_admitted_session_tenant.sql` menambah penjagaan `p_tenant_id IS DISTINCT FROM atago.current_tenant()` (`ERRCODE = 'P0001'`) di gerbang paling atas `atago.apply_admitted()` (`ADR-0109`); serta `0014_offline_window_and_quarantine_release.sql` memperluas `CHECK quarantined_deltas.quarantine_reason` dengan `'CLOCK_ROLLBACK_SUSPECTED'` dan `'OFFLINE_WINDOW_EXCEEDED'`, menambah `tenant_devices.last_accepted_occurred_at bigint NULL` (diperbarui monoton via `GREATEST` pada cabang `ADMIT_LEDGER`, `PENDING_CAUSAL`, dan `QUARANTINE`), membuat tabel append-only `atago.quarantine_resolutions` dengan `FORCE ROW LEVEL SECURITY`, dan menyediakan prosedur atomik `SECURITY DEFINER atago.release_quarantined_to_ledger()` (Asal: `ADR-0111`).
+- **Pelepasan karantina bersegel (`Bagian 7.3`–`7.5`, `ADR-0111` A4):** perintah *single* atau *bulk release* dari Jalur B oleh *owner* tenant wajib ditandatangani Ed25519 mode ketat atas preimage `UTF-8 "ATAGO_QUARANTINE_RELEASE_V1:" || CBOR_deterministik({ schema: 1, tenant_id, release_id, actor_id, issued_at, event_ids })` dari aktor berkapabilitas rilis karantina. Setelah antrean `sync_inbox` selesai, worker memproses maksimal `16` event per putaran, memverifikasi tanda tangan *owner* serta memvalidasi ulang kripto, jurnal, kapabilitas, dan status perangkat `#14a` (melewati `#14b`/`#14c`), meminta segel KMS `ATAGO_ADMIT_SEAL_V1:` (`ADMIT_LEDGER`), lalu memanggil `atago.release_quarantined_to_ledger()` tanpa menggeser `tenant_devices.device_head_hash`.
 
 
 ## 8. Orang, laporan, dan produksi
@@ -540,7 +546,9 @@ Vektor emas satu event, termasuk actor_id dan kedua tanda tangan Ed25519, disimp
 | Satu bit payload berubah | BAD_DEVICE_SIG atau BAD_ACTOR_SIG |
 | role = Owner di body, sertifikat tetap kasir | FORBIDDEN_CAPABILITY |
 | Void berisiko tanpa approver | STEP_UP_REQUIRED |
-| Drift 15 menit + 1 µs | CLOCK_DRIFT |
+| Drift > 15 menit ke masa depan (atau masa lalu mode `StrictLww`) | CLOCK_DRIFT |
+| Event offline lama (`OfflinePos`) melewati jendela atau jam mundur melebihi toleransi | QUARANTINE (`OFFLINE_WINDOW_EXCEEDED` / `CLOCK_ROLLBACK_SUSPECTED`) |
+| Pelepasan karantina usia/*rollback* bertanda tangan *owner* bersegel `ADMIT_LEDGER` | ADMIT_LEDGER, `device_head_hash` tetap |
 | Debit tidak sama kredit, atau amount 0 | UNBALANCED |
 | Reversal sebelum induk | PENDING_CAUSAL, lalu masuk setelah induk |
 | REVOKED dan kripto sah | QUARANTINE |
@@ -552,7 +560,7 @@ Vektor emas satu event, termasuk actor_id dan kedua tanda tangan Ed25519, disimp
 | Sesi kasir membaca kolom harga pokok | ditolak atau nol kolom |
 | Idle 5 menit | record gagal sampai buka kunci |
 | Dua worker, satu tenant | satu rantai dari genesis |
-| Jam dimajukan 16 menit (mode normal; arah kebijakan event offline lama ke karantina pada ADR-0039 **diputuskan, belum diimplementasikan**) (Asal: 0039) | ditolak pada mode normal, kepala tidak bergerak |
+| Jam dimajukan 16 menit (arah masa depan atau batas `StrictLww`) (Asal: 0039, ADR-0111) | ditolak `CLOCK_DRIFT`, kepala tidak bergerak |
 
 atago-sim memakai seed deterministik untuk kombinasi di atas, termasuk dua perangkat offline, reversal yang mendahului sale, dan perangkat STALE.
 
@@ -589,7 +597,7 @@ Pembuktian 17 skenario dibagi menurut langkah pembangunan, karena `admit()` murn
 | 14 | Sesi kasir membaca harga pokok | Langkah 5 (**terbukti**) |
 | 15 | Idle 5 menit | Langkah 4 |
 | 16 | Dua worker, satu tenant | Langkah 6 dan 7 | *(Langkah 6 terbukti — Asal: `ADR-0089`/`0090`/`0092`/`0094`)*
-| 17 | Jam dimajukan 16 menit (mode normal) (Asal: 0039) | Langkah 2 (ditolak), Langkah 6 (kepala tidak bergerak) | *(Langkah 6 terbukti — Asal: `ADR-0089`/`0090`/`0092`/`0094`)*
+| 17 | Jam dimajukan 16 menit (arah masa depan / batas `StrictLww`) (Asal: 0039, ADR-0111) | Langkah 2 (ditolak), Langkah 6 (kepala tidak bergerak); skenario tambahan karantina usia/rollback, `PENDING_CAUSAL` memakai `parked_at`, dan pelepasan bersegel terbukti di ADR-0111 | *(Langkah 6 terbukti — Asal: `ADR-0089`/`0090`/`0092`/`0094`/`ADR-0111`)*
 
 ---
 
@@ -672,7 +680,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0036-admit-calls-check-5-and-profile.md` | admit() memanggil #5; AdmitProfile; gerbang produksi | 5, 5.4 | Diratifikasi |
 | `0037-admit-production-corpus-fingerprint.md` | Sidik jari korpus Production | tidak ada | Hanya ADR |
 | `0038-reconcile-sad-v0-4-2.md` | Rekonsiliasi SAD v0.4.2 dengan ADR 0009 sampai 0037 | tidak ada | Hanya ADR |
-| `0039-offline-events-vs-clock-drift.md` | Arah kebijakan event offline lama ke karantina; mode normal #9 tetap 15 menit | 4.7, 5 (#9), 9, 14 | Diratifikasi (arah kebijakan; **diputuskan, belum diimplementasikan**) |
+| `0039-offline-events-vs-clock-drift.md` | Arah kebijakan event offline lama ke karantina; mode normal #9 tetap 15 menit | 4.7, 5 (#9), 9, 14 | Diratifikasi dan diimplementasikan lewat `ADR-0111` (Paket A) |
 | `0040-duplicate-entry-id.md` | `entry_id` ganda dalam satu event ditolak #10 (`UNBALANCED`); unik antar-event di skema dan larangan *retry* rantai di worker | 5.3, 7.3, 7.5, 14 | Diratifikasi (intra-event dan skema diimplementasikan; perilaku worker **diputuskan, belum diimplementasikan**) |
 | `0041-duplicate-and-self-reversal.md` | Reversal ke diri sendiri `MALFORMED`; reversal ganda dikarantina `DUPLICATE_REVERSAL` | 5.1, 7.4, 7.5, 14 | Diratifikasi (butir 3 dan skema butir 1–2 diimplementasikan; perilaku worker butir 1–2 **diputuskan, belum diimplementasikan**) |
 | `0042-implement-duplicate-entry-id-check.md` | Implementasi penolakan `entry_id` ganda dalam satu event (ADR-0040 butir 1) | 5.3 | Hanya ADR |
@@ -720,11 +728,12 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0108-pending-causal-alarm-to-stderr.md` | Ratifikasi/rekonsiliasi Langkah 4 & 6 | Diratifikasi (v0.4.5) |
 | `0109-apply-admitted-explicit-session-tenant-check.md` | Ratifikasi/rekonsiliasi Langkah 4 & 6 | Diratifikasi (v0.4.5) |
 | `0110-reconcile-sad-v0-4-5.md` | Ratifikasi/rekonsiliasi Langkah 4 & 6 | Diratifikasi (v0.4.5) |
+| `0111-offline-window-quarantine-and-release.md` | Jendela offline, karantina usia/rollback, pelepasan karantina bersegel, dan penjaga jam lokal klien (Paket A) | Diratifikasi (v0.4.5, Paket A) |
 
 ## 12. Urutan membangun
 
 1. Vektor emas bagian 4, termasuk hash dengan urutan payload lalu occurred_at.
-2. admit() bagian 5 dan uji bagian 9.
+2. admit() bagian 5 dan uji bagian 9. **Selesai** (sempat dibuka kembali secara terkendali sesuai `ADR-0051` butir 4 untuk implementasi `ADR-0111` Paket A dan kembali **Selesai** setelah seluruh 13 gerbang lulus).
 3. Mesin jurnal tanpa bagan akun.
 4. Vault, kunci aktor, idle lock, tanpa HTTP.
 5. Migrasi skema bagian 7 plus uji role dan uji harga pokok. **Selesai** (ADR-0073, ADR-0074; `db/migrations/0001..0009.sql`).
@@ -758,11 +767,11 @@ Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode
 
 | Butir | Keterangan |
 |---|---|
-| Event offline lama dan #9 | Arah kebijakan telah **diputuskan oleh ADR-0039 (belum diimplementasikan)**: mode normal #9 tetap 15 menit dengan `clock_now` dari server; event offline lama yang kriptografi dan validasinya sah diarahkan ke karantina (bukan `REJECT/CLOCK_DRIFT` permanen), sedangkan `occurred_at` > 15 menit di masa depan tetap `REJECT/CLOCK_DRIFT`. Target desain offline sampai 7 hari dicatat sebagai target, bukan aturan aktif. Masih `TODO(spec)` dan belum boleh diimplementasikan sebelum diputuskan: (1) angka jendela offline normal dan perilaku tepat di batasnya; (2) alasan karantina baru untuk event lama dan bentuk penyimpanannya; (3) pelepasan karantina dan nasib event terkarantina; (4) pencabutan sertifikat sebelum `not_after`; (5) bukti waktu selama offline dan penanganan jam tablet yang dimundurkan; (6) status perangkat saat ini versus status saat `occurred_at`; (7) tablet mati berhari-hari dan sertifikat kedaluwarsa selama offline; (8) pemulihan rantai perangkat setelah `REJECT`; (9) pengamanan penyimpanan lokal; (10) cara `admit()` menerima data *lease* atau batas offline per perangkat; (11) arti "sudah diterima" untuk kepala rantai perangkat bila event dikarantina karena usia; dan (12) posisi karantina usia dalam urutan pemeriksaan agar event rusak tetap di-`REJECT`. (Asal: 0018, 0021, 0039) |
+| Event offline lama dan #9 | **Paket A diimplementasikan oleh `ADR-0111`** (menutup butir #1, #2, #3, #5, #6, #7, #9, #10, #11, dan #12): jendela *offline* normal memakai `TimePolicy` (`StrictLww` `15 menit` vs `OfflinePos` memakai `OfflinePolicy` `15 menit`..`7 hari`, baku `24 jam`, toleransi mundur baku `60 detik`), `#9` hanya me-`REJECT` waktu `< 0` atau `> clock_now + 15 menit`, posisi karantina `#14b` (`CLOCK_ROLLBACK_SUSPECTED`) dan `#14c` (`OFFLINE_WINDOW_EXCEEDED`) dijalankan setelah `#10`–`#12` dan `#14a`, kepala rantai perangkat (`device_head_hash` & `last_accepted_occurred_at`) tetap digeser saat karantina (`0010`/`0014`), `PendingReprocess` memakai `parked_at_micros`, pelepasan karantina usia/rollback memakai perintah bertanda tangan *owner* (`ATAGO_QUARANTINE_RELEASE_V1:`) + `atago.release_quarantined_to_ledger()`, serta klien `atago-vault-sql` menegakkan penjaga HLC dan `CertValidityWindow`. Tersisa `TODO(spec)`: butir **(4)** pencabutan sertifikat sebelum `not_after` (dicatat di baris *Pencabutan sertifikat*) dan butir **(8)** pemulihan rantai perangkat setelah `REJECT` (dipisahkan ke `ADR-0112`). (Asal: `0018`, `0021`, `0039`, `ADR-0111`) |
 | Aktor tak dikenal | Kode saat ini: rekaman aktor yang tidak ada atau tidak cocok menjadi BAD_ACTOR_SIG pada #6. Kode tolak khusus dan status aktor (`actors.status`) belum diputuskan. (Asal: 0029) |
 | Pencabutan sertifikat | Cara pencabutan sebelum `not_after` sampai ke admit() belum diputuskan. Sertifikat dicabut tetap sah sampai `not_after`. (Asal: ADR-0006, 0021) |
 | Reversal | Reversal ke diri sendiri (`reversal_of == event_id`) sudah diputuskan dan diimplementasikan sebagai `REJECT/MALFORMED` (bagian 5.1; ADR-0041 butir 3, ADR-0044). Reversal ganda untuk satu induk dalam satu tenant telah **diputuskan oleh ADR-0041 butir 1–2** dengan eksekusi karantina `DUPLICATE_REVERSAL` di worker **diimplementasikan pada Langkah 6**. Masih `TODO(spec)`: (1) siapa memverifikasi pembalikan arah jurnal induk; (2) penegakan ganda antar-batch dan konkurensi worker lanjutan; dan (3) pelepasan karantina serta nasib reversal `DUPLICATE_REVERSAL` setelah ditinjau. (Asal: 0024, 0041, 0044, 0074) |
-| Pending dan karantina | Pemrosesan ulang kausal (`ADR-0078`), sapuan pending yatim (`ADR-0087`), serta alarm peringatan jumlah/umur pending tertua ke `stderr` saat transisi status (`ADR-0108`) telah **diimplementasikan** pada Langkah 6. Masih `TODO(spec)`: batas keras jumlah event pending per tenant, pelepasan karantina, nasib event terkarantina bila perangkat kembali ACTIVE, status saat ini versus status saat `occurred_at`, batas horizon perangkat STALE, serta alarm khusus baris macet (`U3`). (Asal: 0024, 0025, 0027, 0031, 0078, 0087, 0108) |
+| Pending dan karantina | Pemrosesan ulang kausal (`ADR-0078`), sapuan pending yatim (`ADR-0087`), alarm peringatan jumlah/umur pending tertua ke `stderr` (`ADR-0108`), serta pelepasan karantina usia/rollback bertanda tangan *owner* dan penggunaan status perangkat saat ini (`ADR-0111`, bagian `8.1`) telah **diimplementasikan**. Masih `TODO(spec)`: batas keras jumlah event pending per tenant, pelepasan karantina dan nasib event karantina `REVOKED_OR_STALE_DEVICE` bila perangkat kembali `ACTIVE`, batas horizon perangkat `STALE`, serta alarm khusus baris macet (`U3`). (Asal: `0024`, `0025`, `0027`, `0031`, `0078`, `0087`, `0108`, `ADR-0111`) |
 | `entry_id` ganda | Duplikat `entry_id` di dalam satu event sudah diputuskan dan diimplementasikan sebagai `REJECT/UNBALANCED` pada #10 (bagian 5.3; ADR-0040 butir 1, ADR-0042). Larangan `entry_id` yang sama pada event berbeda dalam satu tenant sudah ditegakkan skema (`uq_ledger_entries_tenant_entry_id`, Langkah 5, ADR-0074) dan larangan *retry* rantai pada worker **diimplementasikan pada Langkah 6** (`ADR-0088`). Masih `TODO(spec)`: hasil akhir bagi event yang bentrok `entry_id` antar-event (`REJECT` di tingkat worker atau karantina). (Asal: 0019, 0040, 0042, 0074, 0088) |
 | Batas ukuran | Ukuran payload, jumlah baris `entries`, ukuran sertifikat, jumlah aksi, panjang teks aksi, dan kedalaman sarang. (Asal: 0010, 0019, 0020, 0021, 0033) |
 | Tipe non-step-up dengan field approver | Sementara diabaikan. Kunci publik approver sama dengan kunci aktor tidak dilarang. (Asal: 0023) |

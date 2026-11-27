@@ -10,8 +10,10 @@ use postgres::{Client, NoTls};
 use crate::batch_ports::SystemClock;
 use crate::file_owner_keys::FileOwnerKeys;
 use crate::openbao_seal_signer::OpenBaoSealSigner;
+use crate::pending_alarm::PendingAlarmTracker;
 use crate::process_batch::{process_batch, BatchDeps};
 use crate::reject_log::WriterRejectLog;
+use crate::round_log::RoundLogger;
 use crate::signer::SealSigner;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
 use crate::test_seal_signer::open_configured_seal_signer;
@@ -442,7 +444,7 @@ fn connect_postgres(db: &DbCliParams) -> Result<Client, BinaryError> {
 pub fn execute_worker<W: Write, L: Write>(
     args: &WorkerCliArgs,
     reject_sink: W,
-    mut round_sink: L,
+    round_sink: L,
 ) -> Result<(), BinaryError> {
     let config_text = std::fs::read_to_string(&args.config_path).map_err(|err| {
         BinaryError::ConfigReadFailed {
@@ -455,6 +457,10 @@ pub fn execute_worker<W: Write, L: Write>(
     let signer = resolve_seal_signer(&config.seal_key_id, args)?;
     let registry = build_type_registry(&config).map_err(BinaryError::ConfigInvalid)?;
     let mut runner = TenantLoopRunner::from_config(&config).map_err(BinaryError::ConfigInvalid)?;
+    let mut round_logger = RoundLogger::new(
+        round_sink,
+        PendingAlarmTracker::new(config.pending_alarm.clone()),
+    );
 
     let mut client = connect_postgres(&args.db)?;
 
@@ -468,8 +474,14 @@ pub fn execute_worker<W: Write, L: Write>(
         log: &reject_log,
     };
 
-    run_mode(&mut runner, &mut client, &deps, &args.mode, &mut round_sink)
-        .map_err(BinaryError::LoopStopped)
+    run_mode(
+        &mut runner,
+        &mut client,
+        &deps,
+        &args.mode,
+        &mut round_logger,
+    )
+    .map_err(BinaryError::LoopStopped)
 }
 
 fn run_mode<W: Write>(
@@ -477,18 +489,16 @@ fn run_mode<W: Write>(
     client: &mut Client,
     deps: &BatchDeps<'_>,
     mode: &RunMode,
-    round_sink: &mut W,
+    round_logger: &mut RoundLogger<W>,
 ) -> Result<(), LoopStopError> {
     let mut run_one = |session: &crate::session::WorkerSession, worker_id: &str| {
         process_batch(client, session, worker_id, deps)
     };
     match mode {
-        RunMode::Once => {
-            crate::round_log::log_once_outcome(runner.run_once(&mut run_one), round_sink)
+        RunMode::Once => round_logger.log_once_outcome(runner.run_once(&mut run_one)),
+        RunMode::Polling => {
+            Err(runner.run_polling_loop(&mut run_one, |round| round_logger.log_round(round)))
         }
-        RunMode::Polling => Err(runner.run_polling_loop(&mut run_one, |round| {
-            crate::round_log::write_round_log(round_sink, round)
-        })),
     }
 }
 

@@ -13,7 +13,7 @@ const TENANT_BYTE: u8 = 0x11;
 const SESSION_BYTE: u8 = 0x22;
 const OTHER_TENANT_BYTE: u8 = 0x44;
 /// The base text has four lines, so a line appended to it is line 5.
-const EXTRA_LINE: usize = 5;
+const EXTRA_LINE: usize = 7;
 
 const BAD_EVENT_TYPES: [&str; 12] = [
     "event_type = other.event schemas=0 step_up=no",
@@ -42,6 +42,8 @@ fn base_lines() -> Vec<String> {
     vec![
         format!("worker_id = {WORKER_ID}"),
         format!("seal_key_id = {SEAL_KEY_ID}"),
+        "pending_alarm_max_count = 10".to_string(),
+        "pending_alarm_max_age_secs = 60".to_string(),
         tenant_line(TENANT_BYTE, SESSION_BYTE),
         "event_type = test.event schemas=1,2 step_up=no".to_string(),
     ]
@@ -59,7 +61,7 @@ fn parse_with_extra(extra: &str) -> Result<WorkerConfig, ConfigError> {
     parse_worker_config(&text_with(&lines))
 }
 
-fn every_error() -> [ConfigError; 13] {
+fn every_error() -> [ConfigError; 15] {
     let line = EXTRA_LINE;
     [
         ConfigError::NoTenants,
@@ -75,6 +77,8 @@ fn every_error() -> [ConfigError; 13] {
         ConfigError::InvalidEventType { line },
         ConfigError::DuplicateEventType { line },
         ConfigError::ReservedEventTypeName { line },
+        ConfigError::MissingPendingAlarmMaxCount,
+        ConfigError::MissingPendingAlarmMaxAgeSecs,
     ]
 }
 
@@ -171,6 +175,8 @@ fn comments_blank_lines_and_extra_spaces_are_ignored() {
         String::new(),
         format!("  worker_id   =   {WORKER_ID}  "),
         format!("seal_key_id={SEAL_KEY_ID}"),
+        "  pending_alarm_max_count  =  10  ".to_string(),
+        "pending_alarm_max_age_secs=60".to_string(),
         "   # a comment".to_string(),
         tenant_line(TENANT_BYTE, SESSION_BYTE),
         "event_type =   test.event    schemas=1,2   step_up=no".to_string(),

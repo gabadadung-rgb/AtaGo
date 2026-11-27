@@ -239,6 +239,8 @@ mod db_binary_tests {
         let cfg_text = format!(
             "worker_id = bin-worker-6g4\n\
              seal_key_id = {SEAL_KEY_ID}\n\
+             pending_alarm_max_count = 10\n\
+             pending_alarm_max_age_secs = 60\n\
              tenant = {} {}\n\
              event_type = sale schemas=1 step_up=no\n",
             hex_lower(&tenant_ok),

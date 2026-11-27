@@ -2,7 +2,9 @@
 //! and no file access.
 
 use atago_admit::config_error::ConfigError;
-use atago_admit::worker_config::{parse_worker_config, EventTypeEntry, TenantEntry, WorkerConfig};
+use atago_admit::worker_config::{
+    parse_worker_config, EventTypeEntry, PendingAlarmThresholds, TenantEntry, WorkerConfig,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -13,7 +15,7 @@ const TENANT_BYTE: u8 = 0x11;
 const SESSION_BYTE: u8 = 0x22;
 const OTHER_SESSION_BYTE: u8 = 0x33;
 /// The base text has four lines, so a line appended to it is line 5.
-const EXTRA_LINE: usize = 5;
+const EXTRA_LINE: usize = 7;
 
 fn hex_id(byte: u8) -> String {
     format!("{byte:02x}").repeat(ID_LEN)
@@ -27,6 +29,8 @@ fn base_lines() -> Vec<String> {
     vec![
         format!("worker_id = {WORKER_ID}"),
         format!("seal_key_id = {SEAL_KEY_ID}"),
+        "pending_alarm_max_count = 10".to_string(),
+        "pending_alarm_max_age_secs = 60".to_string(),
         tenant_line(TENANT_BYTE, SESSION_BYTE),
         "event_type = test.event schemas=1,2 step_up=no".to_string(),
     ]
@@ -54,6 +58,10 @@ fn expected_config() -> WorkerConfig {
     WorkerConfig {
         worker_id: WORKER_ID.to_string(),
         seal_key_id: SEAL_KEY_ID.to_string(),
+        pending_alarm: PendingAlarmThresholds {
+            max_count: 10,
+            max_age_secs: 60,
+        },
         tenants: vec![TenantEntry {
             tenant_id: [TENANT_BYTE; ID_LEN],
             session_id: [SESSION_BYTE; ID_LEN],

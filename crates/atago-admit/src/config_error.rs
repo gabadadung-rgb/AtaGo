@@ -35,6 +35,10 @@ pub enum ConfigError {
     DuplicateEventType { line: usize },
     /// The name `approve` is reserved for the approver capability (ADR-0106).
     ReservedEventTypeName { line: usize },
+    /// No `pending_alarm_max_count` line (ADR-0108).
+    MissingPendingAlarmMaxCount,
+    /// No `pending_alarm_max_age_secs` line (ADR-0108).
+    MissingPendingAlarmMaxAgeSecs,
 }
 
 impl ConfigError {
@@ -53,7 +57,9 @@ impl ConfigError {
             Self::NoTenants
             | Self::NoEventTypes
             | Self::MissingWorkerId
-            | Self::MissingSealKeyId => None,
+            | Self::MissingSealKeyId
+            | Self::MissingPendingAlarmMaxCount
+            | Self::MissingPendingAlarmMaxAgeSecs => None,
         }
     }
 
@@ -72,6 +78,8 @@ impl ConfigError {
             Self::InvalidEventType { .. } => "nilai event_type belum lengkap: nama, schemas=, dan step_up=yes atau step_up=no wajib ada. Proses belum dimulai.",
             Self::DuplicateEventType { .. } => "nama tipe event ini sudah tertulis sebelumnya. Proses belum dimulai.",
             Self::ReservedEventTypeName { .. } => "nama tipe approve dicadangkan untuk hak persetujuan. Proses belum dimulai.",
+            Self::MissingPendingAlarmMaxCount => "Pengaturan pending_alarm_max_count belum ada. Proses belum dimulai.",
+            Self::MissingPendingAlarmMaxAgeSecs => "Pengaturan pending_alarm_max_age_secs belum ada. Proses belum dimulai.",
         }
     }
 }

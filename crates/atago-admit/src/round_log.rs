@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{ErrorKind, Write};
 
 use crate::error::WorkerError;
+use crate::pending_alarm::{AlarmState, AlarmTransition, PendingAlarmTracker};
 use crate::process_batch::{BatchReport, EventReport};
 use crate::process_event::{EventResult, PendingEventReport, PendingResult, StuckReason};
 use crate::reject_log::hex16;
@@ -15,6 +16,10 @@ const KEY_STUCK: &str = "STUCK";
 const KEY_EVICT: &str = "EVICT";
 const KEY_SWEEP_ERROR: &str = "SWEEP_ERROR";
 const KEY_REPROCESS_ERROR: &str = "REPROCESS_ERROR";
+const KEY_PENDING_ALARM: &str = "PENDING_ALARM";
+const KEY_PENDING_ALARM_ERROR: &str = "PENDING_ALARM_ERROR";
+const STATE_ALARM: &str = "alarm";
+const STATE_NORMAL: &str = "normal";
 const SOURCE_EVENT: &str = "event";
 const SOURCE_PENDING: &str = "pending";
 /// Length of a PostgreSQL SQLSTATE code.
@@ -54,8 +59,7 @@ pub fn format_round_lines(round: &RoundReport) -> Vec<String> {
 /// Writes every line and flushes after each one. A failed write or flush is an error.
 pub fn write_round_log<W: Write>(out: &mut W, round: &RoundReport) -> Result<(), RoundLogError> {
     for line in format_round_lines(round) {
-        writeln!(out, "{line}").map_err(write_failed)?;
-        out.flush().map_err(write_failed)?;
+        write_line_flushed(out, &line)?;
     }
     Ok(())
 }
@@ -73,6 +77,92 @@ pub fn log_once_outcome<W: Write>(
             Err(LoopStopError::EvictedInOnceMode { round })
         }
         Err(other) => Err(other),
+    }
+}
+
+/// Stateful round and alarm logger for stderr (ADR-0107, ADR-0108).
+pub struct RoundLogger<W: Write> {
+    out: W,
+    alarm_tracker: PendingAlarmTracker,
+}
+
+impl<W: Write> RoundLogger<W> {
+    /// Creates a logger writing to `out` and tracking `PENDING_CAUSAL` alarm state transitions.
+    pub fn new(out: W, alarm_tracker: PendingAlarmTracker) -> Self {
+        Self { out, alarm_tracker }
+    }
+
+    /// Borrows the underlying output sink.
+    pub fn writer(&self) -> &W {
+        &self.out
+    }
+
+    /// Writes round lines, any non-fatal pending stats errors, and any alarm state transitions,
+    /// flushing after every single line.
+    pub fn log_round(&mut self, round: &RoundReport) -> Result<(), RoundLogError> {
+        for line in format_round_lines(round) {
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        for line in format_pending_stats_errors(round) {
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        for transition in self.alarm_tracker.observe_round(round) {
+            let line = format_alarm_transition(&transition);
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        Ok(())
+    }
+
+    /// `--once` mode: logs the single round (including inside `EvictedInOnceMode`) and its
+    /// alarm transitions, then returns the outcome.
+    pub fn log_once_outcome(
+        &mut self,
+        outcome: Result<RoundReport, LoopStopError>,
+    ) -> Result<(), LoopStopError> {
+        match outcome {
+            Ok(round) => self.log_round(&round).map_err(LoopStopError::from),
+            Err(LoopStopError::EvictedInOnceMode { round }) => {
+                self.log_round(&round).map_err(LoopStopError::from)?;
+                Err(LoopStopError::EvictedInOnceMode { round })
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+fn write_line_flushed<W: Write>(out: &mut W, line: &str) -> Result<(), RoundLogError> {
+    writeln!(out, "{line}").map_err(write_failed)?;
+    out.flush().map_err(write_failed)
+}
+
+fn format_pending_stats_errors(round: &RoundReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for outcome in &round.processed {
+        if let Err(error) = &outcome.report.pending_stats {
+            lines.push(format!(
+                "{KEY_PENDING_ALARM_ERROR} tenant={} reason={}",
+                hex16(&outcome.tenant_id),
+                worker_error_code(error)
+            ));
+        }
+    }
+    lines
+}
+
+fn format_alarm_transition(transition: &AlarmTransition) -> String {
+    let tenant = hex16(&transition.tenant_id);
+    match transition.current {
+        AlarmState::Alarm(trigger) => format!(
+            "{KEY_PENDING_ALARM} tenant={tenant} state={STATE_ALARM} trigger={} count={} oldest_age_secs={}",
+            trigger.as_str(),
+            transition.count,
+            transition.oldest_age_secs
+        ),
+        AlarmState::Normal => format!(
+            "{KEY_PENDING_ALARM} tenant={tenant} state={STATE_NORMAL} count={} oldest_age_secs={}",
+            transition.count,
+            transition.oldest_age_secs
+        ),
     }
 }
 

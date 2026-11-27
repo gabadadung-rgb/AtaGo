@@ -136,6 +136,8 @@ fn live_production_cli_initializes_openbao_signer_before_db_connect() -> TestRes
         format!(
             "worker_id = worker-live-1\n\
              seal_key_id = {key_id}\n\
+             pending_alarm_max_count = 10\n\
+             pending_alarm_max_age_secs = 60\n\
              tenant = 01010101010101010101010101010101 02020202020202020202020202020202\n\
              event_type = sale schemas=1 step_up=no\n"
         ),

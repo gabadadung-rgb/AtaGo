@@ -100,7 +100,7 @@ run_mutant "M3 baris diklaim tanpa event dianggap sepi" "$SRC_LOG" \
 run_mutant "M4 eviction tidak ditulis" "$SRC_LOG" \
   'out.push(format_eviction(eviction));' 'let _ = format_eviction(eviction);'
 run_mutant "M5 flush dihapus" "$SRC_LOG" \
-  'out.flush().map_err(write_failed)?;' 'let _ = &out;'
+  'out.flush().map_err(write_failed)' 'Ok(())'
 run_mutant "M6 galat tulis dibuang" "$SRC_LOG" \
   'writeln!(out, "{line}").map_err(write_failed)?;' 'let _ = writeln!(out, "{line}");'
 run_mutant "M7 cascade tidak ditelusuri" "$SRC_LOG" \

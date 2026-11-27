@@ -35,6 +35,7 @@ pub mod lookup_parent;
 pub mod openbao_seal_signer;
 pub mod outcome;
 pub mod owner_keys;
+pub mod pending_alarm;
 pub mod pending_reprocess;
 pub mod pending_sweep;
 pub mod pg_error;

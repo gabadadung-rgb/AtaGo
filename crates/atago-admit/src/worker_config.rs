@@ -11,6 +11,10 @@ const KEY_WORKER_ID: &str = "worker_id";
 const KEY_SEAL_KEY_ID: &str = "seal_key_id";
 const KEY_TENANT: &str = "tenant";
 const KEY_EVENT_TYPE: &str = "event_type";
+const KEY_PENDING_ALARM_MAX_COUNT: &str = "pending_alarm_max_count";
+const KEY_PENDING_ALARM_MAX_AGE_SECS: &str = "pending_alarm_max_age_secs";
+const MIN_PENDING_ALARM_THRESHOLD: u64 = 1;
+const MICROS_PER_SEC: u64 = 1_000_000;
 const SCHEMAS_PREFIX: &str = "schemas=";
 const STEP_UP_PREFIX: &str = "step_up=";
 const STEP_UP_YES: &str = "yes";
@@ -41,11 +45,19 @@ pub struct EventTypeEntry {
     pub step_up: bool,
 }
 
-/// A configuration that passed every rule of ADR-0100 item 2.
+/// Mandatory thresholds for the `PENDING_CAUSAL` stderr alarm (Step 6H-5b, ADR-0108).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAlarmThresholds {
+    pub max_count: u64,
+    pub max_age_secs: u64,
+}
+
+/// A configuration that passed every rule of ADR-0100 item 2 and ADR-0108.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub worker_id: String,
     pub seal_key_id: String,
+    pub pending_alarm: PendingAlarmThresholds,
     pub tenants: Vec<TenantEntry>,
     pub event_types: Vec<EventTypeEntry>,
 }
@@ -54,6 +66,8 @@ pub struct WorkerConfig {
 struct Builder {
     worker_id: Option<String>,
     seal_key_id: Option<String>,
+    pending_alarm_max_count: Option<u64>,
+    pending_alarm_max_age_secs: Option<u64>,
     tenants: Vec<TenantEntry>,
     event_types: Vec<EventTypeEntry>,
 }
@@ -88,6 +102,12 @@ impl Builder {
     fn finish(self) -> Result<WorkerConfig, ConfigError> {
         let worker_id = self.worker_id.ok_or(ConfigError::MissingWorkerId)?;
         let seal_key_id = self.seal_key_id.ok_or(ConfigError::MissingSealKeyId)?;
+        let max_count = self
+            .pending_alarm_max_count
+            .ok_or(ConfigError::MissingPendingAlarmMaxCount)?;
+        let max_age_secs = self
+            .pending_alarm_max_age_secs
+            .ok_or(ConfigError::MissingPendingAlarmMaxAgeSecs)?;
         if self.tenants.is_empty() {
             return Err(ConfigError::NoTenants);
         }
@@ -97,6 +117,10 @@ impl Builder {
         Ok(WorkerConfig {
             worker_id,
             seal_key_id,
+            pending_alarm: PendingAlarmThresholds {
+                max_count,
+                max_age_secs,
+            },
             tenants: self.tenants,
             event_types: self.event_types,
         })
@@ -129,10 +153,48 @@ fn apply_line(
     match key {
         KEY_WORKER_ID => set_once(&mut builder.worker_id, line, value),
         KEY_SEAL_KEY_ID => set_once(&mut builder.seal_key_id, line, value),
+        KEY_PENDING_ALARM_MAX_COUNT => {
+            set_once_positive_u64(&mut builder.pending_alarm_max_count, line, value)
+        }
+        KEY_PENDING_ALARM_MAX_AGE_SECS => {
+            set_once_age_secs(&mut builder.pending_alarm_max_age_secs, line, value)
+        }
         KEY_TENANT => builder.add_tenant(line, value),
         KEY_EVENT_TYPE => builder.add_event_type(line, value),
         _ => Err(ConfigError::UnknownKey { line }),
     }
+}
+
+fn set_once_positive_u64(
+    slot: &mut Option<u64>,
+    line: usize,
+    value: &str,
+) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(ConfigError::DuplicateKey { line });
+    }
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| ConfigError::InvalidValue { line })?;
+    if parsed < MIN_PENDING_ALARM_THRESHOLD {
+        return Err(ConfigError::InvalidValue { line });
+    }
+    *slot = Some(parsed);
+    Ok(())
+}
+
+fn set_once_age_secs(slot: &mut Option<u64>, line: usize, value: &str) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(ConfigError::DuplicateKey { line });
+    }
+    let mut candidate = None;
+    set_once_positive_u64(&mut candidate, line, value)?;
+    let secs = candidate.ok_or(ConfigError::InvalidValue { line })?;
+    if secs.checked_mul(MICROS_PER_SEC).is_none() {
+        return Err(ConfigError::InvalidValue { line });
+    }
+    *slot = Some(secs);
+    Ok(())
 }
 
 fn set_once(slot: &mut Option<String>, line: usize, value: &str) -> Result<(), ConfigError> {

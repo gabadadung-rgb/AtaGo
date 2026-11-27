@@ -24,6 +24,8 @@ fn valid_worker_conf() -> String {
     [
         "worker_id = worker-cli-test",
         "seal_key_id = seal-cli-1",
+        "pending_alarm_max_count = 10",
+        "pending_alarm_max_age_secs = 60",
         "tenant = 01010101010101010101010101010101 02020202020202020202020202020202",
         "event_type = sale schemas=1 step_up=no",
     ]

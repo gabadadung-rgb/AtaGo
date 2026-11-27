@@ -239,14 +239,14 @@ SQL
 printf '\n=== RUN EXPLICIT WORKER ROLE TEST ===\n'
 # ATAGO_DB_TESTS (opsional, dipisah spasi) membatasi berkas uji, misalnya untuk mutasi
 # (ADR-0089). Tanpa nilai, seluruh daftar berjalan dengan urutan yang sama seperti biasa.
-DEFAULT_DB_TESTS="db_worker db_apply db_lookup db_material db_process db_pending_causal db_pending_sweep db_binary"
+DEFAULT_DB_TESTS="db_worker db_apply db_lookup db_material db_process db_pending_causal db_pending_sweep db_pending_alarm db_binary"
 
 run_db_test() {
     case "$1" in
         db_worker|db_apply|db_lookup|db_material)
             cargo test -p atago-admit --test "$1" -- --ignored --nocapture
             ;;
-        db_process|db_pending_causal|db_pending_sweep)
+        db_process|db_pending_causal|db_pending_sweep|db_pending_alarm)
             cargo test -p atago-admit --test "$1" -- --ignored --nocapture --test-threads=1
             ;;
         db_binary)

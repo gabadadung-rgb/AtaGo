@@ -6,6 +6,7 @@ use std::time::Duration;
 use atago_admit::config_error::ConfigError;
 use atago_admit::constants::POLL_INTERVAL_MS;
 use atago_admit::error::WorkerError;
+use atago_admit::pending_alarm::PendingStats;
 use atago_admit::pending_sweep::SweepReport;
 use atago_admit::process_batch::BatchReport;
 use atago_admit::tenant_loop::{
@@ -23,6 +24,8 @@ fn sample_config() -> Result<WorkerConfig, ConfigError> {
         "\
 worker_id = worker-01
 seal_key_id = seal-k1
+pending_alarm_max_count = 10
+pending_alarm_max_age_secs = 60
 tenant = 11111111111111111111111111111111 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
 tenant = 22222222222222222222222222222222 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 tenant = 33333333333333333333333333333333 c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
@@ -40,6 +43,10 @@ fn empty_report(claimed: usize) -> BatchReport {
             reports: Vec::new(),
             sweep_error: None,
         },
+        pending_stats: Ok(PendingStats {
+            count: 0,
+            oldest_age_micros: None,
+        }),
     }
 }
 

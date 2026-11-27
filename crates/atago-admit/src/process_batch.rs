@@ -17,6 +17,7 @@ use crate::error::WorkerError;
 use crate::inbox::{claim_batch, mark_processed, InboxRow, MarkOutcome};
 use crate::lookup_event::read_event_already_recorded;
 use crate::owner_keys::TrustedOwnerKeys;
+use crate::pending_alarm::{read_pending_stats, PendingStats};
 use crate::pending_reprocess::reprocess_pendings_for;
 use crate::pending_sweep::{sweep_orphan_pendings, SweepReport};
 use crate::process::apply_with_duplicate_reversal_fallback;
@@ -51,6 +52,8 @@ pub struct BatchReport {
     pub events: Vec<EventReport>,
     /// Orphaned pendings swept at the start of the pass (ADR-0087).
     pub sweep: SweepReport,
+    /// Aggregate `PENDING_CAUSAL` count and oldest age for this tenant (ADR-0108).
+    pub pending_stats: Result<PendingStats, WorkerError>,
 }
 
 /// Pendings reprocessed after an `Applied` event, and why that could not run, if it could not.
@@ -81,11 +84,33 @@ pub fn process_batch(
         });
     }
 
+    let pending_stats = collect_pending_stats(client, session, deps.clock)?;
+
     Ok(BatchReport {
         claimed,
         events,
         sweep,
+        pending_stats,
     })
+}
+
+fn collect_pending_stats(
+    client: &mut Client,
+    session: &WorkerSession,
+    clock: &dyn ServerClock,
+) -> Result<Result<PendingStats, WorkerError>, WorkerError> {
+    let now = clock.now_micros()?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let result = read_pending_stats(&mut tx, now);
+    match &result {
+        Ok(_) => tx.commit()?,
+        Err(_) => tx.rollback()?,
+    }
+    match result {
+        Ok(stats) => Ok(Ok(stats)),
+        Err(error) if is_batch_fatal(&error) => Err(error),
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 fn claim_step(

@@ -417,18 +417,16 @@ SESSION_T2='019a1101-0000-7000-8000-000000000202'
 NO_FORCE_DEVICES='ALTER TABLE atago.tenant_devices NO FORCE ROW LEVEL SECURITY;'
 NO_FORCE_QUARANTINE='ALTER TABLE atago.quarantined_deltas NO FORCE ROW LEVEL SECURITY;'
 
-expect_output "sesi tenant 1 menulis ke tenant 2 ditolak" \
-  "does not belong to tenant" "$(iso_call '' "$SESSION_T1")"
-expect_output "tanpa sesi ditolak" \
-  "does not belong to tenant" "$(iso_call '' '')"
+expect_output "sesi tenant 1 menulis ke tenant 2 ditolak oleh gerbang sesi" \
+  "tenant does not match the session" "$(iso_call '' "$SESSION_T1")"
+expect_output "tanpa sesi ditolak oleh gerbang sesi" \
+  "tenant does not match the session" "$(iso_call '' '')"
 expect_output "kontrol positif: sesi tenant 2 diterima" \
   "QUARANTINED" "$(iso_call '' "$SESSION_T2")"
-expect_output "lapis kedua: tanpa FORCE di tenant_devices, INSERT tetap ditahan RLS" \
-  'row-level security policy for table "quarantined_deltas"' \
-  "$(iso_call "$NO_FORCE_DEVICES" "$SESSION_T1")"
-expect_output "sensitivitas: tanpa FORCE di kedua tabel, panggilan lintas tenant lolos" \
-  "QUARANTINED" "$(iso_call "${NO_FORCE_DEVICES} ${NO_FORCE_QUARANTINE}" "$SESSION_T1")"
+expect_output "pertahanan berlapis: tanpa FORCE di kedua tabel, gerbang sesi tetap menolak" \
+  "tenant does not match the session" \
+  "$(iso_call "${NO_FORCE_DEVICES} ${NO_FORCE_QUARANTINE}" "$SESSION_T1")"
 expect_output "FORCE pulih setelah ROLLBACK" \
-  "does not belong to tenant" "$(iso_call '' "$SESSION_T1")"
+  "tenant does not match the session" "$(iso_call '' "$SESSION_T1")"
 
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, dan ADR-0083 lulus)"

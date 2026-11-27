@@ -4,7 +4,7 @@
 set -u
 cd ~/atago || exit 1
 SRC=crates/atago-admit/src
-MIG=db/migrations/0011_apply_admitted_nullable_device_head.sql
+MIG=db/migrations/0013_apply_admitted_session_tenant.sql
 survived=0
 
 run_pure() { cargo test -p atago-admit --test pending_reprocess_pure >/tmp/mut6e.log 2>&1; }

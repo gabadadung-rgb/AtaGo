@@ -354,3 +354,114 @@ fn wrong_seal_is_refused_by_the_database_without_retry() -> TestResult {
     assert_eq!(chain_head(&mut admin, t)?, None);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn apply_admitted_refuses_cross_tenant_and_missing_session() -> TestResult {
+    use atago_core::seal::seal_preimage;
+    use postgres::types::ToSql;
+
+    let tenant_a_tag = 0xD8;
+    let tenant_b_tag = 0xD9;
+    let mut admin = connect_superuser()?;
+    let session_a = seed_fixture(&mut admin, tenant_a_tag)?;
+    let _session_b = seed_fixture(&mut admin, tenant_b_tag)?;
+
+    let mut worker = connect_worker()?;
+    let signer = TestSigner::new();
+    let inbox_b = inbox_row(tenant_b_tag, 1);
+    let rows_b = journal(tenant_b_tag, 1);
+    let entries_json = atago_admit::entries_json::entries_to_json(&rows_b);
+
+    let event_hash = ledger_event_hash(&Hash32::ZERO, &inbox_b);
+    let preimage = seal_preimage(
+        Decision::AdmitLedger,
+        &inbox_b.tenant_id,
+        &atago_core::ids::DeviceId::from_bytes(inbox_b.device_id),
+        &EventId::from_bytes(inbox_b.event_id),
+        &Hash32::ZERO,
+        &event_hash,
+    )
+    .ok_or("seal preimage unavailable")?;
+    let sig = signer.sign_seal(&preimage)?;
+
+    let session_a_bytes: &[u8] = &session_a.session_id;
+    let tenant_b_bytes: &[u8] = &inbox_b.tenant_id;
+    let device_b_bytes: &[u8] = &inbox_b.device_id;
+    let event_b_bytes: &[u8] = &inbox_b.event_id;
+    let decision_str = "ADMIT_LEDGER";
+    let zero_bytes: &[u8] = Hash32::ZERO.as_bytes();
+    let hash_bytes: &[u8] = event_hash.as_bytes();
+    let head_bytes = [0x11_u8; 32];
+    let head_slice: &[u8] = &head_bytes;
+    let payload_slice: &[u8] = &inbox_b.payload;
+    let sig_slice: &[u8] = &sig;
+    let none_bytes: Option<&[u8]> = None;
+    let none_str: Option<&str> = None;
+    let some_entries: Option<&str> = Some(&entries_json);
+    let key_id = signer.key_id();
+
+    let params: &[&(dyn ToSql + Sync)] = &[
+        &tenant_b_bytes,
+        &device_b_bytes,
+        &event_b_bytes,
+        &decision_str,
+        &zero_bytes,
+        &hash_bytes,
+        &head_slice,
+        &inbox_b.occurred_at_us,
+        &payload_slice,
+        &none_bytes,
+        &none_str,
+        &some_entries,
+        &key_id,
+        &sig_slice,
+    ];
+
+    let sql = "SELECT atago.apply_admitted(        encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,         encode($3::bytea, 'hex')::uuid, $4::text, $5::bytea, $6::bytea, $7::bytea,         $8::bigint, $9::bytea, encode($10::bytea, 'hex')::uuid, $11::text,         $12::text::jsonb, $13::text, $14::bytea)";
+
+    // Case 1: active session belongs to tenant A, call targets tenant B with a valid seal for B.
+    let mut tx = worker.transaction()?;
+    tx.query_one(
+        "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+        &[&session_a_bytes],
+    )?;
+    let cross_err = tx
+        .query_one(sql, params)
+        .expect_err("cross-tenant apply_admitted must fail");
+    let db_err = cross_err.as_db_error().ok_or("expected database error")?;
+    assert_eq!(db_err.code().code(), SQLSTATE_RAISE);
+    assert!(
+        db_err
+            .message()
+            .contains("tenant does not match the session"),
+        "unexpected message: {}",
+        db_err.message()
+    );
+    tx.rollback()?;
+
+    // Case 2: role atago_admit without any active session (current_tenant() IS NULL).
+    let mut raw_tx = worker.transaction()?;
+    raw_tx.batch_execute("SET LOCAL app.current_session_id = ''")?;
+    let no_session_err = raw_tx
+        .query_one(sql, params)
+        .expect_err("missing-session apply_admitted must fail");
+    let db_err2 = no_session_err
+        .as_db_error()
+        .ok_or("expected database error")?;
+    assert_eq!(db_err2.code().code(), SQLSTATE_RAISE);
+    assert!(
+        db_err2
+            .message()
+            .contains("tenant does not match the session"),
+        "unexpected message: {}",
+        db_err2.message()
+    );
+    raw_tx.rollback()?;
+
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", tenant_b_tag)?,
+        0
+    );
+    Ok(())
+}

@@ -13,7 +13,15 @@ mod vector_tahap_c;
 #[cfg(feature = "foundation-ed25519")]
 mod vector_tahap_d;
 
-use atago_core::clock_drift_check::{check_time_policy, AdmissionMode, OfflinePolicy};
+use atago_core::capability_check::cert_window_from_cbor;
+use atago_core::cbor::{encode, CborValue};
+use atago_core::clock_drift_check::{
+    check_time_policy, resolve_local_occurred_at, AdmissionMode, CertValidityWindow, OfflinePolicy,
+};
+use atago_core::constants::{
+    KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_SCHEMA, KEY_TENANT_ID,
+    MAX_CLOCK_DRIFT_MICROS,
+};
 use atago_core::decision::{QuarantineReason, RejectCode};
 use atago_core::error::DomainError;
 use atago_core::type_registry::{StepUpPolicy, TimePolicy, TypeRegistry};
@@ -241,4 +249,89 @@ mod admit_flow {
         );
         Ok(())
     }
+}
+
+#[test]
+fn client_clock_guard_enforces_bounds_hlc_and_cert_window() -> Result<(), DomainError> {
+    assert_eq!(
+        CertValidityWindow::new(-1, 100),
+        Err(DomainError::InvalidTimestamp)
+    );
+    assert_eq!(
+        CertValidityWindow::new(200, 100),
+        Err(DomainError::InvalidTimestamp)
+    );
+
+    let win = CertValidityWindow::new(BASE_NOW - DAY, BASE_NOW + DAY)?;
+    assert_eq!(
+        resolve_local_occurred_at(-1, Some(BASE_NOW), win),
+        Err(DomainError::InvalidTimestamp)
+    );
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW, Some(-1), win),
+        Err(DomainError::DatabaseCorrupt)
+    );
+    assert_eq!(resolve_local_occurred_at(BASE_NOW, None, win)?, BASE_NOW);
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW, Some(BASE_NOW), win)?,
+        BASE_NOW + 1
+    );
+
+    let max_rb =
+        i64::try_from(MAX_CLOCK_DRIFT_MICROS).map_err(|_| DomainError::InvalidTimestamp)?;
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW - max_rb, Some(BASE_NOW), win)?,
+        BASE_NOW + 1
+    );
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW - max_rb - 1, Some(BASE_NOW), win),
+        Err(DomainError::LocalClockSkewTooLarge)
+    );
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW - DAY - 1, None, win),
+        Err(DomainError::OutsideCertificateWindow)
+    );
+    assert_eq!(
+        resolve_local_occurred_at(BASE_NOW + DAY, Some(BASE_NOW + DAY), win),
+        Err(DomainError::OutsideCertificateWindow)
+    );
+    assert_eq!(
+        resolve_local_occurred_at(
+            i64::MAX - 1,
+            Some(i64::MAX),
+            CertValidityWindow::new(0, i64::MAX)?
+        ),
+        Err(DomainError::InvalidTimestamp)
+    );
+    assert!(DomainError::LocalClockSkewTooLarge
+        .to_string()
+        .contains("15 menit"));
+    assert!(DomainError::OutsideCertificateWindow
+        .to_string()
+        .contains("sertifikat"));
+    Ok(())
+}
+
+#[test]
+fn cert_window_from_cbor_reads_valid_cert_and_rejects_malformed() -> Result<(), DomainError> {
+    let tid = [0x11_u8; 16];
+    let aid = [0x22_u8; 16];
+    let nb = u64::try_from(BASE_NOW - HOUR).map_err(|_| DomainError::InvalidTimestamp)?;
+    let na = u64::try_from(BASE_NOW + HOUR).map_err(|_| DomainError::InvalidTimestamp)?;
+    let valid_cbor = encode(&CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(1)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&aid)),
+        (KEY_TENANT_ID, CborValue::Bytes(&tid)),
+        (KEY_ACTIONS, CborValue::TextList(vec!["sale"])),
+        (KEY_NOT_BEFORE, CborValue::Uint(nb)),
+        (KEY_NOT_AFTER, CborValue::Uint(na)),
+    ]))?;
+    let w = cert_window_from_cbor(&valid_cbor)?;
+    assert_eq!(w.not_before_micros(), BASE_NOW - HOUR);
+    assert_eq!(w.not_after_micros(), BASE_NOW + HOUR);
+    assert_eq!(
+        cert_window_from_cbor(b"not-cbor"),
+        Err(DomainError::MalformedCbor)
+    );
+    Ok(())
 }

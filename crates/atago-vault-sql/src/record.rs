@@ -7,6 +7,7 @@
 
 use crate::{map_statement_error, push_hex_digit, LocalDb};
 use atago_core::cbor::{encode, CborValue};
+use atago_core::clock_drift_check::{resolve_local_occurred_at, CertValidityWindow};
 use atago_core::constants::{
     CASUAL_PROTECTION_LABEL_ID, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
     KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID, KEY_DEVICE_PREV_HASH, KEY_EVENT_ID, KEY_OCCURRED_AT,
@@ -36,6 +37,7 @@ const META_KEY_PROTECTION_PLATFORM: &str = "protection_platform";
 const META_KEY_PROTECTION_LEVEL: &str = "protection_level";
 const META_KEY_PROTECTION_CASUAL_LABEL: &str = "protection_casual_label";
 const META_KEY_DEVICE_PASSCODE: &str = "device_passcode_status";
+const META_KEY_LAST_LOCAL_OCCURRED_AT: &str = "last_local_occurred_at";
 const OUTBOX_STATUS_PENDING: i64 = 0;
 const OUTBOX_INITIAL_RETRY_COUNT: i64 = 0;
 const HEX_CHARS_PER_BYTE: usize = 2;
@@ -70,6 +72,8 @@ pub struct SignedRecordInput<'a> {
     pub body_cbor: &'a [u8],
     /// Event timestamp in Unix UTC microseconds (no hidden clock, SAD 4.1).
     pub occurred_at_micros: i64,
+    /// Validated local capability certificate window (`not_before..=not_after`, ADR-0111 A5).
+    pub cert_validity: CertValidityWindow,
     /// Optional second-actor approval for risky step-up events (SAD 4.8).
     pub step_up: Option<StepUpApproval<'a>>,
 }
@@ -249,9 +253,10 @@ pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Ac
     actor_signer: &A,
     entropy: &mut dyn EntropyPort,
     input: &SignedRecordInput<'_>,
-) -> Result<(), DomainError> {
-    let occurred_at_u64 =
-        u64::try_from(input.occurred_at_micros).map_err(|_| DomainError::InvalidTimestamp)?;
+) -> Result<i64, DomainError> {
+    if input.occurred_at_micros < 0 {
+        return Err(DomainError::InvalidTimestamp);
+    }
     let actor_id = actor_signer.actor_id();
     validate_step_up_actor(&actor_id, input.step_up.as_ref())?;
     let payload_cbor =
@@ -264,13 +269,40 @@ pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Ac
         return Err(DomainError::LocalDeviceIdMismatch);
     }
     verify_tx_device_id(&tx, &device_id)?;
-    let prev_head = read_stored_head(&tx)?;
+    let effective_occurred_at = sign_and_commit_event(
+        &tx,
+        device_signer,
+        mldsa_signer,
+        actor_signer,
+        entropy,
+        input,
+        &payload_cbor,
+    )?;
+    tx.commit().map_err(map_statement_error)?;
+    Ok(effective_occurred_at)
+}
+
+fn sign_and_commit_event<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
+    tx: &Transaction<'_>,
+    device_signer: &D,
+    mldsa_signer: &M,
+    actor_signer: &A,
+    entropy: &mut dyn EntropyPort,
+    input: &SignedRecordInput<'_>,
+    payload_cbor: &[u8],
+) -> Result<i64, DomainError> {
+    let device_id = device_signer.device_id();
+    let prev_head = read_stored_head(tx)?;
+    let last_local = read_last_local_occurred_at(tx)?;
+    let effective =
+        resolve_local_occurred_at(input.occurred_at_micros, last_local, input.cert_validity)?;
+    let occurred_at_u64 = u64::try_from(effective).map_err(|_| DomainError::InvalidTimestamp)?;
     let preimage = device_preimage(
         &device_id,
         &input.event_id,
         &prev_head,
-        input.occurred_at_micros,
-        &payload_cbor,
+        effective,
+        payload_cbor,
     );
     let next_head_hex = encode_hex_lower(next_device_head(&preimage)?.as_bytes());
     let sigs = sign_all(
@@ -286,17 +318,17 @@ pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Ac
         &device_id,
         &prev_head,
         occurred_at_u64,
-        &payload_cbor,
+        payload_cbor,
         &sigs,
     )?;
     commit_records(
-        &tx,
+        tx,
         &input.event_id,
         &envelope_cbor,
-        input.occurred_at_micros,
+        effective,
         &next_head_hex,
     )?;
-    tx.commit().map_err(map_statement_error)
+    Ok(effective)
 }
 
 fn commit_records(
@@ -308,7 +340,32 @@ fn commit_records(
 ) -> Result<(), DomainError> {
     insert_event(tx, event_id, envelope_cbor, created_at_micros)?;
     upsert_meta(tx, META_KEY_DEVICE_HEAD, next_head_hex)?;
+    let hwm = created_at_micros.to_string();
+    upsert_meta(tx, META_KEY_LAST_LOCAL_OCCURRED_AT, &hwm)?;
     insert_outbox(tx, event_id)
+}
+
+pub(crate) fn read_db_last_local_occurred_at(db: &LocalDb) -> Result<Option<i64>, DomainError> {
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let val = read_last_local_occurred_at(&tx)?;
+    tx.commit().map_err(map_statement_error)?;
+    Ok(val)
+}
+
+fn read_last_local_occurred_at(tx: &Transaction<'_>) -> Result<Option<i64>, DomainError> {
+    match read_meta_text(tx, META_KEY_LAST_LOCAL_OCCURRED_AT)? {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = text
+                .parse::<i64>()
+                .map_err(|_| DomainError::DatabaseCorrupt)?;
+            if parsed < 0 {
+                return Err(DomainError::DatabaseCorrupt);
+            }
+            Ok(Some(parsed))
+        }
+    }
 }
 
 fn validate_step_up_actor(

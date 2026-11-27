@@ -7,6 +7,7 @@
 //! (SAD section 5, CLAUDE.md 5.3).
 
 use crate::cbor::{decode_deterministic, CborValue};
+use crate::clock_drift_check::CertValidityWindow;
 use crate::constants::{
     CAP_CERT_ROOT_KEY_COUNT, CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX,
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE,
@@ -86,7 +87,9 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::ProtectionDowngradeRejected
         | DomainError::InvalidVaultMeta
         | DomainError::InvalidOfflinePolicy
-        | DomainError::EmptyReleaseEventList => FORBIDDEN,
+        | DomainError::EmptyReleaseEventList
+        | DomainError::OutsideCertificateWindow
+        | DomainError::LocalClockSkewTooLarge => FORBIDDEN,
     }
 }
 
@@ -224,4 +227,11 @@ pub fn check_capability(
         required_action(view.event_type),
         occurred_at,
     )
+}
+
+/// Extracts the validated `(not_before..=not_after)` window from a deterministic CBOR
+/// capability certificate for client-side clock checks (ADR-0111 A5).
+pub fn cert_window_from_cbor(cert_bytes: &[u8]) -> Result<CertValidityWindow, DomainError> {
+    let cert = parse_cert(cert_bytes).map_err(|_| DomainError::MalformedCbor)?;
+    CertValidityWindow::new(cert.not_before, cert.not_after)
 }

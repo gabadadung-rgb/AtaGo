@@ -21,8 +21,8 @@ use atago_core::vault_unlock::VaultSessionPort;
 
 use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
-    load_or_provision_mldsa_signer, read_protection_report, record_signed, SignedRecordInput,
-    StoredProtectionReport,
+    load_or_provision_mldsa_signer, read_db_last_local_occurred_at, read_protection_report,
+    record_signed, SignedRecordInput, StoredProtectionReport,
 };
 use crate::LocalDb;
 
@@ -167,7 +167,7 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         entropy: &mut dyn EntropyPort,
         now: MonotonicMicros,
         input: &SignedRecordInput<'_>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<i64, DomainError> {
         if session.take_key_wipe_request() {
             self.purge_secrets();
             return Err(DomainError::VaultLocked);
@@ -192,11 +192,17 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         if mldsa.device_id() != self.device_id {
             return Err(DomainError::LocalDeviceIdMismatch);
         }
-        record_signed(db, device_signer, mldsa, actor, entropy, input)?;
+        let occurred_at = record_signed(db, device_signer, mldsa, actor, entropy, input)?;
         if session.touch(now).is_err() {
             self.purge_secrets();
         }
-        Ok(())
+        Ok(occurred_at)
+    }
+
+    /// Reads the persisted local HLC high-water mark from `local_meta`.
+    pub fn last_local_occurred_at(&self) -> Result<Option<i64>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_db_last_local_occurred_at(db)
     }
 
     /// Effective lock state. Drops DB connection, actor key, and ML-DSA-65 key when locked.

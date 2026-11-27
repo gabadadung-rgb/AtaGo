@@ -149,7 +149,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::ProtectionDowngradeRejected
         | DomainError::InvalidVaultMeta
         | DomainError::InvalidOfflinePolicy
-        | DomainError::EmptyReleaseEventList => RejectCode::Malformed,
+        | DomainError::EmptyReleaseEventList
+        | DomainError::OutsideCertificateWindow
+        | DomainError::LocalClockSkewTooLarge => RejectCode::Malformed,
     }
 }
 

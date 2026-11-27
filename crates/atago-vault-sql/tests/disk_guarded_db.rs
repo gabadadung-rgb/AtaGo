@@ -6,6 +6,7 @@ mod common;
 
 use std::path::PathBuf;
 
+use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
     CASUAL_PROTECTION_LABEL_ID, IDLE_LOCK_TIMEOUT_SECS, KDF_SECRET_LEN, VAULT_DEK_LEN,
 };
@@ -166,6 +167,7 @@ fn disk_vault_and_guarded_db_persist_report_record_events_and_wipe_on_five_wrong
         event_type: "sale.recorded",
         body_cbor: &body,
         occurred_at_micros: 1_700_000_000_000_000,
+        cert_validity: CertValidityWindow::new(0, 1_800_000_000_000_000).expect("valid window"),
         step_up: None,
     };
     guarded

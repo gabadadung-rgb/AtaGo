@@ -102,6 +102,10 @@ pub enum DomainError {
     InvalidOfflinePolicy,
     /// Quarantine release command contains no event IDs (ADR-0111 A4.3).
     EmptyReleaseEventList,
+    /// Event timestamp falls outside the local capability certificate validity window (ADR-0111 A5).
+    OutsideCertificateWindow,
+    /// Local device clock rolled back more than 15 minutes behind the last recorded event (ADR-0111 A5).
+    LocalClockSkewTooLarge,
 }
 
 impl fmt::Display for DomainError {
@@ -271,6 +275,14 @@ impl fmt::Display for DomainError {
             Self::EmptyReleaseEventList => write!(
                 f,
                 "Daftar transaksi yang akan dilepas dari karantina masih kosong."
+            ),
+            Self::OutsideCertificateWindow => write!(
+                f,
+                "Waktu transaksi berada di luar masa berlaku sertifikat akses perangkat ini, sehingga belum dapat dicatat. Silakan perbarui atau perpanjang sertifikat melalui pemilik usaha."
+            ),
+            Self::LocalClockSkewTooLarge => write!(
+                f,
+                "Jam perangkat tercatat mundur lebih dari 15 menit dari transaksi terakhir, sehingga pencatatan ditahan sementara. Silakan cocokkan tanggal dan waktu perangkat lalu coba lagi."
             ),
         }
     }

@@ -10,14 +10,15 @@ use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::DecideInput;
+use atago_core::capability_check::cert_window_from_cbor;
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
-use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
+use atago_core::clock_drift_check::{AdmissionMode, CertValidityWindow, OfflinePolicy};
 use atago_core::constants::{
     CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX, ED25519_SEED_LEN, ED25519_SIG_LEN,
     KEY_ACTIONS, KEY_ACTOR_ID, KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID, KEY_DEVICE_PREV_HASH,
     KEY_EVENT_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_OCCURRED_AT, KEY_PAYLOAD, KEY_SCHEMA,
     KEY_SIG_ACTOR_ED25519, KEY_SIG_APPROVER_ED25519, KEY_SIG_ED25519, KEY_SIG_MLDSA65,
-    KEY_TENANT_ID, MLDSA65_SEED_LEN, MLDSA65_SIG_LEN, UUID_LEN,
+    KEY_TENANT_ID, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SEED_LEN, MLDSA65_SIG_LEN, UUID_LEN,
 };
 use atago_core::decision::{Decision, RejectCode};
 use atago_core::device_head::next_device_head;
@@ -45,12 +46,16 @@ use common::{
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 use zeroize::Zeroizing;
 
+fn test_cert_window() -> CertValidityWindow {
+    CertValidityWindow::new(0, OCCURRED_AT_MICROS + 365 * 24 * 60 * 60 * 1_000_000).unwrap()
+}
+
 fn rec_sale<M: DeviceMldsaSignerPort>(
     g: &mut GuardedDb<SoftwareEd25519ActorSigner, M>,
     s: &mut VaultSession<MemStore>,
     now: MonotonicMicros,
     event_byte: u8,
-) -> Result<(), DomainError> {
+) -> Result<i64, DomainError> {
     let actor = actor_signer();
     let body = sale_body_cbor(&actor.actor_id(), 25_000);
     let input = SignedRecordInput {
@@ -59,6 +64,7 @@ fn rec_sale<M: DeviceMldsaSignerPort>(
         event_type: "sale",
         body_cbor: &body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     let mut ent = TestEntropy(event_byte);
@@ -229,6 +235,7 @@ fn step_up_event_records_verifiable_approver_signature() {
         event_type: "void_sale",
         body_cbor: &body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: Some(StepUpApproval {
             approver_signer: &approver,
         }),
@@ -286,6 +293,7 @@ fn same_actor_and_approver_is_rejected() {
         event_type: "void_sale",
         body_cbor: &body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: Some(StepUpApproval {
             approver_signer: &same,
         }),
@@ -343,6 +351,7 @@ fn device_id_mismatch_is_refused() {
         event_type: "sale",
         body_cbor: &body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     let mut ent = TestEntropy(7);
@@ -393,6 +402,7 @@ fn body_actor_mismatch_and_forbidden_keys_are_rejected() {
         event_type: "sale",
         body_cbor: &other_actor_body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     let mut ent = TestEntropy(19);
@@ -412,6 +422,7 @@ fn body_actor_mismatch_and_forbidden_keys_are_rejected() {
         event_type: "sale",
         body_cbor: &forbidden_body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     assert_eq!(
@@ -445,6 +456,7 @@ fn negative_timestamp_is_rejected() {
         event_type: "sale",
         body_cbor: &body,
         occurred_at_micros: -1,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     let mut ent = TestEntropy(29);
@@ -856,7 +868,8 @@ fn dek_wrapped_mldsa_survives_idle_lock_and_fails_closed_if_blob_missing() {
         .unwrap();
     assert_eq!(g.mldsa_public_key(), Some(pub_initial));
 
-    rec_sale(&mut g, &mut s, t(TIMEOUT_MICROS + 11), 0x12).unwrap();
+    let occurred2 = rec_sale(&mut g, &mut s, t(TIMEOUT_MICROS + 11), 0x12).unwrap();
+    assert_eq!(occurred2, OCCURRED_AT_MICROS + 1);
     let raw2 = stored_envelope_cbor(&tmp, 0x12);
     let CborValue::Map(e2) = decode_deterministic(&raw2).unwrap() else {
         panic!("expected map");
@@ -879,7 +892,7 @@ fn dek_wrapped_mldsa_survives_idle_lock_and_fails_closed_if_blob_missing() {
         &dev.device_id(),
         &EventId::from_bytes([0x12; UUID_LEN]),
         &head1,
-        OCCURRED_AT_MICROS,
+        occurred2,
         find_bytes(&e2, KEY_PAYLOAD),
     );
     let mldsa_sig2: [u8; MLDSA65_SIG_LEN] = find_bytes(&e2, KEY_SIG_MLDSA65).try_into().unwrap();
@@ -926,6 +939,7 @@ fn entropy_failure_during_mldsa_signing_rolls_back_atomically() {
         event_type: "sale",
         body_cbor: &body,
         occurred_at_micros: OCCURRED_AT_MICROS,
+        cert_validity: test_cert_window(),
         step_up: None,
     };
     let mut failing = FailingEntropy;
@@ -935,4 +949,243 @@ fn entropy_failure_during_mldsa_signing_rolls_back_atomically() {
     );
     assert_nothing_written(&tmp);
     assert_eq!(stored_head(&tmp), None);
+}
+
+// 17. Local clock guard rejects events outside the capability certificate window atomically.
+#[test]
+fn local_clock_guard_enforces_certificate_window_bounds() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("certwin");
+    let dev = device_signer();
+    let mut g = GuardedDb::open(
+        &tmp.0,
+        &mut s,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    let win = CertValidityWindow::new(OCCURRED_AT_MICROS, OCCURRED_AT_MICROS + 10_000).unwrap();
+    let body = sale_body_cbor(&actor_signer().actor_id(), 15_000);
+    let mut ent = TestEntropy(77);
+
+    let too_early = SignedRecordInput {
+        event_id: EventId::from_bytes([0xA1; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: OCCURRED_AT_MICROS - 1,
+        cert_validity: win,
+        step_up: None,
+    };
+    assert_eq!(
+        g.record(&mut s, &dev, &mut ent, t(1), &too_early),
+        Err(DomainError::OutsideCertificateWindow)
+    );
+    assert_nothing_written(&tmp);
+    assert_eq!(g.last_local_occurred_at().unwrap(), None);
+
+    let too_late = SignedRecordInput {
+        event_id: EventId::from_bytes([0xA2; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: OCCURRED_AT_MICROS + 10_001,
+        cert_validity: win,
+        step_up: None,
+    };
+    assert_eq!(
+        g.record(&mut s, &dev, &mut ent, t(2), &too_late),
+        Err(DomainError::OutsideCertificateWindow)
+    );
+    assert_nothing_written(&tmp);
+
+    let at_end = SignedRecordInput {
+        event_id: EventId::from_bytes([0xA3; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: OCCURRED_AT_MICROS + 10_000,
+        cert_validity: win,
+        step_up: None,
+    };
+    assert_eq!(
+        g.record(&mut s, &dev, &mut ent, t(3), &at_end).unwrap(),
+        OCCURRED_AT_MICROS + 10_000
+    );
+    let hlc_over = SignedRecordInput {
+        event_id: EventId::from_bytes([0xA4; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: OCCURRED_AT_MICROS + 10_000,
+        cert_validity: win,
+        step_up: None,
+    };
+    assert_eq!(
+        g.record(&mut s, &dev, &mut ent, t(4), &hlc_over),
+        Err(DomainError::OutsideCertificateWindow)
+    );
+    assert_eq!(count_rows(&tmp, "local_events"), "1");
+    assert_eq!(
+        g.last_local_occurred_at().unwrap(),
+        Some(OCCURRED_AT_MICROS + 10_000)
+    );
+}
+
+// 18. HLC advances monotonically for <=15m clock rollback and holds writes for >15m rollback.
+#[test]
+fn local_clock_hlc_handles_rollback_within_15m_and_blocks_over_15m() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("hlcguard");
+    let dev = device_signer();
+    let mut g = GuardedDb::open(
+        &tmp.0,
+        &mut s,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    let t1 = rec_sale(&mut g, &mut s, t(1), 0xB1).unwrap();
+    assert_eq!(t1, OCCURRED_AT_MICROS);
+    assert_eq!(g.last_local_occurred_at().unwrap(), Some(t1));
+
+    let drift_i64 = i64::try_from(MAX_CLOCK_DRIFT_MICROS).unwrap();
+    let body = sale_body_cbor(&actor_signer().actor_id(), 30_000);
+    let mut ent = TestEntropy(88);
+    let rollback_15m = SignedRecordInput {
+        event_id: EventId::from_bytes([0xB2; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: t1 - drift_i64,
+        cert_validity: test_cert_window(),
+        step_up: None,
+    };
+    let t2 = g
+        .record(&mut s, &dev, &mut ent, t(2), &rollback_15m)
+        .unwrap();
+    assert_eq!(t2, t1 + 1);
+    assert_eq!(g.last_local_occurred_at().unwrap(), Some(t2));
+    let raw2 = stored_envelope_cbor(&tmp, 0xB2);
+    let CborValue::Map(e2) = decode_deterministic(&raw2).unwrap() else {
+        panic!("expected map");
+    };
+    assert_eq!(find_uint(&e2, KEY_OCCURRED_AT), u64::try_from(t2).unwrap());
+
+    let head_before = stored_head(&tmp);
+    let too_far_back = SignedRecordInput {
+        event_id: EventId::from_bytes([0xB3; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: t2 - drift_i64 - 1,
+        cert_validity: test_cert_window(),
+        step_up: None,
+    };
+    let err = g
+        .record(&mut s, &dev, &mut ent, t(3), &too_far_back)
+        .unwrap_err();
+    assert_eq!(err, DomainError::LocalClockSkewTooLarge);
+    let msg = err.to_string();
+    assert!(msg.contains("15 menit") && msg.contains("cocokkan"));
+    assert_eq!(count_rows(&tmp, "local_events"), "2");
+    assert_eq!(count_rows(&tmp, "sync_outbox"), "2");
+    assert_eq!(stored_head(&tmp), head_before);
+    assert_eq!(g.last_local_occurred_at().unwrap(), Some(t2));
+}
+
+// 19. Corrupt or negative last_local_occurred_at in local_meta fails closed.
+#[test]
+fn damaged_last_local_occurred_at_fails_closed() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("badhlc");
+    let dev = device_signer();
+    let mut g = GuardedDb::open(
+        &tmp.0,
+        &mut s,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    for bad in ["not-an-integer", "-1"] {
+        raw_execute(
+            &tmp,
+            &format!(
+                "INSERT OR REPLACE INTO local_meta(key, value) VALUES ('last_local_occurred_at', '{bad}')"
+            ),
+        );
+        assert_eq!(
+            g.last_local_occurred_at(),
+            Err(DomainError::DatabaseCorrupt)
+        );
+        assert_eq!(
+            rec_sale(&mut g, &mut s, t(1), 0xC1),
+            Err(DomainError::DatabaseCorrupt)
+        );
+        assert_nothing_written(&tmp);
+    }
+}
+
+// 20. Certificate CBOR parser feeds GuardedDb::record window accurately.
+#[test]
+fn cert_window_from_cbor_drives_guarded_record() {
+    let fx = fixture().unwrap();
+    let mut s = fx.unlocked_session().unwrap();
+    let tmp = TempDb::new("cborcertwin");
+    let dev = device_signer();
+    let act = actor_signer();
+    let mut g = GuardedDb::open(
+        &tmp.0,
+        &mut s,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    let tenant_id = [TENANT_BYTE; UUID_LEN];
+    let cert_bytes = encode(&CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(CAP_CERT_SCHEMA_VERSION)),
+        (KEY_ACTOR_ID, CborValue::Bytes(act.actor_id().as_bytes())),
+        (KEY_TENANT_ID, CborValue::Bytes(&tenant_id)),
+        (KEY_ACTIONS, CborValue::TextList(vec!["sale"])),
+        (
+            KEY_NOT_BEFORE,
+            CborValue::Uint(u64::try_from(OCCURRED_AT_MICROS).unwrap()),
+        ),
+        (
+            KEY_NOT_AFTER,
+            CborValue::Uint(u64::try_from(OCCURRED_AT_MICROS + 5_000).unwrap()),
+        ),
+    ]))
+    .unwrap();
+    let win = cert_window_from_cbor(&cert_bytes).unwrap();
+    let body = sale_body_cbor(&act.actor_id(), 10_000);
+    let mut ent = TestEntropy(99);
+    let inside = SignedRecordInput {
+        event_id: EventId::from_bytes([0xD1; UUID_LEN]),
+        schema: 1,
+        event_type: "sale",
+        body_cbor: &body,
+        occurred_at_micros: OCCURRED_AT_MICROS + 5_000,
+        cert_validity: win,
+        step_up: None,
+    };
+    assert_eq!(
+        g.record(&mut s, &dev, &mut ent, t(1), &inside).unwrap(),
+        OCCURRED_AT_MICROS + 5_000
+    );
 }

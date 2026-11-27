@@ -127,3 +127,63 @@ pub fn check_time_policy(
     }
     Ok(None)
 }
+
+/// Validated inclusive validity window (`not_before..=not_after`) for client clock checks (ADR-0111 A5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertValidityWindow {
+    not_before_micros: i64,
+    not_after_micros: i64,
+}
+
+impl CertValidityWindow {
+    pub fn new(not_before_micros: i64, not_after_micros: i64) -> Result<Self, DomainError> {
+        if not_before_micros < 0 || not_after_micros < 0 || not_before_micros > not_after_micros {
+            return Err(DomainError::InvalidTimestamp);
+        }
+        Ok(Self {
+            not_before_micros,
+            not_after_micros,
+        })
+    }
+
+    pub const fn not_before_micros(self) -> i64 {
+        self.not_before_micros
+    }
+
+    pub const fn not_after_micros(self) -> i64 {
+        self.not_after_micros
+    }
+
+    pub const fn contains(self, occurred_at_micros: i64) -> bool {
+        occurred_at_micros >= self.not_before_micros && occurred_at_micros <= self.not_after_micros
+    }
+}
+
+/// Guards local event timestamps before signing (ADR-0111 A5).
+///
+/// Rejects negative timestamps, applies monotonic HLC (`last_local + 1`) when the local clock
+/// rolls back at most `MAX_CLOCK_DRIFT_MICROS` (15 minutes), refuses rollbacks beyond 15 minutes,
+/// and validates the resulting timestamp against `cert_window`.
+pub fn resolve_local_occurred_at(
+    physical_micros: i64,
+    last_local_micros: Option<i64>,
+    cert_window: CertValidityWindow,
+) -> Result<i64, DomainError> {
+    if physical_micros < 0 {
+        return Err(DomainError::InvalidTimestamp);
+    }
+    let effective = match last_local_micros {
+        Some(last) if last < 0 => return Err(DomainError::DatabaseCorrupt),
+        Some(last) if physical_micros <= last => {
+            if last.abs_diff(physical_micros) > MAX_CLOCK_DRIFT_MICROS {
+                return Err(DomainError::LocalClockSkewTooLarge);
+            }
+            last.checked_add(1).ok_or(DomainError::InvalidTimestamp)?
+        }
+        Some(_) | None => physical_micros,
+    };
+    if !cert_window.contains(effective) {
+        return Err(DomainError::OutsideCertificateWindow);
+    }
+    Ok(effective)
+}

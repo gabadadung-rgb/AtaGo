@@ -22,6 +22,7 @@ use atago_admit::process_batch::{process_batch, BatchDeps};
 use atago_admit::process_event::{Completion, EventResult, PendingResult, StuckReason};
 use atago_admit::session::WorkerSession;
 use atago_admit::signer::SealSigner;
+use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::decision::{Decision, RejectCode};
 use atago_core::device_head::next_device_head;
 use atago_core::ids::{DeviceId, EventId, Hash32};
@@ -357,6 +358,7 @@ impl Harness {
             registry: &self.registry,
             clock: &self.clock,
             log: &self.log,
+            offline_policy: OfflinePolicy::default(),
         }
     }
 
@@ -458,6 +460,13 @@ fn park_r91(
         other => return Err(format!("R91 was not parked: {other:?}").into()),
     }
     assert_eq!(count_rows(admin, "pending_causal_events")?, 1);
+    let parked_us = h.clock.0.get();
+    let tid: &[u8] = &inbox.tenant_id;
+    let eid: &[u8] = &inbox.event_id;
+    admin.execute(
+        "UPDATE atago.pending_causal_events          SET parked_at = (TIMESTAMPTZ 'epoch' + ($3::bigint * INTERVAL '1 microsecond'))          WHERE tenant_id = encode($1::bytea, 'hex')::uuid            AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&tid, &eid, &parked_us],
+    )?;
     Ok(inbox)
 }
 
@@ -566,7 +575,7 @@ fn a_reject_on_reprocess_is_stuck_and_keeps_the_pending() -> TestResult {
 
     h.clock
         .0
-        .set(production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US);
+        .set(production_fixture::OCCURRED_AT_US - SIXTEEN_MINUTES_AND_ONE_US);
     let reports = reprocess_pendings_for(&mut worker, &session, &h.deps(), &parent_id()?, 0)?;
 
     assert_eq!(reports.len(), 1);
@@ -919,7 +928,8 @@ fn a_stuck_orphan_is_marked_and_then_left_alone_until_the_cooldown_passes() -> T
     park_r91(&mut admin, &mut worker, &session, &h)?;
     seed_ledger_event(&mut admin, &mut worker, &session, &h, parent_id()?, None, 4)?;
 
-    let t0 = production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US;
+    let t0 =
+        production_fixture::OCCURRED_AT_US - SIXTEEN_MINUTES_AND_ONE_US - SWEEP_RETRY_AFTER_MICROS;
     h.clock.0.set(t0);
     let first = sweep_orphan_pendings(&mut worker, &session, &h.deps())?;
     assert_eq!(first.reports.len(), 1);
@@ -1113,6 +1123,7 @@ fn run_pass_with_clock(
         registry: &h.registry,
         clock: &clock,
         log: &h.log,
+        offline_policy: OfflinePolicy::default(),
     };
     let outcome = process_batch(&mut worker, &session, WORKER_ID, &deps);
     Ok(PassRun {
@@ -1174,7 +1185,7 @@ fn setup_stuck_orphan(
 ) -> Result<i64, Box<dyn std::error::Error>> {
     park_r91(admin, worker, session, h)?;
     seed_ledger_event(admin, worker, session, h, parent_id()?, None, 9)?;
-    Ok(production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US)
+    Ok(production_fixture::OCCURRED_AT_US - SIXTEEN_MINUTES_AND_ONE_US)
 }
 
 fn setup_new_inbox_row(
@@ -1202,7 +1213,7 @@ fn check_orphan_marked(
 ) -> TestResult {
     assert_eq!(report.sweep.reports.len(), 1);
     assert_eq!(report.sweep.reports[0].mark_error, None);
-    let at = production_fixture::OCCURRED_AT_US + SIXTEEN_MINUTES_AND_ONE_US;
+    let at = production_fixture::OCCURRED_AT_US - SIXTEEN_MINUTES_AND_ONE_US;
     assert_eq!(attempt_marks(admin)?, vec![Some(at)]);
     Ok(())
 }

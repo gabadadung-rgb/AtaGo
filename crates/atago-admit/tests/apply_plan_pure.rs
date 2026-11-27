@@ -11,7 +11,9 @@ use atago_core::constants::{
     KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF, KEY_SCHEMA, KEY_TYPE,
     MLDSA65_SIG_LEN,
 };
-use atago_core::decision::{Decision, RejectCode};
+use atago_core::decision::{
+    AdmitOutcome, Decision, QuarantineReason as CoreQuarantineReason, RejectCode,
+};
 use atago_core::device_head::next_device_head;
 use atago_core::ids::{DeviceId, EventId, Hash32};
 use atago_core::journal_rows::{JournalRow, JournalSide};
@@ -95,8 +97,19 @@ fn expected_head(inbox: &InboxRow) -> Result<Hash32, Box<dyn std::error::Error>>
     Ok(next_device_head(&preimage)?)
 }
 
+fn outcome_of(decision: Decision) -> AdmitOutcome {
+    let quarantine_reason = match decision {
+        Decision::Quarantine => Some(CoreQuarantineReason::RevokedOrStaleDevice),
+        _ => None,
+    };
+    AdmitOutcome {
+        decision,
+        quarantine_reason,
+    }
+}
+
 fn plan_of(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, Box<dyn std::error::Error>> {
-    match plan_disposition(decision, inbox)? {
+    match plan_disposition(outcome_of(decision), inbox)? {
         Disposition::Apply(plan) => Ok(plan),
         Disposition::Reject(code) => Err(format!("expected a plan, got Reject({code:?})").into()),
     }
@@ -108,7 +121,7 @@ fn plan_of(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, Box<dyn st
 fn every_reject_code_gives_a_reject_and_no_plan() -> TestResult {
     let inbox = inbox_with(payload(None, true)?);
     for code in RejectCode::ALL {
-        let disposition = plan_disposition(Decision::Reject(code), &inbox)?;
+        let disposition = plan_disposition(outcome_of(Decision::Reject(code)), &inbox)?;
         assert_eq!(disposition, Disposition::Reject(code));
     }
     Ok(())
@@ -117,7 +130,8 @@ fn every_reject_code_gives_a_reject_and_no_plan() -> TestResult {
 #[test]
 fn a_reject_does_not_need_a_readable_payload() -> TestResult {
     let inbox = inbox_with(vec![0xFF, 0x00]);
-    let disposition = plan_disposition(Decision::Reject(RejectCode::Malformed), &inbox)?;
+    let disposition =
+        plan_disposition(outcome_of(Decision::Reject(RejectCode::Malformed)), &inbox)?;
     assert_eq!(disposition, Disposition::Reject(RejectCode::Malformed));
     Ok(())
 }
@@ -212,7 +226,7 @@ fn pending_causal_keeps_the_parent_and_no_rows() -> TestResult {
 #[test]
 fn pending_causal_without_a_parent_is_inconsistent() -> TestResult {
     let inbox = inbox_with(payload(None, false)?);
-    let result = plan_disposition(Decision::PendingCausal, &inbox);
+    let result = plan_disposition(outcome_of(Decision::PendingCausal), &inbox);
     assert_eq!(result, Err(WorkerError::AdmissionInconsistent));
     Ok(())
 }
@@ -261,7 +275,7 @@ fn a_decision_to_apply_with_an_unreadable_payload_is_inconsistent() {
         Decision::Quarantine,
     ] {
         assert_eq!(
-            plan_disposition(decision, &inbox),
+            plan_disposition(outcome_of(decision), &inbox),
             Err(WorkerError::AdmissionInconsistent),
             "{decision:?}"
         );
@@ -272,7 +286,7 @@ fn a_decision_to_apply_with_an_unreadable_payload_is_inconsistent() {
 fn admit_ledger_with_an_unreadable_reversal_of_is_inconsistent() -> TestResult {
     let inbox = inbox_with(payload(Some(&PARENT[..15]), false)?);
     assert_eq!(
-        plan_disposition(Decision::AdmitLedger, &inbox),
+        plan_disposition(outcome_of(Decision::AdmitLedger), &inbox),
         Err(WorkerError::AdmissionInconsistent)
     );
     Ok(())
@@ -294,7 +308,7 @@ fn admit_ledger_with_unbalanced_rows_is_inconsistent() -> TestResult {
     ]);
     let inbox = inbox_with(encode(&root)?);
     assert_eq!(
-        plan_disposition(Decision::AdmitLedger, &inbox),
+        plan_disposition(outcome_of(Decision::AdmitLedger), &inbox),
         Err(WorkerError::AdmissionInconsistent)
     );
     Ok(())
@@ -313,5 +327,66 @@ fn as_admitted_borrows_every_value_of_the_plan() -> TestResult {
     assert_eq!(event.quarantine_reason, plan.quarantine_reason);
     assert_eq!(event.rows, plan.rows.as_slice());
     assert!(std::ptr::eq(event.inbox, &inbox));
+    Ok(())
+}
+
+#[test]
+fn quarantine_maps_rollback_and_offline_window_reasons() -> TestResult {
+    let inbox = inbox_with(payload(None, false)?);
+    let rollback = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::Quarantine,
+            quarantine_reason: Some(CoreQuarantineReason::ClockRollbackSuspected),
+        },
+        &inbox,
+    )?;
+    assert_eq!(
+        match rollback {
+            Disposition::Apply(p) => p.quarantine_reason,
+            Disposition::Reject(c) => return Err(format!("unexpected {c:?}").into()),
+        },
+        Some(QuarantineReason::ClockRollbackSuspected)
+    );
+
+    let offline = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::Quarantine,
+            quarantine_reason: Some(CoreQuarantineReason::OfflineWindowExceeded),
+        },
+        &inbox,
+    )?;
+    assert_eq!(
+        match offline {
+            Disposition::Apply(p) => p.quarantine_reason,
+            Disposition::Reject(c) => return Err(format!("unexpected {c:?}").into()),
+        },
+        Some(QuarantineReason::OfflineWindowExceeded)
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_or_unexpected_quarantine_reason_is_inconsistent() -> TestResult {
+    let inbox = inbox_with(payload(None, true)?);
+    assert_eq!(
+        plan_disposition(
+            AdmitOutcome {
+                decision: Decision::Quarantine,
+                quarantine_reason: None,
+            },
+            &inbox,
+        ),
+        Err(WorkerError::AdmissionInconsistent)
+    );
+    assert_eq!(
+        plan_disposition(
+            AdmitOutcome {
+                decision: Decision::AdmitLedger,
+                quarantine_reason: Some(CoreQuarantineReason::OfflineWindowExceeded),
+            },
+            &inbox,
+        ),
+        Err(WorkerError::AdmissionInconsistent)
+    );
     Ok(())
 }

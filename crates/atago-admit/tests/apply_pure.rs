@@ -9,6 +9,8 @@ use atago_core::decision::{Decision, RejectCode};
 use atago_core::ids::Hash32;
 
 const QUARANTINE_SQL: &str = include_str!("../../../db/migrations/0005_quarantine_and_pending.sql");
+const MIGRATION_0014_SQL: &str =
+    include_str!("../../../db/migrations/0014_offline_window_and_quarantine_release.sql");
 const APPLY_SQL: &str = include_str!("../../../db/migrations/0007_apply_admitted.sql");
 const TENANT: [u8; 16] = [0x11; 16];
 
@@ -154,6 +156,17 @@ fn quarantine_labels_match_the_schema_check() {
         assert!(
             QUARANTINE_SQL.contains(&quoted),
             "{} is not in the CHECK",
+            reason.label()
+        );
+    }
+    for reason in [
+        QuarantineReason::ClockRollbackSuspected,
+        QuarantineReason::OfflineWindowExceeded,
+    ] {
+        let quoted = format!("'{}'", reason.label());
+        assert!(
+            MIGRATION_0014_SQL.contains(&quoted),
+            "{} is not in migration 0014 CHECK",
             reason.label()
         );
     }

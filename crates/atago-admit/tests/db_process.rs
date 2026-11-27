@@ -21,7 +21,10 @@ use atago_admit::process_batch::{process_batch, BatchDeps};
 use atago_admit::process_event::{Completion, EventResult, StuckReason};
 use atago_admit::session::WorkerSession;
 use atago_admit::signer::SealSigner;
-use atago_core::decision::{Decision, RejectCode};
+use atago_core::clock_drift_check::OfflinePolicy;
+use atago_core::decision::{
+    AdmitOutcome, Decision, QuarantineReason as CoreQuarantineReason, RejectCode,
+};
 use atago_core::device_head::next_device_head;
 use atago_core::ids::{DeviceId, EventId, Hash32};
 use atago_core::preimage::device_preimage;
@@ -421,6 +424,7 @@ fn reject_unregistered_type_logs_then_marks() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -467,6 +471,7 @@ fn reject_log_failure_does_not_mark_processed() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -502,6 +507,7 @@ fn c1_success_applies_and_moves_both_heads() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -546,11 +552,18 @@ fn c1_replay_is_already_applied_and_head_unchanged() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let _ = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
 
-    let disposition = plan_disposition(Decision::AdmitLedger, &inbox)?;
+    let disposition = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::AdmitLedger,
+            quarantine_reason: None,
+        },
+        &inbox,
+    )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
         _ => return Err("expected Apply plan".into()),
@@ -584,6 +597,7 @@ fn r91_pending_recorded_and_head_moved() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -618,7 +632,13 @@ fn r91_replay_keeps_head_idempotent() -> TestResult {
     let session = seed_fixture_tenant(&mut admin, 6)?;
     let inbox = r91_inbox()?;
 
-    let disposition = plan_disposition(Decision::PendingCausal, &inbox)?;
+    let disposition = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::PendingCausal,
+            quarantine_reason: None,
+        },
+        &inbox,
+    )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
         _ => return Err("expected Apply plan".into()),
@@ -673,6 +693,7 @@ fn c1_quarantined_when_device_revoked_and_head_moved() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -746,6 +767,7 @@ fn invalid_device_halts_only_itself() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -819,6 +841,7 @@ fn stuck_row_halts_rest_of_same_device() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -860,7 +883,13 @@ fn r91_replay_after_manual_shift_does_not_regress_head() -> TestResult {
     let tenant = inbox.tenant_id;
     let device = inbox.device_id;
 
-    let disposition = plan_disposition(Decision::PendingCausal, &inbox)?;
+    let disposition = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::PendingCausal,
+            quarantine_reason: None,
+        },
+        &inbox,
+    )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
         _ => return Err("expected Apply plan".into()),
@@ -911,7 +940,13 @@ fn quarantine_replay_after_manual_shift_does_not_regress_head() -> TestResult {
     )?;
 
     let inbox = c1_inbox()?;
-    let disposition = plan_disposition(Decision::Quarantine, &inbox)?;
+    let disposition = plan_disposition(
+        AdmitOutcome {
+            decision: Decision::Quarantine,
+            quarantine_reason: Some(CoreQuarantineReason::RevokedOrStaleDevice),
+        },
+        &inbox,
+    )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
         _ => return Err("expected Apply plan".into()),
@@ -974,6 +1009,7 @@ fn run_c1_pass_with_clock(tag: u8, clock_us: i64) -> Result<ClockRun, Box<dyn st
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -989,7 +1025,7 @@ fn run_c1_pass_with_clock(tag: u8, clock_us: i64) -> Result<ClockRun, Box<dyn st
 #[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
 fn clock_forward_16_minutes_rejects_and_nothing_moves() -> TestResult {
-    let at = production_fixture::OCCURRED_AT_US + MAX_CLOCK_DRIFT_US + ONE_MICROSECOND;
+    let at = production_fixture::OCCURRED_AT_US - MAX_CLOCK_DRIFT_US - ONE_MICROSECOND;
     let mut run = run_c1_pass_with_clock(60, at)?;
 
     assert_eq!(run.report.claimed, 1);
@@ -1134,7 +1170,13 @@ fn make_rival(
 }
 
 fn c1_journal_rows(inbox: &InboxRow) -> Result<Vec<JournalRow>, Box<dyn std::error::Error>> {
-    match plan_disposition(Decision::AdmitLedger, inbox)? {
+    match plan_disposition(
+        AdmitOutcome {
+            decision: Decision::AdmitLedger,
+            quarantine_reason: None,
+        },
+        inbox,
+    )? {
         Disposition::Apply(plan) => Ok(plan.as_admitted(inbox).rows.to_vec()),
         _ => Err("expected an Apply plan".into()),
     }
@@ -1203,6 +1245,7 @@ fn run_race(tag: u8, rival_count: u32) -> Result<RaceRun, Box<dyn std::error::Er
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -1299,6 +1342,7 @@ fn pass_once(
         registry: &registry,
         clock: &clock,
         log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     Ok(process_batch(&mut worker, session, WORKER_ID, &deps)?)
@@ -1485,6 +1529,8 @@ fn two_threads_race_one_chain() -> TestResult {
                 registry: &registry,
                 clock: &clock,
                 log: &log,
+
+                offline_policy: OfflinePolicy::default(),
             };
             let report = process_batch(&mut client, &session, RACE_WORKER_ID, &deps)
                 .map_err(|e| format!("{e:?}"))?;
@@ -1891,6 +1937,7 @@ fn spawn_worker_loop(
             registry: &registry,
             clock: &clock,
             log: &log,
+            offline_policy: OfflinePolicy::default(),
         };
         process_batch(&mut client, &session, worker_id, &deps).map_err(|e| format!("{e:?}"))
     }))
@@ -2014,8 +2061,6 @@ fn two_worker_loops_race_one_chain() -> TestResult {
 // ---------- 6F-5: the production clock and reject log through the loop (ADR-0095) ----------
 
 const REAL_PORTS_TAG: u8 = 80;
-const REAL_PORTS_WINDOW_TAG: u8 = 81;
-const REAL_PORTS_FAILING_TAG: u8 = 82;
 
 /// Independent of `format_reject_line`: the expected log line is built here, not by the code
 /// under test.
@@ -2078,6 +2123,7 @@ fn pass_with_real_clock(
         registry: &registry,
         clock: &clock,
         log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let clock_before = micros_now()?;
@@ -2093,12 +2139,90 @@ fn pass_with_real_clock(
     })
 }
 
+fn pass_with_real_clock_future_reject(
+    log: &dyn RejectLog,
+) -> Result<RealPass, Box<dyn std::error::Error>> {
+    let mut admin = connect_superuser()?;
+    truncate_shared_state(&mut admin)?;
+    let now_us = micros_now()?;
+    let future_us = now_us + MAX_CLOCK_DRIFT_US + 60_000_000;
+    let fresh = prepare_fresh_fixture(future_us)?;
+    let session = install_fresh_fixture(&mut admin, &fresh)?;
+    insert_inbox_row(&mut admin, &fresh.inbox, now_us)?;
+    let head_before = device_head_hash(&mut admin, &fresh.tenant_id, &fresh.device_id)?;
+    let keys = FixedOwnerKeys(fresh.owner_pub);
+    let registry = registry_sale()?;
+    let clock = atago_admit::batch_ports::SystemClock;
+    let seal = signer();
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &seal,
+        registry: &registry,
+        clock: &clock,
+        log,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let mut worker = connect_worker()?;
+    let clock_before = micros_now()?;
+    let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
+    let clock_after = micros_now()?;
+    Ok(RealPass {
+        admin,
+        inbox: fresh.inbox,
+        report,
+        head_before,
+        clock_before,
+        clock_after,
+    })
+}
+
 #[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
-fn real_clock_and_writer_log_reject_a_stale_fixture_event() -> TestResult {
+fn real_clock_quarantines_a_stale_fixture_event() -> TestResult {
     let log =
         atago_admit::reject_log::WriterRejectLog::new(std::io::BufWriter::new(Vec::<u8>::new()));
     let mut run = pass_with_real_clock(REAL_PORTS_TAG, &log)?;
+
+    assert_eq!(run.report.claimed, 1);
+    match &run.report.events[0].result {
+        EventResult::Done {
+            completion: Completion::Quarantined,
+            mark: MarkOutcome::Marked,
+            ..
+        } => {}
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+    let sink = log.into_inner().map_err(|e| format!("{e:?}"))?;
+    assert!(
+        sink.get_ref().is_empty(),
+        "quarantine never writes a reject line"
+    );
+    assert!(processed_at_is_set(&mut run.admin, &run.inbox)?);
+    assert_eq!(
+        count_rows(&mut run.admin, "append_only_ledger", &run.inbox.tenant_id)?,
+        0
+    );
+    let tid: &[u8] = &run.inbox.tenant_id;
+    let eid: &[u8] = &run.inbox.event_id;
+    let reason: String = run.admin.query_one(
+        "SELECT quarantine_reason FROM atago.quarantined_deltas          WHERE tenant_id = encode($1::bytea, 'hex')::uuid            AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&tid, &eid],
+    )?.get(0);
+    assert_eq!(reason, "OFFLINE_WINDOW_EXCEEDED");
+    let head_after = device_head_hash(&mut run.admin, &run.inbox.tenant_id, &run.inbox.device_id)?;
+    assert_ne!(
+        run.head_before, head_after,
+        "quarantined event still advances device head"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn real_clock_and_writer_log_reject_a_future_event() -> TestResult {
+    let log =
+        atago_admit::reject_log::WriterRejectLog::new(std::io::BufWriter::new(Vec::<u8>::new()));
+    let mut run = pass_with_real_clock_future_reject(&log)?;
 
     assert_eq!(run.report.claimed, 1);
     match &run.report.events[0].result {
@@ -2135,7 +2259,7 @@ fn real_clock_and_writer_log_reject_a_stale_fixture_event() -> TestResult {
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
 fn real_clock_stamps_processed_at_inside_the_pass_window() -> TestResult {
     let log = RecordingLog::ok();
-    let mut run = pass_with_real_clock(REAL_PORTS_WINDOW_TAG, &log)?;
+    let mut run = pass_with_real_clock_future_reject(&log)?;
 
     match &run.report.events[0].result {
         EventResult::Done {
@@ -2172,7 +2296,7 @@ impl std::io::Write for AlwaysFailingSink {
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
 fn a_failing_writer_leaves_the_row_unmarked() -> TestResult {
     let log = atago_admit::reject_log::WriterRejectLog::new(AlwaysFailingSink);
-    let mut run = pass_with_real_clock(REAL_PORTS_FAILING_TAG, &log)?;
+    let mut run = pass_with_real_clock_future_reject(&log)?;
 
     match &run.report.events[0].result {
         EventResult::Stuck(StuckReason::LogFailed(WorkerError::RejectLogFailed)) => {}
@@ -2232,10 +2356,11 @@ fn truncate_shared_state(admin: &mut Client) -> TestResult {
     admin.batch_execute(
         "TRUNCATE atago.append_only_ledger, atago.ledger_entries, \
          atago.pending_causal_events, atago.quarantined_deltas, \
-         atago.tenant_chain_heads, atago.sync_inbox, atago.capability_certs CASCADE",
+         atago.quarantine_resolutions, atago.tenant_chain_heads, atago.sync_inbox, atago.capability_certs CASCADE",
     )?;
-    admin
-        .batch_execute("UPDATE atago.tenant_devices SET device_head_hash = atago.zero_hash32()")?;
+    admin.batch_execute(
+        "UPDATE atago.tenant_devices SET device_head_hash = atago.zero_hash32(), last_accepted_occurred_at = NULL",
+    )?;
     Ok(())
 }
 
@@ -2460,6 +2585,7 @@ fn fresh_fixture_success_path_with_real_clock() -> TestResult {
         registry: &registry,
         clock: &clock,
         log: &log,
+        offline_policy: OfflinePolicy::default(),
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;

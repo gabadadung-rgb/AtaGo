@@ -55,7 +55,7 @@ pub fn list_orphan_pendings(
         .transaction()
         .query(
             "SELECT uuid_send(p.tenant_id), uuid_send(p.event_id), uuid_send(p.device_id), \
-                    uuid_send(p.reversal_of) \
+                    uuid_send(p.reversal_of), TRUNC(EXTRACT(EPOCH FROM p.parked_at) * 1000000)::bigint \
              FROM atago.pending_causal_events p \
              WHERE p.tenant_id = encode($1::bytea, 'hex')::uuid \
                AND (p.last_attempt_at_us IS NULL OR p.last_attempt_at_us <= $2::bigint) \

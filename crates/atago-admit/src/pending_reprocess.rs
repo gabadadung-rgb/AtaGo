@@ -9,11 +9,12 @@
 //! A reject on reprocess is `Stuck`, never a final REJECT: the device chain already moved on.
 //! A failure of one pending never stops the parent batch, and no error is dropped silently.
 
-use atago_core::admit::admit;
+use atago_core::admit::admit_with_outcome;
+use atago_core::clock_drift_check::AdmissionMode;
 use atago_core::decision::Decision;
 use postgres::{Client, Row};
 
-use crate::admit_input::{build_admit_input, AdmitContext};
+use crate::admit_input::{build_admit_input_with_mode, AdmitContext};
 use crate::admit_material::for_pending_reprocess;
 use crate::apply_plan::{plan_disposition_for_reprocess, ApplyPlan, Disposition};
 use crate::constants::depth_allowed;
@@ -36,6 +37,7 @@ pub struct PendingRow {
     pub event_id: [u8; 16],
     pub device_id: [u8; 16],
     pub reversal_of: [u8; 16],
+    pub parked_at_us: i64,
 }
 
 fn fixed<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], WorkerError> {
@@ -57,7 +59,7 @@ pub fn list_pending_for_parent(
         .transaction()
         .query(
             "SELECT uuid_send(tenant_id), uuid_send(event_id), uuid_send(device_id), \
-                    uuid_send(reversal_of) \
+                    uuid_send(reversal_of), TRUNC(EXTRACT(EPOCH FROM parked_at) * 1000000)::bigint \
              FROM atago.pending_causal_events \
              WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
                AND reversal_of = encode($2::bytea, 'hex')::uuid",
@@ -89,6 +91,15 @@ pub(crate) fn decode_pending_rows(rows: &[Row]) -> Result<Vec<PendingRow>, Worke
                 row.try_get(3)
                     .map_err(|_| WorkerError::InvalidDatabaseValue)?,
             )?,
+            parked_at_us: {
+                let parked: i64 = row
+                    .try_get(4)
+                    .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+                if parked < 0 {
+                    return Err(WorkerError::InvalidDatabaseValue);
+                }
+                parked
+            },
         });
     }
     Ok(out)
@@ -237,9 +248,13 @@ fn reprocess_one(
     let ctx = AdmitContext {
         registry: deps.registry,
         clock_now_micros: deps.clock.now_micros()?,
+        offline_policy: deps.offline_policy,
     };
-    let decision = admit(&build_admit_input(&inbox, &material, &ctx));
-    match plan_disposition_for_reprocess(decision, &inbox) {
+    let mode = AdmissionMode::PendingReprocess {
+        parked_at_micros: pending.parked_at_us,
+    };
+    let outcome = admit_with_outcome(&build_admit_input_with_mode(&inbox, &material, &ctx, mode));
+    match plan_disposition_for_reprocess(outcome, &inbox) {
         Err(error) => stuck_lookup(error),
         Ok(Disposition::Reject(code)) => Ok(stuck(StuckReason::ReprocessRejected(code))),
         Ok(Disposition::Apply(plan)) => apply_pending_plan(client, session, deps, &inbox, &plan),

@@ -41,6 +41,7 @@ fn material(head: [u8; 32], with_device: bool) -> AdmitMaterial {
             mldsa65_pub: [8; 1952],
         },
         head: Hash32::from_bytes(head),
+        last_accepted_occurred_at: None,
     });
     AdmitMaterial {
         tenant_id: [1; 16],

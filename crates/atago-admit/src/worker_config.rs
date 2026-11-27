@@ -1,11 +1,19 @@
-//! Parsing of the worker configuration text (Step 6G-1, ADR-0100 item 2).
+//! Parsing of the worker configuration text (Step 6G-1, ADR-0100 item 2, ADR-0111).
 //!
 //! Pure: it receives the text and returns a value or a `ConfigError`. It reads no file and
 //! opens no connection. One setting per line in the form `key = value`; blank lines and lines
 //! starting with `#` are ignored. Line numbers in errors start at 1.
 
+use std::collections::BTreeMap;
+
+use atago_core::clock_drift_check::OfflinePolicy;
+use atago_core::constants::{
+    APPROVE_ACTION as RESERVED_TYPE_NAME, DEFAULT_OFFLINE_NORMAL_AGE_MICROS,
+    DEFAULT_ROLLBACK_TOLERANCE_MICROS, MICROS_PER_SEC as CORE_MICROS_PER_SEC,
+};
+use atago_core::type_registry::TimePolicy;
+
 use crate::config_error::ConfigError;
-use atago_core::constants::APPROVE_ACTION as RESERVED_TYPE_NAME;
 
 const KEY_WORKER_ID: &str = "worker_id";
 const KEY_SEAL_KEY_ID: &str = "seal_key_id";
@@ -13,10 +21,17 @@ const KEY_TENANT: &str = "tenant";
 const KEY_EVENT_TYPE: &str = "event_type";
 const KEY_PENDING_ALARM_MAX_COUNT: &str = "pending_alarm_max_count";
 const KEY_PENDING_ALARM_MAX_AGE_SECS: &str = "pending_alarm_max_age_secs";
+const KEY_OFFLINE_MAX_AGE_SECS: &str = "offline_max_normal_age_secs";
+const KEY_ROLLBACK_TOLERANCE_SECS: &str = "rollback_tolerance_secs";
 const MIN_PENDING_ALARM_THRESHOLD: u64 = 1;
 const MICROS_PER_SEC: u64 = 1_000_000;
 const SCHEMAS_PREFIX: &str = "schemas=";
 const STEP_UP_PREFIX: &str = "step_up=";
+const TIME_POLICY_PREFIX: &str = "time_policy=";
+const TIME_POLICY_OFFLINE_POS: &str = "offline_pos";
+const TIME_POLICY_STRICT_LWW: &str = "strict_lww";
+const TENANT_MAX_AGE_PREFIX: &str = "max_age_secs=";
+const TENANT_ROLLBACK_PREFIX: &str = "rollback_secs=";
 const STEP_UP_YES: &str = "yes";
 const STEP_UP_NO: &str = "no";
 const COMMENT_PREFIX: char = '#';
@@ -52,14 +67,42 @@ pub struct PendingAlarmThresholds {
     pub max_age_secs: u64,
 }
 
-/// A configuration that passed every rule of ADR-0100 item 2 and ADR-0108.
+#[derive(Debug, Clone, Copy)]
+struct TenantOverrideRaw {
+    line: usize,
+    max_age_secs: Option<u64>,
+    rollback_secs: Option<u64>,
+}
+
+/// A configuration that passed every rule of ADR-0100 item 2, ADR-0108, and ADR-0111.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub worker_id: String,
     pub seal_key_id: String,
     pub pending_alarm: PendingAlarmThresholds,
+    pub default_offline_policy: OfflinePolicy,
+    pub tenant_offline_policies: BTreeMap<[u8; ID_LEN], OfflinePolicy>,
+    pub event_time_policies: BTreeMap<String, TimePolicy>,
     pub tenants: Vec<TenantEntry>,
     pub event_types: Vec<EventTypeEntry>,
+}
+
+impl WorkerConfig {
+    /// Returns the effective `OfflinePolicy` for `tenant_id` (tenant override or process default).
+    pub fn offline_policy_for(&self, tenant_id: &[u8; ID_LEN]) -> OfflinePolicy {
+        self.tenant_offline_policies
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(self.default_offline_policy)
+    }
+
+    /// Returns the `TimePolicy` for `event_type`, defaulting to `TimePolicy::OfflinePos`.
+    pub fn time_policy_for(&self, event_type: &str) -> TimePolicy {
+        self.event_time_policies
+            .get(event_type)
+            .copied()
+            .unwrap_or(TimePolicy::OfflinePos)
+    }
 }
 
 #[derive(Default)]
@@ -68,13 +111,17 @@ struct Builder {
     seal_key_id: Option<String>,
     pending_alarm_max_count: Option<u64>,
     pending_alarm_max_age_secs: Option<u64>,
+    default_max_age_secs: Option<(usize, u64)>,
+    default_rollback_secs: Option<(usize, u64)>,
     tenants: Vec<TenantEntry>,
+    tenant_overrides: BTreeMap<[u8; ID_LEN], TenantOverrideRaw>,
     event_types: Vec<EventTypeEntry>,
+    event_time_policies: BTreeMap<String, TimePolicy>,
 }
 
 impl Builder {
     fn add_tenant(&mut self, line: usize, value: &str) -> Result<(), ConfigError> {
-        let entry = parse_tenant(line, value)?;
+        let (entry, override_raw) = parse_tenant(line, value)?;
         if self
             .tenants
             .iter()
@@ -82,18 +129,24 @@ impl Builder {
         {
             return Err(ConfigError::DuplicateTenant { line });
         }
+        if let Some(ov) = override_raw {
+            self.tenant_overrides.insert(entry.tenant_id, ov);
+        }
         self.tenants.push(entry);
         Ok(())
     }
 
     fn add_event_type(&mut self, line: usize, value: &str) -> Result<(), ConfigError> {
-        let entry = parse_event_type(line, value)?;
+        let (entry, time_policy) = parse_event_type(line, value)?;
         if self
             .event_types
             .iter()
             .any(|known| known.name == entry.name)
         {
             return Err(ConfigError::DuplicateEventType { line });
+        }
+        if let Some(policy) = time_policy {
+            self.event_time_policies.insert(entry.name.clone(), policy);
         }
         self.event_types.push(entry);
         Ok(())
@@ -114,6 +167,22 @@ impl Builder {
         if self.event_types.is_empty() {
             return Err(ConfigError::NoEventTypes);
         }
+        let default_offline_policy =
+            resolve_offline_policy(self.default_max_age_secs, self.default_rollback_secs)?;
+        let mut tenant_offline_policies = BTreeMap::new();
+        for (tid, ov) in self.tenant_overrides {
+            let age_us = match ov.max_age_secs {
+                Some(s) => secs_to_micros(ov.line, s)?,
+                None => default_offline_policy.max_normal_age_micros(),
+            };
+            let rb_us = match ov.rollback_secs {
+                Some(s) => secs_to_micros(ov.line, s)?,
+                None => default_offline_policy.rollback_tolerance_micros(),
+            };
+            let policy = OfflinePolicy::new(age_us, rb_us)
+                .map_err(|_| ConfigError::InvalidOfflinePolicy { line: ov.line })?;
+            tenant_offline_policies.insert(tid, policy);
+        }
         Ok(WorkerConfig {
             worker_id,
             seal_key_id,
@@ -121,10 +190,39 @@ impl Builder {
                 max_count,
                 max_age_secs,
             },
+            default_offline_policy,
+            tenant_offline_policies,
+            event_time_policies: self.event_time_policies,
             tenants: self.tenants,
             event_types: self.event_types,
         })
     }
+}
+
+fn secs_to_micros(line: usize, secs: u64) -> Result<i64, ConfigError> {
+    let us = secs
+        .checked_mul(CORE_MICROS_PER_SEC)
+        .ok_or(ConfigError::InvalidOfflinePolicy { line })?;
+    i64::try_from(us).map_err(|_| ConfigError::InvalidOfflinePolicy { line })
+}
+
+fn resolve_offline_policy(
+    max_age_secs: Option<(usize, u64)>,
+    rollback_secs: Option<(usize, u64)>,
+) -> Result<OfflinePolicy, ConfigError> {
+    let line = max_age_secs
+        .map(|(l, _)| l)
+        .or_else(|| rollback_secs.map(|(l, _)| l))
+        .unwrap_or(1);
+    let age_us = match max_age_secs {
+        Some((l, s)) => secs_to_micros(l, s)?,
+        None => DEFAULT_OFFLINE_NORMAL_AGE_MICROS,
+    };
+    let rb_us = match rollback_secs {
+        Some((l, s)) => secs_to_micros(l, s)?,
+        None => DEFAULT_ROLLBACK_TOLERANCE_MICROS,
+    };
+    OfflinePolicy::new(age_us, rb_us).map_err(|_| ConfigError::InvalidOfflinePolicy { line })
 }
 
 /// Parses the whole configuration text. The first broken line stops the parsing.
@@ -159,10 +257,33 @@ fn apply_line(
         KEY_PENDING_ALARM_MAX_AGE_SECS => {
             set_once_age_secs(&mut builder.pending_alarm_max_age_secs, line, value)
         }
+        KEY_OFFLINE_MAX_AGE_SECS => {
+            set_once_policy_secs(&mut builder.default_max_age_secs, line, value)
+        }
+        KEY_ROLLBACK_TOLERANCE_SECS => {
+            set_once_policy_secs(&mut builder.default_rollback_secs, line, value)
+        }
         KEY_TENANT => builder.add_tenant(line, value),
         KEY_EVENT_TYPE => builder.add_event_type(line, value),
         _ => Err(ConfigError::UnknownKey { line }),
     }
+}
+
+fn set_once_policy_secs(
+    slot: &mut Option<(usize, u64)>,
+    line: usize,
+    value: &str,
+) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(ConfigError::DuplicateKey { line });
+    }
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| ConfigError::InvalidValue { line })?;
+    let micros = secs_to_micros(line, parsed)?;
+    let _ = micros;
+    *slot = Some((line, parsed));
+    Ok(())
 }
 
 fn set_once_positive_u64(
@@ -208,25 +329,58 @@ fn set_once(slot: &mut Option<String>, line: usize, value: &str) -> Result<(), C
     Ok(())
 }
 
-fn parse_tenant(line: usize, value: &str) -> Result<TenantEntry, ConfigError> {
+fn parse_tenant(
+    line: usize,
+    value: &str,
+) -> Result<(TenantEntry, Option<TenantOverrideRaw>), ConfigError> {
     let invalid = ConfigError::InvalidTenant { line };
     let mut parts = value.split_whitespace();
-    let tenant = parts.next();
-    let session = parts.next();
-    let extra = parts.next();
-    let (Some(tenant), Some(session), None) = (tenant, session, extra) else {
+    let tenant = parts.next().ok_or(invalid.clone())?;
+    let session = parts.next().ok_or(invalid.clone())?;
+    let (Some(tenant_id), Some(session_id)) = (parse_hex_id(tenant), parse_hex_id(session)) else {
         return Err(invalid);
     };
-    match (parse_hex_id(tenant), parse_hex_id(session)) {
-        (Some(tenant_id), Some(session_id)) => Ok(TenantEntry {
+    let mut max_age_secs: Option<u64> = None;
+    let mut rollback_secs: Option<u64> = None;
+    for extra in parts {
+        if let Some(raw) = extra.strip_prefix(TENANT_MAX_AGE_PREFIX) {
+            if max_age_secs.is_some() {
+                return Err(ConfigError::InvalidOfflinePolicy { line });
+            }
+            let parsed: u64 = raw
+                .parse()
+                .map_err(|_| ConfigError::InvalidOfflinePolicy { line })?;
+            max_age_secs = Some(parsed);
+        } else if let Some(raw) = extra.strip_prefix(TENANT_ROLLBACK_PREFIX) {
+            if rollback_secs.is_some() {
+                return Err(ConfigError::InvalidOfflinePolicy { line });
+            }
+            let parsed: u64 = raw
+                .parse()
+                .map_err(|_| ConfigError::InvalidOfflinePolicy { line })?;
+            rollback_secs = Some(parsed);
+        } else {
+            return Err(ConfigError::InvalidTenant { line });
+        }
+    }
+    let ov = (max_age_secs.is_some() || rollback_secs.is_some()).then_some(TenantOverrideRaw {
+        line,
+        max_age_secs,
+        rollback_secs,
+    });
+    Ok((
+        TenantEntry {
             tenant_id,
             session_id,
-        }),
-        _ => Err(invalid),
-    }
+        },
+        ov,
+    ))
 }
 
-fn parse_event_type(line: usize, value: &str) -> Result<EventTypeEntry, ConfigError> {
+fn parse_event_type(
+    line: usize,
+    value: &str,
+) -> Result<(EventTypeEntry, Option<TimePolicy>), ConfigError> {
     let invalid = || ConfigError::InvalidEventType { line };
     let mut parts = value.split_whitespace();
     let name = parts.next().ok_or_else(invalid)?;
@@ -241,14 +395,32 @@ fn parse_event_type(line: usize, value: &str) -> Result<EventTypeEntry, ConfigEr
         .next()
         .and_then(|part| part.strip_prefix(STEP_UP_PREFIX))
         .ok_or_else(invalid)?;
-    if parts.next().is_some() {
-        return Err(invalid());
+    let time_policy = match parts.next() {
+        None => None,
+        Some(token) => {
+            if parts.next().is_some() {
+                return Err(invalid());
+            }
+            let raw = token.strip_prefix(TIME_POLICY_PREFIX).ok_or_else(invalid)?;
+            Some(parse_time_policy(raw).ok_or_else(invalid)?)
+        }
+    };
+    Ok((
+        EventTypeEntry {
+            name: name.to_owned(),
+            schemas: parse_schemas(schemas_text).ok_or_else(invalid)?,
+            step_up: parse_step_up(step_up_text).ok_or_else(invalid)?,
+        },
+        time_policy,
+    ))
+}
+
+fn parse_time_policy(text: &str) -> Option<TimePolicy> {
+    match text {
+        TIME_POLICY_OFFLINE_POS => Some(TimePolicy::OfflinePos),
+        TIME_POLICY_STRICT_LWW => Some(TimePolicy::StrictLww),
+        _ => None,
     }
-    Ok(EventTypeEntry {
-        name: name.to_owned(),
-        schemas: parse_schemas(schemas_text).ok_or_else(invalid)?,
-        step_up: parse_step_up(step_up_text).ok_or_else(invalid)?,
-    })
 }
 
 fn parse_schemas(text: &str) -> Option<Vec<u64>> {

@@ -1,6 +1,6 @@
 //! Chain retry loop (SAD 7.3 item 4, CLAUDE.md 5.4). Pure: the caller supplies one attempt.
 
-use crate::outcome::{ApplyFailure, ApplyOutcome};
+use crate::outcome::ApplyFailure;
 use crate::unique::{retry_allowed, UniqueViolationKind};
 
 /// Runs `attempt` until it succeeds or fails for a reason that is not a retryable chain fork.
@@ -10,9 +10,9 @@ use crate::unique::{retry_allowed, UniqueViolationKind};
 /// the first attempt. Any other failure, including every other unique violation, returns at once.
 /// Each retry is the caller's duty to make from a fresh transaction: read the new head, hash and
 /// seal again.
-pub fn apply_with_retry<F>(mut attempt: F) -> Result<ApplyOutcome, ApplyFailure>
+pub fn apply_with_retry<T, F>(mut attempt: F) -> Result<T, ApplyFailure>
 where
-    F: FnMut(u8) -> Result<ApplyOutcome, ApplyFailure>,
+    F: FnMut(u8) -> Result<T, ApplyFailure>,
 {
     let mut retries_done: u8 = 0;
     loop {

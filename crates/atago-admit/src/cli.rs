@@ -21,7 +21,7 @@ use crate::tls_config::{
     build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
     DbSslMode, DbTlsCliParams, TlsConfigError,
 };
-use crate::worker_config::parse_worker_config;
+use crate::worker_config::{parse_worker_config, WorkerConfig};
 
 pub use crate::cli_error::{BinaryError, CliParseError};
 
@@ -472,12 +472,14 @@ pub fn execute_worker<W: Write, L: Write>(
         registry: &registry,
         clock: &clock,
         log: &reject_log,
+        offline_policy: config.default_offline_policy,
     };
 
     run_mode(
         &mut runner,
         &mut client,
         &deps,
+        &config,
         &args.mode,
         &mut round_logger,
     )
@@ -488,11 +490,16 @@ fn run_mode<W: Write>(
     runner: &mut TenantLoopRunner,
     client: &mut Client,
     deps: &BatchDeps<'_>,
+    config: &WorkerConfig,
     mode: &RunMode,
     round_logger: &mut RoundLogger<W>,
 ) -> Result<(), LoopStopError> {
     let mut run_one = |session: &crate::session::WorkerSession, worker_id: &str| {
-        process_batch(client, session, worker_id, deps)
+        let tenant_deps = BatchDeps {
+            offline_policy: config.offline_policy_for(&session.tenant_id),
+            ..*deps
+        };
+        process_batch(client, session, worker_id, &tenant_deps)
     };
     match mode {
         RunMode::Once => round_logger.log_once_outcome(runner.run_once(&mut run_one)),

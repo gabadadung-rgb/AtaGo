@@ -17,6 +17,7 @@ use atago_admit::round_log::RoundLogger;
 use atago_admit::session::{begin_worker_tx, WorkerSession};
 use atago_admit::tenant_loop::{RoundReport, TenantBatchOutcome};
 use atago_admit::worker_config::PendingAlarmThresholds;
+use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::decision::Decision;
 use atago_core::ids::EventId;
 use atago_core::journal_rows::JournalRow;
@@ -169,6 +170,7 @@ fn batch_and_logger_emit_alarm_on_threshold_and_recovery_when_cleared() -> TestR
         registry: &registry,
         clock: &clock,
         log: &DiscardRejectLog,
+        offline_policy: OfflinePolicy::default(),
     };
 
     let thresholds = PendingAlarmThresholds {

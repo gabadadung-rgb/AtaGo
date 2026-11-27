@@ -39,6 +39,8 @@ pub enum ConfigError {
     MissingPendingAlarmMaxCount,
     /// No `pending_alarm_max_age_secs` line (ADR-0108).
     MissingPendingAlarmMaxAgeSecs,
+    /// Invalid `offline_max_normal_age_secs` or `rollback_tolerance_secs` bounds (ADR-0111).
+    InvalidOfflinePolicy { line: usize },
 }
 
 impl ConfigError {
@@ -53,7 +55,8 @@ impl ConfigError {
             | Self::DuplicateTenant { line }
             | Self::InvalidEventType { line }
             | Self::DuplicateEventType { line }
-            | Self::ReservedEventTypeName { line } => Some(*line),
+            | Self::ReservedEventTypeName { line }
+            | Self::InvalidOfflinePolicy { line } => Some(*line),
             Self::NoTenants
             | Self::NoEventTypes
             | Self::MissingWorkerId
@@ -80,6 +83,7 @@ impl ConfigError {
             Self::ReservedEventTypeName { .. } => "nama tipe approve dicadangkan untuk hak persetujuan. Proses belum dimulai.",
             Self::MissingPendingAlarmMaxCount => "Pengaturan pending_alarm_max_count belum ada. Proses belum dimulai.",
             Self::MissingPendingAlarmMaxAgeSecs => "Pengaturan pending_alarm_max_age_secs belum ada. Proses belum dimulai.",
+            Self::InvalidOfflinePolicy { .. } => "nilai kebijakan jendela offline atau toleransi rollback di luar batas yang diizinkan. Proses belum dimulai.",
         }
     }
 }

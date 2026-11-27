@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use atago_core::admit::admit;
+use atago_core::admit::admit_with_outcome;
+use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::decision::RejectCode;
 use atago_core::type_registry::TypeRegistry;
 use postgres::Client;
@@ -29,12 +30,14 @@ use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
 
 /// Everything the batch loop needs besides the client.
+#[derive(Clone, Copy)]
 pub struct BatchDeps<'a> {
     pub owner_keys: &'a dyn TrustedOwnerKeys,
     pub signer: &'a dyn SealSigner,
     pub registry: &'a TypeRegistry,
     pub clock: &'a dyn ServerClock,
     pub log: &'a dyn RejectLog,
+    pub offline_policy: OfflinePolicy,
 }
 
 /// One row's result.
@@ -162,9 +165,10 @@ fn decide_and_finish(
     let ctx = AdmitContext {
         registry: deps.registry,
         clock_now_micros: deps.clock.now_micros()?,
+        offline_policy: deps.offline_policy,
     };
-    let decision = admit(&build_admit_input(row, &material, &ctx));
-    let disposition = match plan_disposition(decision, row) {
+    let outcome = admit_with_outcome(&build_admit_input(row, &material, &ctx));
+    let disposition = match plan_disposition(outcome, row) {
         Ok(d) => d,
         Err(error) => return stuck_or_fatal(error),
     };

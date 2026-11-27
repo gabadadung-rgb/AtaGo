@@ -1,13 +1,8 @@
-//! Read-only device lookup for `admit()` (SAD 5.5 items 1 and 3, SAD 4.6, ADR-0082).
+//! Read-only device lookup for `admit()` (SAD 5.5 items 1 and 3, SAD 4.6, ADR-0082, ADR-0111).
 //!
-//! Returns the registry record and the server-side device chain head (`device_head_hash`) of one
-//! device in the verified tenant. `Ok(None)` means "looked up and not found". Any `Err` means the
-//! caller must not call `admit()` (SAD 5.5 item 4).
-//!
-//! The worker runs under `Production` only (SAD 5.4). A device row without an ML-DSA-65 public
-//! key therefore cannot be decided: it is an `Err`, not a zero key and not a permanent REJECT.
-// TODO(spec): a device row with `mldsa65_pub` NULL stays unprocessed and is claimed again once
-// its claim is stale. The SAD gives no bound or alarm for such a stuck row (ADR-0082).
+//! Returns the registry record, server-side device chain head (`device_head_hash`), and monotonic
+//! `last_accepted_occurred_at` high-water mark of one device in the verified tenant. `Ok(None)`
+//! means "looked up and not found". Any `Err` means the caller must not call `admit()`.
 
 use atago_core::constants::{ED25519_PUBKEY_LEN, MLDSA65_PUBKEY_LEN};
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
@@ -24,12 +19,14 @@ pub const DEVICE_STATUS_STALE: &str = "STALE";
 /// `tenant_devices.status` text for a revoked device.
 pub const DEVICE_STATUS_REVOKED: &str = "REVOKED";
 
-/// A device record and its current chain head, exactly as stored.
+/// A device record, its current chain head, and its last accepted event timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLookup {
     pub record: DeviceRecord,
     /// `tenant_devices.device_head_hash`: input `device_head` of `admit()` (SAD 4.6).
     pub head: Hash32,
+    /// `tenant_devices.last_accepted_occurred_at` (ADR-0111, migration 0014).
+    pub last_accepted_occurred_at: Option<i64>,
 }
 
 /// Maps the stored status text. Any other text is a corrupt value.
@@ -42,13 +39,14 @@ pub fn parse_device_status(text: &str) -> Result<DeviceStatus, WorkerError> {
     }
 }
 
-/// Builds a lookup from raw column values. Pure. Every length is checked.
+/// Builds a lookup from raw column values. Pure. Every length and timestamp sign is checked.
 pub fn device_from_columns(
     device_id: DeviceId,
     status: &str,
     ed25519_pub: &[u8],
     mldsa65_pub: Option<&[u8]>,
     head: &[u8],
+    last_accepted_occurred_at: Option<i64>,
 ) -> Result<DeviceLookup, WorkerError> {
     let status = parse_device_status(status)?;
     let ed25519_pub = <[u8; ED25519_PUBKEY_LEN]>::try_from(ed25519_pub)
@@ -57,6 +55,9 @@ pub fn device_from_columns(
     let mldsa65_pub = <[u8; MLDSA65_PUBKEY_LEN]>::try_from(mldsa_raw)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
     let head = Hash32::try_from_slice(head).map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    if matches!(last_accepted_occurred_at, Some(ts) if ts < 0) {
+        return Err(WorkerError::InvalidDatabaseValue);
+    }
     Ok(DeviceLookup {
         record: DeviceRecord {
             device_id,
@@ -65,6 +66,7 @@ pub fn device_from_columns(
             mldsa65_pub,
         },
         head,
+        last_accepted_occurred_at,
     })
 }
 
@@ -80,10 +82,7 @@ pub fn read_device(
     let row = tx
         .transaction()
         .query_opt(
-            "SELECT status, ed25519_pub, mldsa65_pub, device_head_hash \
-             FROM atago.tenant_devices \
-             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
-               AND device_id = encode($2::bytea, 'hex')::uuid",
+            "SELECT status, ed25519_pub, mldsa65_pub, device_head_hash, last_accepted_occurred_at              FROM atago.tenant_devices              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND device_id = encode($2::bytea, 'hex')::uuid",
             &[&tenant_bytes, &device_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
@@ -104,6 +103,9 @@ pub fn read_device(
     let head: Vec<u8> = row
         .try_get(3)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let last_accepted_occurred_at: Option<i64> = row
+        .try_get(4)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
 
     device_from_columns(
         *device_id,
@@ -111,6 +113,7 @@ pub fn read_device(
         &ed25519_pub,
         mldsa65_pub.as_deref(),
         &head,
+        last_accepted_occurred_at,
     )
     .map(Some)
 }

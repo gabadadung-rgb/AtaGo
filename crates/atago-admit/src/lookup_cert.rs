@@ -82,3 +82,37 @@ pub fn read_latest_cert(
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
     cert_from_columns(cert_cbor, &owner_sig).map(Some)
 }
+
+/// Reads all certificates of an actor in the verified tenant, newest first. Used when verifying
+/// non-event commands such as `release_quarantine` (ADR-0111 A4.3).
+pub fn read_all_certs(
+    tx: &mut VerifiedTx<'_>,
+    actor_id: &ActorId,
+) -> Result<Vec<CertMaterial>, WorkerError> {
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let actor_bytes: &[u8] = actor_id.as_bytes();
+
+    let rows = tx
+        .transaction()
+        .query(
+            "SELECT cert_cbor, owner_sig_ed25519 FROM atago.capability_certs \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND subject_actor_id = encode($2::bytea, 'hex')::uuid \
+             ORDER BY issued_at DESC, cert_id DESC",
+            &[&tenant_bytes, &actor_bytes],
+        )
+        .map_err(|error| map_pg_error(&error))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cert_cbor: Vec<u8> = row
+            .try_get(0)
+            .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+        let owner_sig: Vec<u8> = row
+            .try_get(1)
+            .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+        out.push(cert_from_columns(cert_cbor, &owner_sig)?);
+    }
+    Ok(out)
+}

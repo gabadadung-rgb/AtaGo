@@ -45,26 +45,41 @@ fn a_complete_device_row_keeps_every_field() -> Result<(), WorkerError> {
     let ed = [0x11_u8; 32];
     let mldsa = vec![0x22_u8; MLDSA65_PUBKEY_LEN];
     let head = [0x33_u8; 32];
-    let found = device_from_columns(device_id(), "STALE", &ed, Some(&mldsa), &head)?;
+    let found = device_from_columns(
+        device_id(),
+        "STALE",
+        &ed,
+        Some(&mldsa),
+        &head,
+        Some(123_456),
+    )?;
     assert_eq!(found.record.device_id, device_id());
     assert_eq!(found.record.status, DeviceStatus::Stale);
     assert_eq!(found.record.ed25519_pub, ed);
     assert_eq!(found.record.mldsa65_pub.to_vec(), mldsa);
     assert_eq!(found.head, Hash32::from_bytes(head));
+    assert_eq!(found.last_accepted_occurred_at, Some(123_456));
     Ok(())
 }
 
 #[test]
 fn a_genesis_head_of_zero_bytes_is_read_as_zero() -> Result<(), WorkerError> {
     let mldsa = vec![0x22_u8; MLDSA65_PUBKEY_LEN];
-    let found = device_from_columns(device_id(), "ACTIVE", &[0x11; 32], Some(&mldsa), &[0; 32])?;
+    let found = device_from_columns(
+        device_id(),
+        "ACTIVE",
+        &[0x11; 32],
+        Some(&mldsa),
+        &[0; 32],
+        None,
+    )?;
     assert_eq!(found.head, Hash32::ZERO);
     Ok(())
 }
 
 #[test]
 fn a_missing_mldsa_key_is_an_error_not_a_zero_key() {
-    let result = device_from_columns(device_id(), "ACTIVE", &[0x11; 32], None, &[0; 32]);
+    let result = device_from_columns(device_id(), "ACTIVE", &[0x11; 32], None, &[0; 32], None);
     assert_eq!(result, Err(WorkerError::InvalidDatabaseValue));
 }
 
@@ -73,21 +88,64 @@ fn wrong_lengths_in_a_device_row_are_corrupt_values() {
     let mldsa = vec![0x22_u8; MLDSA65_PUBKEY_LEN];
     let short_mldsa = vec![0x22_u8; MLDSA65_PUBKEY_LEN - 1];
     let cases = [
-        device_from_columns(device_id(), "ACTIVE", &[0x11; 31], Some(&mldsa), &[0; 32]),
-        device_from_columns(device_id(), "ACTIVE", &[0x11; 33], Some(&mldsa), &[0; 32]),
+        device_from_columns(
+            device_id(),
+            "ACTIVE",
+            &[0x11; 31],
+            Some(&mldsa),
+            &[0; 32],
+            None,
+        ),
+        device_from_columns(
+            device_id(),
+            "ACTIVE",
+            &[0x11; 33],
+            Some(&mldsa),
+            &[0; 32],
+            None,
+        ),
         device_from_columns(
             device_id(),
             "ACTIVE",
             &[0x11; 32],
             Some(&short_mldsa),
             &[0; 32],
+            None,
         ),
-        device_from_columns(device_id(), "ACTIVE", &[0x11; 32], Some(&mldsa), &[0; 31]),
-        device_from_columns(device_id(), "ACTIVE", &[0x11; 32], Some(&mldsa), &[0; 33]),
+        device_from_columns(
+            device_id(),
+            "ACTIVE",
+            &[0x11; 32],
+            Some(&mldsa),
+            &[0; 31],
+            None,
+        ),
+        device_from_columns(
+            device_id(),
+            "ACTIVE",
+            &[0x11; 32],
+            Some(&mldsa),
+            &[0; 33],
+            None,
+        ),
     ];
     for case in cases {
         assert_eq!(case, Err(WorkerError::InvalidDatabaseValue));
     }
+}
+
+#[test]
+fn negative_last_accepted_occurred_at_is_corrupt() {
+    let mldsa = vec![0x22_u8; MLDSA65_PUBKEY_LEN];
+    let result = device_from_columns(
+        device_id(),
+        "ACTIVE",
+        &[0x11; 32],
+        Some(&mldsa),
+        &[0; 32],
+        Some(-1),
+    );
+    assert_eq!(result, Err(WorkerError::InvalidDatabaseValue));
 }
 
 // ---------- actor row ----------

@@ -15,8 +15,9 @@ use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_cert::CertMaterial;
 use atago_admit::lookup_device::DeviceLookup;
 use atago_core::actor_record::ActorRecord;
-use atago_core::admit::admit;
+use atago_core::admit::admit_with_outcome;
 use atago_core::admit_stages_decide::ParentEvidence;
+use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::decision::Decision;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
@@ -93,6 +94,7 @@ fn c1_material() -> Result<AdmitMaterial, Box<dyn std::error::Error>> {
                 mldsa65_pub: hex_array(production_fixture::MLDSA_PUBLIC_KEY_HEX)?,
             },
             head: Hash32::ZERO,
+            last_accepted_occurred_at: None,
         }),
         actor: Some(ActorRecord {
             actor_id: ActorId::from_bytes(hex_array(production_fixture::ACTOR_ID_HEX)?),
@@ -121,11 +123,12 @@ fn c1_fixture_reaches_admit_ledger_through_real_admit() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: production_fixture::OCCURRED_AT_US,
+        offline_policy: OfflinePolicy::default(),
     };
-    let decision = admit(&build_admit_input(&inbox, &material, &ctx));
-    assert_eq!(decision, Decision::AdmitLedger);
+    let outcome = admit_with_outcome(&build_admit_input(&inbox, &material, &ctx));
+    assert_eq!(outcome.decision, Decision::AdmitLedger);
 
-    let plan = match plan_disposition(decision, &inbox)? {
+    let plan = match plan_disposition(outcome, &inbox)? {
         Disposition::Apply(plan) => plan,
         Disposition::Reject(code) => return Err(format!("unexpected Reject({code:?})").into()),
     };
@@ -169,11 +172,12 @@ fn r91_fixture_without_parent_is_pending_causal() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: production_fixture::OCCURRED_AT_US,
+        offline_policy: OfflinePolicy::default(),
     };
-    let decision = admit(&build_admit_input(&inbox, &material, &ctx));
-    assert_eq!(decision, Decision::PendingCausal);
+    let outcome = admit_with_outcome(&build_admit_input(&inbox, &material, &ctx));
+    assert_eq!(outcome.decision, Decision::PendingCausal);
 
-    let plan = match plan_disposition(decision, &inbox)? {
+    let plan = match plan_disposition(outcome, &inbox)? {
         Disposition::Apply(plan) => plan,
         Disposition::Reject(code) => return Err(format!("unexpected Reject({code:?})").into()),
     };

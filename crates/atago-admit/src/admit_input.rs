@@ -1,9 +1,5 @@
-//! Builds the `AdmitInput` of `admit()` from an inbox row and its material (SAD 5, 5.5, 5.4,
-//! ADR-0084). Pure: no SQL, no clock (the time comes in `AdmitContext`), no rule.
-//!
-//! Every value is borrowed from the row or the material, so the input cannot carry a field of
-//! another event. The profile is always `Production`: the worker never runs `Foundation`
-//! (SAD 5.4).
+//! Builds the `AdmitInput` of `admit_with_outcome()` from an inbox row and its material
+//! (SAD 5, 5.5, 5.4, ADR-0084, ADR-0111). Pure: no SQL, no clock, no rule.
 
 use atago_core::admit::AdmitInput;
 use atago_core::admit_profile::AdmitProfile;
@@ -23,16 +19,13 @@ use crate::inbox::InboxRow;
 static UNREAD_DEVICE_HEAD: Hash32 = Hash32::ZERO;
 
 /// What the caller supplies besides the row and the lookups.
-// TODO(spec): the production source of the type registry is open: no type is registered yet
-// (SAD 12, the first module comes after Step 7). `clock_now_micros` must come from server time
-// only (SAD 5).
 #[derive(Debug, Clone, Copy)]
 pub struct AdmitContext<'a> {
     pub registry: &'a TypeRegistry,
     pub clock_now_micros: i64,
+    pub offline_policy: OfflinePolicy,
 }
 
-/// Envelope fields of the row. `prev_hash` is the device chain position (`device_prev_hash`).
 fn raw_envelope(inbox: &InboxRow) -> RawEnvelope<'_> {
     RawEnvelope {
         event_id: &inbox.event_id,
@@ -69,15 +62,17 @@ fn device_input(material: &AdmitMaterial) -> DeviceStageInput<'_> {
     }
 }
 
-fn authorize_input(material: &AdmitMaterial, clock_now_micros: i64) -> AuthorizeInput<'_> {
+fn authorize_input<'a>(
+    material: &'a AdmitMaterial,
+    ctx: &AdmitContext<'a>,
+    admission_mode: AdmissionMode,
+) -> AuthorizeInput<'a> {
     AuthorizeInput {
         tenant_id: &material.tenant_id,
         owner_pub: &material.owner_pub,
-        clock_now_micros,
-        offline_policy: OfflinePolicy::default(),
-        admission_mode: AdmissionMode::Initial {
-            prev_device_occurred_at: None,
-        },
+        clock_now_micros: ctx.clock_now_micros,
+        offline_policy: ctx.offline_policy,
+        admission_mode,
         actor_cert: material.actor_cert.as_ref().map(|cert| cert.as_input()),
         approver: material
             .approver
@@ -89,20 +84,40 @@ fn authorize_input(material: &AdmitMaterial, clock_now_micros: i64) -> Authorize
     }
 }
 
-/// Assembles the input of `admit()` for one event. Never fails: a malformed row is `admit()`'s
-/// to reject, not the worker's to refuse.
-pub fn build_admit_input<'a>(
+/// Assembles `AdmitInput` with an explicit `AdmissionMode` (initial vs pending reprocess vs release).
+pub fn build_admit_input_with_mode<'a>(
     inbox: &'a InboxRow,
     material: &'a AdmitMaterial,
     ctx: &AdmitContext<'a>,
+    admission_mode: AdmissionMode,
 ) -> AdmitInput<'a> {
     AdmitInput {
         profile: AdmitProfile::Production,
         shape: shape_input(inbox, ctx.registry),
         device: device_input(material),
-        authorize: authorize_input(material, ctx.clock_now_micros),
+        authorize: authorize_input(material, ctx, admission_mode),
         decide: DecideInput {
             parent_evidence: material.parent.as_ref(),
         },
     }
+}
+
+/// Assembles the initial-pass `AdmitInput` using `last_accepted_occurred_at` from the device.
+pub fn build_admit_input<'a>(
+    inbox: &'a InboxRow,
+    material: &'a AdmitMaterial,
+    ctx: &AdmitContext<'a>,
+) -> AdmitInput<'a> {
+    let prev_device_occurred_at = material
+        .device
+        .as_ref()
+        .and_then(|found| found.last_accepted_occurred_at);
+    build_admit_input_with_mode(
+        inbox,
+        material,
+        ctx,
+        AdmissionMode::Initial {
+            prev_device_occurred_at,
+        },
+    )
 }

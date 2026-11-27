@@ -38,3 +38,6 @@ pub const SWEEP_LIMIT: usize = CLAIM_BATCH_LIMIT;
 /// A pending whose last reprocess attempt is younger than this is skipped (ADR-0087).
 /// Two minutes in microseconds, the same span as the stale-claim bound of SAD 7.2.
 pub const SWEEP_RETRY_AFTER_MICROS: i64 = 2 * 60 * 1_000_000;
+
+/// Most quarantined events released in a single worker round after inbox drain (ADR-0111 A4.6).
+pub const MAX_QUARANTINE_RELEASES_PER_ROUND: usize = 16;

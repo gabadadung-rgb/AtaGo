@@ -20,6 +20,7 @@ use atago_admit::session::{begin_worker_tx, WorkerSession};
 use atago_admit::signer::SealSigner;
 use atago_core::admit::admit;
 use atago_core::cbor::{encode, CborValue};
+use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::constants::{KEY_ACTOR_ID, KEY_BODY, KEY_REVERSAL_OF, KEY_SCHEMA, KEY_TYPE};
 use atago_core::decision::{Decision, RejectCode};
 use atago_core::device_record::DeviceStatus;
@@ -663,6 +664,7 @@ fn material_from_the_database_gives_unknown_device_for_an_unregistered_device() 
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: BASE_OCCURRED_AT_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(decision, Decision::Reject(RejectCode::UnknownDevice));

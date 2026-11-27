@@ -42,6 +42,7 @@ pub mod pg_error;
 pub mod process;
 pub mod process_batch;
 pub mod process_event;
+pub mod quarantine_release;
 pub mod reject_log;
 pub mod retry;
 pub mod round_log;

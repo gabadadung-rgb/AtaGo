@@ -5,7 +5,7 @@
 //! things: every inbox column lands in the right `AdmitInput` field, and the input reaches the
 //! real `admit()` (REJECT paths that need no valid signature).
 
-use atago_admit::admit_input::{build_admit_input, AdmitContext};
+use atago_admit::admit_input::{build_admit_input, build_admit_input_with_mode, AdmitContext};
 use atago_admit::admit_material::{payload_hints, AdmitMaterial, PayloadHints};
 use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_cert::CertMaterial;
@@ -15,6 +15,7 @@ use atago_core::admit::admit;
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages_decide::ParentEvidence;
 use atago_core::cbor::{encode, CborValue};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{
     KEY_ACTOR_ID, KEY_BODY, KEY_REVERSAL_OF, KEY_SCHEMA, KEY_TYPE, MLDSA65_PUBKEY_LEN,
     MLDSA65_SIG_LEN,
@@ -95,6 +96,7 @@ fn device_lookup() -> DeviceLookup {
             mldsa65_pub: [0x22; MLDSA65_PUBKEY_LEN],
         },
         head: Hash32::from_bytes(DEVICE_HEAD),
+        last_accepted_occurred_at: None,
     }
 }
 
@@ -210,6 +212,7 @@ fn every_envelope_column_lands_in_its_own_field() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     let envelope = input.shape.envelope;
@@ -236,6 +239,7 @@ fn an_envelope_without_approver_gives_no_approver_fields() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert_eq!(input.shape.envelope.sig_approver_ed25519, None);
@@ -253,6 +257,7 @@ fn the_device_chain_position_is_the_inbox_prev_hash_and_the_head_is_the_stored_h
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert_eq!(input.shape.envelope.device_prev_hash, &DEVICE_PREV[..]);
@@ -272,6 +277,7 @@ fn a_missing_device_gives_no_record_and_a_zero_head() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert!(input.device.device_record.is_none());
@@ -287,6 +293,7 @@ fn the_tenant_comes_from_the_material_and_not_from_the_inbox() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert_eq!(*input.authorize.tenant_id, VERIFIED_TENANT);
@@ -305,6 +312,7 @@ fn actor_certificate_and_record_are_passed_as_found() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert_eq!(input.device.actor_record, material.actor.as_ref());
@@ -323,6 +331,7 @@ fn the_approver_is_passed_only_when_the_material_has_one() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let none = empty_material();
     assert!(build_admit_input(&inbox, &none, &ctx)
@@ -352,6 +361,7 @@ fn parent_evidence_is_passed_as_given_and_absent_stays_absent() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let none = empty_material();
     assert!(build_admit_input(&inbox, &none, &ctx)
@@ -378,6 +388,7 @@ fn the_profile_is_always_production() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let input = build_admit_input(&inbox, &material, &ctx);
     assert!(matches!(input.profile, AdmitProfile::Production));
@@ -394,6 +405,7 @@ fn a_payload_that_is_not_cbor_is_rejected_as_malformed() {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(decision, Decision::Reject(RejectCode::Malformed));
@@ -407,6 +419,7 @@ fn an_unregistered_type_is_rejected_as_unknown_type() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(decision, Decision::Reject(RejectCode::UnknownType));
@@ -421,6 +434,7 @@ fn a_missing_device_is_rejected_as_unknown_device() -> TestResult {
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(decision, Decision::Reject(RejectCode::UnknownDevice));
@@ -436,8 +450,48 @@ fn a_registered_device_with_a_bad_device_signature_is_rejected_as_bad_device_sig
     let ctx = AdmitContext {
         registry: &registry,
         clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
     };
     let decision = admit(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(decision, Decision::Reject(RejectCode::BadDeviceSig));
+    Ok(())
+}
+
+#[test]
+fn prev_device_occurred_at_and_pending_reprocess_mode_are_forwarded() -> TestResult {
+    let inbox = inbox_with(plain_payload()?);
+    let mut material = empty_material();
+    let mut dev = device_lookup();
+    dev.last_accepted_occurred_at = Some(OCCURRED_AT_US - 5_000);
+    material.device = Some(dev);
+    let registry = registry_with_type()?;
+    let ctx = AdmitContext {
+        registry: &registry,
+        clock_now_micros: CLOCK_NOW_US,
+        offline_policy: OfflinePolicy::default(),
+    };
+
+    let initial = build_admit_input(&inbox, &material, &ctx);
+    assert_eq!(
+        initial.authorize.admission_mode,
+        AdmissionMode::Initial {
+            prev_device_occurred_at: Some(OCCURRED_AT_US - 5_000),
+        }
+    );
+
+    let reprocess = build_admit_input_with_mode(
+        &inbox,
+        &material,
+        &ctx,
+        AdmissionMode::PendingReprocess {
+            parked_at_micros: OCCURRED_AT_US + 10_000,
+        },
+    );
+    assert_eq!(
+        reprocess.authorize.admission_mode,
+        AdmissionMode::PendingReprocess {
+            parked_at_micros: OCCURRED_AT_US + 10_000,
+        }
+    );
     Ok(())
 }

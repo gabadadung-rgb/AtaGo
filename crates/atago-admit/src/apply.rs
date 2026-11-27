@@ -24,12 +24,18 @@ use crate::signer::SealSigner;
 pub const QUARANTINE_REASON_DEVICE: &str = "REVOKED_OR_STALE_DEVICE";
 /// `quarantine_reason` text for a second reversal of one parent (ADR-0041).
 pub const QUARANTINE_REASON_DUPLICATE_REVERSAL: &str = "DUPLICATE_REVERSAL";
+/// `quarantine_reason` text for a suspected client clock rollback (ADR-0111, migration 0014).
+pub const QUARANTINE_REASON_CLOCK_ROLLBACK: &str = "CLOCK_ROLLBACK_SUSPECTED";
+/// `quarantine_reason` text for an event exceeding the offline normal window (ADR-0111, migration 0014).
+pub const QUARANTINE_REASON_OFFLINE_WINDOW: &str = "OFFLINE_WINDOW_EXCEEDED";
 
-/// Why an event goes to quarantine. Owned by the worker and the schema, not by `admit()`.
+/// Why an event goes to quarantine. Unifies `atago-core` admission reasons and worker-level DB conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuarantineReason {
     RevokedOrStaleDevice,
     DuplicateReversal,
+    ClockRollbackSuspected,
+    OfflineWindowExceeded,
 }
 
 impl QuarantineReason {
@@ -37,6 +43,24 @@ impl QuarantineReason {
         match self {
             QuarantineReason::RevokedOrStaleDevice => QUARANTINE_REASON_DEVICE,
             QuarantineReason::DuplicateReversal => QUARANTINE_REASON_DUPLICATE_REVERSAL,
+            QuarantineReason::ClockRollbackSuspected => QUARANTINE_REASON_CLOCK_ROLLBACK,
+            QuarantineReason::OfflineWindowExceeded => QUARANTINE_REASON_OFFLINE_WINDOW,
+        }
+    }
+}
+
+impl From<atago_core::decision::QuarantineReason> for QuarantineReason {
+    fn from(reason: atago_core::decision::QuarantineReason) -> Self {
+        match reason {
+            atago_core::decision::QuarantineReason::RevokedOrStaleDevice => {
+                Self::RevokedOrStaleDevice
+            }
+            atago_core::decision::QuarantineReason::ClockRollbackSuspected => {
+                Self::ClockRollbackSuspected
+            }
+            atago_core::decision::QuarantineReason::OfflineWindowExceeded => {
+                Self::OfflineWindowExceeded
+            }
         }
     }
 }

@@ -148,13 +148,15 @@ fn a_fixed_seed_corpus_gives_the_same_decisions_in_two_passes() -> Result<(), Bo
 /// Clock offsets around the drift limit and the decision SAD section 5 gives for each.
 fn boundary_cases() -> Vec<(i64, Decision)> {
     let drift = Decision::Reject(RejectCode::ClockDrift);
+    let day = 24 * 60 * MICROS_PER_MINUTE;
     vec![
         (0, Decision::AdmitLedger),
         (MICROS_PER_MINUTE, Decision::AdmitLedger),
         (DRIFT_LIMIT_MICROS, Decision::AdmitLedger),
         (-DRIFT_LIMIT_MICROS, Decision::AdmitLedger),
-        (DRIFT_LIMIT_MICROS + 1, drift),
+        (DRIFT_LIMIT_MICROS + 1, Decision::AdmitLedger),
         (-DRIFT_LIMIT_MICROS - 1, drift),
+        (day + 1, Decision::Quarantine),
     ]
 }
 

@@ -11,6 +11,7 @@ mod vector_tahap_c;
 use atago_core::actor_record::ActorRecord;
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{check_authorize_stage, AuthorizeInput, CertificateInput};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
     UUID_LEN,
@@ -118,6 +119,10 @@ fn execute(run: &Run) -> Result<(), RejectCode> {
         tenant_id: &tenant,
         owner_pub: &owner,
         clock_now_micros: run.clock_now,
+        offline_policy: OfflinePolicy::default(),
+        admission_mode: AdmissionMode::Initial {
+            prev_device_occurred_at: None,
+        },
         actor_cert: Some(CertificateInput {
             bytes: &run.cert.0,
             owner_sig: &run.cert.1,
@@ -143,7 +148,7 @@ fn check_9_runs_before_check_10() -> TestResult {
     let drift = i64::try_from(MAX_CLOCK_DRIFT_MICROS)?;
     for (index, case) in CASES.iter().enumerate().filter(|(_, case)| !case.1) {
         let mut run = run_for(index)?;
-        run.clock_now = OCCURRED_AT_US + drift + 1;
+        run.clock_now = OCCURRED_AT_US - drift - 1;
         assert_eq!(
             execute(&run),
             Err(RejectCode::ClockDrift),

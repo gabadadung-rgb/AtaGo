@@ -11,6 +11,7 @@ use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::DecideInput;
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{
     CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX, ED25519_SEED_LEN, ED25519_SIG_LEN,
     KEY_ACTIONS, KEY_ACTOR_ID, KEY_APPROVER_ACTOR_ID, KEY_DEVICE_ID, KEY_DEVICE_PREV_HASH,
@@ -745,6 +746,10 @@ fn end_to_end_envelope_passes_admit_production_and_rejects_bad_mldsa() {
                 tenant_id: &tenant_id,
                 owner_pub: &owner_pub,
                 clock_now_micros: OCCURRED_AT_MICROS,
+                offline_policy: OfflinePolicy::default(),
+                admission_mode: AdmissionMode::Initial {
+                    prev_device_occurred_at: None,
+                },
                 actor_cert: Some(CertificateInput {
                     bytes: &cert_bytes,
                     owner_sig: &cert_sig,
@@ -787,6 +792,10 @@ fn end_to_end_envelope_passes_admit_production_and_rejects_bad_mldsa() {
             tenant_id: &tenant_id,
             owner_pub: &owner_pub,
             clock_now_micros: OCCURRED_AT_MICROS,
+            offline_policy: OfflinePolicy::default(),
+            admission_mode: AdmissionMode::Initial {
+                prev_device_occurred_at: None,
+            },
             actor_cert: Some(CertificateInput {
                 bytes: &cert_bytes,
                 owner_sig: &cert_sig,

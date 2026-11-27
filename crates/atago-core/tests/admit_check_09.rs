@@ -1,21 +1,14 @@
-//! admit() check #9, clock drift (SAD section 5 row 9, section 9, ADR-0008, ADR-0018).
-//! Drift is measured both ways and the limit is inclusive: exactly 15 minutes passes,
-//! 15 minutes + 1 microsecond is CLOCK_DRIFT. A negative occurred_at is CLOCK_DRIFT whatever
-//! clock_now is (ADR-0018). Every rejection is paired with an accepted control, so an
-//! always-reject or always-accept stub fails. Expected values are literals or come from an
-//! independent i128 reference, never from the constant under test.
+//! admit() check #9, asymmetric clock drift (SAD section 5 row 9, section 9; ADR-0018, ADR-0111).
+//! Negative `occurred_at` or `occurred_at > clock_now + 15m` is `RejectCode::ClockDrift`.
+//! Non-negative past events never return `ClockDrift` here; they are evaluated by `check_time_policy`.
 
 use atago_core::clock_drift_check::check_clock_drift;
 use atago_core::constants::MAX_CLOCK_DRIFT_MICROS;
 use atago_core::decision::RejectCode;
 
-/// A realistic clock: 2026-11-01T00:00:00Z in Unix microseconds (Vektor Emas 001).
 const NOW: i64 = 1_793_491_200_000_000;
-/// 15 minutes in microseconds, written independently of the production constant.
 const LIMIT: i64 = 900_000_000;
-/// 16 minutes in microseconds (SAD section 9: clock moved forward 16 minutes).
 const SIXTEEN_MINUTES: i64 = 960_000_000;
-/// Fixed seed so the sweep is deterministic (same rule as atago-sim).
 const SWEEP_SEED: u64 = 0x00A7_A601_D009;
 const SWEEP_ITERATIONS: u64 = 30_000;
 
@@ -30,11 +23,21 @@ const CASES: &[(&str, i64, i64, Result<(), RejectCode>)] = &[
     ("exactly 15 minutes ahead", NOW + LIMIT, NOW, OK),
     ("exactly 15 minutes behind", NOW - LIMIT, NOW, OK),
     ("15 minutes + 1us ahead", NOW + LIMIT + 1, NOW, DRIFT),
-    ("15 minutes + 1us behind", NOW - LIMIT - 1, NOW, DRIFT),
+    (
+        "15 minutes + 1us behind (past allowed in #9)",
+        NOW - LIMIT - 1,
+        NOW,
+        OK,
+    ),
     ("16 minutes ahead", NOW + SIXTEEN_MINUTES, NOW, DRIFT),
-    ("16 minutes behind", NOW - SIXTEEN_MINUTES, NOW, DRIFT),
+    (
+        "16 minutes behind (past allowed in #9)",
+        NOW - SIXTEEN_MINUTES,
+        NOW,
+        OK,
+    ),
     ("negative occurred_at", -1, NOW, DRIFT),
-    ("zero occurred_at", 0, NOW, DRIFT),
+    ("zero occurred_at (past allowed in #9)", 0, NOW, OK),
     ("zero occurred_at, clock at zero", 0, 0, OK),
     ("negative occurred_at, clock at zero", -1, 0, DRIFT),
     ("negative occurred_at, clock also negative", -1, -2, DRIFT),
@@ -51,17 +54,16 @@ const CASES: &[(&str, i64, i64, Result<(), RejectCode>)] = &[
     ("both i64::MIN, negative rule", i64::MIN, i64::MIN, DRIFT),
 ];
 
-/// Independent reference: i128 arithmetic, no abs_diff, no shared constant.
 fn reference(occurred_at: i64, clock_now: i64) -> Result<(), RejectCode> {
-    let drift = (i128::from(occurred_at) - i128::from(clock_now)).abs();
-    if occurred_at < 0 || drift > i128::from(LIMIT) {
+    let future_excess = occurred_at > clock_now
+        && (i128::from(occurred_at) - i128::from(clock_now)) > i128::from(LIMIT);
+    if occurred_at < 0 || future_excess {
         DRIFT
     } else {
         OK
     }
 }
 
-/// SplitMix64, deterministic.
 fn next_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -71,7 +73,7 @@ fn next_u64(state: &mut u64) -> u64 {
 }
 
 #[test]
-fn every_boundary_and_extreme_case_gives_the_sad_result() {
+fn every_boundary_and_extreme_case_gives_the_asymmetric_result() {
     for (name, occurred_at, clock_now, expected) in CASES {
         assert_eq!(
             check_clock_drift(*occurred_at, *clock_now),
@@ -93,36 +95,23 @@ fn table_expectations_agree_with_the_independent_reference() {
 }
 
 #[test]
-fn the_check_is_symmetric_when_both_times_are_non_negative() {
-    for (name, a, b, _) in CASES {
-        if *a >= 0 && *b >= 0 {
-            assert_eq!(
-                check_clock_drift(*a, *b),
-                check_clock_drift(*b, *a),
-                "case: {name}"
-            );
-        }
-    }
-}
-
-#[test]
 fn the_negative_rule_looks_only_at_occurred_at() {
     assert_eq!(check_clock_drift(-1, 0), DRIFT);
     assert_eq!(check_clock_drift(0, -1), OK);
 }
 
 #[test]
-fn microsecond_sweep_around_the_limit_in_both_directions() {
+fn microsecond_sweep_around_the_limit_is_asymmetric() {
     for offset in -5_i64..=5 {
-        let expected = if offset > 0 { DRIFT } else { OK };
+        let ahead_expected = if offset > 0 { DRIFT } else { OK };
         assert_eq!(
             check_clock_drift(NOW + LIMIT + offset, NOW),
-            expected,
+            ahead_expected,
             "ahead, offset {offset}"
         );
         assert_eq!(
             check_clock_drift(NOW - LIMIT - offset, NOW),
-            expected,
+            OK,
             "behind, offset {offset}"
         );
     }

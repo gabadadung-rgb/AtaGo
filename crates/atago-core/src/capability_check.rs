@@ -84,7 +84,9 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::InsufficientDeviceMemory { .. }
         | DomainError::DevicePasscodeRequired
         | DomainError::ProtectionDowngradeRejected
-        | DomainError::InvalidVaultMeta => FORBIDDEN,
+        | DomainError::InvalidVaultMeta
+        | DomainError::InvalidOfflinePolicy
+        | DomainError::EmptyReleaseEventList => FORBIDDEN,
     }
 }
 

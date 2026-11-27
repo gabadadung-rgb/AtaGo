@@ -48,6 +48,7 @@ pub mod pin_attempt_store;
 pub mod pin_guard;
 pub mod ports;
 pub mod preimage;
+pub mod quarantine_release;
 pub mod reversal_check;
 pub mod signature;
 pub mod signer;

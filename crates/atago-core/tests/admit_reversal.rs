@@ -12,6 +12,7 @@ use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::{DecideInput, ParentEvidence};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN,
 };
@@ -93,6 +94,10 @@ fn run(
             tenant_id: &tenant,
             owner_pub: &owner,
             clock_now_micros: OCCURRED_AT_US,
+            offline_policy: OfflinePolicy::default(),
+            admission_mode: AdmissionMode::Initial {
+                prev_device_occurred_at: None,
+            },
             actor_cert: Some(CertificateInput {
                 bytes: &cert,
                 owner_sig: &cert_sig,

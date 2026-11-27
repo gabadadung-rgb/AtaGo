@@ -370,14 +370,19 @@ fn random_public_keys_are_rejected_by_the_check_that_uses_them() -> Result<(), B
 #[test]
 fn extreme_clock_values_are_clock_drift_and_never_overflow() -> Result<(), Boxed> {
     let occurred_at = crate::vector_tahap_d::OCCURRED_AT_US;
+    let day_us: u64 = 24 * 60 * 60 * 1_000_000;
+    let drift_us: u64 = 15 * 60 * 1_000_000;
     for clock in EXTREME_TIMES {
         let mut scenario = scenario_with(&[])?;
         set_times(&mut scenario, occurred_at, clock);
-        assert_eq!(
-            run(&scenario),
-            reject(RejectCode::ClockDrift),
-            "clock {clock}"
-        );
+        let expected = if clock > occurred_at && clock.abs_diff(occurred_at) > day_us {
+            Decision::Quarantine
+        } else if occurred_at > clock && occurred_at.abs_diff(clock) > drift_us {
+            reject(RejectCode::ClockDrift)
+        } else {
+            Decision::AdmitLedger
+        };
+        assert_eq!(run(&scenario), expected, "clock {clock}");
     }
     Ok(())
 }

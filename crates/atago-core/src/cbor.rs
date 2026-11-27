@@ -118,6 +118,50 @@ fn write_map_list(
     Ok(())
 }
 
+pub(crate) fn encode_uint(value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_head(MAJOR_UINT, value, &mut out);
+    out
+}
+
+pub(crate) fn encode_bytes_slice(bytes: &[u8]) -> Result<Vec<u8>, DomainError> {
+    let mut out = Vec::new();
+    write_bytes(bytes, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn encode_bytes_list(items: &[&[u8]]) -> Result<Vec<u8>, DomainError> {
+    let mut out = Vec::new();
+    write_head(MAJOR_ARRAY, len_to_u64(items.len())?, &mut out);
+    for item in items {
+        write_bytes(item, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_preencoded_map(entries: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, DomainError> {
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
+    for (key, value_bytes) in entries {
+        let mut key_bytes = Vec::new();
+        write_text(key, &mut key_bytes)?;
+        encoded.push((key_bytes, value_bytes));
+    }
+    encoded.sort_by(|left, right| left.0.cmp(&right.0));
+    if encoded
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+    {
+        return Err(DomainError::DuplicateMapKey);
+    }
+    let mut out = Vec::new();
+    write_head(MAJOR_MAP, len_to_u64(encoded.len())?, &mut out);
+    for (key_bytes, value_bytes) in &encoded {
+        out.extend_from_slice(key_bytes);
+        out.extend_from_slice(value_bytes);
+    }
+    Ok(out)
+}
+
 fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainError> {
     match value {
         CborValue::Uint(number) => {

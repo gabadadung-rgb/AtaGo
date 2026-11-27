@@ -1,16 +1,11 @@
-//! admit() assembly, authorize stage: checks #9 to #12 (SAD section 5; ADR-0026, ADR-0030).
-//!
-//! Takes the `Authenticated` proof by value, so running it before `check_device_stage` does not
-//! compile. It assembles existing checks only: no new rule and no new reject code. Every input
-//! comes from the caller; this stage looks nothing up. `occurred_at` is read from `Shaped` and
-//! `clock_now_micros` is a named field, so the two times cannot be swapped.
+//! admit() assembly, authorize stage: checks #9 to #12 (SAD section 5; ADR-0026, ADR-0030, ADR-0111).
 
 use crate::actor_record::ActorRecord;
 use crate::admit_stages::{Authenticated, Shaped};
 use crate::capability_check::check_capability;
-use crate::clock_drift_check::check_clock_drift;
+use crate::clock_drift_check::{check_time_policy, AdmissionMode, OfflinePolicy};
 use crate::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, UUID_LEN};
-use crate::decision::RejectCode;
+use crate::decision::{QuarantineReason, RejectCode};
 use crate::journal_check::check_journal;
 use crate::step_up_check::{check_step_up, ApproverInput, StepUpContext};
 
@@ -28,14 +23,15 @@ pub struct ApproverMaterial<'a> {
     pub cert: CertificateInput<'a>,
 }
 
-/// What checks #9 to #12 need besides the event. `None` means "looked up and not found";
-/// a lookup error is the caller's to handle without calling `admit()` (ADR-0030).
+/// What checks #9 to #12 need besides the event (ADR-0030, ADR-0111).
 #[derive(Debug, Clone, Copy)]
 pub struct AuthorizeInput<'a> {
     /// From the session, never from the payload (ADR-0021 item 2).
     pub tenant_id: &'a [u8; UUID_LEN],
     pub owner_pub: &'a [u8; ED25519_PUBKEY_LEN],
     pub clock_now_micros: i64,
+    pub offline_policy: OfflinePolicy,
+    pub admission_mode: AdmissionMode,
     pub actor_cert: Option<CertificateInput<'a>>,
     pub approver: Option<ApproverMaterial<'a>>,
 }
@@ -44,6 +40,7 @@ pub struct AuthorizeInput<'a> {
 #[derive(Debug)]
 pub struct Authorized<'s, 'a> {
     proof: Authenticated<'s, 'a>,
+    time_quarantine: Option<QuarantineReason>,
 }
 
 impl<'s, 'a> Authorized<'s, 'a> {
@@ -58,9 +55,12 @@ impl<'s, 'a> Authorized<'s, 'a> {
     pub fn actor_record(&self) -> &'a ActorRecord {
         self.proof.actor_record()
     }
+
+    pub fn time_quarantine(&self) -> Option<QuarantineReason> {
+        self.time_quarantine
+    }
 }
 
-/// Check #11. A missing actor certificate fails closed (ADR-0030 item 3).
 fn check_actor_capability(
     shaped: &Shaped<'_>,
     input: &AuthorizeInput<'_>,
@@ -76,9 +76,6 @@ fn check_actor_capability(
     )
 }
 
-/// Builds the approver input only when everything is present and the record belongs to the
-/// `approver_actor_id` of the envelope. Otherwise `None`, which check #12 turns into
-/// STEP_UP_REQUIRED for a step-up type and ignores for any other type (ADR-0030 items 3, 4).
 fn resolve_approver<'x>(
     shaped: &'x Shaped<'_>,
     material: Option<&'x ApproverMaterial<'x>>,
@@ -98,7 +95,6 @@ fn resolve_approver<'x>(
     })
 }
 
-/// Check #12.
 fn check_approver(shaped: &Shaped<'_>, input: &AuthorizeInput<'_>) -> Result<(), RejectCode> {
     let context = StepUpContext {
         owner_pub: input.owner_pub,
@@ -118,16 +114,25 @@ fn check_approver(shaped: &Shaped<'_>, input: &AuthorizeInput<'_>) -> Result<(),
     )
 }
 
-/// Checks #9, #10, #11 and #12 in SAD order. Runs after `check_device_stage`. The first
-/// failure wins.
+/// Checks #9, #10, #11 and #12 in SAD order. Runs after `check_device_stage`.
 pub fn check_authorize_stage<'s, 'a>(
     proof: Authenticated<'s, 'a>,
     input: &AuthorizeInput<'a>,
 ) -> Result<Authorized<'s, 'a>, RejectCode> {
     let shaped = proof.shaped();
-    check_clock_drift(shaped.occurred_at_micros(), input.clock_now_micros)?;
+    let time_policy = shaped.registry().time_policy(shaped.view().event_type);
+    let time_quarantine = check_time_policy(
+        shaped.occurred_at_micros(),
+        input.clock_now_micros,
+        time_policy,
+        input.offline_policy,
+        input.admission_mode,
+    )?;
     check_journal(shaped.root())?;
     check_actor_capability(shaped, input)?;
     check_approver(shaped, input)?;
-    Ok(Authorized { proof })
+    Ok(Authorized {
+        proof,
+        time_quarantine,
+    })
 }

@@ -12,17 +12,18 @@
 #![allow(dead_code)]
 
 use atago_core::actor_record::ActorRecord;
-use atago_core::admit::{admit, AdmitInput};
+use atago_core::admit::{admit_with_outcome, AdmitInput};
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::{DecideInput, ParentEvidence};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
     UUID_LEN,
 };
-use atago_core::decision::Decision;
+use atago_core::decision::{AdmitOutcome, Decision};
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
 use atago_core::envelope::RawEnvelope;
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
@@ -66,6 +67,8 @@ pub struct Scenario {
     payload: Vec<u8>,
     occurred_at: i64,
     clock_now: i64,
+    offline_policy: OfflinePolicy,
+    admission_mode: AdmissionMode,
     registry: TypeRegistry,
     status: DeviceStatus,
     known_device: bool,
@@ -160,6 +163,10 @@ fn build(case: &CaseHex, registry: TypeRegistry, cert: Certificate) -> Result<Sc
         payload: hex::decode(case.payload)?,
         occurred_at,
         clock_now: occurred_at,
+        offline_policy: OfflinePolicy::default(),
+        admission_mode: AdmissionMode::Initial {
+            prev_device_occurred_at: None,
+        },
         registry,
         status: DeviceStatus::Active,
         known_device: true,
@@ -192,7 +199,7 @@ fn apply(scenario: &mut Scenario, defect: Defect) -> Result<(), Boxed> {
         Defect::ChainGap => scenario.device_head = [1u8; HASH_LEN],
         Defect::ClockDrift => {
             let drift = i64::try_from(MAX_CLOCK_DRIFT_MICROS)?;
-            scenario.clock_now = scenario.occurred_at + drift + 1;
+            scenario.clock_now = scenario.occurred_at - drift - 1;
         }
         Defect::NoCertificate => scenario.cert = None,
         Defect::DeviceRevoked => scenario.status = DeviceStatus::Revoked,
@@ -263,13 +270,38 @@ pub fn flip_payload_bit(scenario: &mut Scenario, index: usize) {
     }
 }
 
+pub fn occurred_at(scenario: &Scenario) -> i64 {
+    scenario.occurred_at
+}
+
+pub fn set_admission_mode(scenario: &mut Scenario, mode: AdmissionMode) {
+    scenario.admission_mode = mode;
+}
+
+pub fn set_offline_policy(scenario: &mut Scenario, policy: OfflinePolicy) {
+    scenario.offline_policy = policy;
+}
+
 /// Runs the public `admit()` with no parent evidence.
 pub fn run(scenario: &Scenario) -> Decision {
     run_with_parent(scenario, None)
 }
 
+/// Runs `admit_with_outcome()` with no parent evidence.
+pub fn run_outcome(scenario: &Scenario) -> AdmitOutcome {
+    run_outcome_with_parent(scenario, None)
+}
+
 /// Runs the public `admit()` with the caller's answer about the reversal parent.
 pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -> Decision {
+    run_outcome_with_parent(scenario, evidence).decision
+}
+
+/// Runs `admit_with_outcome()` with the caller's answer about the reversal parent.
+pub fn run_outcome_with_parent(
+    scenario: &Scenario,
+    evidence: Option<&ParentEvidence>,
+) -> AdmitOutcome {
     let device = DeviceRecord {
         device_id: DeviceId::from_bytes(scenario.device_id),
         status: scenario.status,
@@ -307,6 +339,8 @@ pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -
             tenant_id: &scenario.tenant,
             owner_pub: &scenario.owner,
             clock_now_micros: scenario.clock_now,
+            offline_policy: scenario.offline_policy,
+            admission_mode: scenario.admission_mode,
             actor_cert: scenario.cert.as_ref().map(|(bytes, sig)| CertificateInput {
                 bytes,
                 owner_sig: sig,
@@ -317,7 +351,7 @@ pub fn run_with_parent(scenario: &Scenario, evidence: Option<&ParentEvidence>) -
             parent_evidence: evidence,
         },
     };
-    admit(&input)
+    admit_with_outcome(&input)
 }
 
 // ---------------------------------------------------------------------------------------------

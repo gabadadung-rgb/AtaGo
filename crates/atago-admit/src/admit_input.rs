@@ -10,6 +10,7 @@ use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{ApproverMaterial, AuthorizeInput};
 use atago_core::admit_stages_decide::DecideInput;
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::envelope::RawEnvelope;
 use atago_core::ids::Hash32;
 use atago_core::type_registry::TypeRegistry;
@@ -73,6 +74,10 @@ fn authorize_input(material: &AdmitMaterial, clock_now_micros: i64) -> Authorize
         tenant_id: &material.tenant_id,
         owner_pub: &material.owner_pub,
         clock_now_micros,
+        offline_policy: OfflinePolicy::default(),
+        admission_mode: AdmissionMode::Initial {
+            prev_device_occurred_at: None,
+        },
         actor_cert: material.actor_cert.as_ref().map(|cert| cert.as_input()),
         approver: material
             .approver

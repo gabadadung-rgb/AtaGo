@@ -147,7 +147,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::InsufficientDeviceMemory { .. }
         | DomainError::DevicePasscodeRequired
         | DomainError::ProtectionDowngradeRejected
-        | DomainError::InvalidVaultMeta => RejectCode::Malformed,
+        | DomainError::InvalidVaultMeta
+        | DomainError::InvalidOfflinePolicy
+        | DomainError::EmptyReleaseEventList => RejectCode::Malformed,
     }
 }
 

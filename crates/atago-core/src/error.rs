@@ -98,6 +98,10 @@ pub enum DomainError {
     ProtectionDowngradeRejected,
     /// Pre-login vault metadata file is missing, malformed, or failed authentication (ADR-0104).
     InvalidVaultMeta,
+    /// Offline normal window or rollback tolerance is outside ADR-0111 policy bounds.
+    InvalidOfflinePolicy,
+    /// Quarantine release command contains no event IDs (ADR-0111 A4.3).
+    EmptyReleaseEventList,
 }
 
 impl fmt::Display for DomainError {
@@ -259,6 +263,14 @@ impl fmt::Display for DomainError {
             Self::InvalidVaultMeta => write!(
                 f,
                 "Metadata tingkat perlindungan vault tidak utuh atau belum sesuai konteks perangkat, sehingga proses belum dilanjutkan."
+            ),
+            Self::InvalidOfflinePolicy => write!(
+                f,
+                "Pengaturan batas waktu offline atau toleransi mundur jam berada di luar ketentuan kebijakan."
+            ),
+            Self::EmptyReleaseEventList => write!(
+                f,
+                "Daftar transaksi yang akan dilepas dari karantina masih kosong."
             ),
         }
     }

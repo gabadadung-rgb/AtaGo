@@ -9,6 +9,7 @@ use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{ApproverMaterial, AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::DecideInput;
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN};
 use atago_core::decision::{Decision, RejectCode};
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
@@ -130,6 +131,10 @@ fn run(o: &Owned, knobs: Knobs) -> Decision {
             tenant_id: &o.tenant,
             owner_pub: &o.owner,
             clock_now_micros: OCCURRED_AT_US,
+            offline_policy: OfflinePolicy::default(),
+            admission_mode: AdmissionMode::Initial {
+                prev_device_occurred_at: None,
+            },
             actor_cert: knobs.has_actor_cert.then_some(CertificateInput {
                 bytes: &o.actor_cert,
                 owner_sig: &o.actor_cert_sig,

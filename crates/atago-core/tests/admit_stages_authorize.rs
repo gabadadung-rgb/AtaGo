@@ -12,6 +12,7 @@ use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput
 use atago_core::admit_stages_authorize::{
     check_authorize_stage, ApproverMaterial, AuthorizeInput, CertificateInput,
 };
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MAX_CLOCK_DRIFT_MICROS, MLDSA65_SIG_LEN,
     UUID_LEN,
@@ -157,6 +158,10 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
         tenant_id: &scenario.tenant_id,
         owner_pub: &scenario.owner_pub,
         clock_now_micros: scenario.clock_now,
+        offline_policy: OfflinePolicy::default(),
+        admission_mode: AdmissionMode::Initial {
+            prev_device_occurred_at: None,
+        },
         actor_cert: scenario
             .actor_cert
             .as_ref()
@@ -180,13 +185,17 @@ fn the_base_step_up_event_passes_all_three_stages() -> TestResult {
 }
 
 #[test]
-fn check_09_boundary_is_exactly_fifteen_minutes() -> TestResult {
+fn check_09_boundary_is_exactly_fifteen_minutes_ahead_and_allows_past() -> TestResult {
     let drift = drift_micros()?;
     for (label, delta, expected) in [
-        ("+15min", drift, OK),
-        ("-15min", -drift, OK),
-        ("+15min+1us", drift + 1, Err(RejectCode::ClockDrift)),
-        ("-15min-1us", -drift - 1, Err(RejectCode::ClockDrift)),
+        ("15min behind", drift, OK),
+        ("15min ahead", -drift, OK),
+        ("15min+1us behind (past)", drift + 1, OK),
+        (
+            "15min+1us ahead (future)",
+            -drift - 1,
+            Err(RejectCode::ClockDrift),
+        ),
     ] {
         let mut scenario = base()?;
         scenario.clock_now = OCCURRED_AT_US + delta;
@@ -277,7 +286,7 @@ fn non_step_up_type_ignores_approver_fields_and_absence() -> TestResult {
 #[test]
 fn first_failure_wins_between_neighbouring_checks() -> TestResult {
     let mut drift_and_cert = base()?;
-    drift_and_cert.clock_now = OCCURRED_AT_US + drift_micros()? + 1;
+    drift_and_cert.clock_now = OCCURRED_AT_US - drift_micros()? - 1;
     drift_and_cert.actor_cert = None;
     assert_case(
         &drift_and_cert,

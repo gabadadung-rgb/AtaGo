@@ -52,6 +52,35 @@ pub const MICROS_PER_SEC: u64 = 1_000_000;
 /// Maximum clock drift in microseconds, inclusive (SAD section 5 row 9, ADR-0018).
 pub const MAX_CLOCK_DRIFT_MICROS: u64 = MAX_CLOCK_DRIFT_MINUTES * SECS_PER_MINUTE * MICROS_PER_SEC;
 
+/// Offline window & rollback bounds (ADR-0111).
+pub const HOURS_PER_DAY: u64 = 24;
+pub const MINS_PER_HOUR: u64 = 60;
+pub const DEFAULT_OFFLINE_NORMAL_AGE_HOURS: u64 = 24;
+pub const MAX_OFFLINE_NORMAL_AGE_DAYS: u64 = 7;
+pub const DEFAULT_ROLLBACK_TOLERANCE_SECS: i64 = 60;
+pub const MIN_OFFLINE_NORMAL_AGE_MICROS: i64 =
+    (MAX_CLOCK_DRIFT_MINUTES * SECS_PER_MINUTE * MICROS_PER_SEC) as i64;
+pub const DEFAULT_OFFLINE_NORMAL_AGE_MICROS: i64 =
+    (DEFAULT_OFFLINE_NORMAL_AGE_HOURS * MINS_PER_HOUR * SECS_PER_MINUTE * MICROS_PER_SEC) as i64;
+pub const MAX_OFFLINE_NORMAL_AGE_MICROS: i64 = (MAX_OFFLINE_NORMAL_AGE_DAYS
+    * HOURS_PER_DAY
+    * MINS_PER_HOUR
+    * SECS_PER_MINUTE
+    * MICROS_PER_SEC) as i64;
+pub const DEFAULT_ROLLBACK_TOLERANCE_MICROS: i64 =
+    DEFAULT_ROLLBACK_TOLERANCE_SECS * (MICROS_PER_SEC as i64);
+pub const MAX_ROLLBACK_TOLERANCE_MICROS: i64 = MIN_OFFLINE_NORMAL_AGE_MICROS;
+
+/// Domain-separation prefix for sealed owner quarantine release commands (ADR-0111 A4.3).
+pub const QUARANTINE_RELEASE_PREFIX: &[u8] = b"ATAGO_QUARANTINE_RELEASE_V1:";
+pub const QUARANTINE_RELEASE_SCHEMA_VERSION: u64 = 1;
+pub const KEY_RELEASE_ID: &str = "release_id";
+pub const KEY_ISSUED_AT: &str = "issued_at";
+pub const KEY_EVENT_IDS: &str = "event_ids";
+/// Capability action for owner release commands. Fixture until SAD fixes action names (ADR-0022, ADR-0111).
+// TODO(spec): finalize capability action name in SAD section 14.
+pub const RELEASE_QUARANTINE_ACTION: &str = "release_quarantine";
+
 /// Payload body key holding the journal rows (SAD 5.3, ADR-0019).
 pub const KEY_ENTRIES: &str = "entries";
 /// Journal row keys (ADR-0019). A row has exactly these four keys.

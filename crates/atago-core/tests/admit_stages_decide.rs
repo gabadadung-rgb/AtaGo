@@ -11,6 +11,7 @@ use atago_core::admit_stages_authorize::{
     check_authorize_stage, ApproverMaterial, AuthorizeInput, CertificateInput,
 };
 use atago_core::admit_stages_decide::{check_decide_stage, DecideInput, ParentEvidence};
+use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
 use atago_core::constants::{ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN};
 use atago_core::decision::Decision;
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
@@ -95,6 +96,10 @@ fn decide(status: DeviceStatus, evidence: Option<&ParentEvidence>) -> Result<Dec
         tenant_id: &tenant,
         owner_pub: &owner,
         clock_now_micros: OCCURRED_AT_US,
+        offline_policy: OfflinePolicy::default(),
+        admission_mode: AdmissionMode::Initial {
+            prev_device_occurred_at: None,
+        },
         actor_cert: Some(CertificateInput {
             bytes: &actor_cert,
             owner_sig: &actor_sig,

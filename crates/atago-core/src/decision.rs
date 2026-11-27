@@ -71,3 +71,18 @@ impl Decision {
         }
     }
 }
+
+/// Specific reason why `admit()` returned `Decision::Quarantine` (ADR-0111 A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineReason {
+    RevokedOrStaleDevice,
+    ClockRollbackSuspected,
+    OfflineWindowExceeded,
+}
+
+/// Decision of `admit_with_outcome()` carrying the quarantine reason when applicable (ADR-0111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmitOutcome {
+    pub decision: Decision,
+    pub quarantine_reason: Option<QuarantineReason>,
+}

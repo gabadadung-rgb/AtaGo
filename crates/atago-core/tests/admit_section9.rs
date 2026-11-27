@@ -68,20 +68,24 @@ fn s04_a_risky_event_without_an_approver_needs_step_up() -> Result<(), Boxed> {
 
 #[test]
 fn s05_the_drift_limit_is_exactly_fifteen_minutes_in_both_directions() -> Result<(), Boxed> {
-    for offset in [DRIFT_LIMIT_MICROS, -DRIFT_LIMIT_MICROS] {
+    // ADR-0111: within +-15m is admitted; >15m ahead (offset < -15m) is REJECT(CLOCK_DRIFT);
+    // past beyond 24h default offline window is QUARANTINE.
+    for offset in [
+        DRIFT_LIMIT_MICROS,
+        -DRIFT_LIMIT_MICROS,
+        DRIFT_LIMIT_MICROS + 1,
+    ] {
         let mut scenario = scenario_with(&[])?;
         with_clock_offset(&mut scenario, offset);
         assert_eq!(run(&scenario), Decision::AdmitLedger, "offset: {offset}");
     }
-    for offset in [DRIFT_LIMIT_MICROS + 1, -DRIFT_LIMIT_MICROS - 1] {
-        let mut scenario = scenario_with(&[])?;
-        with_clock_offset(&mut scenario, offset);
-        assert_eq!(
-            run(&scenario),
-            reject(RejectCode::ClockDrift),
-            "offset: {offset}"
-        );
-    }
+    let mut future_drift = scenario_with(&[])?;
+    with_clock_offset(&mut future_drift, -DRIFT_LIMIT_MICROS - 1);
+    assert_eq!(run(&future_drift), reject(RejectCode::ClockDrift));
+
+    let mut past_over_24h = scenario_with(&[])?;
+    with_clock_offset(&mut past_over_24h, 24 * 60 * MICROS_PER_MINUTE + 1);
+    assert_eq!(run(&past_over_24h), Decision::Quarantine);
     Ok(())
 }
 
@@ -147,7 +151,7 @@ fn s09_a_revoked_device_with_broken_crypto_is_rejected_not_quarantined() -> Resu
 fn s17_a_clock_moved_forward_sixteen_minutes_is_rejected() -> Result<(), Boxed> {
     // Only the "rejected" half. "The head does not move" needs the worker (Step 6).
     let mut scenario = scenario_with(&[])?;
-    with_clock_offset(&mut scenario, 16 * MICROS_PER_MINUTE);
+    with_clock_offset(&mut scenario, -16 * MICROS_PER_MINUTE);
     assert_eq!(run(&scenario), reject(RejectCode::ClockDrift));
     Ok(())
 }

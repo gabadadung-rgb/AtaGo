@@ -16,7 +16,7 @@ use atago_admit::owner_keys::TrustedOwnerKeys;
 use atago_admit::process_batch::{process_batch, BatchDeps};
 use atago_admit::process_event::{Completion, EventResult, PendingResult};
 use atago_admit::quarantine_release::{
-    process_batch_with_releases, process_quarantine_release, EventReleaseOutcome,
+    process_batch_with_releases, process_quarantine_release, EventReleaseOutcome, ReleaseAuthError,
     SignedQuarantineRelease,
 };
 use atago_admit::session::WorkerSession;
@@ -879,5 +879,204 @@ fn round_release_budget_caps_at_sixteen_without_counting_already_applied() -> Te
         count_rows(&mut admin, "append_only_ledger", f.tenant_id[0])?,
         18
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn adr0117_suspended_actor_and_revoked_cert_reject_inbox_events() -> TestResult {
+    let mut admin = connect_superuser()?;
+
+    let f1 = setup_tenant(&mut admin, 0xEA)?;
+    let dev1 = DeviceKeys::new(0xEA, 1)?;
+    register_device(&mut admin, &f1.tenant_id, &dev1)?;
+    let (row1, _) = signed_sale(&f1, &dev1, 1, [0u8; 32], T0_US, None)?;
+    insert_inbox(&mut admin, &row1, T0_US)?;
+    let tb1: &[u8] = &f1.tenant_id;
+    let ab1: &[u8] = &f1.actor_id;
+    admin.execute(
+        "UPDATE atago.actors SET status = 'SUSPENDED'          WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND actor_id = encode($2::bytea, 'hex')::uuid",
+        &[&tb1, &ab1],
+    )?;
+
+    let keys1 = owner_keys_for(&f1);
+    let reg = sale_registry()?;
+    let signer = TestSigner::new();
+    let clock = FixedClock(Cell::new(T0_US));
+    let deps1 = BatchDeps {
+        owner_keys: &keys1,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let mut worker = connect_worker()?;
+    let b1 = process_batch(&mut worker, &f1.session, "w-0117-a", &deps1)?;
+    assert_eq!(b1.claimed, 1);
+    assert!(matches!(
+        b1.events[0].result,
+        EventResult::Done {
+            completion: Completion::Rejected(RejectCode::ForbiddenCapability),
+            ..
+        }
+    ));
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xEA)?, 0);
+
+    let f2 = setup_tenant(&mut admin, 0xEB)?;
+    let dev2 = DeviceKeys::new(0xEB, 1)?;
+    register_device(&mut admin, &f2.tenant_id, &dev2)?;
+    let (row2, _) = signed_sale(&f2, &dev2, 1, [0u8; 32], T0_US, None)?;
+    insert_inbox(&mut admin, &row2, T0_US)?;
+    let tb2: &[u8] = &f2.tenant_id;
+    let cb2: &[u8] = &id(0xCC, 0xEB, 0, 1);
+    let ab2: &[u8] = &f2.actor_id;
+    admin.execute(
+        "INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id, revoked_by_actor_id)          VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid)",
+        &[&tb2, &cb2, &ab2],
+    )?;
+    let keys2 = owner_keys_for(&f2);
+    let deps2 = BatchDeps {
+        owner_keys: &keys2,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let b2 = process_batch(&mut worker, &f2.session, "w-0117-b", &deps2)?;
+    assert_eq!(b2.claimed, 1);
+    assert!(matches!(
+        b2.events[0].result,
+        EventResult::Done {
+            completion: Completion::Rejected(RejectCode::ForbiddenCapability),
+            ..
+        }
+    ));
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xEB)?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn adr0117_revoked_cert_blocks_release_command_and_suspended_cashier_fails_revalidation(
+) -> TestResult {
+    let mut admin = connect_superuser()?;
+
+    let f1 = setup_tenant(&mut admin, 0xEC)?;
+    let dev1 = DeviceKeys::new(0xEC, 1)?;
+    register_device(&mut admin, &f1.tenant_id, &dev1)?;
+    let (row1, _) = signed_sale(&f1, &dev1, 1, [0u8; 32], T0_US - 48 * HOUR_US, None)?;
+    insert_inbox(&mut admin, &row1, T0_US)?;
+    let keys1 = owner_keys_for(&f1);
+    let reg = sale_registry()?;
+    let signer = TestSigner::new();
+    let clock = FixedClock(Cell::new(T0_US));
+    let deps1 = BatchDeps {
+        owner_keys: &keys1,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let mut worker = connect_worker()?;
+    let _ = process_batch(&mut worker, &f1.session, "w-0117-c", &deps1)?;
+    let tb1: &[u8] = &f1.tenant_id;
+    let cb1: &[u8] = &id(0xCC, 0xEC, 0, 1);
+    admin.execute(
+        "INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id, revoked_by_actor_id)          VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, NULL)",
+        &[&tb1, &cb1],
+    )?;
+    let req1 = sign_release(&f1, 1, T0_US + 100, vec![row1.event_id])?;
+    let auth_res = process_quarantine_release(&mut worker, &f1.session, &deps1, &req1)?;
+    assert_eq!(auth_res, Err(ReleaseAuthError::ForbiddenOrBadSignature));
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xEC)?, 0);
+
+    let f2 = setup_tenant(&mut admin, 0xED)?;
+    let dev2 = DeviceKeys::new(0xED, 1)?;
+    register_device(&mut admin, &f2.tenant_id, &dev2)?;
+    let (row2, _) = signed_sale(&f2, &dev2, 1, [0u8; 32], T0_US - 48 * HOUR_US, None)?;
+    insert_inbox(&mut admin, &row2, T0_US)?;
+    let keys2 = owner_keys_for(&f2);
+    let deps2 = BatchDeps {
+        owner_keys: &keys2,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let _ = process_batch(&mut worker, &f2.session, "w-0117-d", &deps2)?;
+    assert_eq!(count_rows(&mut admin, "quarantined_deltas", 0xED)?, 1);
+
+    let rel_key = SigningKey::from_bytes(&[0x71; 32]);
+    let rel_id = id(0xAA, 0xED, 0, 2);
+    let rel_cert_id = id(0xCC, 0xED, 0, 2);
+    let owner_key2 = SigningKey::from_bytes(&[0x10_u8.wrapping_add(0xED); 32]);
+    let tb2: &[u8] = &f2.tenant_id;
+    let ab_cashier: &[u8] = &f2.actor_id;
+    let ab_rel: &[u8] = &rel_id;
+    let cb_rel: &[u8] = &rel_cert_id;
+    let rel_vk = rel_key.verifying_key();
+    let rp: &[u8] = rel_vk.as_bytes();
+    admin.execute(
+        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status)          VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE')",
+        &[&tb2, &ab_rel, &rp],
+    )?;
+    let rel_cert = CborValue::Map(vec![
+        ("schema", CborValue::Uint(1)),
+        ("tenant_id", CborValue::Bytes(&f2.tenant_id)),
+        ("actor_id", CborValue::Bytes(&rel_id)),
+        (
+            "actions",
+            CborValue::TextList(vec![RELEASE_QUARANTINE_ACTION]),
+        ),
+        (
+            "not_before",
+            CborValue::Uint(u64::try_from(T0_US - 100 * HOUR_US)?),
+        ),
+        (
+            "not_after",
+            CborValue::Uint(u64::try_from(T0_US + 500 * HOUR_US)?),
+        ),
+    ]);
+    let rel_cbor = encode(&rel_cert)?;
+    let mut cap_in = Vec::with_capacity(CAP_CERT_PREFIX.len() + rel_cbor.len());
+    cap_in.extend_from_slice(CAP_CERT_PREFIX);
+    cap_in.extend_from_slice(&rel_cbor);
+    let rel_sig = owner_key2.sign(&cap_in).to_bytes();
+    let (rcb, rsb): (&[u8], &[u8]) = (&rel_cbor, &rel_sig);
+    admin.execute(
+        "INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519, issued_at)          VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, $4, $5, now())",
+        &[&tb2, &cb_rel, &ab_rel, &rcb, &rsb],
+    )?;
+    admin.execute(
+        "UPDATE atago.actors SET status = 'SUSPENDED'          WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND actor_id = encode($2::bytea, 'hex')::uuid",
+        &[&tb2, &ab_cashier],
+    )?;
+
+    let cmd = QuarantineReleaseCommand {
+        tenant_id: &f2.tenant_id,
+        release_id: &id(0xEE, 0xED, 0, 9),
+        actor_id: &ActorId::from_bytes(rel_id),
+        issued_at_micros: T0_US + 100,
+        event_ids: &[EventId::from_bytes(row2.event_id)],
+    };
+    let preimage = quarantine_release_preimage(&cmd)?;
+    let req2 = SignedQuarantineRelease {
+        release_id: *cmd.release_id,
+        actor_id: rel_id,
+        issued_at_micros: cmd.issued_at_micros,
+        event_ids: vec![row2.event_id],
+        owner_sig_ed25519: rel_key.sign(&preimage).to_bytes(),
+    };
+    let rep2 = process_quarantine_release(&mut worker, &f2.session, &deps2, &req2)?
+        .map_err(|e| format!("unexpected auth err: {e:?}"))?;
+    assert_eq!(
+        rep2.results[0].outcome,
+        EventReleaseOutcome::RevalidationRejected(RejectCode::ForbiddenCapability)
+    );
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xED)?, 0);
     Ok(())
 }

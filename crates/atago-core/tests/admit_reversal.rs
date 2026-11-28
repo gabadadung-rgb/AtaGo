@@ -7,7 +7,7 @@ mod common;
 mod vector_004;
 mod vector_tahap_d;
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{AuthorizeInput, CertificateInput};
@@ -62,6 +62,7 @@ fn run(
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(hex_array(vector_004::ACTOR_ID_HEX)?),
         ed25519_pub: hex_array(vector_004::ACTOR_PUB_HEX)?,
+        status: ActorStatus::Active,
     };
     let head = Hash32::from_bytes(prev);
     let tenant: [u8; UUID_LEN] = hex_array(common::TENANT_ID_HEX)?;
@@ -101,6 +102,7 @@ fn run(
             actor_cert: Some(CertificateInput {
                 bytes: &cert,
                 owner_sig: &cert_sig,
+                revoked: false,
             }),
             approver: None,
         },

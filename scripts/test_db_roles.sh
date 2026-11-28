@@ -920,4 +920,69 @@ run_expect_fail "release_quarantined_to_ledger menolak ENTRY_ID_COLLISION" "P000
 run_expect_fail "release_quarantined_to_ledger menolak NO_JOURNAL_ROWS" "P0001" "quarantine reason NO_JOURNAL_ROWS cannot be released" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000e5','019a1101-0000-7000-8000-000000000902','019a1101-0000-7000-8000-0000000000a1',1793491200000051,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, dan ADR-0114 0016 lulus)" 
+# Uji 8 (ADR-0117 0017): capability_cert_revocations (RLS, append-only, FK komposit, hak role)
+REV_RLS_TABLE=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = 'capability_cert_revocations';")
+[[ "$REV_RLS_TABLE" == "true|true" ]] || { echo "GAGAL: capability_cert_revocations tidak ENABLE+FORCE RLS ($REV_RLS_TABLE)" >&2; exit 1; }
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519)
+VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c01', '019a1101-0000-7000-8000-0000000000a1', decode('a1', 'hex'), decode(repeat('11', 64), 'hex')),
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c02', '019a1101-0000-7000-8000-0000000000a1', decode('a1', 'hex'), decode(repeat('22', 64), 'hex')),
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c03', '019a1101-0000-7000-8000-0000000000a1', decode('a1', 'hex'), decode(repeat('33', 64), 'hex'));
+INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES
+  ('019a1101-0000-7000-8000-000000000002', '019a1101-0000-7000-8000-0000000000a2', decode(repeat('44', 32), 'hex'), 'ACTIVE')
+ON CONFLICT DO NOTHING;
+INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id, revoked_by_actor_id)
+VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c01', '019a1101-0000-7000-8000-0000000000a1'),
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c02', NULL);
+SQL
+
+REV_ADMIT_T1=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E "^[0-9]+$" | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT COUNT(*) FROM atago.capability_cert_revocations;
+COMMIT;
+SQL
+)
+[[ "$REV_ADMIT_T1" == "2" ]] || { echo "GAGAL: atago_admit gagal membaca capability_cert_revocations tenant 1 ($REV_ADMIT_T1)" >&2; exit 1; }
+
+REV_ADMIT_T2=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E "^[0-9]+$" | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000201';
+SELECT COUNT(*) FROM atago.capability_cert_revocations;
+COMMIT;
+SQL
+)
+[[ "$REV_ADMIT_T2" == "0" ]] || { echo "GAGAL: kebocoran RLS capability_cert_revocations ke tenant 2 ($REV_ADMIT_T2)" >&2; exit 1; }
+
+REV_AUDITOR_T1=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E "^[0-9]+$" | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_auditor;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103';
+SELECT COUNT(*) FROM atago.capability_cert_revocations;
+COMMIT;
+SQL
+)
+[[ "$REV_AUDITOR_T1" == "2" ]] || { echo "GAGAL: atago_auditor gagal membaca capability_cert_revocations ($REV_AUDITOR_T1)" >&2; exit 1; }
+
+run_expect_fail "capability_cert_revocations menolak UPDATE (append-only)" "42501" "capability_cert_revocations is append-only" \
+  "UPDATE atago.capability_cert_revocations SET revoked_by_actor_id = NULL WHERE cert_id = '019a1101-0000-7000-8000-000000000c01';"
+
+run_expect_fail "capability_cert_revocations menolak DELETE (append-only)" "42501" "capability_cert_revocations is append-only" \
+  "DELETE FROM atago.capability_cert_revocations WHERE cert_id = '019a1101-0000-7000-8000-000000000c01';"
+
+run_expect_fail "capability_cert_revocations menolak FK revoked_by_actor_id lintas tenant" "23503" "capability_cert_revocations_tenant_id_revoked_by_actor_id_fkey" \
+  "INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id, revoked_by_actor_id) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c03', '019a1101-0000-7000-8000-0000000000a2');"
+
+run_expect_fail "atago_api_user ditolak SELECT capability_cert_revocations" "42501" "permission denied for table capability_cert_revocations" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.capability_cert_revocations; COMMIT;"
+
+run_expect_fail "atago_admit ditolak INSERT capability_cert_revocations" "42501" "permission denied for table capability_cert_revocations" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c01'); COMMIT;"
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, dan ADR-0117 0017 lulus)"  

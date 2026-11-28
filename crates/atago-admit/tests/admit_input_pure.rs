@@ -10,7 +10,7 @@ use atago_admit::admit_material::{payload_hints, AdmitMaterial, PayloadHints};
 use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_cert::CertMaterial;
 use atago_admit::lookup_device::DeviceLookup;
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::admit;
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages_decide::ParentEvidence;
@@ -104,6 +104,7 @@ fn actor_record(id: [u8; 16]) -> ActorRecord {
     ActorRecord {
         actor_id: ActorId::from_bytes(id),
         ed25519_pub: [0x33; 32],
+        status: ActorStatus::Active,
     }
 }
 
@@ -111,6 +112,7 @@ fn cert() -> CertMaterial {
     CertMaterial {
         cert_cbor: CERT_BYTES.to_vec(),
         owner_sig: CERT_SIG,
+        revoked: false,
     }
 }
 

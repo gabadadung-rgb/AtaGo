@@ -7,7 +7,7 @@
 
 mod vector_004;
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{
     check_authorize_stage, ApproverMaterial, AuthorizeInput, CertificateInput,
@@ -67,6 +67,7 @@ fn actor_record(id_hex: &str, pub_hex: &str) -> Result<ActorRecord, Boxed> {
     Ok(ActorRecord {
         actor_id: ActorId::from_bytes(hex_array(id_hex)?),
         ed25519_pub: hex_array(pub_hex)?,
+        status: ActorStatus::Active,
     })
 }
 
@@ -152,6 +153,7 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
             cert: CertificateInput {
                 bytes: &scenario.approver_cert.0,
                 owner_sig: &scenario.approver_cert.1,
+                revoked: false,
             },
         });
     let input = AuthorizeInput {
@@ -168,6 +170,7 @@ fn run(scenario: &Scenario) -> Result<(), RejectCode> {
             .map(|(bytes, sig)| CertificateInput {
                 bytes,
                 owner_sig: sig,
+                revoked: false,
             }),
         approver,
     };

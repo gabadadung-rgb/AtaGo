@@ -12,7 +12,7 @@ use atago_admit::apply::{AdmittedEvent, QuarantineReason};
 use atago_admit::error::WorkerError;
 use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_actor::read_actor;
-use atago_admit::lookup_cert::read_latest_cert;
+use atago_admit::lookup_cert::{read_all_certs, read_latest_cert};
 use atago_admit::lookup_device::read_device;
 use atago_admit::lookup_event::{read_event_already_recorded, read_event_in_ledger};
 use atago_admit::lookup_parent::read_parent_evidence;
@@ -20,6 +20,7 @@ use atago_admit::outcome::ApplyOutcome;
 use atago_admit::process::apply_event_with_retry;
 use atago_admit::session::{begin_worker_tx, WorkerSession};
 use atago_admit::signer::SealSigner;
+use atago_core::actor_record::ActorStatus;
 use atago_core::decision::Decision;
 use atago_core::device_record::DeviceStatus;
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
@@ -438,8 +439,10 @@ fn suspended_and_revoked_actors_are_still_returned_todo_spec() -> TestResult {
     let mut worker = connect_worker()?;
     let mut tx = begin_worker_tx(&mut worker, &session)?;
 
-    assert!(read_actor(&mut tx, &actor_of(t, 1))?.is_some());
-    assert!(read_actor(&mut tx, &actor_of(t, 2))?.is_some());
+    let suspended = read_actor(&mut tx, &actor_of(t, 1))?.ok_or("suspended actor missing")?;
+    let revoked = read_actor(&mut tx, &actor_of(t, 2))?.ok_or("revoked actor missing")?;
+    assert_eq!(suspended.status, ActorStatus::Suspended);
+    assert_eq!(revoked.status, ActorStatus::Revoked);
     tx.rollback()?;
     Ok(())
 }
@@ -900,5 +903,51 @@ fn pending_and_quarantined_events_of_another_tenant_are_not_visible() -> TestRes
         &second,
         &held.event_id
     )?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn revoked_certificate_is_returned_with_revoked_flag_and_tenant_isolated() -> TestResult {
+    let (t, other) = (0x3A, 0x3B);
+    let mut admin = connect_superuser()?;
+    let session = seed_tenant(&mut admin, t)?;
+    seed_tenant(&mut admin, other)?;
+    insert_actor(&mut admin, t, 1, "ACTIVE")?;
+    insert_actor(&mut admin, other, 1, "ACTIVE")?;
+
+    insert_cert(&mut admin, t, 1, 1, 0, 0xE1)?;
+    insert_cert(&mut admin, t, 1, 2, 1_000_000, 0xE2)?;
+    insert_cert(&mut admin, other, 1, 2, 1_000_000, 0xE3)?;
+
+    let tb: &[u8] = &tenant_id(t);
+    let cb: &[u8] = &id(KIND_CERT, t, 2, 0);
+    let ab: &[u8] = &id(KIND_ACTOR, t, 1, 0);
+    admin.execute(
+        "INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id, revoked_by_actor_id)          VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid)",
+        &[&tb, &cb, &ab],
+    )?;
+
+    let mut worker = connect_worker()?;
+    let mut tx = begin_worker_tx(&mut worker, &session)?;
+    let latest = read_latest_cert(&mut tx, &actor_of(t, 1))?.ok_or("latest cert missing")?;
+    assert_eq!(latest.cert_cbor, vec![0xE2_u8; 5]);
+    assert!(latest.revoked);
+
+    let all = read_all_certs(&mut tx, &actor_of(t, 1))?;
+    assert_eq!(all.len(), 2);
+    assert!(all[0].revoked);
+    assert!(!all[1].revoked);
+    tx.rollback()?;
+
+    let other_session = WorkerSession {
+        session_id: id(KIND_SESSION, other, 0, 0),
+        tenant_id: tenant_id(other),
+    };
+    let mut tx_other = begin_worker_tx(&mut worker, &other_session)?;
+    let other_latest =
+        read_latest_cert(&mut tx_other, &actor_of(other, 1))?.ok_or("other cert missing")?;
+    assert!(!other_latest.revoked);
+    tx_other.rollback()?;
     Ok(())
 }

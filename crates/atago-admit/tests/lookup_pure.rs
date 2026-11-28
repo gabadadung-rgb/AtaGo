@@ -2,10 +2,11 @@
 //! mapping of raw column values to `admit()` inputs. The SQL itself is in `db_lookup.rs`.
 
 use atago_admit::error::WorkerError;
-use atago_admit::lookup_actor::actor_from_columns;
+use atago_admit::lookup_actor::{actor_from_columns, parse_actor_status};
 use atago_admit::lookup_cert::cert_from_columns;
 use atago_admit::lookup_device::{device_from_columns, parse_device_status};
 use atago_admit::lookup_parent::lookup_from_exists;
+use atago_core::actor_record::ActorStatus;
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
 use atago_core::device_record::DeviceStatus;
 use atago_core::ids::{ActorId, DeviceId, Hash32};
@@ -152,9 +153,10 @@ fn negative_last_accepted_occurred_at_is_corrupt() {
 
 #[test]
 fn an_actor_row_keeps_id_and_key() -> Result<(), WorkerError> {
-    let record = actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32])?;
+    let record = actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32], "ACTIVE")?;
     assert_eq!(record.actor_id, ActorId::from_bytes(ACTOR));
     assert_eq!(record.ed25519_pub, [0x44; 32]);
+    assert_eq!(record.status, ActorStatus::Active);
     Ok(())
 }
 
@@ -163,7 +165,7 @@ fn an_actor_key_of_the_wrong_length_is_a_corrupt_value() {
     for len in [0_usize, 31, 33] {
         let key = vec![0x44_u8; len];
         assert_eq!(
-            actor_from_columns(ActorId::from_bytes(ACTOR), &key),
+            actor_from_columns(ActorId::from_bytes(ACTOR), &key, "ACTIVE"),
             Err(WorkerError::InvalidDatabaseValue),
             "key length {len}"
         );
@@ -174,23 +176,24 @@ fn an_actor_key_of_the_wrong_length_is_a_corrupt_value() {
 
 #[test]
 fn certificate_material_lends_the_stored_bytes_to_admit() -> Result<(), WorkerError> {
-    let material = cert_from_columns(vec![1, 2, 3], &[0x55; 64])?;
+    let material = cert_from_columns(vec![1, 2, 3], &[0x55; 64], false)?;
     let input = material.as_input();
     assert_eq!(input.bytes, &[1, 2, 3]);
     assert_eq!(input.owner_sig, &[0x55; 64]);
+    assert!(!input.revoked);
     Ok(())
 }
 
 #[test]
 fn empty_certificate_bytes_and_wrong_signature_length_are_corrupt_values() {
     assert_eq!(
-        cert_from_columns(Vec::new(), &[0x55; 64]),
+        cert_from_columns(Vec::new(), &[0x55; 64], false),
         Err(WorkerError::InvalidDatabaseValue)
     );
     for len in [0_usize, 63, 65] {
         let sig = vec![0x55_u8; len];
         assert_eq!(
-            cert_from_columns(vec![1], &sig),
+            cert_from_columns(vec![1], &sig, false),
             Err(WorkerError::InvalidDatabaseValue),
             "signature length {len}"
         );
@@ -203,4 +206,29 @@ fn empty_certificate_bytes_and_wrong_signature_length_are_corrupt_values() {
 fn parent_existence_maps_to_found_and_not_found() {
     assert_eq!(lookup_from_exists(true), ParentLookup::Found);
     assert_eq!(lookup_from_exists(false), ParentLookup::NotFound);
+}
+
+#[test]
+fn actor_status_mapping_and_revoked_cert_flag() -> Result<(), WorkerError> {
+    let suspended = actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32], "SUSPENDED")?;
+    assert_eq!(suspended.status, ActorStatus::Suspended);
+    let revoked = actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32], "REVOKED")?;
+    assert_eq!(revoked.status, ActorStatus::Revoked);
+    let revoked_cert = cert_from_columns(vec![1, 2, 3], &[0x55; 64], true)?;
+    assert!(revoked_cert.as_input().revoked);
+    Ok(())
+}
+
+#[test]
+fn unknown_actor_status_is_a_corrupt_value() {
+    for raw in ["", "active", "DELETED", "PENDING"] {
+        assert_eq!(
+            parse_actor_status(raw),
+            Err(WorkerError::InvalidDatabaseValue)
+        );
+        assert_eq!(
+            actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32], raw),
+            Err(WorkerError::InvalidDatabaseValue)
+        );
+    }
 }

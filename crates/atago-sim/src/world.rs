@@ -19,7 +19,7 @@ use atago_admit::unique::{
     classify_unique_violation, retry_allowed, UniqueViolationKind, CONSTRAINT_CHAIN_FORK,
     CONSTRAINT_DUPLICATE_REVERSAL, CONSTRAINT_ENTRY_ID, CONSTRAINT_EVENT_PK,
 };
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::{admit_with_outcome, AdmitInput};
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
@@ -256,9 +256,32 @@ impl SimWorld {
             ActorRecord {
                 actor_id,
                 ed25519_pub,
+                status: ActorStatus::Active,
             },
         );
         self.certs.insert(key, cert);
+        Ok(())
+    }
+
+    pub fn set_actor_status(
+        &mut self,
+        actor_id: &ActorId,
+        status: ActorStatus,
+    ) -> Result<(), SimError> {
+        let rec = self
+            .actors
+            .get_mut(actor_id.as_bytes())
+            .ok_or_else(|| SimError::Invariant("unknown actor in set_actor_status".into()))?;
+        rec.status = status;
+        Ok(())
+    }
+
+    pub fn revoke_actor_cert(&mut self, actor_id: &ActorId) -> Result<(), SimError> {
+        let cert = self
+            .certs
+            .get_mut(actor_id.as_bytes())
+            .ok_or_else(|| SimError::Invariant("unknown cert in revoke_actor_cert".into()))?;
+        cert.revoked = true;
         Ok(())
     }
 
@@ -357,6 +380,7 @@ impl SimWorld {
             self.certs.get(id.as_bytes()).map(|c| CertificateInput {
                 bytes: &c.bytes,
                 owner_sig: &c.owner_sig,
+                revoked: c.revoked,
             })
         });
 
@@ -368,6 +392,7 @@ impl SimWorld {
                 cert: CertificateInput {
                     bytes: &c.bytes,
                     owner_sig: &c.owner_sig,
+                    revoked: c.revoked,
                 },
             })
         });
@@ -1120,6 +1145,7 @@ impl SimWorld {
             self.certs.get(id.as_bytes()).map(|c| CertificateInput {
                 bytes: &c.bytes,
                 owner_sig: &c.owner_sig,
+                revoked: c.revoked,
             })
         });
         let approver = env.approver_actor_id.and_then(|id| {
@@ -1130,6 +1156,7 @@ impl SimWorld {
                 cert: CertificateInput {
                     bytes: &c.bytes,
                     owner_sig: &c.owner_sig,
+                    revoked: c.revoked,
                 },
             })
         });

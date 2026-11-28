@@ -4,7 +4,7 @@ use atago_admit::lookup_cert::CertMaterial;
 use atago_admit::quarantine_release::{
     verify_release_command_pure, ReleaseAuthError, SignedQuarantineRelease,
 };
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::constants::RELEASE_QUARANTINE_ACTION;
 use atago_core::ids::{ActorId, EventId};
@@ -41,6 +41,7 @@ fn make_cert(
     Ok(CertMaterial {
         cert_cbor,
         owner_sig,
+        revoked: false,
     })
 }
 
@@ -82,6 +83,7 @@ fn valid_release_command_passes_even_when_release_action_is_on_second_cert(
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(ACTOR_ID),
         ed25519_pub: actor_key.verifying_key().to_bytes(),
+        status: ActorStatus::Active,
     };
     let cert_sale = make_cert(
         &owner_key,
@@ -121,6 +123,7 @@ fn invalid_release_commands_fail_closed() -> Result<(), Box<dyn std::error::Erro
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(ACTOR_ID),
         ed25519_pub: actor_key.verifying_key().to_bytes(),
+        status: ActorStatus::Active,
     };
     let cert_rel = make_cert(
         &owner_key,
@@ -212,6 +215,72 @@ fn invalid_release_commands_fail_closed() -> Result<(), Box<dyn std::error::Erro
     assert_eq!(
         verify_release_command_pure(&TENANT, &owner_pub, &actor, &[expired_cert], NOW_US, &valid),
         Err(ReleaseAuthError::ForbiddenOrBadSignature)
+    );
+    Ok(())
+}
+
+#[test]
+fn suspended_or_revoked_actor_and_revoked_cert_cannot_authorize_release(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner_key = SigningKey::from_bytes(&[0xA1; 32]);
+    let actor_key = SigningKey::from_bytes(&[0xB2; 32]);
+    let owner_pub = owner_key.verifying_key().to_bytes();
+    let req = sign_cmd(&actor_key, NOW_US, vec![EVENT_ID])?;
+    let active_rel = make_cert(
+        &owner_key,
+        &TENANT,
+        vec![RELEASE_QUARANTINE_ACTION],
+        1_000,
+        u64::try_from(NOW_US)? + 1_000_000,
+    )?;
+
+    for bad_status in [ActorStatus::Suspended, ActorStatus::Revoked] {
+        let actor = ActorRecord {
+            actor_id: ActorId::from_bytes(ACTOR_ID),
+            ed25519_pub: actor_key.verifying_key().to_bytes(),
+            status: bad_status,
+        };
+        assert_eq!(
+            verify_release_command_pure(
+                &TENANT,
+                &owner_pub,
+                &actor,
+                std::slice::from_ref(&active_rel),
+                NOW_US,
+                &req
+            ),
+            Err(ReleaseAuthError::ForbiddenOrBadSignature)
+        );
+    }
+
+    let active_actor = ActorRecord {
+        actor_id: ActorId::from_bytes(ACTOR_ID),
+        ed25519_pub: actor_key.verifying_key().to_bytes(),
+        status: ActorStatus::Active,
+    };
+    let mut revoked_rel = active_rel.clone();
+    revoked_rel.revoked = true;
+    assert_eq!(
+        verify_release_command_pure(
+            &TENANT,
+            &owner_pub,
+            &active_actor,
+            std::slice::from_ref(&revoked_rel),
+            NOW_US,
+            &req
+        ),
+        Err(ReleaseAuthError::ForbiddenOrBadSignature)
+    );
+    assert_eq!(
+        verify_release_command_pure(
+            &TENANT,
+            &owner_pub,
+            &active_actor,
+            &[revoked_rel, active_rel],
+            NOW_US,
+            &req
+        ),
+        Ok(())
     );
     Ok(())
 }

@@ -5,7 +5,7 @@
 //! signs a KMS `ATAGO_ADMIT_SEAL_V1:ADMIT_LEDGER:` seal, calls `atago.release_quarantined_to_ledger()`,
 //! and cascades any `PENDING_CAUSAL` children waiting on the newly ledgered event.
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::admit_with_outcome;
 use atago_core::capability_check::check_certificate;
 use atago_core::clock_drift_check::{check_clock_drift, AdmissionMode};
@@ -143,13 +143,14 @@ pub fn verify_release_command_pure(
     if check_clock_drift(request.issued_at_micros, clock_now_micros).is_err() {
         return Err(ReleaseAuthError::FutureIssuedAt);
     }
-    if actor_record.actor_id.as_bytes() != &request.actor_id {
+    if actor_record.actor_id.as_bytes() != &request.actor_id
+        || actor_record.status != ActorStatus::Active
+    {
         return Err(ReleaseAuthError::ForbiddenOrBadSignature);
     }
     let has_cert = actor_certs.iter().any(|cert| {
         check_certificate(
-            &cert.cert_cbor,
-            &cert.owner_sig,
+            cert.as_input(),
             owner_pub,
             tenant_id,
             &request.actor_id,

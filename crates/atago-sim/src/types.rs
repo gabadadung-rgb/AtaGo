@@ -51,6 +51,7 @@ pub struct OwnerCostView {
 pub struct SignedCert {
     pub bytes: Vec<u8>,
     pub owner_sig: [u8; ED25519_SIG_LEN],
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +186,11 @@ pub fn build_cap_cert_and_sig(
     ]))?;
     let msg = [CAP_CERT_SIGNATURE_PREFIX, &bytes].concat();
     let owner_sig = owner_key.sign(&msg).to_bytes();
-    Ok(SignedCert { bytes, owner_sig })
+    Ok(SignedCert {
+        bytes,
+        owner_sig,
+        revoked: false,
+    })
 }
 
 pub fn sign_quarantine_release(

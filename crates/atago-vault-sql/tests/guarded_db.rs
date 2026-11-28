@@ -4,7 +4,7 @@
 
 mod common;
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
@@ -710,6 +710,7 @@ fn end_to_end_envelope_passes_admit_production_and_rejects_bad_mldsa() {
     let actor_rec = ActorRecord {
         actor_id: act.actor_id(),
         ed25519_pub: act.public_key_bytes(),
+        status: ActorStatus::Active,
     };
 
     let raw1 = stored_envelope_cbor(&tmp, 0x11);
@@ -765,6 +766,7 @@ fn end_to_end_envelope_passes_admit_production_and_rejects_bad_mldsa() {
                 actor_cert: Some(CertificateInput {
                     bytes: &cert_bytes,
                     owner_sig: &cert_sig,
+                    revoked: false,
                 }),
                 approver: None,
             },
@@ -811,6 +813,7 @@ fn end_to_end_envelope_passes_admit_production_and_rejects_bad_mldsa() {
             actor_cert: Some(CertificateInput {
                 bytes: &cert_bytes,
                 owner_sig: &cert_sig,
+                revoked: false,
             }),
             approver: None,
         },

@@ -22,6 +22,15 @@ const FORBIDDEN: RejectCode = RejectCode::ForbiddenCapability;
 
 type Entries<'v, 'a> = &'v [(&'a str, CborValue<'a>)];
 
+/// A raw capability certificate, the owner signature over it, and its revocation state
+/// (SAD section 5; ADR-0117).
+#[derive(Debug, Clone, Copy)]
+pub struct CertificateInput<'a> {
+    pub bytes: &'a [u8],
+    pub owner_sig: &'a [u8; ED25519_SIG_LEN],
+    pub revoked: bool,
+}
+
 /// A certificate that passed the shape rules (SAD 4.7, ADR-0021 item 4).
 #[derive(Debug)]
 struct Cert {
@@ -199,16 +208,18 @@ fn check_action(cert: &Cert, needed: &str) -> Result<(), RejectCode> {
 /// Shared certificate check (ADR-0023 item 2): the certificate is genuine, bound to this tenant
 /// and actor, valid at `occurred_at`, and grants `action`. Used by #11 and #12.
 pub fn check_certificate(
-    cert_bytes: &[u8],
-    cert_sig: &[u8; ED25519_SIG_LEN],
+    cert_input: CertificateInput<'_>,
     owner_pub: &[u8; ED25519_PUBKEY_LEN],
     tenant_id: &[u8; UUID_LEN],
     actor_id: &[u8; UUID_LEN],
     action: &str,
     occurred_at: i64,
 ) -> Result<(), RejectCode> {
-    verify_signature(cert_bytes, cert_sig, owner_pub)?;
-    let cert = parse_cert(cert_bytes)?;
+    if cert_input.revoked {
+        return Err(FORBIDDEN);
+    }
+    verify_signature(cert_input.bytes, cert_input.owner_sig, owner_pub)?;
+    let cert = parse_cert(cert_input.bytes)?;
     check_binding(&cert, tenant_id, actor_id)?;
     check_validity(&cert, occurred_at)?;
     check_action(&cert, action)
@@ -217,16 +228,14 @@ pub fn check_certificate(
 /// admit() check #11. Call after checks #1 to #10 have passed. `tenant_id` comes from the
 /// session, not from the payload (ADR-0021 item 2).
 pub fn check_capability(
-    cert_bytes: &[u8],
-    cert_sig: &[u8; ED25519_SIG_LEN],
+    cert_input: CertificateInput<'_>,
     owner_pub: &[u8; ED25519_PUBKEY_LEN],
     tenant_id: &[u8; UUID_LEN],
     view: &PayloadView<'_>,
     occurred_at: i64,
 ) -> Result<(), RejectCode> {
     check_certificate(
-        cert_bytes,
-        cert_sig,
+        cert_input,
         owner_pub,
         tenant_id,
         view.actor_id.as_bytes(),

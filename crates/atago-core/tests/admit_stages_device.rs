@@ -5,7 +5,7 @@
 //! an always-reject or always-accept stub fails.
 #![cfg(feature = "foundation-ed25519")]
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};
 use atago_core::constants::{
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN,
@@ -99,6 +99,7 @@ fn actor_record(
     Ok(ActorRecord {
         actor_id: ActorId::from_bytes(actor_id),
         ed25519_pub: hex_array(public_hex)?,
+        status: ActorStatus::Active,
     })
 }
 

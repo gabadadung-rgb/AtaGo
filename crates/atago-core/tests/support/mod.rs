@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::{admit_with_outcome, AdmitInput};
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
@@ -311,6 +311,7 @@ pub fn run_outcome_with_parent(
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(scenario.actor_id),
         ed25519_pub: scenario.actor_pub,
+        status: ActorStatus::Active,
     };
     let head = Hash32::from_bytes(scenario.device_head);
     let input = AdmitInput {
@@ -344,6 +345,7 @@ pub fn run_outcome_with_parent(
             actor_cert: scenario.cert.as_ref().map(|(bytes, sig)| CertificateInput {
                 bytes,
                 owner_sig: sig,
+                revoked: false,
             }),
             approver: None,
         },

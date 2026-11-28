@@ -5,7 +5,7 @@
 //! The approver id comes from the envelope, never from `body` (ADR-0011). Pure function.
 //! Every failure is STEP_UP_REQUIRED (ADR-0023 item 5).
 
-use crate::capability_check::check_certificate;
+use crate::capability_check::{check_certificate, CertificateInput};
 use crate::constants::{
     APPROVE_ACTION, APPROVE_SIGNATURE_PREFIX, ED25519_PUBKEY_LEN, ED25519_SIG_LEN, UUID_LEN,
 };
@@ -35,8 +35,7 @@ pub struct StepUpContext<'a> {
 pub struct ApproverInput<'a> {
     pub approver_actor_id: &'a [u8; UUID_LEN],
     pub public_key: &'a [u8; ED25519_PUBKEY_LEN],
-    pub cert_bytes: &'a [u8],
-    pub cert_sig: &'a [u8; ED25519_SIG_LEN],
+    pub cert: CertificateInput<'a>,
     pub signature: &'a [u8; ED25519_SIG_LEN],
 }
 
@@ -45,8 +44,7 @@ fn check_approver_certificate(
     input: &ApproverInput<'_>,
 ) -> Result<(), RejectCode> {
     check_certificate(
-        input.cert_bytes,
-        input.cert_sig,
+        input.cert,
         context.owner_pub,
         context.tenant_id,
         input.approver_actor_id,

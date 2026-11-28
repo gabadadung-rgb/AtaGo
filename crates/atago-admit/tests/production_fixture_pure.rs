@@ -14,7 +14,7 @@ use atago_admit::apply_plan::{plan_disposition, Disposition};
 use atago_admit::inbox::InboxRow;
 use atago_admit::lookup_cert::CertMaterial;
 use atago_admit::lookup_device::DeviceLookup;
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::admit_with_outcome;
 use atago_core::admit_stages_decide::ParentEvidence;
 use atago_core::clock_drift_check::OfflinePolicy;
@@ -99,10 +99,12 @@ fn c1_material() -> Result<AdmitMaterial, Box<dyn std::error::Error>> {
         actor: Some(ActorRecord {
             actor_id: ActorId::from_bytes(hex_array(production_fixture::ACTOR_ID_HEX)?),
             ed25519_pub: hex_array(production_fixture::ACTOR_PUB_HEX)?,
+            status: ActorStatus::Active,
         }),
         actor_cert: Some(CertMaterial {
             cert_cbor: hex_vec(production_fixture::CERT_HEX)?,
             owner_sig: hex_array(production_fixture::CERT_SIG_HEX)?,
+            revoked: false,
         }),
         approver: None,
         parent: None,

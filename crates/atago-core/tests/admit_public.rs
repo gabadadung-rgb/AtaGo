@@ -4,7 +4,7 @@
 
 mod vector_004;
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::{admit, AdmitInput};
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{ApproverMaterial, AuthorizeInput, CertificateInput};
@@ -99,10 +99,12 @@ fn run(o: &Owned, knobs: Knobs) -> Decision {
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(actor_id_bytes(o)),
         ed25519_pub: o.actor_pub,
+        status: ActorStatus::Active,
     };
     let approver = ActorRecord {
         actor_id: ActorId::from_bytes(o.approver_id),
         ed25519_pub: o.approver_pub,
+        status: ActorStatus::Active,
     };
     let head = Hash32::from_bytes(o.prev);
     let input = AdmitInput {
@@ -138,12 +140,14 @@ fn run(o: &Owned, knobs: Knobs) -> Decision {
             actor_cert: knobs.has_actor_cert.then_some(CertificateInput {
                 bytes: &o.actor_cert,
                 owner_sig: &o.actor_cert_sig,
+                revoked: false,
             }),
             approver: Some(ApproverMaterial {
                 record: &approver,
                 cert: CertificateInput {
                     bytes: &o.approver_cert,
                     owner_sig: &o.approver_cert_sig,
+                    revoked: false,
                 },
             }),
         },

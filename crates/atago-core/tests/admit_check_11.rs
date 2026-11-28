@@ -5,7 +5,7 @@
 
 mod common;
 
-use atago_core::capability_check::check_capability;
+use atago_core::capability_check::{check_capability, CertificateInput};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::decision::RejectCode;
 use atago_core::error::DomainError;
@@ -78,7 +78,12 @@ fn run(
     occurred_at: i64,
 ) -> Result<(), RejectCode> {
     let view = check_payload_bytes(payload)?;
-    check_capability(parts.0, parts.1, parts.2, parts.3, &view, occurred_at)
+    let cert = CertificateInput {
+        bytes: parts.0,
+        owner_sig: parts.1,
+        revoked: false,
+    };
+    check_capability(cert, parts.2, parts.3, &view, occurred_at)
 }
 
 fn run_base(base: &Base, occurred_at: i64) -> Result<(), RejectCode> {
@@ -283,5 +288,21 @@ fn claims_inside_the_body_never_grant_anything() -> TestResult {
             "{event_type}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn revoked_certificate_is_forbidden_even_inside_validity_window() -> TestResult {
+    let b = base()?;
+    let view = check_payload_bytes(&b.payload).map_err(|code| format!("{code:?}"))?;
+    let revoked_cert = CertificateInput {
+        bytes: &b.cert,
+        owner_sig: &b.sig,
+        revoked: true,
+    };
+    assert_eq!(
+        check_capability(revoked_cert, &b.owner, &b.tenant, &view, EVENT_TIME_US),
+        FORBIDDEN
+    );
     Ok(())
 }

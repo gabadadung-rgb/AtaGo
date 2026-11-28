@@ -8,7 +8,7 @@ mod common;
 mod vector_004;
 mod vector_tahap_c;
 
-use atago_core::actor_record::ActorRecord;
+use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit_stages::{check_device_stage, check_shape, DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{check_authorize_stage, AuthorizeInput, CertificateInput};
 use atago_core::clock_drift_check::{AdmissionMode, OfflinePolicy};
@@ -101,6 +101,7 @@ fn execute(run: &Run) -> Result<(), RejectCode> {
     let actor = ActorRecord {
         actor_id: ActorId::from_bytes(hex_array(vector_004::ACTOR_ID_HEX).map_err(bad)?),
         ed25519_pub: hex_array(vector_004::ACTOR_PUB_HEX).map_err(bad)?,
+        status: ActorStatus::Active,
     };
     let head = Hash32::from_bytes(prev);
     let device_input = DeviceStageInput {
@@ -126,6 +127,7 @@ fn execute(run: &Run) -> Result<(), RejectCode> {
         actor_cert: Some(CertificateInput {
             bytes: &run.cert.0,
             owner_sig: &run.cert.1,
+            revoked: false,
         }),
         approver: None,
     };

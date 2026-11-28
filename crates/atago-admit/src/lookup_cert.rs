@@ -1,8 +1,9 @@
-//! Read-only certificate lookup for `admit()` (SAD 4.7, SAD 5.5 item 4, SAD 14, ADR-0082).
+//! Read-only certificate lookup for `admit()` (SAD 4.7, SAD 5.5 item 4, SAD 14, ADR-0082, ADR-0117).
 //!
-//! Returns the raw certificate bytes and the owner signature of the latest certificate of an
-//! actor. `admit()` verifies the signature, tenant, validity and actions itself (check #11);
-//! nothing is filtered here, so a lookup never decides validity.
+//! Returns the raw certificate bytes, owner signature, and revocation state from
+//! `capability_cert_revocations` (migration 0017). `admit()` verifies the revocation flag,
+//! signature, tenant, validity and actions itself (checks #11 and #12); nothing is filtered out
+//! in SQL, so a lookup never decides validity.
 // TODO(spec): the latest certificate by `issued_at` (tie: larger `cert_id`) is a temporary rule
 // (SAD 14). A newer certificate with fewer actions can permanently reject an event that an older
 // certificate would have allowed (ADR-0082).
@@ -20,6 +21,7 @@ use crate::session::VerifiedTx;
 pub struct CertMaterial {
     pub cert_cbor: Vec<u8>,
     pub owner_sig: [u8; ED25519_SIG_LEN],
+    pub revoked: bool,
 }
 
 impl CertMaterial {
@@ -28,6 +30,7 @@ impl CertMaterial {
         CertificateInput {
             bytes: &self.cert_cbor,
             owner_sig: &self.owner_sig,
+            revoked: self.revoked,
         }
     }
 }
@@ -37,6 +40,7 @@ impl CertMaterial {
 pub fn cert_from_columns(
     cert_cbor: Vec<u8>,
     owner_sig: &[u8],
+    revoked: bool,
 ) -> Result<CertMaterial, WorkerError> {
     if cert_cbor.is_empty() {
         return Err(WorkerError::InvalidDatabaseValue);
@@ -46,6 +50,7 @@ pub fn cert_from_columns(
     Ok(CertMaterial {
         cert_cbor,
         owner_sig,
+        revoked,
     })
 }
 
@@ -61,11 +66,7 @@ pub fn read_latest_cert(
     let row = tx
         .transaction()
         .query_opt(
-            "SELECT cert_cbor, owner_sig_ed25519 FROM atago.capability_certs \
-             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
-               AND subject_actor_id = encode($2::bytea, 'hex')::uuid \
-             ORDER BY issued_at DESC, cert_id DESC \
-             LIMIT 1",
+            "SELECT c.cert_cbor, c.owner_sig_ed25519,                     EXISTS (                         SELECT 1 FROM atago.capability_cert_revocations r                         WHERE r.tenant_id = c.tenant_id                           AND r.cert_id = c.cert_id                     )              FROM atago.capability_certs c              WHERE c.tenant_id = encode($1::bytea, 'hex')::uuid                AND c.subject_actor_id = encode($2::bytea, 'hex')::uuid              ORDER BY c.issued_at DESC, c.cert_id DESC              LIMIT 1",
             &[&tenant_bytes, &actor_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
@@ -80,7 +81,10 @@ pub fn read_latest_cert(
     let owner_sig: Vec<u8> = row
         .try_get(1)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-    cert_from_columns(cert_cbor, &owner_sig).map(Some)
+    let revoked: bool = row
+        .try_get(2)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    cert_from_columns(cert_cbor, &owner_sig, revoked).map(Some)
 }
 
 /// Reads all certificates of an actor in the verified tenant, newest first. Used when verifying
@@ -96,10 +100,7 @@ pub fn read_all_certs(
     let rows = tx
         .transaction()
         .query(
-            "SELECT cert_cbor, owner_sig_ed25519 FROM atago.capability_certs \
-             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
-               AND subject_actor_id = encode($2::bytea, 'hex')::uuid \
-             ORDER BY issued_at DESC, cert_id DESC",
+            "SELECT c.cert_cbor, c.owner_sig_ed25519,                     EXISTS (                         SELECT 1 FROM atago.capability_cert_revocations r                         WHERE r.tenant_id = c.tenant_id                           AND r.cert_id = c.cert_id                     )              FROM atago.capability_certs c              WHERE c.tenant_id = encode($1::bytea, 'hex')::uuid                AND c.subject_actor_id = encode($2::bytea, 'hex')::uuid              ORDER BY c.issued_at DESC, c.cert_id DESC",
             &[&tenant_bytes, &actor_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
@@ -112,7 +113,10 @@ pub fn read_all_certs(
         let owner_sig: Vec<u8> = row
             .try_get(1)
             .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-        out.push(cert_from_columns(cert_cbor, &owner_sig)?);
+        let revoked: bool = row
+            .try_get(2)
+            .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+        out.push(cert_from_columns(cert_cbor, &owner_sig, revoked)?);
     }
     Ok(out)
 }

@@ -5,6 +5,7 @@
 
 mod vector_004;
 
+use atago_core::capability_check::CertificateInput;
 use atago_core::decision::RejectCode;
 use atago_core::ids::{DeviceId, EventId, Hash32};
 use atago_core::payload_shape::check_payload_bytes;
@@ -107,8 +108,11 @@ fn run(
     let input = parts.map(|p| ApproverInput {
         approver_actor_id: p.approver_id,
         public_key: p.public_key,
-        cert_bytes: p.cert,
-        cert_sig: p.cert_sig,
+        cert: CertificateInput {
+            bytes: p.cert,
+            owner_sig: p.cert_sig,
+            revoked: false,
+        },
         signature: p.sig,
     });
     check_step_up(registry, &view, &context, input.as_ref())

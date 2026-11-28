@@ -4,7 +4,7 @@
 
 mod common;
 
-use atago_core::capability_check::{check_capability, required_action};
+use atago_core::capability_check::{check_capability, required_action, CertificateInput};
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::CAP_CERT_SIGNATURE_PREFIX;
 use atago_core::decision::RejectCode;
@@ -118,7 +118,12 @@ fn certificate_is_accepted_for_the_vector_001_event() -> TestResult {
     let payload = hex::decode(V1_PAYLOAD_HEX)?;
     let view = check_payload_bytes(&payload).map_err(|code| format!("{code:?}"))?;
     assert_eq!(view.actor_id.as_bytes(), &actor);
-    let result = check_capability(&cert, &sig, &owner, &tenant, &view, V1_OCCURRED_AT_US);
+    let cert_input = CertificateInput {
+        bytes: &cert,
+        owner_sig: &sig,
+        revoked: false,
+    };
+    let result = check_capability(cert_input, &owner, &tenant, &view, V1_OCCURRED_AT_US);
     assert_eq!(result, Ok(()));
     Ok(())
 }
@@ -132,7 +137,12 @@ fn every_wrong_signature_is_forbidden_capability() -> TestResult {
     let view = check_payload_bytes(&payload).map_err(|code| format!("{code:?}"))?;
     for (cause, sig_hex) in WRONG_SIGNATURES {
         let sig: [u8; 64] = array_from_hex(sig_hex)?;
-        let result = check_capability(&cert, &sig, &owner, &tenant, &view, V1_OCCURRED_AT_US);
+        let cert_input = CertificateInput {
+            bytes: &cert,
+            owner_sig: &sig,
+            revoked: false,
+        };
+        let result = check_capability(cert_input, &owner, &tenant, &view, V1_OCCURRED_AT_US);
         assert_eq!(result, Err(RejectCode::ForbiddenCapability), "{cause}");
     }
     Ok(())

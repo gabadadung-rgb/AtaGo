@@ -15,6 +15,7 @@ use atago_sim::scenarios::{
     scenario_18_adr0111_offline_rollback_and_release,
     scenario_19_adr0114_entry_collision_and_no_journal_rows,
     scenario_20_offline_multi_device_stale_and_recovery,
+    scenario_21_adr0117_actor_status_and_cert_revocation,
 };
 
 #[test]
@@ -39,6 +40,7 @@ fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
     scenario_18_adr0111_offline_rollback_and_release()?;
     scenario_19_adr0114_entry_collision_and_no_journal_rows()?;
     scenario_20_offline_multi_device_stale_and_recovery()?;
+    scenario_21_adr0117_actor_status_and_cert_revocation()?;
     Ok(())
 }
 

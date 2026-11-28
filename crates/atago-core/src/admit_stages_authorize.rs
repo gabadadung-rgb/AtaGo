@@ -1,20 +1,14 @@
 //! admit() assembly, authorize stage: checks #9 to #12 (SAD section 5; ADR-0026, ADR-0030, ADR-0111).
 
-use crate::actor_record::ActorRecord;
+use crate::actor_record::{ActorRecord, ActorStatus};
 use crate::admit_stages::{Authenticated, Shaped};
 use crate::capability_check::check_capability;
+pub use crate::capability_check::CertificateInput;
 use crate::clock_drift_check::{check_time_policy, AdmissionMode, OfflinePolicy};
-use crate::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, UUID_LEN};
+use crate::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
 use crate::decision::{QuarantineReason, RejectCode};
 use crate::journal_check::check_journal;
 use crate::step_up_check::{check_step_up, ApproverInput, StepUpContext};
-
-/// A raw capability certificate and the owner signature over it (SAD section 5).
-#[derive(Debug, Clone, Copy)]
-pub struct CertificateInput<'a> {
-    pub bytes: &'a [u8],
-    pub owner_sig: &'a [u8; ED25519_SIG_LEN],
-}
 
 /// Approver material supplied by the caller: the registered record and its certificate.
 #[derive(Debug, Clone, Copy)]
@@ -62,13 +56,16 @@ impl<'s, 'a> Authorized<'s, 'a> {
 }
 
 fn check_actor_capability(
-    shaped: &Shaped<'_>,
+    proof: &Authenticated<'_, '_>,
     input: &AuthorizeInput<'_>,
 ) -> Result<(), RejectCode> {
+    if proof.actor_record().status != ActorStatus::Active {
+        return Err(RejectCode::ForbiddenCapability);
+    }
+    let shaped = proof.shaped();
     let cert = input.actor_cert.ok_or(RejectCode::ForbiddenCapability)?;
     check_capability(
-        cert.bytes,
-        cert.owner_sig,
+        cert,
         input.owner_pub,
         input.tenant_id,
         shaped.view(),
@@ -83,14 +80,13 @@ fn resolve_approver<'x>(
     let material = material?;
     let signature = shaped.sig_approver_ed25519()?;
     let envelope_id = shaped.approver_actor_id()?;
-    if material.record.actor_id != *envelope_id {
+    if material.record.actor_id != *envelope_id || material.record.status != ActorStatus::Active {
         return None;
     }
     Some(ApproverInput {
         approver_actor_id: envelope_id.as_bytes(),
         public_key: &material.record.ed25519_pub,
-        cert_bytes: material.cert.bytes,
-        cert_sig: material.cert.owner_sig,
+        cert: material.cert,
         signature,
     })
 }
@@ -129,7 +125,7 @@ pub fn check_authorize_stage<'s, 'a>(
         input.admission_mode,
     )?;
     check_journal(shaped.root())?;
-    check_actor_capability(shaped, input)?;
+    check_actor_capability(&proof, input)?;
     check_approver(shaped, input)?;
     Ok(Authorized {
         proof,

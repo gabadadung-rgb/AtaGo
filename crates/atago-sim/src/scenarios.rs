@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use atago_admit::apply::QuarantineReason;
 use atago_admit::constants::MAX_CHAIN_RETRIES;
 use atago_admit::unique::{classify_unique_violation, retry_allowed, UniqueViolationKind};
+use atago_core::actor_record::ActorStatus;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::{CertValidityWindow, OfflinePolicy};
 use atago_core::constants::{
@@ -1453,6 +1454,272 @@ pub fn run_seeded_workload(seed: u64) -> Result<SimSummary, SimError> {
     })
 }
 
+fn s21_suspended_actor_chain_gap_and_recovery() -> Result<(), SimError> {
+    let mut env = setup_standard_env(121, "s21a")?;
+    let ev1 = next_event_id(&mut env.rng);
+    let (a1, a2) = next_entry_pair(&mut env.rng);
+    let b1 = build_sale_body(&env.client.actor_id(), &a1, &a2, 5_000, 5_000, None)?;
+    let p1 = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: ev1,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &b1,
+            occurred_at_micros: BASE_WALL_MICROS,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let i1 = env.world.submit_to_inbox(p1)?;
+    if env.world.process_inbox_item(i1)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s21 ev1 must admit".into()));
+    }
+
+    env.world
+        .set_actor_status(&env.client.actor_id(), ActorStatus::Suspended)?;
+    let ev_blocked = next_event_id(&mut env.rng);
+    let (b_d, b_c) = next_entry_pair(&mut env.rng);
+    let bb = build_sale_body(&env.client.actor_id(), &b_d, &b_c, 6_000, 6_000, None)?;
+    let pb = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: ev_blocked,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &bb,
+            occurred_at_micros: BASE_WALL_MICROS + 1_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let ev_down = next_event_id(&mut env.rng);
+    let (d_d, d_c) = next_entry_pair(&mut env.rng);
+    let bd = build_sale_body(&env.client.actor_id(), &d_d, &d_c, 7_000, 7_000, None)?;
+    let pd = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: ev_down,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &bd,
+            occurred_at_micros: BASE_WALL_MICROS + 2_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+
+    let ib = env.world.submit_to_inbox(pb)?;
+    if env.world.process_inbox_item(ib)? != SimOutcome::Rejected(RejectCode::ForbiddenCapability) {
+        return Err(SimError::Invariant(
+            "s21 expected ForbiddenCapability".into(),
+        ));
+    }
+    let idn = env.world.submit_to_inbox(pd)?;
+    if env.world.process_inbox_item(idn)? != SimOutcome::Rejected(RejectCode::DeviceChainGap) {
+        return Err(SimError::Invariant("s21 expected DeviceChainGap".into()));
+    }
+
+    let head = env
+        .world
+        .device_head(&env.client.device_id())
+        .ok_or_else(|| SimError::Invariant("s21 missing head".into()))?;
+    let reply = SyncStatusReply {
+        horizon: DeviceHorizon {
+            device_head_hash: head,
+            last_accepted_occurred_at: env.world.device_last_occurred_at(&env.client.device_id()),
+        },
+        statuses: vec![
+            SyncStatusEntry {
+                event_id: ev1,
+                status: SyncEventStatus::Acked,
+            },
+            SyncStatusEntry {
+                event_id: ev_blocked,
+                status: SyncEventStatus::Rejected(RejectCode::ForbiddenCapability),
+            },
+            SyncStatusEntry {
+                event_id: ev_down,
+                status: SyncEventStatus::Missing,
+            },
+        ],
+    };
+    let report = env.client.reconcile_sync_status(env.mono, &reply)?;
+    if !report.chain_rebased || report.marked_needs_recovery_count != 1 {
+        return Err(SimError::Invariant("s21 expected chain rebase".into()));
+    }
+    env.world
+        .set_actor_status(&env.client.actor_id(), ActorStatus::Active)?;
+    let ev_resigned = next_event_id(&mut env.rng);
+    let (_, pr) = env.client.resign_after_reject(
+        env.mono,
+        &ResignInput {
+            original_event_id: ev_down,
+            new_event_id: ev_resigned,
+            occurred_at_micros: BASE_WALL_MICROS + 3_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+    )?;
+    let ir = env.world.submit_to_inbox(pr)?;
+    if env.world.process_inbox_item(ir)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant(
+            "s21 expected resigned event admitted".into(),
+        ));
+    }
+    env.world.verify_invariants_and_digest()?;
+    Ok(())
+}
+
+fn s21_revoked_approver_and_revoked_certs() -> Result<(), SimError> {
+    let mut env = setup_standard_env(122, "s21b")?;
+    let sale_id = next_event_id(&mut env.rng);
+    let (sa, sb) = next_entry_pair(&mut env.rng);
+    let sale_body = build_sale_body(&env.client.actor_id(), &sa, &sb, 15_000, 15_000, None)?;
+    let p_sale = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: sale_id,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &sale_body,
+            occurred_at_micros: BASE_WALL_MICROS,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let is = env.world.submit_to_inbox(p_sale)?;
+    if env.world.process_inbox_item(is)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s21b sale must admit".into()));
+    }
+
+    let app_rev_id = ActorId::from_bytes(env.rng.derive_uuid(b"s21_app_rev"));
+    let app_rev_signer =
+        SoftwareEd25519ActorSigner::new(app_rev_id, env.rng.derive_ed25519_seed(b"s21_app_rev_k"));
+    env.world.enroll_actor_with_cert(
+        app_rev_id,
+        app_rev_signer.public_key_bytes(),
+        &[APPROVE_ACTION],
+        env.cert_window,
+    )?;
+    env.world
+        .set_actor_status(&app_rev_id, ActorStatus::Revoked)?;
+    let void1_id = next_event_id(&mut env.rng);
+    let (v1a, v1b) = next_entry_pair(&mut env.rng);
+    let void1_body = build_void_body(&env.client.actor_id(), &sale_id, &v1a, &v1b, 15_000)?;
+    let pv1 = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: void1_id,
+            event_type: EVENT_TYPE_VOID,
+            body_cbor: &void1_body,
+            occurred_at_micros: BASE_WALL_MICROS + 1_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &app_rev_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let iv1 = env.world.submit_to_inbox(pv1)?;
+    if env.world.process_inbox_item(iv1)? != SimOutcome::Rejected(RejectCode::StepUpRequired) {
+        return Err(SimError::Invariant(
+            "s21b revoked approver must require step-up".into(),
+        ));
+    }
+
+    let mut c2 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s21c2", env.mono)?;
+    env.world.enroll_device(
+        c2.device_id(),
+        c2.device_ed25519_pub(),
+        c2.device_mldsa65_pub(),
+    );
+    env.world.enroll_actor_with_cert(
+        c2.actor_id(),
+        c2.actor_ed25519_pub(),
+        &[EVENT_TYPE_SALE, EVENT_TYPE_VOID],
+        env.cert_window,
+    )?;
+    let app_cert_id = ActorId::from_bytes(env.rng.derive_uuid(b"s21_app_cert"));
+    let app_cert_signer = SoftwareEd25519ActorSigner::new(
+        app_cert_id,
+        env.rng.derive_ed25519_seed(b"s21_app_cert_k"),
+    );
+    env.world.enroll_actor_with_cert(
+        app_cert_id,
+        app_cert_signer.public_key_bytes(),
+        &[APPROVE_ACTION],
+        env.cert_window,
+    )?;
+    env.world.revoke_actor_cert(&app_cert_id)?;
+    let void2_id = next_event_id(&mut env.rng);
+    let (v2a, v2b) = next_entry_pair(&mut env.rng);
+    let void2_body = build_void_body(&c2.actor_id(), &sale_id, &v2a, &v2b, 15_000)?;
+    let pv2 = record_client(
+        &mut c2,
+        RecordSpec {
+            event_id: void2_id,
+            event_type: EVENT_TYPE_VOID,
+            body_cbor: &void2_body,
+            occurred_at_micros: BASE_WALL_MICROS + 2_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &app_cert_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let iv2 = env.world.submit_to_inbox(pv2)?;
+    if env.world.process_inbox_item(iv2)? != SimOutcome::Rejected(RejectCode::StepUpRequired) {
+        return Err(SimError::Invariant(
+            "s21b revoked approver cert must require step-up".into(),
+        ));
+    }
+
+    let mut c3 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s21c3", env.mono)?;
+    env.world.enroll_device(
+        c3.device_id(),
+        c3.device_ed25519_pub(),
+        c3.device_mldsa65_pub(),
+    );
+    env.world.enroll_actor_with_cert(
+        c3.actor_id(),
+        c3.actor_ed25519_pub(),
+        &[EVENT_TYPE_SALE],
+        env.cert_window,
+    )?;
+    env.world.revoke_actor_cert(&c3.actor_id())?;
+    let ev3 = next_event_id(&mut env.rng);
+    let (s3a, s3b) = next_entry_pair(&mut env.rng);
+    let b3 = build_sale_body(&c3.actor_id(), &s3a, &s3b, 4_000, 4_000, None)?;
+    let p3 = record_client(
+        &mut c3,
+        RecordSpec {
+            event_id: ev3,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &b3,
+            occurred_at_micros: BASE_WALL_MICROS + 3_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let i3 = env.world.submit_to_inbox(p3)?;
+    if env.world.process_inbox_item(i3)? != SimOutcome::Rejected(RejectCode::ForbiddenCapability) {
+        return Err(SimError::Invariant(
+            "s21b revoked actor cert must reject ForbiddenCapability".into(),
+        ));
+    }
+    env.world.verify_invariants_and_digest()?;
+    Ok(())
+}
+
+/// ADR-0117: `actors.status` (SUSPENDED/REVOKED), `capability_cert_revocations`, and recovery.
+pub fn scenario_21_adr0117_actor_status_and_cert_revocation() -> Result<(), SimError> {
+    s21_suspended_actor_chain_gap_and_recovery()?;
+    s21_revoked_approver_and_revoked_certs()
+}
+
 pub fn run_all_with_seed(seed: u64) -> Result<SimSummary, SimError> {
     scenario_01_valid_admit()?;
     scenario_02_tampered_payload()?;
@@ -1474,5 +1741,6 @@ pub fn run_all_with_seed(seed: u64) -> Result<SimSummary, SimError> {
     scenario_18_adr0111_offline_rollback_and_release()?;
     scenario_19_adr0114_entry_collision_and_no_journal_rows()?;
     scenario_20_offline_multi_device_stale_and_recovery()?;
+    scenario_21_adr0117_actor_status_and_cert_revocation()?;
     run_seeded_workload(seed)
 }

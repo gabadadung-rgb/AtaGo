@@ -21,8 +21,7 @@ pub const CONSTRAINT_EVENT_PK: &str = "append_only_ledger_pkey";
 pub enum UniqueViolationKind {
     /// Rollback, read the new head, hash and seal again (SAD 7.3 item 4).
     ChainFork,
-    /// The same `entry_id` in another event. Never a chain retry (ADR-0040 item 3).
-    /// TODO(spec): the final result for the event is not decided (SAD 14).
+    /// The same `entry_id` in another event: quarantine as `ENTRY_ID_COLLISION` (ADR-0040 item 3, ADR-0114).
     EntryIdCollision,
     /// A second reversal of one parent: quarantine as `DUPLICATE_REVERSAL` (ADR-0041).
     DuplicateReversal,

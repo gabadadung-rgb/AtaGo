@@ -1,13 +1,15 @@
 //! Pure tests for `completion_from_apply`, `check_journal_rows`, and `is_batch_fatal`
 //! (Step 6D-3, ADR-0085). No database.
 
-use atago_admit::apply::QuarantineReason;
-use atago_admit::apply_plan::{ApplyPlan, Disposition};
+use atago_admit::apply::{
+    QuarantineReason, QUARANTINE_REASON_ENTRY_ID_COLLISION, QUARANTINE_REASON_NO_JOURNAL_ROWS,
+};
+use atago_admit::apply_plan::{normalize_empty_ledger_plan, ApplyPlan, Disposition};
 use atago_admit::error::WorkerError;
 use atago_admit::inbox::MarkOutcome;
 use atago_admit::outcome::{ApplyFailure, ApplyOutcome, InvalidEvent};
 use atago_admit::process_event::{
-    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult, StuckReason,
+    completion_from_apply, is_batch_fatal, Completion, EventResult, StuckReason,
 };
 use atago_admit::unique::UniqueViolationKind;
 use atago_core::decision::{Decision, RejectCode};
@@ -70,12 +72,8 @@ fn apply_disposition(decision: Decision) -> Disposition {
     Disposition::Apply(plan(decision, rows))
 }
 
-fn one_row_disposition() -> Disposition {
-    Disposition::Apply(plan(Decision::AdmitLedger, vec![one_row()]))
-}
-
-fn empty_ledger_disposition() -> Disposition {
-    Disposition::Apply(plan(Decision::AdmitLedger, Vec::new()))
+fn empty_ledger_plan() -> ApplyPlan {
+    plan(Decision::AdmitLedger, Vec::new())
 }
 
 // ---------- completion_from_apply: a Reject disposition never reaches apply ----------
@@ -208,13 +206,16 @@ fn quarantined_on_a_ledger_plan_is_inconsistent() {
 // ---------- failures ----------
 
 #[test]
-fn entry_id_collision_becomes_stuck() {
+fn entry_id_collision_reaching_completion_is_inconsistent() {
+    // ADR-0114: apply_with_quarantine_fallback retries EntryIdCollision as
+    // QUARANTINE with reason ENTRY_ID_COLLISION before completion_from_apply
+    // is ever reached. Reaching here means the retry failed; treat as inconsistent.
     assert_eq!(
         completion_from_apply(
             &apply_disposition(Decision::AdmitLedger),
             Err(ApplyFailure::Unique(UniqueViolationKind::EntryIdCollision))
         ),
-        Err(StuckReason::EntryIdCollision)
+        Err(StuckReason::AdmissionInconsistent)
     );
 }
 
@@ -288,52 +289,55 @@ fn worker_error_becomes_apply() {
     );
 }
 
-// ---------- check_journal_rows ----------
+// ---------- normalize_empty_ledger_plan (ADR-0114) ----------
 
 #[test]
-fn admit_ledger_without_rows_is_no_journal_rows() {
+fn empty_admit_ledger_plan_becomes_no_journal_rows_quarantine() {
+    let original = empty_ledger_plan();
+    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    assert_eq!(normalized.decision, Decision::Quarantine);
     assert_eq!(
-        check_journal_rows(&empty_ledger_disposition()),
-        Err(StuckReason::NoJournalRows)
+        normalized.quarantine_reason,
+        Some(QuarantineReason::NoJournalRows)
+    );
+    assert_eq!(normalized.new_device_head, original.new_device_head);
+    assert_eq!(normalized.reversal_of, original.reversal_of);
+    assert!(normalized.rows.is_empty());
+    assert_eq!(
+        QuarantineReason::NoJournalRows.label(),
+        QUARANTINE_REASON_NO_JOURNAL_ROWS
+    );
+    assert_eq!(
+        QuarantineReason::EntryIdCollision.label(),
+        QUARANTINE_REASON_ENTRY_ID_COLLISION
     );
 }
 
 #[test]
-fn admit_ledger_with_one_row_passes_this_function() {
-    // SAD 5.3 requires two balanced rows; a 1-row result is inconsistent,
-    // but check_journal_rows only checks emptiness. The database refuses < 2.
-    assert_eq!(check_journal_rows(&one_row_disposition()), Ok(()));
+fn non_empty_admit_ledger_plan_is_unchanged() {
+    let original = plan(Decision::AdmitLedger, two_rows());
+    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    assert_eq!(normalized, original);
 }
 
 #[test]
-fn admit_ledger_with_two_rows_passes() {
+fn single_row_admit_ledger_plan_is_unchanged_and_left_to_db() {
+    let original = plan(Decision::AdmitLedger, vec![one_row()]);
+    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    assert_eq!(normalized, original);
+}
+
+#[test]
+fn pending_and_quarantine_plans_pass_through_normalize() {
+    let pending = plan(Decision::PendingCausal, Vec::new());
     assert_eq!(
-        check_journal_rows(&apply_disposition(Decision::AdmitLedger)),
-        Ok(())
+        normalize_empty_ledger_plan(&pending).expect("pending plan"),
+        pending
     );
-}
-
-#[test]
-fn pending_causal_passes_without_rows() {
+    let quarantine = plan(Decision::Quarantine, Vec::new());
     assert_eq!(
-        check_journal_rows(&apply_disposition(Decision::PendingCausal)),
-        Ok(())
-    );
-}
-
-#[test]
-fn quarantine_passes_without_rows() {
-    assert_eq!(
-        check_journal_rows(&apply_disposition(Decision::Quarantine)),
-        Ok(())
-    );
-}
-
-#[test]
-fn a_reject_disposition_passes_check_journal_rows() {
-    assert_eq!(
-        check_journal_rows(&Disposition::Reject(RejectCode::Malformed)),
-        Ok(())
+        normalize_empty_ledger_plan(&quarantine).expect("quarantine plan"),
+        quarantine
     );
 }
 
@@ -379,7 +383,7 @@ fn event_result_variants_are_distinct() {
         replayed_pending: Vec::new(),
         reprocess_error: None,
     };
-    let stuck = EventResult::Stuck(StuckReason::NoJournalRows);
+    let stuck = EventResult::Stuck(StuckReason::RetriesExhausted);
     let skipped = EventResult::SkippedDeviceHalted;
     assert_ne!(done, stuck);
     assert_ne!(done, skipped);

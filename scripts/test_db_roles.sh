@@ -867,4 +867,34 @@ SQL
 run_expect_fail "fail-closed jika processed_at terisi tanpa hasil terminal" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT * FROM atago.read_device_event_statuses('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', ARRAY['019a1101-0000-7000-8000-0000000000f3'::uuid]); COMMIT;"
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, dan ADR-0112 0015 lulus)"
+# Uji 7 (ADR-0114 0016): ENTRY_ID_COLLISION & NO_JOURNAL_ROWS diterima quarantined_deltas dan ditolak release_quarantined_to_ledger
+SIG_Q_COLL=$(python3 -c '
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("11"*32))
+msg = b"ATAGO_ADMIT_SEAL_V1:QUARANTINE:" + bytes.fromhex("019a1101000070008000000000000001019a11010000700080000000000000d1019a11010000700080000000000000e4") + b"\x00"*64
+print(sk.sign(msg).hex())
+')
+SIG_Q_EMPTY=$(python3 -c '
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("11"*32))
+msg = b"ATAGO_ADMIT_SEAL_V1:QUARANTINE:" + bytes.fromhex("019a1101000070008000000000000001019a11010000700080000000000000d1019a11010000700080000000000000e5") + b"\x00"*64
+print(sk.sign(msg).hex())
+')
+RES_Q114=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^QUARANTINED$'
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000d1','019a1101-0000-7000-8000-0000000000e4','QUARANTINE',atago.zero_hash32(),atago.zero_hash32(),decode('${DEV_HEAD_2}','hex'),1793491200000003,decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101','hex'),NULL,'ENTRY_ID_COLLISION',NULL,'seal-v1-active',decode('${SIG_Q_COLL}','hex'));
+SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000d1','019a1101-0000-7000-8000-0000000000e5','QUARANTINE',atago.zero_hash32(),atago.zero_hash32(),decode('${DEV_HEAD_2}','hex'),1793491200000004,decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101','hex'),NULL,'NO_JOURNAL_ROWS',NULL,'seal-v1-active',decode('${SIG_Q_EMPTY}','hex'));
+COMMIT;
+SQL
+)
+[[ "$(printf '%s\n' "$RES_Q114" | wc -l)" == "2" ]] || { echo "GAGAL: karantina ADR-0114 gagal ($RES_Q114)" >&2; exit 1; }
+
+run_expect_fail "release_quarantined_to_ledger menolak ENTRY_ID_COLLISION" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000e4','019a1101-0000-7000-8000-000000000901','019a1101-0000-7000-8000-0000000000a1',1793491200000050,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
+
+run_expect_fail "release_quarantined_to_ledger menolak NO_JOURNAL_ROWS" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000e5','019a1101-0000-7000-8000-000000000902','019a1101-0000-7000-8000-0000000000a1',1793491200000051,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, dan ADR-0114 0016 lulus)" 

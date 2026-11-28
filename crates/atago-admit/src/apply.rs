@@ -28,6 +28,10 @@ pub const QUARANTINE_REASON_DUPLICATE_REVERSAL: &str = "DUPLICATE_REVERSAL";
 pub const QUARANTINE_REASON_CLOCK_ROLLBACK: &str = "CLOCK_ROLLBACK_SUSPECTED";
 /// `quarantine_reason` text for an event exceeding the offline normal window (ADR-0111, migration 0014).
 pub const QUARANTINE_REASON_OFFLINE_WINDOW: &str = "OFFLINE_WINDOW_EXCEEDED";
+/// `quarantine_reason` text when an `entry_id` collides with an existing ledger entry (ADR-0114, migration 0016).
+pub const QUARANTINE_REASON_ENTRY_ID_COLLISION: &str = "ENTRY_ID_COLLISION";
+/// `quarantine_reason` text when an `ADMIT_LEDGER` event carries zero journal rows (ADR-0114, migration 0016).
+pub const QUARANTINE_REASON_NO_JOURNAL_ROWS: &str = "NO_JOURNAL_ROWS";
 
 /// Why an event goes to quarantine. Unifies `atago-core` admission reasons and worker-level DB conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,8 @@ pub enum QuarantineReason {
     DuplicateReversal,
     ClockRollbackSuspected,
     OfflineWindowExceeded,
+    EntryIdCollision,
+    NoJournalRows,
 }
 
 impl QuarantineReason {
@@ -45,6 +51,8 @@ impl QuarantineReason {
             QuarantineReason::DuplicateReversal => QUARANTINE_REASON_DUPLICATE_REVERSAL,
             QuarantineReason::ClockRollbackSuspected => QUARANTINE_REASON_CLOCK_ROLLBACK,
             QuarantineReason::OfflineWindowExceeded => QUARANTINE_REASON_OFFLINE_WINDOW,
+            QuarantineReason::EntryIdCollision => QUARANTINE_REASON_ENTRY_ID_COLLISION,
+            QuarantineReason::NoJournalRows => QUARANTINE_REASON_NO_JOURNAL_ROWS,
         }
     }
 }

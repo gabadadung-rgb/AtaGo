@@ -11,7 +11,7 @@ use postgres::Client;
 
 use crate::admit_input::{build_admit_input, AdmitContext};
 use crate::admit_material::{gather_material, AdmitMaterial};
-use crate::apply_plan::{plan_disposition, Disposition};
+use crate::apply_plan::{normalize_empty_ledger_plan, plan_disposition, Disposition};
 use crate::batch_ports::{RejectLog, ServerClock};
 use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
@@ -23,8 +23,7 @@ use crate::pending_reprocess::reprocess_pendings_for;
 use crate::pending_sweep::{sweep_orphan_pendings, SweepReport};
 use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_event::{
-    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, EventResult,
-    PendingEventReport, StuckReason,
+    completion_from_apply, is_batch_fatal, Completion, EventResult, PendingEventReport, StuckReason,
 };
 use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
@@ -281,16 +280,16 @@ fn finish_apply(
     deps: &BatchDeps<'_>,
     disposition: &Disposition,
 ) -> Result<EventResult, WorkerError> {
-    let plan = match disposition {
+    let raw_plan = match disposition {
         Disposition::Apply(plan) => plan,
         Disposition::Reject(_) => {
             return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent))
         }
     };
-    if let Err(reason) = check_journal_rows(disposition) {
-        return Ok(EventResult::Stuck(reason));
-    }
-    let applied = apply_with_duplicate_reversal_fallback(client, session, row, plan, deps.signer);
+    let Ok(plan) = normalize_empty_ledger_plan(raw_plan) else {
+        return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent));
+    };
+    let applied = apply_with_duplicate_reversal_fallback(client, session, row, &plan, deps.signer);
     let (effective, result) = match applied {
         Ok(pair) => pair,
         Err(reason) => return Ok(EventResult::Stuck(reason)),

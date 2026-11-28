@@ -48,10 +48,7 @@ pub enum StuckReason {
     Lookup(WorkerError),
     /// `admit()` or the payload readers produced a state they should make impossible.
     AdmissionInconsistent,
-    /// `AdmitLedger` with no journal rows; the schema refuses it (ADR-0084 D5, keputusan 6).
-    NoJournalRows,
-    /// `entry_id` collides across events (ADR-0040 item 3, keputusan 7).
-    EntryIdCollision,
+
     /// Every chain retry ended in a fork (SAD 7.3 item 4).
     RetriesExhausted,
     /// The worker refused the event before the database (`validate_event`).
@@ -123,12 +120,10 @@ pub fn completion_from_apply(
         Err(ApplyFailure::Unique(UniqueViolationKind::EventAlreadyStored)) => {
             Ok(Completion::AlreadyApplied)
         }
-        Err(ApplyFailure::Unique(UniqueViolationKind::EntryIdCollision)) => {
-            Err(StuckReason::EntryIdCollision)
-        }
-        Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal)) => {
-            // finish_apply in process_batch retries this as QUARANTINE before calling us.
-            // Reaching here means the retry failed; treat as inconsistent.
+        Err(ApplyFailure::Unique(UniqueViolationKind::EntryIdCollision))
+        | Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal)) => {
+            // apply_with_duplicate_reversal_fallback retries these as QUARANTINE before
+            // calling us. Reaching here means the retry failed; treat as inconsistent.
             Err(StuckReason::AdmissionInconsistent)
         }
         Err(ApplyFailure::Unique(UniqueViolationKind::ChainFork)) => {
@@ -139,17 +134,6 @@ pub fn completion_from_apply(
         Err(ApplyFailure::InvalidEvent(kind)) => Err(StuckReason::ApplyRefused(kind)),
         Err(ApplyFailure::Worker(err)) => Err(StuckReason::Apply(err)),
     }
-}
-
-/// Journal rows required for `AdmitLedger`. Empty rows become `NoJournalRows` (keputusan 6,
-/// ADR-0084 D5). Non-`AdmitLedger` decisions always pass.
-pub fn check_journal_rows(disposition: &Disposition) -> Result<(), StuckReason> {
-    if let Disposition::Apply(plan) = disposition {
-        if matches!(plan.decision, Decision::AdmitLedger) && plan.rows.is_empty() {
-            return Err(StuckReason::NoJournalRows);
-        }
-    }
-    Ok(())
 }
 
 /// Batch-fatal errors halt the whole batch. Non-fatal errors halt one device (keputusan 2 = A2).

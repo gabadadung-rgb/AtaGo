@@ -32,8 +32,7 @@ pub enum InvalidEvent {
 /// Why one apply attempt, or the whole retry loop, did not end in an `ApplyOutcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyFailure {
-    /// A `unique_violation` that the loop must not retry (ADR-0040 item 3, ADR-0041).
-    /// TODO(spec): the final result for `EntryIdCollision` is not decided (SAD 14).
+    /// A `unique_violation` that the loop must not retry (ADR-0040 item 3, ADR-0041, ADR-0114).
     Unique(UniqueViolationKind),
     /// Every chain retry ended in a chain fork (SAD 7.3 item 4).
     RetriesExhausted,

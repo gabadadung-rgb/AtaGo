@@ -300,7 +300,10 @@ fn nested_pendings_are_traversed_and_errors_are_named() {
 
 #[test]
 fn replayed_pendings_and_reprocess_error_follow_a_done_event() {
-    let replayed = pending(PENDING_P1, PendingResult::Stuck(StuckReason::NoJournalRows));
+    let replayed = pending(
+        PENDING_P1,
+        PendingResult::Stuck(StuckReason::RetriesExhausted),
+    );
     let result = EventResult::Done {
         completion: Completion::Applied,
         mark: MarkOutcome::Marked,
@@ -312,7 +315,7 @@ fn replayed_pendings_and_reprocess_error_follow_a_done_event() {
         format_round_lines(&round),
         vec![
             round_line(1, 1, 0),
-            stuck_line(PENDING_DEVICE, PENDING_P1, "pending", "no_journal_rows"),
+            stuck_line(PENDING_DEVICE, PENDING_P1, "pending", "retries_exhausted"),
             format!(
                 "REPROCESS_ERROR tenant={} event={} reason=clock_unavailable",
                 hex(TENANT),

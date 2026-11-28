@@ -290,8 +290,7 @@ fn stuck_reason_code(reason: &StuckReason) -> String {
     match reason {
         StuckReason::Lookup(error) => format!("lookup:{}", worker_error_code(error)),
         StuckReason::AdmissionInconsistent => "admission_inconsistent".to_owned(),
-        StuckReason::NoJournalRows => "no_journal_rows".to_owned(),
-        StuckReason::EntryIdCollision => "entry_id_collision".to_owned(),
+
         StuckReason::RetriesExhausted => "retries_exhausted".to_owned(),
         StuckReason::ApplyRefused(_) => "apply_refused".to_owned(),
         StuckReason::Apply(error) => format!("apply:{}", worker_error_code(error)),

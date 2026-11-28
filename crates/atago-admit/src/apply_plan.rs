@@ -147,8 +147,8 @@ fn plan_disposition_with_head(
     }
 }
 
-/// Build a QUARANTINE plan for an event whose `ADMIT_LEDGER` attempt failed with
-/// `DuplicateReversal` (ADR-0041). Preserves `new_device_head` and `reversal_of`.
+/// Build a QUARANTINE plan from an `ADMIT_LEDGER` plan (ADR-0041, ADR-0114).
+/// Preserves `new_device_head` (`Some` on normal path, `None` on reprocess) and `reversal_of`.
 pub fn plan_as_quarantine(
     plan: &ApplyPlan,
     reason: QuarantineReason,
@@ -163,4 +163,14 @@ pub fn plan_as_quarantine(
         quarantine_reason: Some(reason),
         rows: Vec::new(),
     })
+}
+
+/// Converts an `ADMIT_LEDGER` plan with empty journal rows into a permanent `QUARANTINE` plan
+/// with reason `NO_JOURNAL_ROWS` before requesting a process seal or touching PostgreSQL
+/// (ADR-0114). Non-empty ledger plans and other decisions pass through unchanged.
+pub fn normalize_empty_ledger_plan(plan: &ApplyPlan) -> Result<ApplyPlan, WorkerError> {
+    if plan.decision == Decision::AdmitLedger && plan.rows.is_empty() {
+        return plan_as_quarantine(plan, QuarantineReason::NoJournalRows);
+    }
+    Ok(plan.clone())
 }

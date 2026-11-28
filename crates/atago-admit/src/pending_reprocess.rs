@@ -16,7 +16,9 @@ use postgres::{Client, Row};
 
 use crate::admit_input::{build_admit_input_with_mode, AdmitContext};
 use crate::admit_material::for_pending_reprocess;
-use crate::apply_plan::{plan_disposition_for_reprocess, ApplyPlan, Disposition};
+use crate::apply_plan::{
+    normalize_empty_ledger_plan, plan_disposition_for_reprocess, ApplyPlan, Disposition,
+};
 use crate::constants::depth_allowed;
 use crate::error::WorkerError;
 use crate::inbox::{read_inbox_by_event_id, InboxRow};
@@ -25,8 +27,8 @@ use crate::pg_error::map_pg_error;
 use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_batch::{read_material, BatchDeps};
 use crate::process_event::{
-    check_journal_rows, completion_from_apply, is_batch_fatal, Completion, PendingEventReport,
-    PendingResult, StuckReason,
+    completion_from_apply, is_batch_fatal, Completion, PendingEventReport, PendingResult,
+    StuckReason,
 };
 use crate::session::{begin_worker_tx, VerifiedTx, WorkerSession};
 
@@ -271,10 +273,16 @@ fn apply_pending_plan(
     if matches!(plan.decision, Decision::PendingCausal) {
         return Ok(stuck(StuckReason::AdmissionInconsistent));
     }
-    if let Err(reason) = check_journal_rows(&Disposition::Apply(plan.clone())) {
-        return Ok(stuck(reason));
-    }
-    let applied = apply_with_duplicate_reversal_fallback(client, session, inbox, plan, deps.signer);
+    let Ok(effective_plan) = normalize_empty_ledger_plan(plan) else {
+        return Ok(stuck(StuckReason::AdmissionInconsistent));
+    };
+    let applied = apply_with_duplicate_reversal_fallback(
+        client,
+        session,
+        inbox,
+        &effective_plan,
+        deps.signer,
+    );
     let (effective, result) = match applied {
         Ok(pair) => pair,
         Err(reason) => return Ok(stuck(reason)),

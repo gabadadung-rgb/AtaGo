@@ -49,9 +49,24 @@ pub fn apply_event_with_retry(
 /// The plan that was finally applied, and what applying it returned.
 pub type FallbackOutcome = (Disposition, Result<ApplyOutcome, ApplyFailure>);
 
-/// Applies `plan`; a second reversal of one parent is retried once as QUARANTINE with reason
-/// `DUPLICATE_REVERSAL` (ADR-0041). It never enters the chain-fork retry loop. Shared by the
-/// normal path and pending-causal reprocessing so the rule lives in one place.
+fn fallback_quarantine_reason(
+    first: &Result<ApplyOutcome, ApplyFailure>,
+) -> Option<QuarantineReason> {
+    match first {
+        Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal)) => {
+            Some(QuarantineReason::DuplicateReversal)
+        }
+        Err(ApplyFailure::Unique(UniqueViolationKind::EntryIdCollision)) => {
+            Some(QuarantineReason::EntryIdCollision)
+        }
+        _ => None,
+    }
+}
+
+/// Applies `plan`; a second reversal of one parent (`DUPLICATE_REVERSAL`, ADR-0041) or an
+/// `entry_id` collision across events (`ENTRY_ID_COLLISION`, ADR-0114) is retried once as
+/// QUARANTINE. Neither enters the chain-fork retry loop. Shared by the normal path and
+/// pending-causal reprocessing so the rule lives in one place.
 pub fn apply_with_duplicate_reversal_fallback(
     client: &mut Client,
     session: &WorkerSession,
@@ -60,15 +75,11 @@ pub fn apply_with_duplicate_reversal_fallback(
     signer: &dyn SealSigner,
 ) -> Result<FallbackOutcome, StuckReason> {
     let first = apply_event_with_retry(client, session, &plan.as_admitted(inbox), signer);
-    let is_duplicate = matches!(
-        &first,
-        Err(ApplyFailure::Unique(UniqueViolationKind::DuplicateReversal))
-    );
-    if !is_duplicate {
+    let Some(reason) = fallback_quarantine_reason(&first) else {
         return Ok((Disposition::Apply(plan.clone()), first));
-    }
-    let quarantine = plan_as_quarantine(plan, QuarantineReason::DuplicateReversal)
-        .map_err(|_| StuckReason::AdmissionInconsistent)?;
+    };
+    let quarantine =
+        plan_as_quarantine(plan, reason).map_err(|_| StuckReason::AdmissionInconsistent)?;
     let retried = apply_event_with_retry(client, session, &quarantine.as_admitted(inbox), signer);
     Ok((Disposition::Apply(quarantine), retried))
 }

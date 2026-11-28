@@ -870,13 +870,13 @@ run_expect_fail "fail-closed jika processed_at terisi tanpa hasil terminal" \
 # Uji 7 (ADR-0114 0016): ENTRY_ID_COLLISION & NO_JOURNAL_ROWS diterima quarantined_deltas dan ditolak release_quarantined_to_ledger
 SIG_Q_COLL=$(python3 -c '
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("11"*32))
+sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"))
 msg = b"ATAGO_ADMIT_SEAL_V1:QUARANTINE:" + bytes.fromhex("019a1101000070008000000000000001019a11010000700080000000000000d1019a11010000700080000000000000e4") + b"\x00"*64
 print(sk.sign(msg).hex())
 ')
 SIG_Q_EMPTY=$(python3 -c '
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("11"*32))
+sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"))
 msg = b"ATAGO_ADMIT_SEAL_V1:QUARANTINE:" + bytes.fromhex("019a1101000070008000000000000001019a11010000700080000000000000d1019a11010000700080000000000000e5") + b"\x00"*64
 print(sk.sign(msg).hex())
 ')

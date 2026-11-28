@@ -34,3 +34,17 @@ Menahan kedua kondisi ini sebagai `Stuck` memblokir seluruh *event* berikutnya d
 - Antrean sinkronisasi perangkat kasir POS tidak lagi macet permanen akibat duplikasi `entry_id` atau peristiwa buku besar tanpa baris jurnal, sambil mempertahankan bukti kriptografis yang tidak dapat diubah di `atago.quarantined_deltas` untuk audit.
 - Varian `StuckReason::NoJournalRows` dan `StuckReason::EntryIdCollision` dihapus dari `atago-admit` karena kedua kondisi tersebut kini diselesaikan sebagai `Completion::Quarantined` / `PendingResult::Quarantined`.
 - `docs/SAD-v0.4.5.md` Bagian 14 perlu diselaraskan pada rekonsiliasi dokumentasi berikutnya untuk menandai penutupan dua butir ini oleh `ADR-0114`.
+
+### Bukti verifikasi dan temuan implementasi (2026-11-28)
+
+- **Bukti hijau:** `scripts/gates.sh` lulus 13 dari 13 gerbang; `clippy` bersih; 4 tes ADR-0114 lulus; `db_server` 5/5 lulus; `scripts/test_db_worker.sh` penuh berakhir `WORKER DATABASE TEST PASSED`; `scripts/test_db_roles.sh` lulus.
+- **Tiga temuan fixture pada tes DB ADR-0114** (bukan cacat kode produksi):
+  1. `entries: None` kini menghilangkan kunci `entries` dari muatan, tidak lagi menuliskan nilai kosong.
+  2. `parked_at` pada tes *reprocess* disetel ke `T0_US + 15`, karena jalur *reprocess* memakai `parked_at` (`DEFAULT now()`, jam asli server) sebagai jam acuan.
+  3. Perintah rilis karantina ditandatangani kunci aktor (`f.actor_key`), bukan kunci *owner*.
+- **Fixture segel Uji 7 pada `scripts/test_db_roles.sh`** semula ditandatangani dengan kunci yang tidak terdaftar di `server_seal_keys`; kini memakai kunci segel uji yang sudah terdaftar.
+- **PostgreSQL 18** membuka bug lama pada tes `db_server` (ADR-0113); diperbaiki dengan menjalankan tes sebagai `#[test]` biasa berpenjalan `tokio::runtime` sendiri dan membaca balasan sebagai CBOR mentah (hanya permintaan yang `zstd`, sesuai ADR-0113).
+- **Uji mutasi:** mutan murni M5 (`scripts/mut_adr0114.sh`) dan mutan DB M6 (`NO_JOURNAL_ROWS` tidak dikarantina), M7 (`parked_at` diganti jam sekarang), M8 (rilis diverifikasi dengan kunci *owner*) pada `scripts/mut_adr0114_db.sh` seluruhnya terbunuh oleh tes yang merah.
+- **Keterbatasan yang diketahui:**
+  - Tes `pending_causal_reprocess_uses_parked_at_days_later` melindungi arah "jangan memakai jam sekarang", tetapi tidak menangkap mutasi `parked_at_micros: 0` (pemeriksaan jendela *offline* menjadi lebih longgar). Belum ada bukti hal ini menimbulkan galat pada kode produksi.
+  - `run_expect_fail` pada `scripts/test_db_roles.sh` menganggap lulus untuk galat apa pun, dan `eval "$(...)"` pada pembangkit vektor tidak menghentikan skrip bila pembangkit gagal. Perbaikan dicatat sebagai pekerjaan terpisah.

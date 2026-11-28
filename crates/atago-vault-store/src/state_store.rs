@@ -17,6 +17,7 @@ use atago_core::error::DomainError;
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::vault_blob::{VaultBlob, VaultContext};
 
+use crate::constants::VAULT_META_V2_LEN;
 use crate::constants::{PIN_STATE_FILE_LEN, SLOT_STRIDE, VAULT_META_FILE_NAME, VAULT_META_LEN};
 use crate::dek_file;
 use crate::io::StoreIo;
@@ -130,10 +131,11 @@ impl<I: StoreIo> FilePinStateStore<I> {
         let len = io
             .len(&self.inner.meta_path)
             .map_err(|_| DomainError::InvalidVaultMeta)?;
-        if len != VAULT_META_LEN as u64 {
-            return Err(DomainError::InvalidVaultMeta);
-        }
-        let mut buf = [0u8; VAULT_META_LEN];
+        let meta_len = match usize::try_from(len) {
+            Ok(n) if n == VAULT_META_LEN || n == VAULT_META_V2_LEN => n,
+            _ => return Err(DomainError::InvalidVaultMeta),
+        };
+        let mut buf = vec![0u8; meta_len];
         io.read_exact_at(&self.inner.meta_path, &mut buf, 0)
             .map_err(|_| DomainError::InvalidVaultMeta)?;
         VaultProtectionMeta::decode(&buf, ctx)

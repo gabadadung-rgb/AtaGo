@@ -16,7 +16,8 @@ use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::{seal_vault, VaultBlob, VaultContext};
 use atago_core::vault_policy::{
-    evaluate_device_protection, validate_new_pin_length, ProtectionAssessment,
+    evaluate_device_protection_with_options, validate_new_pin_length, ProtectionAssessment,
+    VaultPolicyOptions,
 };
 
 use crate::io::StoreIo;
@@ -93,8 +94,39 @@ where
     P: DeviceSecurityPort,
     E: EntropyPort,
 {
+    provision_vault_with_options(
+        store,
+        dek,
+        pin,
+        ctx,
+        secret_port,
+        security_port,
+        VaultPolicyOptions::default(),
+        entropy,
+    )
+}
+
+/// Policy-enforced vault provisioning with explicit high-value tenant & fallback audit options
+/// (`ADR-0116`).
+#[allow(clippy::too_many_arguments)]
+pub fn provision_vault_with_options<I, S, P, E>(
+    store: &mut FilePinStateStore<I>,
+    dek: &[u8; VAULT_DEK_LEN],
+    pin: &[u8],
+    ctx: &VaultContext<'_>,
+    secret_port: &S,
+    security_port: &P,
+    options: VaultPolicyOptions,
+    entropy: &mut E,
+) -> Result<(VaultBlob, ProtectionAssessment), DomainError>
+where
+    I: StoreIo,
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    E: EntropyPort,
+{
     validate_new_pin_length(pin)?;
-    let assessment = evaluate_device_protection(security_port)?;
+    let assessment = evaluate_device_protection_with_options(security_port, options)?;
     let action = decide_provision(store)?;
     let blob = seal_vault(dek, pin, ctx, assessment.required_kdf, secret_port, entropy)?;
     if matches!(action, ProvisionAction::FreshProvision) {

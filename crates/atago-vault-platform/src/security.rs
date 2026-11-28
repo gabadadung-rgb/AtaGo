@@ -2,7 +2,7 @@
 
 use atago_core::ports::DeviceSecurityPort;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, WindowsFallbackReason,
 };
 
 /// Deterministic security reporter for simulation, tests, and FFI bridges.
@@ -12,6 +12,7 @@ pub struct StaticSecurityAdapter {
     pub level: ProtectionLevel,
     pub passcode: DevicePasscodeStatus,
     pub memory: Option<DeviceMemoryMib>,
+    pub windows_fallback_reason: Option<WindowsFallbackReason>,
 }
 
 impl StaticSecurityAdapter {
@@ -27,7 +28,14 @@ impl StaticSecurityAdapter {
             level,
             passcode,
             memory,
+            windows_fallback_reason: None,
         }
+    }
+
+    /// Attaches an auditable Windows CNG/TPM fallback reason to this adapter (ADR-0116).
+    pub const fn with_fallback_reason(mut self, reason: WindowsFallbackReason) -> Self {
+        self.windows_fallback_reason = Some(reason);
+        self
     }
 }
 
@@ -46,6 +54,10 @@ impl DeviceSecurityPort for StaticSecurityAdapter {
 
     fn memory_stats(&self) -> Option<DeviceMemoryMib> {
         self.memory
+    }
+
+    fn windows_fallback_reason(&self) -> Option<WindowsFallbackReason> {
+        self.windows_fallback_reason
     }
 }
 

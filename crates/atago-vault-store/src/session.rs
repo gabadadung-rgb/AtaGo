@@ -15,7 +15,9 @@ use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
-use atago_core::vault_policy::{evaluate_device_protection, ProtectionAssessment};
+use atago_core::vault_policy::{
+    evaluate_device_protection_with_options, ProtectionAssessment, VaultPolicyOptions,
+};
 use atago_core::vault_unlock::{VaultSession, VaultSessionPort};
 
 use crate::io::StoreIo;
@@ -74,22 +76,48 @@ impl<I: StoreIo> DiskVault<I> {
         security_port: &P,
         now: MonotonicMicros,
     ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
+        self.unlock_with_options(
+            pin,
+            ctx,
+            secret_port,
+            security_port,
+            VaultPolicyOptions::default(),
+            now,
+        )
+    }
+
+    /// Policy-enforced unlock under explicit tenant tier and Windows fallback audit options
+    /// (`ADR-0116`), verifying `vault_meta.bin` parity before spending any PIN attempt.
+    pub fn unlock_with_options<S: DeviceSecretPort, P: DeviceSecurityPort>(
+        &mut self,
+        pin: &[u8],
+        ctx: &VaultContext<'_>,
+        secret_port: &S,
+        security_port: &P,
+        options: VaultPolicyOptions,
+        now: MonotonicMicros,
+    ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
         if self.session.is_wipe_required() {
             self.store.reconcile_blob_wipe()?;
             return Err(DomainError::PinWipeRequired);
         }
         let meta = self.store.read_vault_meta(ctx)?;
-        let assessment = evaluate_device_protection(security_port)?;
-        if meta.platform != assessment.platform || meta.level != assessment.level {
+        let assessment = evaluate_device_protection_with_options(security_port, options)?;
+        if meta.platform != assessment.platform
+            || meta.level != assessment.level
+            || meta.tier_policy != assessment.tier_policy
+            || meta.windows_fallback_reason != assessment.windows_fallback_reason
+        {
             return Err(DomainError::ProtectionDowngradeRejected);
         }
         let blob = self.store.read_dek_blob()?;
-        let outcome = self.session.unlock_with_policy(
+        let outcome = self.session.unlock_with_options(
             blob.as_bytes(),
             pin,
             ctx,
             secret_port,
             security_port,
+            options,
             now,
         );
         match outcome {

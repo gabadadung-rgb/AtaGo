@@ -25,7 +25,8 @@ use atago_core::signer::{
     ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
 };
 use atago_core::vault_policy::{
-    DevicePasscodeStatus, ProtectionAssessment, ProtectionLevel, VaultPlatform,
+    DevicePasscodeStatus, ProtectionAssessment, ProtectionLevel, VaultPlatform, VaultTierPolicy,
+    WindowsFallbackReason,
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
@@ -37,6 +38,8 @@ const META_KEY_PROTECTION_PLATFORM: &str = "protection_platform";
 const META_KEY_PROTECTION_LEVEL: &str = "protection_level";
 const META_KEY_PROTECTION_CASUAL_LABEL: &str = "protection_casual_label";
 const META_KEY_DEVICE_PASSCODE: &str = "device_passcode_status";
+const META_KEY_PROTECTION_TIER: &str = "protection_tier_policy";
+const META_KEY_WINDOWS_FALLBACK: &str = "protection_windows_fallback";
 pub(crate) const META_KEY_LAST_LOCAL_OCCURRED_AT: &str = "last_local_occurred_at";
 pub(crate) const OUTBOX_STATUS_PENDING: i64 = 0;
 pub(crate) const OUTBOX_STATUS_SENT: i64 = 1;
@@ -97,6 +100,8 @@ pub struct StoredProtectionReport {
     pub level: String,
     pub casual_label: Option<String>,
     pub passcode_status: String,
+    pub tier_policy: String,
+    pub windows_fallback_reason: Option<String>,
 }
 
 fn platform_label(platform: VaultPlatform) -> &'static str {
@@ -124,6 +129,26 @@ fn passcode_label(passcode: DevicePasscodeStatus) -> &'static str {
     }
 }
 
+fn tier_label(tier: VaultTierPolicy) -> &'static str {
+    match tier {
+        VaultTierPolicy::Standard => "standard",
+        VaultTierPolicy::HighValue => "high_value",
+        _ => "standard",
+    }
+}
+
+fn fallback_label(reason: Option<WindowsFallbackReason>) -> &'static str {
+    match reason {
+        None => "",
+        Some(WindowsFallbackReason::TpmAbsentOrDisabled) => "tpm_absent_or_disabled",
+        Some(WindowsFallbackReason::CngPlatformProviderUnavailable) => {
+            "cng_platform_provider_unavailable"
+        }
+        Some(WindowsFallbackReason::TpmKeyStorageFailed) => "tpm_key_storage_failed",
+        _ => "unknown_fallback",
+    }
+}
+
 fn write_protection_meta(
     tx: &Transaction<'_>,
     assessment: &ProtectionAssessment,
@@ -144,6 +169,16 @@ fn write_protection_meta(
         tx,
         META_KEY_DEVICE_PASSCODE,
         passcode_label(assessment.passcode),
+    )?;
+    upsert_meta(
+        tx,
+        META_KEY_PROTECTION_TIER,
+        tier_label(assessment.tier_policy),
+    )?;
+    upsert_meta(
+        tx,
+        META_KEY_WINDOWS_FALLBACK,
+        fallback_label(assessment.windows_fallback_reason),
     )
 }
 
@@ -179,6 +214,8 @@ pub(crate) fn read_protection_report(
     let level = read_meta_text(&tx, META_KEY_PROTECTION_LEVEL)?;
     let casual = read_meta_text(&tx, META_KEY_PROTECTION_CASUAL_LABEL)?;
     let passcode = read_meta_text(&tx, META_KEY_DEVICE_PASSCODE)?;
+    let tier = read_meta_text(&tx, META_KEY_PROTECTION_TIER)?;
+    let fallback = read_meta_text(&tx, META_KEY_WINDOWS_FALLBACK)?;
     tx.commit().map_err(map_statement_error)?;
     match (platform, level, passcode) {
         (Some(platform), Some(level), Some(passcode_status)) => Ok(Some(StoredProtectionReport {
@@ -186,6 +223,8 @@ pub(crate) fn read_protection_report(
             level,
             casual_label: casual.filter(|s| !s.is_empty()),
             passcode_status,
+            tier_policy: tier.unwrap_or_else(|| String::from("standard")),
+            windows_fallback_reason: fallback.filter(|s| !s.is_empty()),
         })),
         _ => Ok(None),
     }

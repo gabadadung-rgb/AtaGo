@@ -28,7 +28,8 @@ use crate::ports::{DeviceSecretPort, DeviceSecurityPort};
 use crate::vault_blob::{open_parsed, parse_vault_blob, OpenOutcome, ParsedBlob, VaultContext};
 use crate::vault_gate::{PinAttempt, SubmitPinOutcome, VaultGate};
 use crate::vault_policy::{
-    evaluate_device_protection, verify_blob_kdf_matches_policy, ProtectionAssessment,
+    evaluate_device_protection_with_options, verify_blob_kdf_matches_policy, ProtectionAssessment,
+    VaultPolicyOptions,
 };
 
 type Dek = Zeroizing<[u8; VAULT_DEK_LEN]>;
@@ -109,8 +110,32 @@ impl<S: PinAttemptStore> VaultSession<S> {
         security_port: &impl DeviceSecurityPort,
         now: MonotonicMicros,
     ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
+        self.unlock_with_options(
+            blob,
+            pin,
+            ctx,
+            secret_port,
+            security_port,
+            VaultPolicyOptions::default(),
+            now,
+        )
+    }
+
+    /// Evaluates device protection, high-value tenant policy, and Windows fallback audit policy
+    /// during pre-flight (ADR-0116) before spending any PIN attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unlock_with_options(
+        &mut self,
+        blob: &[u8],
+        pin: &[u8],
+        ctx: &VaultContext<'_>,
+        secret_port: &impl DeviceSecretPort,
+        security_port: &impl DeviceSecurityPort,
+        options: VaultPolicyOptions,
+        now: MonotonicMicros,
+    ) -> Result<(SubmitPinOutcome, ProtectionAssessment), DomainError> {
         let (parsed, secret, assessment) =
-            self.preflight_with_policy(blob, secret_port, security_port, now)?;
+            self.preflight_with_options(blob, secret_port, security_port, options, now)?;
         let outcome = self.run_gate_with_parsed(parsed, pin, ctx, &secret, now)?;
         Ok((outcome, assessment))
     }
@@ -131,11 +156,12 @@ impl<S: PinAttemptStore> VaultSession<S> {
         self.settle(result, opened, now)
     }
 
-    fn preflight_with_policy(
+    fn preflight_with_options(
         &mut self,
         blob: &[u8],
         secret_port: &impl DeviceSecretPort,
         security_port: &impl DeviceSecurityPort,
+        options: VaultPolicyOptions,
         now: MonotonicMicros,
     ) -> Result<
         (
@@ -149,7 +175,7 @@ impl<S: PinAttemptStore> VaultSession<S> {
         if self.gate.is_wipe_required() {
             return Err(DomainError::PinWipeRequired);
         }
-        let assessment = evaluate_device_protection(security_port)?;
+        let assessment = evaluate_device_protection_with_options(security_port, options)?;
         let parsed = parse_vault_blob(blob)?;
         verify_blob_kdf_matches_policy(parsed.params(), &assessment)?;
         let secret = secret_port.device_secret()?;

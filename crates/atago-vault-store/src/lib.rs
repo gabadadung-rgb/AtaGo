@@ -38,7 +38,9 @@ pub mod state_store;
 pub mod vault_meta;
 pub mod wipe;
 
-pub use provision::{provision_vault, provision_vault_with_policy, ProvisionParams};
+pub use provision::{
+    provision_vault, provision_vault_with_options, provision_vault_with_policy, ProvisionParams,
+};
 pub use session::DiskVault;
 pub use state_store::FilePinStateStore;
 pub use vault_meta::VaultProtectionMeta;

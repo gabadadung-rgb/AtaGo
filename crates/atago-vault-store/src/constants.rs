@@ -47,5 +47,11 @@ pub const VAULT_META_VERSION: u8 = 1;
 pub const VAULT_META_HASH_DOMAIN: &[u8; 19] = b"ATAGO_VAULT_META_1:";
 /// Header length: magic (8) + version (1) + platform (1) + level (1) + passcode (1) = 12.
 pub const VAULT_META_HEADER_LEN: usize = 12;
-/// Total length of `vault_meta.bin`: header (12) + BLAKE3 tag (32) = 44.
+/// Total length of `vault_meta.bin` v1: header (12) + BLAKE3 tag (32) = 44.
 pub const VAULT_META_LEN: usize = VAULT_META_HEADER_LEN + SLOT_HASH_LEN;
+/// Format version 2 for `vault_meta.bin` with tenant tier & fallback reason (ADR-0116).
+pub const VAULT_META_VERSION_V2: u8 = 2;
+/// Header length v2: v1 header (12) + tier_policy (1) + windows_fallback_reason (1) = 14.
+pub const VAULT_META_HEADER_V2_LEN: usize = 14;
+/// Total length of `vault_meta.bin` v2: header (14) + BLAKE3 tag (32) = 46.
+pub const VAULT_META_V2_LEN: usize = VAULT_META_HEADER_V2_LEN + SLOT_HASH_LEN;

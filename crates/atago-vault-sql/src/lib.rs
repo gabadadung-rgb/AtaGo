@@ -23,6 +23,8 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 const DEK_HEX_CHARS: usize = VAULT_DEK_LEN * 2;
+const PRAGMA_KEY_PREFIX: &str = "PRAGMA key = \"x'";
+const PRAGMA_KEY_SUFFIX: &str = "'\";";
 const NIBBLE_BITS: u32 = 4;
 const NIBBLE_MASK: u8 = 0x0f;
 const SQLITE_PRIMARY_CODE_MASK: i32 = 0xff;
@@ -99,8 +101,7 @@ pub fn inspect_execute_sql(
 }
 
 fn apply_raw_key(conn: &Connection, dek: &[u8; VAULT_DEK_LEN]) -> Result<(), DomainError> {
-    let hex = encode_dek_hex(dek);
-    let pragma = Zeroizing::new(format!("PRAGMA key = \"x\'{}\'\";", hex.as_str()));
+    let pragma = build_pragma_key(dek);
     conn.execute_batch(pragma.as_str())
         .map_err(map_open_error)?;
     Ok(())
@@ -155,13 +156,18 @@ fn migrate_outbox_columns(conn: &Connection) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn encode_dek_hex(dek: &[u8; VAULT_DEK_LEN]) -> Zeroizing<String> {
-    let mut hex = String::with_capacity(DEK_HEX_CHARS);
+/// Builds `PRAGMA key = "x'<64-hex>'";` directly inside a pre-sized `Zeroizing<String>`
+/// with zero `format!` calls and zero buffer reallocation (`ADR-0116`).
+pub(crate) fn build_pragma_key(dek: &[u8; VAULT_DEK_LEN]) -> Zeroizing<String> {
+    let total_len = PRAGMA_KEY_PREFIX.len() + DEK_HEX_CHARS + PRAGMA_KEY_SUFFIX.len();
+    let mut pragma = Zeroizing::new(String::with_capacity(total_len));
+    pragma.push_str(PRAGMA_KEY_PREFIX);
     for byte in dek {
-        push_hex_digit(&mut hex, byte >> NIBBLE_BITS);
-        push_hex_digit(&mut hex, byte & NIBBLE_MASK);
+        push_hex_digit(&mut pragma, byte >> NIBBLE_BITS);
+        push_hex_digit(&mut pragma, byte & NIBBLE_MASK);
     }
-    Zeroizing::new(hex)
+    pragma.push_str(PRAGMA_KEY_SUFFIX);
+    pragma
 }
 
 pub(crate) fn push_hex_digit(out: &mut String, nibble: u8) {
@@ -272,5 +278,18 @@ mod tests {
             db.query_optional_text("SELECT value FROM local_meta WHERE key = 'device_head';")?;
         assert_eq!(value.as_deref(), Some("abc"));
         Ok(())
+    }
+
+    #[test]
+    fn build_pragma_key_uses_single_exact_zeroizing_allocation() {
+        use zeroize::Zeroize;
+        let mut pragma = build_pragma_key(&TEST_DEK_A);
+        let expected_len = PRAGMA_KEY_PREFIX.len() + DEK_HEX_CHARS + PRAGMA_KEY_SUFFIX.len();
+        assert_eq!(pragma.len(), expected_len);
+        assert_eq!(pragma.capacity(), expected_len);
+        assert!(pragma.starts_with("PRAGMA key = \"x'1111"));
+        assert!(pragma.ends_with("'\";"));
+        pragma.zeroize();
+        assert!(pragma.is_empty());
     }
 }

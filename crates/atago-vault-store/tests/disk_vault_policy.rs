@@ -12,11 +12,13 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultPolicyOptions,
+    VaultTierPolicy, WindowsFallbackReason,
 };
 use atago_vault_store::io::StdIo;
 use atago_vault_store::{
-    provision_vault_with_policy, DiskVault, FilePinStateStore, VaultProtectionMeta,
+    provision_vault_with_options, provision_vault_with_policy, DiskVault, FilePinStateStore,
+    VaultProtectionMeta,
 };
 use zeroize::Zeroizing;
 
@@ -209,4 +211,126 @@ fn downgrade_and_meta_tamper_never_spend_pin_attempts_across_restarts() {
     assert_eq!(outcome, SubmitPinOutcome::Unlocked);
     let opened_dek = vault.with_dek(now, |d| *d).expect("with_dek");
     assert_eq!(opened_dek, dek);
+}
+
+struct StubFallbackSecurity {
+    platform: VaultPlatform,
+    level: ProtectionLevel,
+    passcode: DevicePasscodeStatus,
+    memory: Option<DeviceMemoryMib>,
+    fallback: Option<WindowsFallbackReason>,
+}
+
+impl DeviceSecurityPort for StubFallbackSecurity {
+    fn platform(&self) -> VaultPlatform {
+        self.platform
+    }
+    fn protection_level(&self) -> ProtectionLevel {
+        self.level
+    }
+    fn passcode_status(&self) -> DevicePasscodeStatus {
+        self.passcode
+    }
+    fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+        self.memory
+    }
+    fn windows_fallback_reason(&self) -> Option<WindowsFallbackReason> {
+        self.fallback
+    }
+}
+
+#[test]
+fn v2_meta_persists_high_value_tier_and_auditable_fallback_and_blocks_tier_downgrade() {
+    let dir = TempDir::new("v2_meta");
+    let pin_path = dir.0.join("pin_state.bin");
+    let blob_path = dir.0.join("vault_dek.blob");
+    let ctx = VaultContext {
+        device_id: &[0x11; 16],
+        tenant_id: &[0x22; 16],
+    };
+    let secret = FixedSecret([0x33; KDF_SECRET_LEN]);
+    let mut entropy = CounterEntropy(20);
+    let dek = [0x88; VAULT_DEK_LEN];
+
+    let win_sw_auditable = StubFallbackSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 1024,
+        }),
+        fallback: Some(WindowsFallbackReason::TpmAbsentOrDisabled),
+    };
+
+    let mut store = FilePinStateStore::open(pin_path.clone(), blob_path.clone(), StdIo);
+    let (_blob, assessment) = provision_vault_with_options(
+        &mut store,
+        &dek,
+        b"654321",
+        &ctx,
+        &secret,
+        &win_sw_auditable,
+        VaultPolicyOptions::strict_standard(),
+        &mut entropy,
+    )
+    .expect("provision auditable fallback");
+    assert_eq!(
+        assessment.windows_fallback_reason,
+        Some(WindowsFallbackReason::TpmAbsentOrDisabled)
+    );
+
+    let mut vault = DiskVault::open(store, IDLE_LOCK_TIMEOUT_SECS).expect("open vault");
+    let meta = vault.read_protection_meta(&ctx).expect("read v2 meta");
+    assert_eq!(meta.tier_policy, VaultTierPolicy::Standard);
+    assert_eq!(
+        meta.windows_fallback_reason,
+        Some(WindowsFallbackReason::TpmAbsentOrDisabled)
+    );
+
+    let now = MonotonicMicros(20_000_000);
+    // Switching fallback reason or upgrading tenant requirement to HighValue fails pre-flight.
+    let win_sw_other = StubFallbackSecurity {
+        fallback: Some(WindowsFallbackReason::TpmKeyStorageFailed),
+        ..win_sw_auditable
+    };
+    assert_eq!(
+        vault.unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &win_sw_other,
+            VaultPolicyOptions::strict_standard(),
+            now,
+        ),
+        Err(DomainError::ProtectionDowngradeRejected)
+    );
+    assert_eq!(
+        vault.unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &win_sw_auditable,
+            VaultPolicyOptions::high_value(),
+            now,
+        ),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+    assert!(!vault.is_wipe_required());
+
+    let (outcome, unlocked) = vault
+        .unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &win_sw_auditable,
+            VaultPolicyOptions::strict_standard(),
+            now,
+        )
+        .expect("matching auditable fallback unlocks");
+    assert_eq!(outcome, SubmitPinOutcome::Unlocked);
+    assert_eq!(
+        unlocked.windows_fallback_reason,
+        Some(WindowsFallbackReason::TpmAbsentOrDisabled)
+    );
 }

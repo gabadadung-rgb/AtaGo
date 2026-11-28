@@ -13,8 +13,9 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::{seal_vault, VaultContext};
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_policy::{
-    evaluate_device_protection, validate_new_pin_length, verify_blob_kdf_matches_policy,
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+    evaluate_device_protection, evaluate_device_protection_with_options, validate_new_pin_length,
+    verify_blob_kdf_matches_policy, DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel,
+    VaultPlatform, VaultPolicyOptions, VaultTierPolicy, WindowsFallbackReason,
 };
 use atago_core::vault_unlock::{VaultSession, VaultSessionPort};
 use zeroize::Zeroizing;
@@ -41,6 +42,29 @@ impl DeviceSecurityPort for StubSecurity {
 
     fn memory_stats(&self) -> Option<DeviceMemoryMib> {
         self.memory
+    }
+}
+
+struct StubSecurityWithFallback {
+    base: StubSecurity,
+    fallback: Option<WindowsFallbackReason>,
+}
+
+impl DeviceSecurityPort for StubSecurityWithFallback {
+    fn platform(&self) -> VaultPlatform {
+        self.base.platform
+    }
+    fn protection_level(&self) -> ProtectionLevel {
+        self.base.level
+    }
+    fn passcode_status(&self) -> DevicePasscodeStatus {
+        self.base.passcode
+    }
+    fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+        self.base.memory
+    }
+    fn windows_fallback_reason(&self) -> Option<WindowsFallbackReason> {
+        self.fallback
     }
 }
 
@@ -290,4 +314,160 @@ fn preflight_policy_and_downgrade_never_burn_pin_attempts() {
         VaultSessionPort::state(&mut session, now),
         LockState::Unlocked
     );
+}
+
+#[test]
+fn high_value_tenant_rejects_windows_software_even_with_sufficient_ram() {
+    let win_sw = StubSecurityWithFallback {
+        base: StubSecurity {
+            platform: VaultPlatform::Windows,
+            level: ProtectionLevel::Software,
+            passcode: DevicePasscodeStatus::Enabled,
+            memory: Some(DeviceMemoryMib {
+                total_mib: 8192,
+                available_mib: 4096,
+            }),
+        },
+        fallback: Some(WindowsFallbackReason::TpmAbsentOrDisabled),
+    };
+    assert_eq!(
+        evaluate_device_protection_with_options(&win_sw, VaultPolicyOptions::high_value()),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+
+    let win_hw = StubSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Hardware,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 2048,
+        }),
+    };
+    let ok = evaluate_device_protection_with_options(&win_hw, VaultPolicyOptions::high_value())
+        .expect("high-value accepts Windows Hardware");
+    assert_eq!(ok.tier_policy, VaultTierPolicy::HighValue);
+    assert!(!ok.is_casual_protection);
+}
+
+#[test]
+fn auditable_windows_fallback_requires_reason_and_rejects_inconsistent_reports() {
+    let sw_no_reason = StubSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Disabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 2048,
+        }),
+    };
+    assert_eq!(
+        evaluate_device_protection_with_options(
+            &sw_no_reason,
+            VaultPolicyOptions::strict_standard(),
+        ),
+        Err(DomainError::WindowsFallbackReasonRequired)
+    );
+
+    let sw_with_reason = StubSecurityWithFallback {
+        base: sw_no_reason,
+        fallback: Some(WindowsFallbackReason::CngPlatformProviderUnavailable),
+    };
+    let ok = evaluate_device_protection_with_options(
+        &sw_with_reason,
+        VaultPolicyOptions::strict_standard(),
+    )
+    .expect("strict standard accepts auditable fallback");
+    assert_eq!(
+        ok.windows_fallback_reason,
+        Some(WindowsFallbackReason::CngPlatformProviderUnavailable)
+    );
+
+    let hw_with_fallback = StubSecurityWithFallback {
+        base: StubSecurity {
+            platform: VaultPlatform::Windows,
+            level: ProtectionLevel::Hardware,
+            passcode: DevicePasscodeStatus::Enabled,
+            memory: None,
+        },
+        fallback: Some(WindowsFallbackReason::TpmKeyStorageFailed),
+    };
+    assert_eq!(
+        evaluate_device_protection_with_options(
+            &hw_with_fallback,
+            VaultPolicyOptions::strict_standard(),
+        ),
+        Err(DomainError::InconsistentProtectionReport)
+    );
+}
+
+#[test]
+fn high_value_preflight_failure_never_spends_pin_attempt() {
+    let ctx = VaultContext {
+        device_id: &[0x11; 16],
+        tenant_id: &[0x22; 16],
+    };
+    let secret = FixedSecret([0x33; KDF_SECRET_LEN]);
+    let mut entropy = CounterEntropy(4);
+    let dek = [0x44; VAULT_DEK_LEN];
+    let hw = StubSecurity {
+        platform: VaultPlatform::Windows,
+        level: ProtectionLevel::Hardware,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: None,
+    };
+    let blob = seal_vault(
+        &dek,
+        b"654321",
+        &ctx,
+        KdfParams::hardware_tier(),
+        &secret,
+        &mut entropy,
+    )
+    .expect("seal hw blob");
+    let store = MemStore { failures: Some(0) };
+    let mut session = VaultSession::open(store, IDLE_LOCK_TIMEOUT_SECS).expect("open");
+    let now = MonotonicMicros(5_000_000);
+
+    let sw_fallback = StubSecurityWithFallback {
+        base: StubSecurity {
+            platform: VaultPlatform::Windows,
+            level: ProtectionLevel::Software,
+            passcode: DevicePasscodeStatus::Enabled,
+            memory: Some(DeviceMemoryMib {
+                total_mib: 4096,
+                available_mib: 2048,
+            }),
+        },
+        fallback: Some(WindowsFallbackReason::TpmAbsentOrDisabled),
+    };
+    for _ in 0..7 {
+        assert_eq!(
+            session.unlock_with_options(
+                blob.as_bytes(),
+                b"654321",
+                &ctx,
+                &secret,
+                &sw_fallback,
+                VaultPolicyOptions::high_value(),
+                now,
+            ),
+            Err(DomainError::HardwareKeystoreRequired)
+        );
+    }
+    assert!(!session.is_wipe_required());
+
+    let (outcome, assessment) = session
+        .unlock_with_options(
+            blob.as_bytes(),
+            b"654321",
+            &ctx,
+            &secret,
+            &hw,
+            VaultPolicyOptions::high_value(),
+            now,
+        )
+        .expect("hw unlock succeeds");
+    assert_eq!(outcome, SubmitPinOutcome::Unlocked);
+    assert_eq!(assessment.tier_policy, VaultTierPolicy::HighValue);
 }

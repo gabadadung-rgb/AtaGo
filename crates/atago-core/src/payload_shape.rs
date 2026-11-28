@@ -155,7 +155,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
         | DomainError::LocalChainRecoveryRequired
         | DomainError::LocalChainRecoveryMismatch
         | DomainError::RecoveryReversalTargetRejected
-        | DomainError::RecoverySourceNotRecoverable => RejectCode::Malformed,
+        | DomainError::RecoverySourceNotRecoverable
+        | DomainError::WindowsFallbackReasonRequired
+        | DomainError::InconsistentProtectionReport => RejectCode::Malformed,
     }
 }
 

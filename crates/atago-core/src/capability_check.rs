@@ -93,7 +93,9 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::LocalChainRecoveryRequired
         | DomainError::LocalChainRecoveryMismatch
         | DomainError::RecoveryReversalTargetRejected
-        | DomainError::RecoverySourceNotRecoverable => FORBIDDEN,
+        | DomainError::RecoverySourceNotRecoverable
+        | DomainError::WindowsFallbackReasonRequired
+        | DomainError::InconsistentProtectionReport => FORBIDDEN,
     }
 }
 

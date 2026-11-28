@@ -114,6 +114,10 @@ pub enum DomainError {
     RecoveryReversalTargetRejected,
     /// The selected local outbox event is not eligible for automatic post-REJECT resigning (ADR-0112).
     RecoverySourceNotRecoverable,
+    /// Windows software fallback requires an explicit auditable CNG/TPM fallback reason (ADR-0116).
+    WindowsFallbackReasonRequired,
+    /// Reported Windows fallback reason conflicts with platform or protection level (ADR-0116).
+    InconsistentProtectionReport,
 }
 
 impl fmt::Display for DomainError {
@@ -307,6 +311,14 @@ impl fmt::Display for DomainError {
             Self::RecoverySourceNotRecoverable => write!(
                 f,
                 "Transaksi lokal yang dipilih tidak termasuk transaksi yang dapat dipulihkan ulang."
+            ),
+            Self::WindowsFallbackReasonRequired => write!(
+                f,
+                "Mode perangkat lunak pada Windows membutuhkan alasan fallback CNG/TPM yang tercatat agar dapat diaudit."
+            ),
+            Self::InconsistentProtectionReport => write!(
+                f,
+                "Laporan status keamanan perangkat tidak konsisten dengan platform atau tingkat perlindungan yang dilaporkan."
             ),
         }
     }

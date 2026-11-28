@@ -3,7 +3,9 @@
 //! two traits. Real adapters are TODO(spec) (ADR-0060 syarat penutup #1 to #3).
 
 use crate::error::DomainError;
-use crate::vault_policy::{DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform};
+use crate::vault_policy::{
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, WindowsFallbackReason,
+};
 use zeroize::Zeroizing;
 
 /// A 32-byte secret bound to this device (ADR-0060 K1-A). The core uses it only as the Argon2id
@@ -30,4 +32,7 @@ pub trait DeviceSecurityPort {
     fn protection_level(&self) -> ProtectionLevel;
     fn passcode_status(&self) -> DevicePasscodeStatus;
     fn memory_stats(&self) -> Option<DeviceMemoryMib>;
+    fn windows_fallback_reason(&self) -> Option<WindowsFallbackReason> {
+        None
+    }
 }

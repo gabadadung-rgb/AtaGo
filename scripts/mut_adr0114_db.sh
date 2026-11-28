@@ -63,10 +63,16 @@ run_mutant "M7_parked_at_diganti_jam_sekarang" \
     "parked_at_micros: ctx.clock_now_micros," \
     db_quarantine_release
 
+run_mutant "M9_parked_at_diganti_nol" \
+    "crates/atago-admit/src/pending_reprocess.rs" \
+    "parked_at_micros: pending.parked_at_us," \
+    "parked_at_micros: 0," \
+    db_quarantine_release
+
 run_mutant "M8_rilis_diverifikasi_kunci_owner" \
     "crates/atago-admit/src/quarantine_release.rs" \
     "verify_quarantine_release_signature(&cmd, &actor_record.ed25519_pub, &request.owner_sig_ed25519)" \
     "verify_quarantine_release_signature(&cmd, owner_pub, &request.owner_sig_ed25519)" \
     db_quarantine_release
 
-echo "OK mut_adr0114_db (3 mutan DB terbunuh oleh tes merah)"
+echo "OK mut_adr0114_db (4 mutan DB terbunuh oleh tes merah)"

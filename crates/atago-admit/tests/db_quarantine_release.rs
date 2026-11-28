@@ -537,6 +537,78 @@ fn pending_causal_reprocess_uses_parked_at_days_later() -> TestResult {
 
 #[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn pending_causal_reprocess_quarantines_when_parked_at_exceeds_offline_window() -> TestResult {
+    let mut admin = connect_superuser()?;
+    let f = setup_tenant(&mut admin, 0xE6)?;
+    let dev1 = DeviceKeys::new(0xE6, 1)?;
+    let dev2 = DeviceKeys::new(0xE6, 2)?;
+    register_device(&mut admin, &f.tenant_id, &dev1)?;
+    register_device(&mut admin, &f.tenant_id, &dev2)?;
+    let keys = owner_keys_for(&f);
+    let reg = sale_registry()?;
+    let signer = TestSigner::new();
+    let clock = FixedClock(Cell::new(T0_US + HOUR_US));
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let mut worker = connect_worker()?;
+
+    let parent_id = id(0xEA, 0xE6, 0, 10);
+    let (child, _) = signed_sale(&f, &dev1, 11, [0; 32], T0_US, Some(parent_id))?;
+    insert_inbox(&mut admin, &child, T0_US + HOUR_US)?;
+    let park_rep = process_batch(&mut worker, &f.session, "w-a3-2b", &deps)?;
+    assert!(matches!(
+        park_rep.events[0].result,
+        EventResult::Done {
+            completion: Completion::PendingRecorded,
+            ..
+        }
+    ));
+
+    let expired_parked_us = T0_US + 30 * HOUR_US;
+    let tb: &[u8] = &f.tenant_id;
+    let ceb: &[u8] = &child.event_id;
+    admin.execute(
+        "UPDATE atago.pending_causal_events SET parked_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond' \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+        &[&tb, &ceb, &expired_parked_us],
+    )?;
+
+    let (parent_row, _) = signed_sale(&f, &dev2, 10, [0; 32], T0_US + 30 * HOUR_US, None)?;
+    insert_inbox(&mut admin, &parent_row, T0_US + 30 * HOUR_US)?;
+    clock.0.set(T0_US + 30 * HOUR_US);
+    let arr_rep = process_batch(&mut worker, &f.session, "w-a3-2b", &deps)?;
+    assert!(matches!(
+        &arr_rep.events[0].result,
+        EventResult::Done { completion: Completion::Applied, replayed_pending, .. }
+        if replayed_pending.len() == 1 && replayed_pending[0].result == PendingResult::Quarantined
+    ));
+    assert_eq!(
+        count_rows(&mut admin, "append_only_ledger", f.tenant_id[0])?,
+        1
+    );
+    assert_eq!(
+        count_rows(&mut admin, "quarantined_deltas", f.tenant_id[0])?,
+        1
+    );
+    let reason: String = admin
+        .query_one(
+            "SELECT quarantine_reason FROM atago.quarantined_deltas \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&tb, &ceb],
+        )?
+        .get(0);
+    assert_eq!(reason, "OFFLINE_WINDOW_EXCEEDED");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
 fn owner_release_admits_to_ledger_keeps_head_cascades_pending_and_is_idempotent() -> TestResult {
     let mut admin = connect_superuser()?;
     let f = setup_tenant(&mut admin, 0xE3)?;

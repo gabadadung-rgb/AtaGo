@@ -29,7 +29,7 @@ if ! python3 -c "import blake3, cryptography" 2>/dev/null; then
 fi
 
 # Hitung vektor segel deterministik & kasus negatif dari Vektor Emas 001
-eval "$("$PY_BIN" - <<'PY'
+VEC_ENV=$("$PY_BIN" - <<'PY'
 import uuid
 from blake3 import blake3
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -128,7 +128,10 @@ print(f"SIG_REL_OW_FORK={sign_seal('ADMIT_LEDGER', t1, d1, e_quar_ow, h_pend_rel
 print(f"SIG_REL_OW={sign_seal('ADMIT_LEDGER', t1, d1, e_quar_ow, h_rel_rb, h_rel_ow)}")
 print(f"SIG_REL_RB_T2={sign_seal('ADMIT_LEDGER', t2, d1, e_quar_rb, h_pend_rel, h_rel_rb)}")
 PY
-)"
+)
+[[ -n "${VEC_ENV}" ]] || { echo "GAGAL: pembangkit vektor Python tidak menghasilkan output" >&2; exit 1; }
+eval "${VEC_ENV}"
+[[ -n "${SEAL_PUB:-}" ]] || { echo "GAGAL: SEAL_PUB kosong setelah pembangkit vektor" >&2; exit 1; }
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -f db/bootstrap_roles.sql >/dev/null
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ${TEST_DB} OWNER atago_migrator;" >/dev/null
@@ -172,9 +175,19 @@ RESET ROLE;
 SQL
 
 run_expect_fail() {
-  local desc=$1 sql=$2
-  if sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "$sql" >/dev/null 2>&1; then
+  local desc=$1 expected_code=$2 expected_msg=$3 sql=$4
+  local out rc=0
+  out=$(sudo -u postgres psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "${TEST_DB}" -c "$sql" 2>&1) || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
     echo "GAGAL: ${desc} seharusnya ditolak tetapi berhasil!" >&2
+    exit 1
+  fi
+  if [[ -n "$expected_code" ]] && ! [[ "$out" =~ ERROR:[[:space:]]+${expected_code}: ]]; then
+    echo "GAGAL: ${desc} gagal bukan dengan ERRCODE ${expected_code}; keluaran: ${out}" >&2
+    exit 1
+  fi
+  if [[ -n "$expected_msg" && "$out" != *"$expected_msg"* ]]; then
+    echo "GAGAL: ${desc} gagal tanpa pesan '${expected_msg}'; keluaran: ${out}" >&2
     exit 1
   fi
 }
@@ -201,17 +214,17 @@ INSERT INTO atago.sync_inbox (
 COMMIT;
 SQL
 
-run_expect_fail "atago_api_user INSERT mentah ke append_only_ledger" \
+run_expect_fail "atago_api_user INSERT mentah ke append_only_ledger" "42501" "permission denied for table append_only_ledger" \
   "SET ROLE atago_api_user; INSERT INTO atago.append_only_ledger (tenant_id, event_id, device_id, prev_event_hash, event_hash, occurred_at_us, payload, seal_key_id, seal_sig) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', atago.zero_hash32(), decode('${H1}', 'hex'), 1793491200000000, '\x01'::bytea, 'seal-v1-active', decode('${SIG_E1}', 'hex'));"
 
-run_expect_fail "atago_admit INSERT mentah ke append_only_ledger" \
+run_expect_fail "atago_admit INSERT mentah ke append_only_ledger" "42501" "permission denied for table append_only_ledger" \
   "SET ROLE atago_admit; INSERT INTO atago.append_only_ledger (tenant_id, event_id, device_id, prev_event_hash, event_hash, occurred_at_us, payload, seal_key_id, seal_sig) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', atago.zero_hash32(), decode('${H1}', 'hex'), 1793491200000000, '\x01'::bytea, 'seal-v1-active', decode('${SIG_E1}', 'hex'));"
 
 # Uji 2: Segel salah / panjang salah / kunci nonaktif / perangkat lintas-tenant ditolak (SAD 9.2 #13)
-run_expect_fail "segel rusak 1 bit ditolak" \
+run_expect_fail "segel rusak 1 bit ditolak" "P0001" "invalid Ed25519 process seal signature" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e1', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000000, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000302\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v1-active', decode('${SIG_E1_BAD}', 'hex')); COMMIT;"
 
-run_expect_fail "kunci segel nonaktif ditolak" \
+run_expect_fail "kunci segel nonaktif ditolak" "P0001" "unknown or inactive seal key seal-v0-retired" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e1', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000000, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000302\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v0-retired', decode('${SIG_E1}', 'hex')); COMMIT;"
 
 # Uji 3: Segel sah menghasilkan APPLIED, idempoten ALREADY_APPLIED, anti-fork menolak genesis kedua, dan anak kedua sah
@@ -267,7 +280,7 @@ SQL
 [[ "$RES_REPLAY" == *"ALREADY_APPLIED"* ]] || { echo "GAGAL: replay tidak mengembalikan ALREADY_APPLIED" >&2; exit 1; }
 
 # Anti-fork: dua genesis pada tenant yang sama ditolak (SAD 9.2 #10)
-run_expect_fail "dua genesis pada satu tenant (fork) ditolak" \
+run_expect_fail "dua genesis pada satu tenant (fork) ditolak" "23505" "uq_append_only_ledger_tenant_prev_hash" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e2', 'ADMIT_LEDGER', atago.zero_hash32(), decode('${H1_FORK}', 'hex'), decode('${DEV_HEAD_1}', 'hex'), 1793491200000001, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000303\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":15000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000304\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":15000}]'::jsonb, 'seal-v1-active', decode('${SIG_E1_FORK}', 'hex')); COMMIT;"
 
 # Event kedua melanjutkan rantai H1 -> H2 sah
@@ -297,11 +310,11 @@ SQL
 [[ "$RES_E2" == *"APPLIED"* ]] || { echo "GAGAL: event kedua gagal diterapkan" >&2; exit 1; }
 
 # Uji 4: entry_id ganda antar-event ditolak oleh uq_ledger_entries_tenant_entry_id (ADR-0040)
-run_expect_fail "entry_id ganda antar-event dalam satu tenant ditolak" \
+run_expect_fail "entry_id ganda antar-event dalam satu tenant ditolak" "23505" "uq_ledger_entries_tenant_entry_id" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', '019a1101-0000-7000-8000-0000000000e4', 'ADMIT_LEDGER', decode('${H2}', 'hex'), decode('${H_DUP_ENTRY}', 'hex'), decode('${DEV_HEAD_2}', 'hex'), 1793491200000003, decode('a364626f6479a1686163746f725f696450019a11010000700080000000000000a164747970656473616c6566736368656d6101', 'hex'), NULL, NULL, '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000301\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":5000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000307\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":5000}]'::jsonb, 'seal-v1-active', decode('${SIG_DUP_ENTRY}', 'hex')); COMMIT;"
 
 # Uji 5: Sesi kasir membaca kolom harga pokok ditolak, namun boleh baca katalog jual (SAD 8.2 & 9.2 #14)
-run_expect_fail "sesi kasir membaca item_cost_projections ditolak" \
+run_expect_fail "sesi kasir membaca item_cost_projections ditolak" "42501" "permission denied for table item_cost_projections" \
   "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT cost_price_minor FROM atago.item_cost_projections; COMMIT;"
 
 CATALOG_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
@@ -545,19 +558,26 @@ RES_RLS_TABLE=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c 
 REL_OWNER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c   "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'release_quarantined_to_ledger' AND p.pronamespace = 'atago'::regnamespace;")
 [[ "$REL_OWNER" == "atago_migrator|false|false" ]] || { echo "GAGAL: pemilik release_quarantined_to_ledger tidak sesuai ($REL_OWNER)" >&2; exit 1; }
 
-run_expect_fail "atago_admit INSERT mentah ke quarantine_resolutions ditolak"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.quarantine_resolutions (tenant_id, event_id, resolution, release_id, actor_id, issued_at_us, owner_sig_ed25519) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', 'RELEASED', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex')); COMMIT;"
+run_expect_fail "atago_admit INSERT mentah ke quarantine_resolutions ditolak" "42501" "permission denied for table quarantine_resolutions" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.quarantine_resolutions (tenant_id, event_id, resolution, release_id, actor_id, issued_at_us, owner_sig_ed25519) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', 'RELEASED', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex')); COMMIT;"
 
-run_expect_fail "atago_cashier_reader membaca quarantine_resolutions ditolak"   "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.quarantine_resolutions; COMMIT;"
+run_expect_fail "atago_cashier_reader membaca quarantine_resolutions ditolak" "42501" "permission denied for table quarantine_resolutions" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.quarantine_resolutions; COMMIT;"
 
-run_expect_fail "release lintas tenant ditolak gerbang sesi"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000202'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
+run_expect_fail "release lintas tenant ditolak gerbang sesi" "P0001" "tenant does not match the session" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000202'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
 
-run_expect_fail "release tanpa sesi aktif ditolak"   "BEGIN; SET LOCAL ROLE atago_admit; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
+run_expect_fail "release tanpa sesi aktif ditolak" "P0001" "tenant does not match the session" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
 
-run_expect_fail "release dengan segel rusak ditolak"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB_BAD}', 'hex')); COMMIT;"
+run_expect_fail "release dengan segel rusak ditolak" "P0001" "invalid Ed25519 process seal signature" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB_BAD}', 'hex')); COMMIT;"
 
-run_expect_fail "release REVOKED_OR_STALE_DEVICE ditolak keras"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e8', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_REVOKED}', 'hex')); COMMIT;"
+run_expect_fail "release REVOKED_OR_STALE_DEVICE ditolak keras" "P0001" "quarantine reason REVOKED_OR_STALE_DEVICE cannot be released" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e8', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_REVOKED}', 'hex')); COMMIT;"
 
-run_expect_fail "release jurnal tidak seimbang ditolak"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":6000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
+run_expect_fail "release jurnal tidak seimbang ditolak" "23514" "unbalanced journal entries" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":6000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
 
 RES_REL_RB=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
 BEGIN;
@@ -606,7 +626,8 @@ SQL
 )
 [[ "$RES_REL_REPLAY" == *"ALREADY_APPLIED"* ]] || { echo "GAGAL: replay rilis karantina tidak mengembalikan ALREADY_APPLIED ($RES_REL_REPLAY)" >&2; exit 1; }
 
-run_expect_fail "anti-fork pada release_quarantined_to_ledger ditolak"   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000eb', '019a1101-0000-7000-8000-000000000902', '019a1101-0000-7000-8000-0000000000a1', 1793491200000021, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_OW}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000405\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":8000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000406\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":8000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_OW_FORK}', 'hex')); COMMIT;"
+run_expect_fail "anti-fork pada release_quarantined_to_ledger ditolak" "23505" "uq_append_only_ledger_tenant_prev_hash" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000eb', '019a1101-0000-7000-8000-000000000902', '019a1101-0000-7000-8000-0000000000a1', 1793491200000021, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_OW}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000405\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":8000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000406\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":8000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_OW_FORK}', 'hex')); COMMIT;"
 
 RES_REL_OW=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
 BEGIN;
@@ -630,9 +651,11 @@ SQL
 )
 [[ "$RES_REL_OW" == *"RELEASED"* ]] || { echo "GAGAL: rilis OFFLINE_WINDOW_EXCEEDED gagal ($RES_REL_OW)" >&2; exit 1; }
 
-run_expect_fail "quarantine_resolutions menolak UPDATE (append-only)"   "UPDATE atago.quarantine_resolutions SET resolution = 'RELEASED' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
+run_expect_fail "quarantine_resolutions menolak UPDATE (append-only)" "42501" "quarantine_resolutions is append-only" \
+  "UPDATE atago.quarantine_resolutions SET resolution = 'RELEASED' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
 
-run_expect_fail "quarantine_resolutions menolak DELETE (append-only)"   "DELETE FROM atago.quarantine_resolutions WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
+run_expect_fail "quarantine_resolutions menolak DELETE (append-only)" "42501" "quarantine_resolutions is append-only" \
+  "DELETE FROM atago.quarantine_resolutions WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
 
 REL_CROSS_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
 BEGIN;
@@ -700,16 +723,16 @@ INSERT INTO atago.sync_inbox (
 COMMIT;
 SQL
 
-run_expect_fail "atago_api_user SELECT inbox_rejections ditolak" \
+run_expect_fail "atago_api_user SELECT inbox_rejections ditolak" "42501" "permission denied for table inbox_rejections" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.inbox_rejections; COMMIT;"
 
-run_expect_fail "atago_api_user SELECT tenant_devices ditolak" \
+run_expect_fail "atago_api_user SELECT tenant_devices ditolak" "42501" "permission denied for table tenant_devices" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.tenant_devices; COMMIT;"
 
-run_expect_fail "atago_api_user memanggil record_inbox_reject ditolak" \
+run_expect_fail "atago_api_user memanggil record_inbox_reject ditolak" "42501" "permission denied for function record_inbox_reject" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT atago.record_inbox_reject('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000f1', '019a1101-0000-7000-8000-0000000000d1', 'CLOCK_DRIFT', 'worker-uji9', 1793491200000030); COMMIT;"
 
-run_expect_fail "atago_admit INSERT mentah ke inbox_rejections ditolak" \
+run_expect_fail "atago_admit INSERT mentah ke inbox_rejections ditolak" "42501" "permission denied for table inbox_rejections" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.inbox_rejections (tenant_id, event_id, device_id, reject_code) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000f1', '019a1101-0000-7000-8000-0000000000d1', 'CLOCK_DRIFT'); COMMIT;"
 
 REJ_CROSS_OUT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" 2>&1 <<SQL || true
@@ -768,13 +791,13 @@ SQL
 )
 [[ "$RES_MARK_REJ_DUP" == *"NOT_UPDATED"* ]] || { echo "GAGAL: replay record_inbox_reject tidak mengembalikan NOT_UPDATED ($RES_MARK_REJ_DUP)" >&2; exit 1; }
 
-run_expect_fail "record_inbox_reject atas event yang sudah di ledger ditolak" \
+run_expect_fail "record_inbox_reject atas event yang sudah di ledger ditolak" "P0001" "cannot record reject for already admitted event" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; UPDATE atago.sync_inbox SET processed_at = NULL, claimed_by = 'worker-uji9' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid AND event_id = '019a1101-0000-7000-8000-0000000000e1'::uuid; SELECT atago.record_inbox_reject('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e1', '019a1101-0000-7000-8000-0000000000d1', 'MALFORMED', 'worker-uji9', 1793491200000032); COMMIT;"
 
-run_expect_fail "inbox_rejections menolak UPDATE (append-only)" \
+run_expect_fail "inbox_rejections menolak UPDATE (append-only)" "42501" "inbox_rejections is append-only" \
   "UPDATE atago.inbox_rejections SET reject_code = 'MALFORMED' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
 
-run_expect_fail "inbox_rejections menolak DELETE (append-only)" \
+run_expect_fail "inbox_rejections menolak DELETE (append-only)" "42501" "inbox_rejections is append-only" \
   "DELETE FROM atago.inbox_rejections WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid;"
 
 AUD_T1_ROWS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9]+$' | tail -n 1
@@ -797,19 +820,19 @@ SQL
 )
 [[ "$AUD_T2_ROWS" == "0" ]] || { echo "GAGAL: kebocoran RLS inbox_rejections ke tenant 2 ($AUD_T2_ROWS)" >&2; exit 1; }
 
-run_expect_fail "atago_api_user ditolak memakai sesi OWNER pada read_device_horizon" \
+run_expect_fail "atago_api_user ditolak memakai sesi OWNER pada read_device_horizon" "42501" "active API session does not match device" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000104'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
 
-run_expect_fail "atago_api_user ditolak memakai sesi WORKER pada read_device_horizon" \
+run_expect_fail "atago_api_user ditolak memakai sesi WORKER pada read_device_horizon" "42501" "active API session does not match device" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
 
-run_expect_fail "atago_api_user tenant 2 ditolak membaca horizon tenant 1" \
+run_expect_fail "atago_api_user tenant 2 ditolak membaca horizon tenant 1" "P0001" "tenant does not match the session" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000203'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
 
-run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_horizon" \
+run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_horizon" "42501" "active API session does not match device" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000105'; SELECT * FROM atago.read_device_horizon('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1'); COMMIT;"
 
-run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_event_statuses" \
+run_expect_fail "atago_api_user perangkat lain di tenant sama ditolak read_device_event_statuses" "42501" "active API session does not match device" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000105'; SELECT * FROM atago.read_device_event_statuses('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', ARRAY['019a1101-0000-7000-8000-0000000000f1'::uuid]); COMMIT;"
 
 HORIZON_ROW=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9a-f]{64}\|[0-9]+$' | tail -n 1
@@ -864,7 +887,7 @@ INSERT INTO atago.sync_inbox (
 );
 SQL
 
-run_expect_fail "fail-closed jika processed_at terisi tanpa hasil terminal" \
+run_expect_fail "fail-closed jika processed_at terisi tanpa hasil terminal" "P0001" "processed inbox row missing terminal outcome" \
   "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT * FROM atago.read_device_event_statuses('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d1', ARRAY['019a1101-0000-7000-8000-0000000000f3'::uuid]); COMMIT;"
 
 # Uji 7 (ADR-0114 0016): ENTRY_ID_COLLISION & NO_JOURNAL_ROWS diterima quarantined_deltas dan ditolak release_quarantined_to_ledger
@@ -891,10 +914,10 @@ SQL
 )
 [[ "$(printf '%s\n' "$RES_Q114" | wc -l)" == "2" ]] || { echo "GAGAL: karantina ADR-0114 gagal ($RES_Q114)" >&2; exit 1; }
 
-run_expect_fail "release_quarantined_to_ledger menolak ENTRY_ID_COLLISION" \
+run_expect_fail "release_quarantined_to_ledger menolak ENTRY_ID_COLLISION" "P0001" "quarantine reason ENTRY_ID_COLLISION cannot be released" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000e4','019a1101-0000-7000-8000-000000000901','019a1101-0000-7000-8000-0000000000a1',1793491200000050,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
 
-run_expect_fail "release_quarantined_to_ledger menolak NO_JOURNAL_ROWS" \
+run_expect_fail "release_quarantined_to_ledger menolak NO_JOURNAL_ROWS" "P0001" "quarantine reason NO_JOURNAL_ROWS cannot be released" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000e5','019a1101-0000-7000-8000-000000000902','019a1101-0000-7000-8000-0000000000a1',1793491200000051,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
 
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, dan ADR-0114 0016 lulus)" 

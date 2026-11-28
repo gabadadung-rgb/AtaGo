@@ -1,0 +1,55 @@
+//! Integration tests locking all 17 SAD §9 scenarios, ADR-0111/0112/0114 extensions,
+//! and bit-identical determinism across identical seeds.
+
+use atago_sim::error::SimError;
+use atago_sim::scenarios::{
+    run_seeded_workload, scenario_01_valid_admit, scenario_02_tampered_payload,
+    scenario_03_forbidden_capability_owner_claim, scenario_04_step_up_void_requires_approver,
+    scenario_05_clock_drift_boundary, scenario_06_unbalanced_and_zero_amount,
+    scenario_07_reversal_before_parent_pending_then_admitted,
+    scenario_08_revoked_valid_crypto_quarantines, scenario_09_revoked_broken_crypto_rejects,
+    scenario_10_chain_contention_no_fork, scenario_11_replay_already_applied,
+    scenario_12_raw_ledger_insert_denied, scenario_13_bad_seal_rejected_zero_rows,
+    scenario_14_cashier_cost_isolation, scenario_15_idle_five_minutes_locks_and_purges,
+    scenario_16_two_workers_single_chain, scenario_17_clock_jump_16m_head_unchanged,
+    scenario_18_adr0111_offline_rollback_and_release,
+    scenario_19_adr0114_entry_collision_and_no_journal_rows,
+    scenario_20_offline_multi_device_stale_and_recovery,
+};
+
+#[test]
+fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
+    scenario_01_valid_admit()?;
+    scenario_02_tampered_payload()?;
+    scenario_03_forbidden_capability_owner_claim()?;
+    scenario_04_step_up_void_requires_approver()?;
+    scenario_05_clock_drift_boundary()?;
+    scenario_06_unbalanced_and_zero_amount()?;
+    scenario_07_reversal_before_parent_pending_then_admitted()?;
+    scenario_08_revoked_valid_crypto_quarantines()?;
+    scenario_09_revoked_broken_crypto_rejects()?;
+    scenario_10_chain_contention_no_fork()?;
+    scenario_11_replay_already_applied()?;
+    scenario_12_raw_ledger_insert_denied()?;
+    scenario_13_bad_seal_rejected_zero_rows()?;
+    scenario_14_cashier_cost_isolation()?;
+    scenario_15_idle_five_minutes_locks_and_purges()?;
+    scenario_16_two_workers_single_chain()?;
+    scenario_17_clock_jump_16m_head_unchanged()?;
+    scenario_18_adr0111_offline_rollback_and_release()?;
+    scenario_19_adr0114_entry_collision_and_no_journal_rows()?;
+    scenario_20_offline_multi_device_stale_and_recovery()?;
+    Ok(())
+}
+
+#[test]
+fn simulator_is_bit_identical_for_same_seed_and_varies_across_seeds() -> Result<(), SimError> {
+    let a = run_seeded_workload(42)?;
+    let b = run_seeded_workload(42)?;
+    assert_eq!(a, b);
+    assert!(a.ledger_events > 0);
+
+    let c = run_seeded_workload(43)?;
+    assert_ne!(a.digest, c.digest);
+    Ok(())
+}

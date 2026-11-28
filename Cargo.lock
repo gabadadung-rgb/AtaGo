@@ -92,6 +92,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-sim"
+version = "0.1.0"
+dependencies = [
+ "atago-admit",
+ "atago-core",
+ "atago-vault-sql",
+ "blake3",
+ "ed25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-vault-platform"
 version = "0.1.0"
 dependencies = [

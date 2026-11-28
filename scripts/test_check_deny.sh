@@ -66,7 +66,7 @@ EXPECTED_POLICY=$(cat <<'POLICYEOF'
 [advisories]
 ignore = []
 [licenses]
-allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause", "BSD-3-Clause", "CC0-1.0", "MIT-0", "Unicode-3.0", "Zlib", "blessing", "WTFPL"]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "MIT-0", "Unicode-3.0", "Zlib", "blessing", "WTFPL"]
 [licenses.private]
 ignore = true
 registries = []

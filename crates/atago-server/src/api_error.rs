@@ -1,10 +1,12 @@
-//! Safe, neutral error types and PostgreSQL SQLSTATE mapping for `atago-server` (ADR-0112).
+//! Safe, neutral error types and PostgreSQL/HTTP mapping for `atago-server` (ADR-0112, ADR-0113).
 
 use std::fmt;
 
+use http::StatusCode;
+
 use crate::protocol::MAX_SYNC_BATCH_LEN;
 
-/// Errors returned by Jalur A validation and session-scoped PostgreSQL operations.
+/// Errors returned by Jalur A transport, wire decoding, and session-scoped PostgreSQL operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerError {
     EmptyBatch,
@@ -19,6 +21,70 @@ pub enum ServerError {
     DatabasePermissionDenied,
     DatabaseUnavailable,
     DatabaseOther { sqlstate: String },
+    UnsupportedMediaType,
+    UnsupportedContentEncoding,
+    InvalidCompression,
+    CompressedPayloadTooLarge { actual: usize, max: usize },
+    DecompressedPayloadTooLarge { max: usize },
+    MalformedWirePayload,
+    InvalidSessionHeaders,
+    InternalServerError,
+}
+
+impl ServerError {
+    /// Returns a closed, machine-readable ASCII error code for CBOR error responses.
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::EmptyBatch => "EMPTY_BATCH",
+            Self::BatchTooLarge { .. } => "BATCH_TOO_LARGE",
+            Self::InvalidFieldLength { .. } => "INVALID_FIELD_LENGTH",
+            Self::UnpairedApproverFields => "UNPAIRED_APPROVER_FIELDS",
+            Self::DeviceSessionMismatch => "DEVICE_SESSION_MISMATCH",
+            Self::SessionNotActive => "SESSION_NOT_ACTIVE",
+            Self::SessionTenantMismatch => "SESSION_TENANT_MISMATCH",
+            Self::InvalidDatabaseValue => "INVALID_DATABASE_VALUE",
+            Self::UnknownRejectCode => "UNKNOWN_REJECT_CODE",
+            Self::DatabasePermissionDenied => "DATABASE_PERMISSION_DENIED",
+            Self::DatabaseUnavailable => "DATABASE_UNAVAILABLE",
+            Self::DatabaseOther { .. } => "DATABASE_ERROR",
+            Self::UnsupportedMediaType => "UNSUPPORTED_MEDIA_TYPE",
+            Self::UnsupportedContentEncoding => "UNSUPPORTED_CONTENT_ENCODING",
+            Self::InvalidCompression => "INVALID_COMPRESSION",
+            Self::CompressedPayloadTooLarge { .. } => "COMPRESSED_PAYLOAD_TOO_LARGE",
+            Self::DecompressedPayloadTooLarge { .. } => "DECOMPRESSED_PAYLOAD_TOO_LARGE",
+            Self::MalformedWirePayload => "MALFORMED_WIRE_PAYLOAD",
+            Self::InvalidSessionHeaders => "INVALID_SESSION_HEADERS",
+            Self::InternalServerError => "INTERNAL_SERVER_ERROR",
+        }
+    }
+
+    /// Maps each server error to its HTTP status code.
+    pub const fn status_code(&self) -> StatusCode {
+        match self {
+            Self::EmptyBatch
+            | Self::BatchTooLarge { .. }
+            | Self::InvalidFieldLength { .. }
+            | Self::UnpairedApproverFields
+            | Self::InvalidCompression
+            | Self::MalformedWirePayload
+            | Self::InvalidSessionHeaders => StatusCode::BAD_REQUEST,
+            Self::SessionNotActive => StatusCode::UNAUTHORIZED,
+            Self::DeviceSessionMismatch
+            | Self::SessionTenantMismatch
+            | Self::DatabasePermissionDenied => StatusCode::FORBIDDEN,
+            Self::CompressedPayloadTooLarge { .. } | Self::DecompressedPayloadTooLarge { .. } => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            Self::UnsupportedMediaType | Self::UnsupportedContentEncoding => {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
+            Self::DatabaseUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InvalidDatabaseValue
+            | Self::UnknownRejectCode
+            | Self::DatabaseOther { .. }
+            | Self::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
 }
 
 impl fmt::Display for ServerError {
@@ -71,6 +137,38 @@ impl fmt::Display for ServerError {
                     write!(f, "Kesalahan database yang belum terklasifikasi.")
                 }
             }
+            Self::UnsupportedMediaType => write!(
+                f,
+                "Tipe konten permintaan harus menggunakan 'application/cbor'."
+            ),
+            Self::UnsupportedContentEncoding => write!(
+                f,
+                "Pengkodean konten permintaan harus menggunakan kompresi 'zstd'."
+            ),
+            Self::InvalidCompression => write!(
+                f,
+                "Data terkompresi zstd rusak atau tidak dapat dibaca."
+            ),
+            Self::CompressedPayloadTooLarge { actual, max } => write!(
+                f,
+                "Ukuran badan terkompresi ({actual} byte) melebihi batas maksimum {max} byte."
+            ),
+            Self::DecompressedPayloadTooLarge { max } => write!(
+                f,
+                "Ukuran data hasil dekompresi melebihi batas maksimum {max} byte."
+            ),
+            Self::MalformedWirePayload => write!(
+                f,
+                "Struktur pesan CBOR permintaan tidak sesuai dengan protokol Jalur A."
+            ),
+            Self::InvalidSessionHeaders => write!(
+                f,
+                "Header otentikasi sesi, tenant, atau perangkat tidak lengkap atau tidak valid."
+            ),
+            Self::InternalServerError => write!(
+                f,
+                "Terjadi kesalahan internal pada layanan sinkronisasi."
+            ),
         }
     }
 }

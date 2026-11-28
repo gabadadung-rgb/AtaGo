@@ -1,0 +1,264 @@
+//! Thin Axum HTTP transport for Jalur A (SAD 2, 3, 7.1, 13; ADR-0113).
+//!
+//! No `admit()` rules and no ledger writes live here. Every authenticated request delegates
+//! to `VerifiedApiTx` (`atago_api_user`, `role_name = 'API'`).
+
+use std::sync::Arc;
+
+use atago_core::constants::UUID_LEN;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+
+use crate::api_error::ServerError;
+use crate::session::{ApiSession, VerifiedApiTx};
+use crate::sync_ingest::ingest_sync_batch;
+use crate::sync_status::query_sync_recovery_reply;
+use crate::wire_cbor::{
+    decode_ingest_request, decode_status_request, encode_error_response, encode_ingest_response,
+    encode_status_response,
+};
+use crate::zstd_codec::{
+    decompress_zstd_bounded, MAX_ZSTD_COMPRESSED_BYTES, MAX_ZSTD_DECOMPRESSED_BYTES,
+};
+
+/// HTTP route for process liveness checks.
+pub const ROUTE_HEALTHZ: &str = "/healthz";
+/// HTTP route for idempotent Jalur A event batch ingestion.
+pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
+/// HTTP route for Jalur A device horizon and event status recovery queries.
+pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";
+
+/// Header carrying the 32-hex tenant identifier.
+pub const HEADER_TENANT_ID: &str = "x-tenant-id";
+/// Header carrying the 32-hex device identifier.
+pub const HEADER_DEVICE_ID: &str = "x-device-id";
+
+/// Required media type for Jalur A CBOR bodies.
+pub const MEDIA_TYPE_CBOR: &str = "application/cbor";
+/// Required content encoding for Jalur A requests.
+pub const CONTENT_ENCODING_ZSTD: &str = "zstd";
+
+const BEARER_PREFIX: &str = "Bearer ";
+const HEX_UUID_LEN: usize = UUID_LEN * 2;
+const HEALTHZ_OK_BODY: &str = "ok";
+
+/// Abstraction over session-scoped PostgreSQL execution for Jalur A handlers.
+pub trait ApiDbConnector: Send + Sync + 'static {
+    /// Opens an `atago_api_user` transaction verified by `atago.current_api_session()`,
+    /// executes `op`, and commits on success.
+    fn run_in_session<F, T>(&self, session: &ApiSession, op: F) -> Result<T, ServerError>
+    where
+        F: FnOnce(&mut VerifiedApiTx<'_>) -> Result<T, ServerError> + Send,
+        T: Send;
+}
+
+/// Shared application state injected into the Axum router.
+pub struct ServerAppState<C: ApiDbConnector> {
+    pub connector: Arc<C>,
+    pub max_compressed_bytes: usize,
+    pub max_decompressed_bytes: usize,
+}
+
+impl<C: ApiDbConnector> Clone for ServerAppState<C> {
+    fn clone(&self) -> Self {
+        Self {
+            connector: Arc::clone(&self.connector),
+            max_compressed_bytes: self.max_compressed_bytes,
+            max_decompressed_bytes: self.max_decompressed_bytes,
+        }
+    }
+}
+
+impl<C: ApiDbConnector> ServerAppState<C> {
+    /// Creates `ServerAppState` with canonical ADR-0113 byte limits.
+    pub fn new(connector: Arc<C>) -> Self {
+        Self {
+            connector,
+            max_compressed_bytes: MAX_ZSTD_COMPRESSED_BYTES,
+            max_decompressed_bytes: MAX_ZSTD_DECOMPRESSED_BYTES,
+        }
+    }
+}
+
+/// Builds the Jalur A Axum `Router` with bounded request body limits.
+pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Router {
+    let body_limit = state.max_compressed_bytes;
+    Router::new()
+        .route(ROUTE_HEALTHZ, get(handle_healthz))
+        .route(ROUTE_SYNC_INGEST, post(handle_sync_ingest::<C>))
+        .route(ROUTE_SYNC_STATUS, post(handle_sync_status::<C>))
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+fn cbor_response(status: StatusCode, body: Vec<u8>) -> Response {
+    let mut resp = (status, body).into_response();
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE_CBOR));
+    resp
+}
+
+fn error_response(error: &ServerError) -> Response {
+    cbor_response(error.status_code(), encode_error_response(error))
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_uuid16(raw: &str) -> Option<[u8; UUID_LEN]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != HEX_UUID_LEN {
+        return None;
+    }
+    let mut out = [0u8; UUID_LEN];
+    let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = decode_hex_nibble(hi_b)?;
+        let lo = decode_hex_nibble(lo_b)?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+/// Extracts and validates the format of `ApiSession` headers before hitting PostgreSQL.
+pub fn extract_api_session(headers: &HeaderMap) -> Result<ApiSession, ServerError> {
+    let auth = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::InvalidSessionHeaders)?;
+    let session_hex = auth
+        .strip_prefix(BEARER_PREFIX)
+        .ok_or(ServerError::InvalidSessionHeaders)?;
+    let session_id = parse_hex_uuid16(session_hex).ok_or(ServerError::InvalidSessionHeaders)?;
+    let tenant_hex =
+        header_str(headers, HEADER_TENANT_ID).ok_or(ServerError::InvalidSessionHeaders)?;
+    let tenant_id = parse_hex_uuid16(tenant_hex).ok_or(ServerError::InvalidSessionHeaders)?;
+    let device_hex =
+        header_str(headers, HEADER_DEVICE_ID).ok_or(ServerError::InvalidSessionHeaders)?;
+    let device_id = parse_hex_uuid16(device_hex).ok_or(ServerError::InvalidSessionHeaders)?;
+    Ok(ApiSession {
+        session_id,
+        tenant_id,
+        device_id,
+    })
+}
+
+fn validate_wire_headers(headers: &HeaderMap) -> Result<(), ServerError> {
+    let raw_ct = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::UnsupportedMediaType)?;
+    let media_type = raw_ct.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case(MEDIA_TYPE_CBOR) {
+        return Err(ServerError::UnsupportedMediaType);
+    }
+    let raw_ce = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ServerError::UnsupportedContentEncoding)?;
+    if !raw_ce.trim().eq_ignore_ascii_case(CONTENT_ENCODING_ZSTD) {
+        return Err(ServerError::UnsupportedContentEncoding);
+    }
+    Ok(())
+}
+
+async fn handle_healthz() -> impl IntoResponse {
+    (StatusCode::OK, HEALTHZ_OK_BODY)
+}
+
+async fn handle_sync_ingest<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = validate_wire_headers(&headers) {
+        return error_response(&err);
+    }
+    let session = match extract_api_session(&headers) {
+        Ok(s) => s,
+        Err(err) => return error_response(&err),
+    };
+    let decompressed = match decompress_zstd_bounded(
+        &body,
+        state.max_compressed_bytes,
+        state.max_decompressed_bytes,
+    ) {
+        Ok(raw) => raw,
+        Err(err) => return error_response(&err),
+    };
+    let events = match decode_ingest_request(&decompressed) {
+        Ok(list) => list,
+        Err(err) => return error_response(&err),
+    };
+    let connector = Arc::clone(&state.connector);
+    let db_result = tokio::task::spawn_blocking(move || {
+        connector.run_in_session(&session, |tx| ingest_sync_batch(tx, &events))
+    })
+    .await;
+
+    let outcome = match db_result {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return error_response(&err),
+        Err(_) => return error_response(&ServerError::InternalServerError),
+    };
+    match encode_ingest_response(&outcome) {
+        Ok(encoded) => cbor_response(StatusCode::OK, encoded),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn handle_sync_status<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = validate_wire_headers(&headers) {
+        return error_response(&err);
+    }
+    let session = match extract_api_session(&headers) {
+        Ok(s) => s,
+        Err(err) => return error_response(&err),
+    };
+    let decompressed = match decompress_zstd_bounded(
+        &body,
+        state.max_compressed_bytes,
+        state.max_decompressed_bytes,
+    ) {
+        Ok(raw) => raw,
+        Err(err) => return error_response(&err),
+    };
+    let event_ids = match decode_status_request(&decompressed) {
+        Ok(ids) => ids,
+        Err(err) => return error_response(&err),
+    };
+    let connector = Arc::clone(&state.connector);
+    let db_result = tokio::task::spawn_blocking(move || {
+        connector.run_in_session(&session, |tx| query_sync_recovery_reply(tx, &event_ids))
+    })
+    .await;
+
+    let reply = match db_result {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return error_response(&err),
+        Err(_) => return error_response(&ServerError::InternalServerError),
+    };
+    match encode_status_response(&reply) {
+        Ok(encoded) => cbor_response(StatusCode::OK, encoded),
+        Err(err) => error_response(&err),
+    }
+}

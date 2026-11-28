@@ -674,3 +674,179 @@ fn end_to_end_ingest_admit_reject_chain_and_recovery_reply() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
+    use std::sync::Arc;
+
+    use atago_core::cbor::decode_deterministic;
+    use atago_server::http_transport::{
+        build_jalur_a_router, ServerAppState, CONTENT_ENCODING_ZSTD, HEADER_DEVICE_ID,
+        HEADER_TENANT_ID, MEDIA_TYPE_CBOR, ROUTE_SYNC_INGEST, ROUTE_SYNC_STATUS,
+    };
+    use atago_server::tls_server::{DbSslMode, PostgresApiConnector, ServerDbConfig};
+    use atago_server::wire_cbor::WIRE_SCHEMA_V1;
+    use atago_server::zstd_codec::{
+        compress_zstd, decompress_zstd_bounded, DEFAULT_ZSTD_LEVEL, MAX_ZSTD_COMPRESSED_BYTES,
+        MAX_ZSTD_DECOMPRESSED_BYTES,
+    };
+    use axum::body::Body;
+    use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn hex16(bytes: &[u8; UUID_LEN]) -> String {
+        let mut out = String::with_capacity(UUID_LEN * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    let mut admin = connect_superuser()?;
+    let fx = setup_fixture(&mut admin, 0xB5)?;
+    let (e1, h1) = signed_sale_submission(&fx, &fx.dev1, 1, [0u8; 32], T0_US + 10, 750, 750)?;
+
+    let url = std::env::var("ATAGO_TEST_DATABASE_URL")?;
+    let mut host = String::new();
+    let mut port = 5432u16;
+    let mut dbname = String::new();
+    for part in url.split_whitespace() {
+        if let Some(v) = part.strip_prefix("host=") {
+            host = v.to_owned();
+        } else if let Some(v) = part.strip_prefix("port=") {
+            port = v.parse()?;
+        } else if let Some(v) = part.strip_prefix("dbname=") {
+            dbname = v.to_owned();
+        }
+    }
+
+    let connector = PostgresApiConnector::from_config(ServerDbConfig {
+        host,
+        port,
+        dbname,
+        user: "atago_api_user".to_owned(),
+        password_file: None,
+        ssl_mode: DbSslMode::Disable,
+        ssl_root_cert: None,
+    })?;
+    let app = build_jalur_a_router(ServerAppState::new(Arc::new(connector)));
+
+    let ingest_cbor = encode(&CborValue::Map(vec![
+        ("schema", CborValue::Uint(WIRE_SCHEMA_V1)),
+        (
+            "events",
+            CborValue::MapList(vec![vec![
+                ("event_id", CborValue::Bytes(&e1.event_id)),
+                ("device_id", CborValue::Bytes(&e1.device_id)),
+                ("device_prev_hash", CborValue::Bytes(&e1.device_prev_hash)),
+                (
+                    "occurred_at_us",
+                    CborValue::Uint(u64::try_from(e1.occurred_at_us)?),
+                ),
+                ("payload", CborValue::Bytes(&e1.payload)),
+                ("sig_ed25519", CborValue::Bytes(&e1.sig_ed25519)),
+                ("sig_mldsa65", CborValue::Bytes(&e1.sig_mldsa65)),
+                ("sig_actor_ed25519", CborValue::Bytes(&e1.sig_actor_ed25519)),
+            ]]),
+        ),
+    ]))?;
+    let ingest_zstd = compress_zstd(&ingest_cbor, DEFAULT_ZSTD_LEVEL)?;
+
+    let ingest_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(ROUTE_SYNC_INGEST)
+                .header(CONTENT_TYPE, MEDIA_TYPE_CBOR)
+                .header(CONTENT_ENCODING, CONTENT_ENCODING_ZSTD)
+                .header(
+                    AUTHORIZATION,
+                    format!("Bearer {}", hex16(&fx.api_session_1.session_id)),
+                )
+                .header(HEADER_TENANT_ID, hex16(&fx.tenant_id))
+                .header(HEADER_DEVICE_ID, hex16(&fx.dev1.id))
+                .body(Body::from(ingest_zstd))?,
+        )
+        .await?;
+    assert_eq!(ingest_resp.status(), StatusCode::OK);
+    let ingest_resp_zstd = ingest_resp.into_body().collect().await?.to_bytes();
+    let ingest_resp_raw = decompress_zstd_bounded(
+        &ingest_resp_zstd,
+        MAX_ZSTD_COMPRESSED_BYTES,
+        MAX_ZSTD_DECOMPRESSED_BYTES,
+    )?;
+    let decoded_ingest = decode_deterministic(&ingest_resp_raw)?;
+    match decoded_ingest {
+        CborValue::Map(entries) => {
+            assert!(entries
+                .iter()
+                .any(|(k, v)| *k == "newly_inserted_count" && matches!(v, CborValue::Uint(1))));
+        }
+        other => panic!("unexpected ingest response CBOR: {other:?}"),
+    }
+
+    // Worker processes the ingested event into append_only_ledger
+    let mut registry = TypeRegistry::new();
+    registry.register_with_policy(EVENT_SALE, &[1], StepUpPolicy::NotRequired)?;
+    let clock = FixedClock(Cell::new(T0_US + 60));
+    let keys = FixedOwnerKeys(fx.owner_pub);
+    let seal = TestSealSigner(SigningKey::from_bytes(&SEAL_SEED));
+    let log = DiscardLog;
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &seal,
+        registry: &registry,
+        clock: &clock,
+        log: &log,
+        offline_policy: OfflinePolicy::default(),
+    };
+    let mut worker = connect_role("atago_admit")?;
+    let report = process_batch(&mut worker, &fx.worker_session, "worker-b5", &deps)?;
+    assert_eq!(report.claimed, 1);
+
+    // Client queries POST /v1/sync/status over HTTP + zstd + CBOR and observes ACKED + device_head_hash
+    let status_cbor = encode(&CborValue::Map(vec![
+        ("schema", CborValue::Uint(WIRE_SCHEMA_V1)),
+        ("event_ids", CborValue::Bytes(&e1.event_id)),
+    ]))?;
+    let status_zstd = compress_zstd(&status_cbor, DEFAULT_ZSTD_LEVEL)?;
+    let status_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(ROUTE_SYNC_STATUS)
+                .header(CONTENT_TYPE, MEDIA_TYPE_CBOR)
+                .header(CONTENT_ENCODING, CONTENT_ENCODING_ZSTD)
+                .header(
+                    AUTHORIZATION,
+                    format!("Bearer {}", hex16(&fx.api_session_1.session_id)),
+                )
+                .header(HEADER_TENANT_ID, hex16(&fx.tenant_id))
+                .header(HEADER_DEVICE_ID, hex16(&fx.dev1.id))
+                .body(Body::from(status_zstd))?,
+        )
+        .await?;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_resp_zstd = status_resp.into_body().collect().await?.to_bytes();
+    let status_resp_raw = decompress_zstd_bounded(
+        &status_resp_zstd,
+        MAX_ZSTD_COMPRESSED_BYTES,
+        MAX_ZSTD_DECOMPRESSED_BYTES,
+    )?;
+    let decoded_status = decode_deterministic(&status_resp_raw)?;
+    match decoded_status {
+        CborValue::Map(entries) => {
+            assert!(entries.iter().any(|(k, v)| {
+                *k == "device_head_hash" && matches!(v, CborValue::Bytes(b) if *b == *h1.as_bytes())
+            }));
+        }
+        other => panic!("unexpected status response CBOR: {other:?}"),
+    }
+
+    Ok(())
+}

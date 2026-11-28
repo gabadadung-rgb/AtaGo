@@ -1,4 +1,5 @@
-//! Jalur A sync ingest and post-`REJECT` device chain recovery protocol (SAD 7.1, ADR-0112).
+//! Jalur A HTTP/TLS + `zstd` sync ingest and post-`REJECT` device chain recovery protocol
+//! (SAD 2, 3, 7.1; ADR-0112, ADR-0113).
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -8,11 +9,17 @@
     clippy::todo,
     clippy::unimplemented,
     clippy::indexing_slicing,
-    clippy::float_arithmetic
+    clippy::float_arithmetic,
+    clippy::fallible_impl_from
 )]
 
 pub mod api_error;
+pub mod cli;
+pub mod http_transport;
 pub mod protocol;
 pub mod session;
 pub mod sync_ingest;
 pub mod sync_status;
+pub mod tls_server;
+pub mod wire_cbor;
+pub mod zstd_codec;

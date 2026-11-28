@@ -30,24 +30,27 @@ import json
 import sys
 
 ALLOWED_EXPRESSIONS = {
-    "Zlib",
-    "Zlib OR Apache-2.0 OR MIT",
-    "MIT AND BSD-3-Clause AND blessing AND WTFPL",
-    "BSD-2-Clause OR Apache-2.0 OR MIT",
     "(MIT OR Apache-2.0) AND Unicode-3.0",
     "Apache-2.0",
+    "Apache-2.0 / MIT",
+    "Apache-2.0 OR BSL-1.0 OR MIT",
     "Apache-2.0 OR MIT",
     "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    "BSD-2-Clause OR Apache-2.0 OR MIT",
     "BSD-3-Clause",
+    "BSD-3-Clause AND BSD-2-Clause",
     "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
     "CC0-1.0 OR MIT-0 OR Apache-2.0",
     "MIT",
+    "MIT AND BSD-3-Clause",
+    "MIT AND BSD-3-Clause AND blessing AND WTFPL",
     "MIT OR Apache-2.0",
     "MIT OR Apache-2.0 OR BSD-1-Clause",
     "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
-    "Apache-2.0 OR BSL-1.0 OR MIT",
     "MIT/Apache-2.0",
     "Unlicense OR MIT",
+    "Zlib",
+    "Zlib OR Apache-2.0 OR MIT",
 }
 LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql", "atago-admit", "atago-server"}
 

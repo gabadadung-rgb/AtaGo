@@ -5,13 +5,17 @@ use std::collections::BTreeSet;
 
 use atago_core::admit::admit_with_outcome;
 use atago_core::clock_drift_check::OfflinePolicy;
-use atago_core::decision::RejectCode;
+use atago_core::decision::{Decision, RejectCode};
 use atago_core::type_registry::TypeRegistry;
 use postgres::Client;
 
 use crate::admit_input::{build_admit_input, AdmitContext};
 use crate::admit_material::{gather_material, AdmitMaterial};
-use crate::apply_plan::{normalize_empty_ledger_plan, plan_disposition, Disposition};
+use crate::apply::QuarantineReason;
+use crate::apply_plan::{
+    normalize_empty_ledger_plan, plan_disposition, plan_pending_as_quarantine, ApplyPlan,
+    Disposition,
+};
 use crate::batch_ports::{RejectLog, ServerClock};
 use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
@@ -27,6 +31,9 @@ use crate::process_event::{
 };
 use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
+use crate::stale_horizon::expire_stale_devices;
+use crate::stuck_alarm::{read_stuck_stats, StuckStats};
+use crate::worker_config::StuckAlarmThresholds;
 
 /// Everything the batch loop needs besides the client.
 #[derive(Clone, Copy)]
@@ -37,6 +44,8 @@ pub struct BatchDeps<'a> {
     pub clock: &'a dyn ServerClock,
     pub log: &'a dyn RejectLog,
     pub offline_policy: OfflinePolicy,
+    pub max_pending_per_tenant: u64,
+    pub stuck_alarm: StuckAlarmThresholds,
 }
 
 /// One row's result.
@@ -56,6 +65,8 @@ pub struct BatchReport {
     pub sweep: SweepReport,
     /// Aggregate `PENDING_CAUSAL` count and oldest age for this tenant (ADR-0108).
     pub pending_stats: Result<PendingStats, WorkerError>,
+    /// Aggregate `U3` (`sync_inbox`) stuck row count and oldest age for this tenant (ADR-0118).
+    pub stuck_stats: Result<StuckStats, WorkerError>,
 }
 
 /// Pendings reprocessed after an `Applied` event, and why that could not run, if it could not.
@@ -69,6 +80,11 @@ pub fn process_batch(
     worker_id: &str,
     deps: &BatchDeps<'_>,
 ) -> Result<BatchReport, WorkerError> {
+    // Promote STALE devices past the 90-day grace horizon permanently to REVOKED before
+    // sweeping or claiming inbox rows (ADR-0118 item 1.2, Opsi A).
+    let now_start = deps.clock.now_micros()?;
+    expire_stale_devices(client, session, now_start)?;
+
     // Sweep first so an old orphan does not wait behind new inbox rows (ADR-0087). A
     // batch-fatal error stops the pass; any other sweep error is carried in the report.
     let sweep = sweep_orphan_pendings(client, session, deps)?;
@@ -87,12 +103,14 @@ pub fn process_batch(
     }
 
     let pending_stats = collect_pending_stats(client, session, deps.clock)?;
+    let stuck_stats = collect_stuck_stats(client, session, deps.clock, &deps.stuck_alarm)?;
 
     Ok(BatchReport {
         claimed,
         events,
         sweep,
         pending_stats,
+        stuck_stats,
     })
 }
 
@@ -104,6 +122,26 @@ fn collect_pending_stats(
     let now = clock.now_micros()?;
     let mut tx = begin_worker_tx(client, session)?;
     let result = read_pending_stats(&mut tx, now);
+    match &result {
+        Ok(_) => tx.commit()?,
+        Err(_) => tx.rollback()?,
+    }
+    match result {
+        Ok(stats) => Ok(Ok(stats)),
+        Err(error) if is_batch_fatal(&error) => Err(error),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+fn collect_stuck_stats(
+    client: &mut Client,
+    session: &WorkerSession,
+    clock: &dyn ServerClock,
+    thresholds: &StuckAlarmThresholds,
+) -> Result<Result<StuckStats, WorkerError>, WorkerError> {
+    let now = clock.now_micros()?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let result = read_stuck_stats(&mut tx, now, thresholds);
     match &result {
         Ok(_) => tx.commit()?,
         Err(_) => tx.rollback()?,
@@ -286,8 +324,15 @@ fn finish_apply(
             return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent))
         }
     };
-    let Ok(plan) = normalize_empty_ledger_plan(raw_plan) else {
+    let Ok(normalized) = normalize_empty_ledger_plan(raw_plan) else {
         return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent));
+    };
+    let plan = match enforce_pending_capacity(client, session, deps, &normalized) {
+        Ok(p) => p,
+        Err(WorkerError::AdmissionInconsistent) => {
+            return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent));
+        }
+        Err(error) => return stuck_or_fatal(error),
     };
     let applied = apply_with_duplicate_reversal_fallback(client, session, row, &plan, deps.signer);
     let (effective, result) = match applied {
@@ -356,4 +401,31 @@ fn mark_reject_done(
         mark_reject_processed(&mut tx, &row.event_id, &row.device_id, code, worker_id, now)?;
     tx.commit()?;
     Ok(outcome)
+}
+
+/// Redirects `PENDING_CAUSAL` to `QUARANTINE (PENDING_CAPACITY_EXCEEDED)` before requesting
+/// a KMS process seal when active pending rows for the tenant have reached `max_pending_per_tenant`
+/// (ADR-0118 item 1.2).
+fn enforce_pending_capacity(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    plan: &ApplyPlan,
+) -> Result<ApplyPlan, WorkerError> {
+    if plan.decision != Decision::PendingCausal {
+        return Ok(plan.clone());
+    }
+    let now = deps.clock.now_micros()?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let stats_res = read_pending_stats(&mut tx, now);
+    match &stats_res {
+        Ok(_) => tx.commit()?,
+        Err(_) => tx.rollback()?,
+    }
+    let stats = stats_res?;
+    if stats.count >= deps.max_pending_per_tenant {
+        plan_pending_as_quarantine(plan, QuarantineReason::PendingCapacityExceeded)
+    } else {
+        Ok(plan.clone())
+    }
 }

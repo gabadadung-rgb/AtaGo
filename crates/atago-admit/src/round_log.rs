@@ -9,6 +9,7 @@ use crate::pending_alarm::{AlarmState, AlarmTransition, PendingAlarmTracker};
 use crate::process_batch::{BatchReport, EventReport};
 use crate::process_event::{EventResult, PendingEventReport, PendingResult, StuckReason};
 use crate::reject_log::hex16;
+use crate::stuck_alarm::{StuckAlarmState, StuckAlarmTracker, StuckAlarmTransition};
 use crate::tenant_loop::{LoopStopError, RoundReport, TenantEviction};
 
 const KEY_ROUND: &str = "ROUND";
@@ -18,6 +19,8 @@ const KEY_SWEEP_ERROR: &str = "SWEEP_ERROR";
 const KEY_REPROCESS_ERROR: &str = "REPROCESS_ERROR";
 const KEY_PENDING_ALARM: &str = "PENDING_ALARM";
 const KEY_PENDING_ALARM_ERROR: &str = "PENDING_ALARM_ERROR";
+const KEY_STUCK_ALARM: &str = "STUCK_ALARM";
+const KEY_STUCK_ALARM_ERROR: &str = "STUCK_ALARM_ERROR";
 const STATE_ALARM: &str = "alarm";
 const STATE_NORMAL: &str = "normal";
 const SOURCE_EVENT: &str = "event";
@@ -80,16 +83,25 @@ pub fn log_once_outcome<W: Write>(
     }
 }
 
-/// Stateful round and alarm logger for stderr (ADR-0107, ADR-0108).
+/// Stateful round and alarm logger for stderr (ADR-0107, ADR-0108, ADR-0118).
 pub struct RoundLogger<W: Write> {
     out: W,
     alarm_tracker: PendingAlarmTracker,
+    stuck_tracker: StuckAlarmTracker,
 }
 
 impl<W: Write> RoundLogger<W> {
-    /// Creates a logger writing to `out` and tracking `PENDING_CAUSAL` alarm state transitions.
-    pub fn new(out: W, alarm_tracker: PendingAlarmTracker) -> Self {
-        Self { out, alarm_tracker }
+    /// Creates a logger writing to `out` and tracking `PENDING_CAUSAL` and `U3` stuck alarm transitions.
+    pub fn new(
+        out: W,
+        alarm_tracker: PendingAlarmTracker,
+        stuck_tracker: StuckAlarmTracker,
+    ) -> Self {
+        Self {
+            out,
+            alarm_tracker,
+            stuck_tracker,
+        }
     }
 
     /// Borrows the underlying output sink.
@@ -97,7 +109,7 @@ impl<W: Write> RoundLogger<W> {
         &self.out
     }
 
-    /// Writes round lines, any non-fatal pending stats errors, and any alarm state transitions,
+    /// Writes round lines, any non-fatal stats errors, and any alarm state transitions,
     /// flushing after every single line.
     pub fn log_round(&mut self, round: &RoundReport) -> Result<(), RoundLogError> {
         for line in format_round_lines(round) {
@@ -108,6 +120,13 @@ impl<W: Write> RoundLogger<W> {
         }
         for transition in self.alarm_tracker.observe_round(round) {
             let line = format_alarm_transition(&transition);
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        for line in format_stuck_stats_errors(round) {
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        for transition in self.stuck_tracker.observe_round(round) {
+            let line = format_stuck_alarm_transition(&transition);
             write_line_flushed(&mut self.out, &line)?;
         }
         Ok(())
@@ -164,6 +183,32 @@ fn format_alarm_transition(transition: &AlarmTransition) -> String {
             transition.oldest_age_secs
         ),
     }
+}
+
+fn format_stuck_stats_errors(round: &RoundReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for outcome in &round.processed {
+        if let Err(error) = &outcome.report.stuck_stats {
+            lines.push(format!(
+                "{KEY_STUCK_ALARM_ERROR} tenant={} reason={}",
+                hex16(&outcome.tenant_id),
+                worker_error_code(error)
+            ));
+        }
+    }
+    lines
+}
+
+fn format_stuck_alarm_transition(transition: &StuckAlarmTransition) -> String {
+    let tenant = hex16(&transition.tenant_id);
+    let state = match transition.current {
+        StuckAlarmState::Alarm => STATE_ALARM,
+        StuckAlarmState::Normal => STATE_NORMAL,
+    };
+    format!(
+        "{KEY_STUCK_ALARM} tenant={tenant} state={state} count={} oldest_age_secs={}",
+        transition.count, transition.oldest_age_secs
+    )
 }
 
 fn write_failed(error: std::io::Error) -> RoundLogError {

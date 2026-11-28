@@ -35,6 +35,8 @@ const SINGLE_TENANT_CONFIG: &str = "worker_id = worker-01\n\
 seal_key_id = seal-k1\n\
 pending_alarm_max_count = 10\n\
 pending_alarm_max_age_secs = 60\n\
+max_pending_per_tenant = 1000\n\
+stuck_alarm_max_age_secs = 300\n\
 tenant = 11111111111111111111111111111111 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\n\
 event_type = sale schemas=1 step_up=no\n";
 
@@ -55,6 +57,10 @@ fn batch(claimed: usize, events: Vec<EventReport>, sweep: SweepReport) -> BatchR
         events,
         sweep,
         pending_stats: Ok(PendingStats {
+            count: 0,
+            oldest_age_micros: None,
+        }),
+        stuck_stats: Ok(atago_admit::stuck_alarm::StuckStats {
             count: 0,
             oldest_age_micros: None,
         }),

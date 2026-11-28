@@ -359,6 +359,10 @@ impl Harness {
             clock: &self.clock,
             log: &self.log,
             offline_policy: OfflinePolicy::default(),
+            max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+            stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+                max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+            },
         }
     }
 
@@ -1124,6 +1128,10 @@ fn run_pass_with_clock(
         clock: &clock,
         log: &h.log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let outcome = process_batch(&mut worker, &session, WORKER_ID, &deps);
     Ok(PassRun {

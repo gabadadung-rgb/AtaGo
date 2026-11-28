@@ -15,6 +15,7 @@ use crate::process_batch::{process_batch, BatchDeps};
 use crate::reject_log::WriterRejectLog;
 use crate::round_log::RoundLogger;
 use crate::signer::SealSigner;
+use crate::stuck_alarm::StuckAlarmTracker;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
 use crate::test_seal_signer::open_configured_seal_signer;
 use crate::tls_config::{
@@ -460,6 +461,7 @@ pub fn execute_worker<W: Write, L: Write>(
     let mut round_logger = RoundLogger::new(
         round_sink,
         PendingAlarmTracker::new(config.pending_alarm.clone()),
+        StuckAlarmTracker::new(config.stuck_alarm),
     );
 
     let mut client = connect_postgres(&args.db)?;
@@ -473,6 +475,8 @@ pub fn execute_worker<W: Write, L: Write>(
         clock: &clock,
         log: &reject_log,
         offline_policy: config.default_offline_policy,
+        max_pending_per_tenant: config.max_pending_per_tenant,
+        stuck_alarm: config.stuck_alarm,
     };
 
     run_mode(

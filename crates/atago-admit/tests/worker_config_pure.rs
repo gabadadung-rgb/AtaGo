@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use atago_admit::config_error::ConfigError;
 use atago_admit::worker_config::{
-    parse_worker_config, EventTypeEntry, PendingAlarmThresholds, TenantEntry, WorkerConfig,
+    parse_worker_config, EventTypeEntry, PendingAlarmThresholds, StuckAlarmThresholds, TenantEntry,
+    WorkerConfig,
 };
 use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::type_registry::TimePolicy;
@@ -19,7 +20,7 @@ const TENANT_BYTE: u8 = 0x11;
 const SESSION_BYTE: u8 = 0x22;
 const OTHER_SESSION_BYTE: u8 = 0x33;
 /// The base text has four lines, so a line appended to it is line 5.
-const EXTRA_LINE: usize = 7;
+const EXTRA_LINE: usize = 9;
 
 fn hex_id(byte: u8) -> String {
     format!("{byte:02x}").repeat(ID_LEN)
@@ -35,6 +36,8 @@ fn base_lines() -> Vec<String> {
         format!("seal_key_id = {SEAL_KEY_ID}"),
         "pending_alarm_max_count = 10".to_string(),
         "pending_alarm_max_age_secs = 60".to_string(),
+        "max_pending_per_tenant = 1000".to_string(),
+        "stuck_alarm_max_age_secs = 300".to_string(),
         tenant_line(TENANT_BYTE, SESSION_BYTE),
         "event_type = test.event schemas=1,2 step_up=no".to_string(),
     ]
@@ -66,6 +69,8 @@ fn expected_config() -> WorkerConfig {
             max_count: 10,
             max_age_secs: 60,
         },
+        max_pending_per_tenant: 1000,
+        stuck_alarm: StuckAlarmThresholds { max_age_secs: 300 },
         default_offline_policy: OfflinePolicy::default(),
         tenant_offline_policies: BTreeMap::new(),
         event_time_policies: BTreeMap::new(),

@@ -363,6 +363,10 @@ fn no_journal_rows_quarantines_once_without_wasting_seal_and_advances_device_hea
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report1 = process_batch(&mut worker, &f.session, "w-adr0114-1", &deps)?;
@@ -479,6 +483,10 @@ fn entry_id_collision_quarantines_without_chain_retry_and_advances_device_head()
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &f.session, "w-adr0114-2", &deps)?;
@@ -569,6 +577,10 @@ fn pending_reprocess_quarantines_empty_and_colliding_orphans_with_null_device_he
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     process_batch(&mut worker, &f.session, "w-adr0114-3", &deps)?;
@@ -697,6 +709,10 @@ fn owner_release_refuses_no_journal_rows_and_precedence_holds() -> TestResult {
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     process_batch(&mut worker, &f.session, "w-adr0114-4", &deps)?;

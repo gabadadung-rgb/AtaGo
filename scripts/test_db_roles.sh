@@ -985,4 +985,55 @@ run_expect_fail "atago_api_user ditolak SELECT capability_cert_revocations" "425
 run_expect_fail "atago_admit ditolak INSERT capability_cert_revocations" "42501" "permission denied for table capability_cert_revocations" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; INSERT INTO atago.capability_cert_revocations (tenant_id, cert_id) VALUES ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-000000000c01'); COMMIT;"
 
+# Uji 9 (ADR-0118 0018): PENDING_CAPACITY_EXCEEDED dan expire_stale_devices_beyond_horizon (90 hari)
+EXP_FN_OWNER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'expire_stale_devices_beyond_horizon' AND p.pronamespace = 'atago'::regnamespace;")
+[[ "$EXP_FN_OWNER" == "atago_migrator|false|false" ]] || { echo "GAGAL: pemilik expire_stale_devices_beyond_horizon tidak sesuai ($EXP_FN_OWNER)" >&2; exit 1; }
+
+run_expect_fail "atago_api_user ditolak memanggil expire_stale_devices_beyond_horizon" "42501" "permission denied for function expire_stale_devices_beyond_horizon" \
+  "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT atago.expire_stale_devices_beyond_horizon('019a1101-0000-7000-8000-000000000001', 1793491200000000); COMMIT;"
+
+run_expect_fail "expire_stale_devices_beyond_horizon lintas tenant ditolak gerbang sesi" "P0001" "tenant does not match the session" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.expire_stale_devices_beyond_horizon('019a1101-0000-7000-8000-000000000002', 1793491200000000); COMMIT;"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d4', decode('${DEV_PUB}', 'hex'), 'STALE', to_timestamp(1793491200) - interval '89 days'),
+  ('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000d5', decode('${DEV_PUB}', 'hex'), 'STALE', to_timestamp(1793491200) - interval '90 days');
+SQL
+
+EXP_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9]+$' | tail -n 1
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.expire_stale_devices_beyond_horizon('019a1101-0000-7000-8000-000000000001', 1793491200000000);
+COMMIT;
+SQL
+)
+[[ "$EXP_COUNT" == "1" ]] || { echo "GAGAL: expire_stale_devices_beyond_horizon harus mempromosikan tepat 1 perangkat ($EXP_COUNT)" >&2; exit 1; }
+
+STALE_STATUSES=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT device_id::text || '|' || status FROM atago.tenant_devices WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid AND device_id IN ('019a1101-0000-7000-8000-0000000000d4'::uuid, '019a1101-0000-7000-8000-0000000000d5'::uuid) ORDER BY device_id;")
+EXPECTED_STALE=$'019a1101-0000-7000-8000-0000000000d4|STALE\n019a1101-0000-7000-8000-0000000000d5|REVOKED'
+[[ "$STALE_STATUSES" == "$EXPECTED_STALE" ]] || { echo "GAGAL: status horizon STALE tidak sesuai: $STALE_STATUSES" >&2; exit 1; }
+
+SIG_Q_CAP=$(python3 -c '
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"))
+msg = b"ATAGO_ADMIT_SEAL_V1:QUARANTINE:" + bytes.fromhex("019a1101000070008000000000000001019a11010000700080000000000000d1019a11010000700080000000000000ec") + b"\x00"*64
+print(sk.sign(msg).hex())
+')
+RES_Q_CAP=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^QUARANTINED$'
+BEGIN;
+SET LOCAL ROLE atago_admit;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102';
+SELECT atago.apply_admitted('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000d1','019a1101-0000-7000-8000-0000000000ec','QUARANTINE',atago.zero_hash32(),atago.zero_hash32(),decode('${DEV_HEAD_2}','hex'),1793491200000005,decode('${PAYLOAD_HEX}','hex'),NULL,'PENDING_CAPACITY_EXCEEDED',NULL,'seal-v1-active',decode('${SIG_Q_CAP}','hex'));
+COMMIT;
+SQL
+)
+[[ "$RES_Q_CAP" == "QUARANTINED" ]] || { echo "GAGAL: karantina PENDING_CAPACITY_EXCEEDED gagal ($RES_Q_CAP)" >&2; exit 1; }
+
+run_expect_fail "release_quarantined_to_ledger menolak PENDING_CAPACITY_EXCEEDED" "P0001" "quarantine reason PENDING_CAPACITY_EXCEEDED cannot be released" \
+  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000ec','019a1101-0000-7000-8000-000000000903','019a1101-0000-7000-8000-0000000000a1',1793491200000052,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
+
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, dan ADR-0117 0017 lulus)"  

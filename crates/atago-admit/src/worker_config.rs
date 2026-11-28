@@ -1,4 +1,4 @@
-//! Parsing of the worker configuration text (Step 6G-1, ADR-0100 item 2, ADR-0111).
+//! Parsing of the worker configuration text (Step 6G-1, ADR-0100 item 2, ADR-0111, ADR-0118).
 //!
 //! Pure: it receives the text and returns a value or a `ConfigError`. It reads no file and
 //! opens no connection. One setting per line in the form `key = value`; blank lines and lines
@@ -21,9 +21,11 @@ const KEY_TENANT: &str = "tenant";
 const KEY_EVENT_TYPE: &str = "event_type";
 const KEY_PENDING_ALARM_MAX_COUNT: &str = "pending_alarm_max_count";
 const KEY_PENDING_ALARM_MAX_AGE_SECS: &str = "pending_alarm_max_age_secs";
+const KEY_MAX_PENDING_PER_TENANT: &str = "max_pending_per_tenant";
+const KEY_STUCK_ALARM_MAX_AGE_SECS: &str = "stuck_alarm_max_age_secs";
 const KEY_OFFLINE_MAX_AGE_SECS: &str = "offline_max_normal_age_secs";
 const KEY_ROLLBACK_TOLERANCE_SECS: &str = "rollback_tolerance_secs";
-const MIN_PENDING_ALARM_THRESHOLD: u64 = 1;
+const MIN_POSITIVE_SETTING: u64 = 1;
 const MICROS_PER_SEC: u64 = 1_000_000;
 const SCHEMAS_PREFIX: &str = "schemas=";
 const STEP_UP_PREFIX: &str = "step_up=";
@@ -67,6 +69,12 @@ pub struct PendingAlarmThresholds {
     pub max_age_secs: u64,
 }
 
+/// Mandatory age threshold for the `U3` (`sync_inbox`) stuck stderr alarm (ADR-0118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StuckAlarmThresholds {
+    pub max_age_secs: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TenantOverrideRaw {
     line: usize,
@@ -74,12 +82,14 @@ struct TenantOverrideRaw {
     rollback_secs: Option<u64>,
 }
 
-/// A configuration that passed every rule of ADR-0100 item 2, ADR-0108, and ADR-0111.
+/// A configuration that passed every rule of ADR-0100 item 2, ADR-0108, ADR-0111, and ADR-0118.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub worker_id: String,
     pub seal_key_id: String,
     pub pending_alarm: PendingAlarmThresholds,
+    pub max_pending_per_tenant: u64,
+    pub stuck_alarm: StuckAlarmThresholds,
     pub default_offline_policy: OfflinePolicy,
     pub tenant_offline_policies: BTreeMap<[u8; ID_LEN], OfflinePolicy>,
     pub event_time_policies: BTreeMap<String, TimePolicy>,
@@ -111,6 +121,8 @@ struct Builder {
     seal_key_id: Option<String>,
     pending_alarm_max_count: Option<u64>,
     pending_alarm_max_age_secs: Option<u64>,
+    max_pending_per_tenant: Option<u64>,
+    stuck_alarm_max_age_secs: Option<u64>,
     default_max_age_secs: Option<(usize, u64)>,
     default_rollback_secs: Option<(usize, u64)>,
     tenants: Vec<TenantEntry>,
@@ -161,6 +173,12 @@ impl Builder {
         let max_age_secs = self
             .pending_alarm_max_age_secs
             .ok_or(ConfigError::MissingPendingAlarmMaxAgeSecs)?;
+        let max_pending_per_tenant = self
+            .max_pending_per_tenant
+            .ok_or(ConfigError::MissingMaxPendingPerTenant)?;
+        let stuck_max_age_secs = self
+            .stuck_alarm_max_age_secs
+            .ok_or(ConfigError::MissingStuckAlarmMaxAgeSecs)?;
         if self.tenants.is_empty() {
             return Err(ConfigError::NoTenants);
         }
@@ -189,6 +207,10 @@ impl Builder {
             pending_alarm: PendingAlarmThresholds {
                 max_count,
                 max_age_secs,
+            },
+            max_pending_per_tenant,
+            stuck_alarm: StuckAlarmThresholds {
+                max_age_secs: stuck_max_age_secs,
             },
             default_offline_policy,
             tenant_offline_policies,
@@ -257,6 +279,12 @@ fn apply_line(
         KEY_PENDING_ALARM_MAX_AGE_SECS => {
             set_once_age_secs(&mut builder.pending_alarm_max_age_secs, line, value)
         }
+        KEY_MAX_PENDING_PER_TENANT => {
+            set_once_positive_u64(&mut builder.max_pending_per_tenant, line, value)
+        }
+        KEY_STUCK_ALARM_MAX_AGE_SECS => {
+            set_once_age_secs(&mut builder.stuck_alarm_max_age_secs, line, value)
+        }
         KEY_OFFLINE_MAX_AGE_SECS => {
             set_once_policy_secs(&mut builder.default_max_age_secs, line, value)
         }
@@ -297,7 +325,7 @@ fn set_once_positive_u64(
     let parsed: u64 = value
         .parse()
         .map_err(|_| ConfigError::InvalidValue { line })?;
-    if parsed < MIN_PENDING_ALARM_THRESHOLD {
+    if parsed < MIN_POSITIVE_SETTING {
         return Err(ConfigError::InvalidValue { line });
     }
     *slot = Some(parsed);

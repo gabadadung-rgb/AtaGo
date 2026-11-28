@@ -241,6 +241,8 @@ mod db_binary_tests {
              seal_key_id = {SEAL_KEY_ID}\n\
              pending_alarm_max_count = 10\n\
              pending_alarm_max_age_secs = 60\n\
+max_pending_per_tenant = 1000\n\
+stuck_alarm_max_age_secs = 300\n\
              tenant = {} {}\n\
              event_type = sale schemas=1 step_up=no\n",
             hex_lower(&tenant_ok),

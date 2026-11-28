@@ -48,6 +48,8 @@ pub mod retry;
 pub mod round_log;
 pub mod session;
 pub mod signer;
+pub mod stale_horizon;
+pub mod stuck_alarm;
 pub mod tenant_loop;
 pub mod test_seal_signer;
 pub mod tls_config;

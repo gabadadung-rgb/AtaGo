@@ -38,6 +38,7 @@ use crate::process_batch::{process_batch, read_material, BatchDeps, BatchReport}
 use crate::process_event::{is_batch_fatal, PendingEventReport};
 use crate::retry::apply_with_retry;
 use crate::session::{begin_worker_tx, VerifiedTx, WorkerSession};
+use crate::stale_horizon::expire_stale_devices;
 use crate::unique::UniqueViolationKind;
 
 const OUTCOME_RELEASED: &str = "RELEASED";
@@ -232,6 +233,8 @@ pub fn process_quarantine_release_with_budget(
     if let Err(auth_err) = verify_command_with_db(client, session, deps, request)? {
         return Ok(Err(auth_err));
     }
+    let now_us = deps.clock.now_micros()?;
+    expire_stale_devices(client, session, now_us)?;
     let mut results = Vec::with_capacity(request.event_ids.len());
     for event_id in &request.event_ids {
         let outcome = if *remaining_budget == 0 {

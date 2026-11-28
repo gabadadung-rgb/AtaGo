@@ -1,5 +1,6 @@
-//! Errors of the worker configuration text (Step 6G-1, ADR-0100). Local to this module on
-//! purpose: a new `WorkerError` variant would touch every existing match on it.
+//! Errors of the worker configuration text (Step 6G-1, ADR-0100, ADR-0108, ADR-0118).
+//! Local to this module on purpose: a new `WorkerError` variant would touch every existing
+//! match on it.
 //!
 //! Every message tells what happened and that the process did not start, without blaming
 //! anyone. Line numbers start at 1.
@@ -39,6 +40,10 @@ pub enum ConfigError {
     MissingPendingAlarmMaxCount,
     /// No `pending_alarm_max_age_secs` line (ADR-0108).
     MissingPendingAlarmMaxAgeSecs,
+    /// No `max_pending_per_tenant` line (ADR-0118).
+    MissingMaxPendingPerTenant,
+    /// No `stuck_alarm_max_age_secs` line (ADR-0118).
+    MissingStuckAlarmMaxAgeSecs,
     /// Invalid `offline_max_normal_age_secs` or `rollback_tolerance_secs` bounds (ADR-0111).
     InvalidOfflinePolicy { line: usize },
 }
@@ -62,7 +67,9 @@ impl ConfigError {
             | Self::MissingWorkerId
             | Self::MissingSealKeyId
             | Self::MissingPendingAlarmMaxCount
-            | Self::MissingPendingAlarmMaxAgeSecs => None,
+            | Self::MissingPendingAlarmMaxAgeSecs
+            | Self::MissingMaxPendingPerTenant
+            | Self::MissingStuckAlarmMaxAgeSecs => None,
         }
     }
 
@@ -83,6 +90,8 @@ impl ConfigError {
             Self::ReservedEventTypeName { .. } => "nama tipe approve dicadangkan untuk hak persetujuan. Proses belum dimulai.",
             Self::MissingPendingAlarmMaxCount => "Pengaturan pending_alarm_max_count belum ada. Proses belum dimulai.",
             Self::MissingPendingAlarmMaxAgeSecs => "Pengaturan pending_alarm_max_age_secs belum ada. Proses belum dimulai.",
+            Self::MissingMaxPendingPerTenant => "Pengaturan max_pending_per_tenant belum ada. Proses belum dimulai.",
+            Self::MissingStuckAlarmMaxAgeSecs => "Pengaturan stuck_alarm_max_age_secs belum ada. Proses belum dimulai.",
             Self::InvalidOfflinePolicy { .. } => "nilai kebijakan jendela offline atau toleransi rollback di luar batas yang diizinkan. Proses belum dimulai.",
         }
     }

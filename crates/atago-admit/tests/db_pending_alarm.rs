@@ -171,6 +171,10 @@ fn batch_and_logger_emit_alarm_on_threshold_and_recovery_when_cleared() -> TestR
         clock: &clock,
         log: &DiscardRejectLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
 
     let thresholds = PendingAlarmThresholds {
@@ -178,7 +182,13 @@ fn batch_and_logger_emit_alarm_on_threshold_and_recovery_when_cleared() -> TestR
         max_age_secs: 300,
     };
     let mut out = Vec::new();
-    let mut logger = RoundLogger::new(&mut out, PendingAlarmTracker::new(thresholds));
+    let mut logger = RoundLogger::new(
+        &mut out,
+        PendingAlarmTracker::new(thresholds),
+        atago_admit::stuck_alarm::StuckAlarmTracker::new(
+            atago_admit::worker_config::StuckAlarmThresholds { max_age_secs: 300 },
+        ),
+    );
 
     // Park 2 pendings at t=900s; at now=1000s count reaches max_count (2).
     park_pending(&mut admin, &mut worker, &session, 0xd3, 1, 900)?;

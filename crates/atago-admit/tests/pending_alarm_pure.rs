@@ -38,6 +38,8 @@ fn base_config_lines() -> Vec<String> {
         "seal_key_id = seal-k1".to_string(),
         format!("pending_alarm_max_count = {MAX_COUNT}"),
         format!("pending_alarm_max_age_secs = {MAX_AGE_SECS}"),
+        "max_pending_per_tenant = 1000".to_string(),
+        "stuck_alarm_max_age_secs = 300".to_string(),
         format!("tenant = {} {}", hex(TENANT_A), hex(SESSION_A)),
         "event_type = sale schemas=1 step_up=no".to_string(),
     ]
@@ -85,6 +87,10 @@ fn quiet_batch(pending_stats: Result<PendingStats, WorkerError>) -> BatchReport 
             sweep_error: None,
         },
         pending_stats,
+        stuck_stats: Ok(atago_admit::stuck_alarm::StuckStats {
+            count: 0,
+            oldest_age_micros: None,
+        }),
     }
 }
 
@@ -132,13 +138,13 @@ fn config_refuses_duplicate_or_invalid_pending_alarm_thresholds() {
     let dup_count = text_with_extra("pending_alarm_max_count = 10");
     assert_eq!(
         parse_worker_config(&dup_count),
-        Err(ConfigError::DuplicateKey { line: 7 })
+        Err(ConfigError::DuplicateKey { line: 9 })
     );
 
     let dup_age = text_with_extra("pending_alarm_max_age_secs = 60");
     assert_eq!(
         parse_worker_config(&dup_age),
-        Err(ConfigError::DuplicateKey { line: 7 })
+        Err(ConfigError::DuplicateKey { line: 9 })
     );
 
     let zero_count = text_without("pending_alarm_max_count")
@@ -146,7 +152,7 @@ fn config_refuses_duplicate_or_invalid_pending_alarm_thresholds() {
 ";
     assert_eq!(
         parse_worker_config(&zero_count),
-        Err(ConfigError::InvalidValue { line: 6 })
+        Err(ConfigError::InvalidValue { line: 8 })
     );
 
     let overflow_age = text_without("pending_alarm_max_age_secs")
@@ -154,7 +160,7 @@ fn config_refuses_duplicate_or_invalid_pending_alarm_thresholds() {
 ";
     assert_eq!(
         parse_worker_config(&overflow_age),
-        Err(ConfigError::InvalidValue { line: 6 })
+        Err(ConfigError::InvalidValue { line: 8 })
     );
 }
 
@@ -220,7 +226,13 @@ fn threshold_evaluation_uses_inclusive_boundaries() {
 #[test]
 fn logger_emits_only_on_state_transitions_and_suppresses_repeats() -> TestResult {
     let mut out = Vec::new();
-    let mut logger = RoundLogger::new(&mut out, PendingAlarmTracker::new(thresholds()));
+    let mut logger = RoundLogger::new(
+        &mut out,
+        PendingAlarmTracker::new(thresholds()),
+        atago_admit::stuck_alarm::StuckAlarmTracker::new(
+            atago_admit::worker_config::StuckAlarmThresholds { max_age_secs: 300 },
+        ),
+    );
     let tenant_hex = hex(TENANT_A);
 
     // 1. Normal -> Normal: quiet round stays silent.
@@ -274,7 +286,13 @@ fn logger_emits_only_on_state_transitions_and_suppresses_repeats() -> TestResult
 #[test]
 fn stats_error_and_eviction_do_not_fake_alarm_recovery() -> TestResult {
     let mut out = Vec::new();
-    let mut logger = RoundLogger::new(&mut out, PendingAlarmTracker::new(thresholds()));
+    let mut logger = RoundLogger::new(
+        &mut out,
+        PendingAlarmTracker::new(thresholds()),
+        atago_admit::stuck_alarm::StuckAlarmTracker::new(
+            atago_admit::worker_config::StuckAlarmThresholds { max_age_secs: 300 },
+        ),
+    );
     let tenant_a_hex = hex(TENANT_A);
     let tenant_b_hex = hex(TENANT_B);
 
@@ -359,7 +377,13 @@ fn stderr_failure_on_alarm_write_or_flush_halts_loop_fail_closed() -> TestResult
         fail_on_flush: true,
         writes: Cell::new(0),
     };
-    let mut logger = RoundLogger::new(&mut sink, PendingAlarmTracker::new(cfg.pending_alarm));
+    let mut logger = RoundLogger::new(
+        &mut sink,
+        PendingAlarmTracker::new(cfg.pending_alarm),
+        atago_admit::stuck_alarm::StuckAlarmTracker::new(
+            atago_admit::worker_config::StuckAlarmThresholds { max_age_secs: 300 },
+        ),
+    );
 
     let stop = runner.run_loop(
         |_session, _worker_id| {

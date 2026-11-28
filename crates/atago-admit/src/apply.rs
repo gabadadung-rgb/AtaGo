@@ -32,6 +32,8 @@ pub const QUARANTINE_REASON_OFFLINE_WINDOW: &str = "OFFLINE_WINDOW_EXCEEDED";
 pub const QUARANTINE_REASON_ENTRY_ID_COLLISION: &str = "ENTRY_ID_COLLISION";
 /// `quarantine_reason` text when an `ADMIT_LEDGER` event carries zero journal rows (ADR-0114, migration 0016).
 pub const QUARANTINE_REASON_NO_JOURNAL_ROWS: &str = "NO_JOURNAL_ROWS";
+/// `quarantine_reason` text when `PENDING_CAUSAL` reaches `max_pending_per_tenant` (ADR-0118, migration 0018).
+pub const QUARANTINE_REASON_PENDING_CAPACITY: &str = "PENDING_CAPACITY_EXCEEDED";
 
 /// Why an event goes to quarantine. Unifies `atago-core` admission reasons and worker-level DB conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub enum QuarantineReason {
     OfflineWindowExceeded,
     EntryIdCollision,
     NoJournalRows,
+    PendingCapacityExceeded,
 }
 
 impl QuarantineReason {
@@ -53,6 +56,7 @@ impl QuarantineReason {
             QuarantineReason::OfflineWindowExceeded => QUARANTINE_REASON_OFFLINE_WINDOW,
             QuarantineReason::EntryIdCollision => QUARANTINE_REASON_ENTRY_ID_COLLISION,
             QuarantineReason::NoJournalRows => QUARANTINE_REASON_NO_JOURNAL_ROWS,
+            QuarantineReason::PendingCapacityExceeded => QUARANTINE_REASON_PENDING_CAPACITY,
         }
     }
 }

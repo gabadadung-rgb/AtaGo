@@ -416,6 +416,10 @@ fn offline_window_and_rollback_quarantine_preserve_monotonic_hwm() -> TestResult
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -495,6 +499,10 @@ fn pending_causal_reprocess_uses_parked_at_days_later() -> TestResult {
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -555,6 +563,10 @@ fn pending_causal_reprocess_quarantines_when_parked_at_exceeds_offline_window() 
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -627,6 +639,10 @@ fn owner_release_admits_to_ledger_keeps_head_cascades_pending_and_is_idempotent(
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -726,6 +742,10 @@ fn release_rejects_revoked_quarantine_revoked_device_and_duplicate_reversal() ->
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -809,6 +829,10 @@ fn round_release_budget_caps_at_sixteen_without_counting_already_applied() -> Te
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
 
@@ -910,6 +934,10 @@ fn adr0117_suspended_actor_and_revoked_cert_reject_inbox_events() -> TestResult 
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let b1 = process_batch(&mut worker, &f1.session, "w-0117-a", &deps1)?;
@@ -943,6 +971,10 @@ fn adr0117_suspended_actor_and_revoked_cert_reject_inbox_events() -> TestResult 
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let b2 = process_batch(&mut worker, &f2.session, "w-0117-b", &deps2)?;
     assert_eq!(b2.claimed, 1);
@@ -979,6 +1011,10 @@ fn adr0117_revoked_cert_blocks_release_command_and_suspended_cashier_fails_reval
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let _ = process_batch(&mut worker, &f1.session, "w-0117-c", &deps1)?;
@@ -1006,6 +1042,10 @@ fn adr0117_revoked_cert_blocks_release_command_and_suspended_cashier_fails_reval
         clock: &clock,
         log: &DiscardLog,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let _ = process_batch(&mut worker, &f2.session, "w-0117-d", &deps2)?;
     assert_eq!(count_rows(&mut admin, "quarantined_deltas", 0xED)?, 1);

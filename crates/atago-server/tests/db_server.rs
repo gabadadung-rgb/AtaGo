@@ -584,6 +584,10 @@ fn end_to_end_ingest_admit_reject_chain_and_recovery_reply() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_role("atago_admit")?;
     let report = process_batch(&mut worker, &fx.worker_session, "worker-b3", &deps)?;
@@ -801,6 +805,10 @@ fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_role("atago_admit")?;
     let report = process_batch(&mut worker, &fx.worker_session, "worker-b5", &deps)?;

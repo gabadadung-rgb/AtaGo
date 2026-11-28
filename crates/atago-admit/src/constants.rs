@@ -41,3 +41,13 @@ pub const SWEEP_RETRY_AFTER_MICROS: i64 = 2 * 60 * 1_000_000;
 
 /// Most quarantined events released in a single worker round after inbox drain (ADR-0111 A4.6).
 pub const MAX_QUARANTINE_RELEASES_PER_ROUND: usize = 16;
+
+/// Maximum grace period in days for a `STALE` device after `lease_expires_at` before
+/// permanent promotion to `REVOKED` (ADR-0118 item 1.2, Opsi A).
+pub const STALE_GRACE_DAYS: i64 = 90;
+
+/// Operational default cap for active `PENDING_CAUSAL` rows per tenant (ADR-0118 item 1.2).
+pub const DEFAULT_MAX_PENDING_PER_TENANT: u64 = 1_000;
+
+/// Operational default age threshold in seconds for stuck inbox rows (ADR-0118 item 1.2).
+pub const DEFAULT_STUCK_ALARM_MAX_AGE_SECS: u64 = 300;

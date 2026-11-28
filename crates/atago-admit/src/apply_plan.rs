@@ -174,3 +174,22 @@ pub fn normalize_empty_ledger_plan(plan: &ApplyPlan) -> Result<ApplyPlan, Worker
     }
     Ok(plan.clone())
 }
+
+/// Converts a `PENDING_CAUSAL` plan into a `QUARANTINE` plan (for example with reason
+/// `PENDING_CAPACITY_EXCEEDED` when `pending_causal_events` reaches `max_pending_per_tenant`,
+/// ADR-0118) before requesting a process seal or touching PostgreSQL.
+pub fn plan_pending_as_quarantine(
+    plan: &ApplyPlan,
+    reason: QuarantineReason,
+) -> Result<ApplyPlan, WorkerError> {
+    if plan.decision != Decision::PendingCausal {
+        return Err(inconsistent());
+    }
+    Ok(ApplyPlan {
+        decision: Decision::Quarantine,
+        new_device_head: plan.new_device_head,
+        reversal_of: plan.reversal_of,
+        quarantine_reason: Some(reason),
+        rows: Vec::new(),
+    })
+}

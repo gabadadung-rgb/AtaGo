@@ -138,6 +138,8 @@ fn live_production_cli_initializes_openbao_signer_before_db_connect() -> TestRes
              seal_key_id = {key_id}\n\
              pending_alarm_max_count = 10\n\
              pending_alarm_max_age_secs = 60\n\
+max_pending_per_tenant = 1000\n\
+stuck_alarm_max_age_secs = 300\n\
              tenant = 01010101010101010101010101010101 02020202020202020202020202020202\n\
              event_type = sale schemas=1 step_up=no\n"
         ),

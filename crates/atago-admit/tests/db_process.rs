@@ -425,6 +425,10 @@ fn reject_unregistered_type_logs_then_marks() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -472,6 +476,10 @@ fn reject_log_failure_does_not_mark_processed() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -508,6 +516,10 @@ fn c1_success_applies_and_moves_both_heads() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -553,6 +565,10 @@ fn c1_replay_is_already_applied_and_head_unchanged() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let _ = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -598,6 +614,10 @@ fn r91_pending_recorded_and_head_moved() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -694,6 +714,10 @@ fn c1_quarantined_when_device_revoked_and_head_moved() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -768,6 +792,10 @@ fn invalid_device_halts_only_itself() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -842,6 +870,10 @@ fn stuck_row_halts_rest_of_same_device() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -1010,6 +1042,10 @@ fn run_c1_pass_with_clock(tag: u8, clock_us: i64) -> Result<ClockRun, Box<dyn st
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -1246,6 +1282,10 @@ fn run_race(tag: u8, rival_count: u32) -> Result<RaceRun, Box<dyn std::error::Er
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;
@@ -1343,6 +1383,10 @@ fn pass_once(
         clock: &clock,
         log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     Ok(process_batch(&mut worker, session, WORKER_ID, &deps)?)
@@ -1531,6 +1575,10 @@ fn two_threads_race_one_chain() -> TestResult {
                 log: &log,
 
                 offline_policy: OfflinePolicy::default(),
+                max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+                stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+                    max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+                },
             };
             let report = process_batch(&mut client, &session, RACE_WORKER_ID, &deps)
                 .map_err(|e| format!("{e:?}"))?;
@@ -1938,6 +1986,10 @@ fn spawn_worker_loop(
             clock: &clock,
             log: &log,
             offline_policy: OfflinePolicy::default(),
+            max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+            stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+                max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+            },
         };
         process_batch(&mut client, &session, worker_id, &deps).map_err(|e| format!("{e:?}"))
     }))
@@ -2124,6 +2176,10 @@ fn pass_with_real_clock(
         clock: &clock,
         log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let clock_before = micros_now()?;
@@ -2161,6 +2217,10 @@ fn pass_with_real_clock_future_reject(
         clock: &clock,
         log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let clock_before = micros_now()?;
@@ -2586,6 +2646,10 @@ fn fresh_fixture_success_path_with_real_clock() -> TestResult {
         clock: &clock,
         log: &log,
         offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
     };
     let mut worker = connect_worker()?;
     let report = process_batch(&mut worker, &session, WORKER_ID, &deps)?;

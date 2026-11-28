@@ -229,8 +229,8 @@ fn signed_sale(
     dev: &DeviceKeys,
     spec: &SaleSpec,
 ) -> Result<(InboxRow, Hash32), Box<dyn std::error::Error>> {
-    let entries_val = match &spec.entries {
-        Some((e_deb, e_cre)) => CborValue::MapList(vec![
+    let entries_val = spec.entries.as_ref().map(|(e_deb, e_cre)| {
+        CborValue::MapList(vec![
             vec![
                 (KEY_ENTRY_ID, CborValue::Bytes(e_deb.as_slice())),
                 (KEY_ACCOUNT_CODE, CborValue::Text("ACC_A")),
@@ -243,13 +243,12 @@ fn signed_sale(
                 (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
                 (KEY_AMOUNT_MINOR, CborValue::Uint(500)),
             ],
-        ]),
-        None => CborValue::MapList(Vec::new()),
-    };
-    let mut map_items = vec![
-        (KEY_ACTOR_ID, CborValue::Bytes(&f.actor_id)),
-        (KEY_ENTRIES, entries_val),
-    ];
+        ])
+    });
+    let mut map_items = vec![(KEY_ACTOR_ID, CborValue::Bytes(&f.actor_id))];
+    if let Some(entries) = entries_val {
+        map_items.push((KEY_ENTRIES, entries));
+    }
     if let Some(ref parent) = spec.reversal_of {
         map_items.push((KEY_REVERSAL_OF, CborValue::Bytes(parent)));
     }
@@ -577,6 +576,14 @@ fn pending_reprocess_quarantines_empty_and_colliding_orphans_with_null_device_he
         count_rows(&mut admin, "pending_causal_events", f.tenant_id[0])?,
         2
     );
+    let tenant_bytes: &[u8] = &f.tenant_id;
+    let parked_at_us = T0_US + 15;
+    admin.execute(
+        "UPDATE atago.pending_causal_events \
+         SET parked_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond' \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+        &[&tenant_bytes, &parked_at_us],
+    )?;
     let (row_parent, _) = signed_sale(
         &f,
         &dev_parent,
@@ -716,13 +723,13 @@ fn owner_release_refuses_no_journal_rows_and_precedence_holds() -> TestResult {
         issued_at_micros,
         event_ids: &eids,
     };
-    let owner_key = SigningKey::from_bytes(&[0x10_u8.wrapping_add(tag); 32]);
     let req = SignedQuarantineRelease {
         release_id,
         actor_id: f.actor_id,
         issued_at_micros,
         event_ids: vec![ev_empty],
-        owner_sig_ed25519: owner_key
+        owner_sig_ed25519: f
+            .actor_key
             .sign(&quarantine_release_preimage(&cmd)?)
             .to_bytes(),
     };

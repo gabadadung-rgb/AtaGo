@@ -675,9 +675,9 @@ fn end_to_end_ingest_admit_reject_chain_and_recovery_reply() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
-async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
+fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
     use std::sync::Arc;
 
     use atago_core::cbor::decode_deterministic;
@@ -687,10 +687,7 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
     };
     use atago_server::tls_server::{DbSslMode, PostgresApiConnector, ServerDbConfig};
     use atago_server::wire_cbor::WIRE_SCHEMA_V1;
-    use atago_server::zstd_codec::{
-        compress_zstd, decompress_zstd_bounded, DEFAULT_ZSTD_LEVEL, MAX_ZSTD_COMPRESSED_BYTES,
-        MAX_ZSTD_DECOMPRESSED_BYTES,
-    };
+    use atago_server::zstd_codec::{compress_zstd, DEFAULT_ZSTD_LEVEL};
     use axum::body::Body;
     use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
     use axum::http::{Request, StatusCode};
@@ -733,6 +730,11 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
         ssl_mode: DbSslMode::Disable,
         ssl_root_cert: None,
     })?;
+    // The blocking `postgres` client must stay outside a runtime, so the runtime is built by hand
+    // and only the async HTTP calls run inside `block_on`.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let app = build_jalur_a_router(ServerAppState::new(Arc::new(connector)));
 
     let ingest_cbor = encode(&CborValue::Map(vec![
@@ -756,9 +758,8 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
     ]))?;
     let ingest_zstd = compress_zstd(&ingest_cbor, DEFAULT_ZSTD_LEVEL)?;
 
-    let ingest_resp = app
-        .clone()
-        .oneshot(
+    let ingest_resp = rt.block_on(
+        app.clone().oneshot(
             Request::builder()
                 .method("POST")
                 .uri(ROUTE_SYNC_INGEST)
@@ -771,15 +772,11 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
                 .header(HEADER_TENANT_ID, hex16(&fx.tenant_id))
                 .header(HEADER_DEVICE_ID, hex16(&fx.dev1.id))
                 .body(Body::from(ingest_zstd))?,
-        )
-        .await?;
-    assert_eq!(ingest_resp.status(), StatusCode::OK);
-    let ingest_resp_zstd = ingest_resp.into_body().collect().await?.to_bytes();
-    let ingest_resp_raw = decompress_zstd_bounded(
-        &ingest_resp_zstd,
-        MAX_ZSTD_COMPRESSED_BYTES,
-        MAX_ZSTD_DECOMPRESSED_BYTES,
+        ),
     )?;
+    assert_eq!(ingest_resp.status(), StatusCode::OK);
+    // The reply body is plain CBOR: only requests are zstd-compressed (ADR-0113).
+    let ingest_resp_raw = rt.block_on(ingest_resp.into_body().collect())?.to_bytes();
     let decoded_ingest = decode_deterministic(&ingest_resp_raw)?;
     match decoded_ingest {
         CborValue::Map(entries) => {
@@ -815,8 +812,8 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
         ("event_ids", CborValue::Bytes(&e1.event_id)),
     ]))?;
     let status_zstd = compress_zstd(&status_cbor, DEFAULT_ZSTD_LEVEL)?;
-    let status_resp = app
-        .oneshot(
+    let status_resp = rt.block_on(
+        app.oneshot(
             Request::builder()
                 .method("POST")
                 .uri(ROUTE_SYNC_STATUS)
@@ -829,15 +826,10 @@ async fn http_zstd_cbor_roundtrip_against_live_postgres() -> TestResult {
                 .header(HEADER_TENANT_ID, hex16(&fx.tenant_id))
                 .header(HEADER_DEVICE_ID, hex16(&fx.dev1.id))
                 .body(Body::from(status_zstd))?,
-        )
-        .await?;
-    assert_eq!(status_resp.status(), StatusCode::OK);
-    let status_resp_zstd = status_resp.into_body().collect().await?.to_bytes();
-    let status_resp_raw = decompress_zstd_bounded(
-        &status_resp_zstd,
-        MAX_ZSTD_COMPRESSED_BYTES,
-        MAX_ZSTD_DECOMPRESSED_BYTES,
+        ),
     )?;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_resp_raw = rt.block_on(status_resp.into_body().collect())?.to_bytes();
     let decoded_status = decode_deterministic(&status_resp_raw)?;
     match decoded_status {
         CborValue::Map(entries) => {

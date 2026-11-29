@@ -12,7 +12,7 @@ tar --exclude='target' --exclude='.git' -cf - -C "$ROOT_DIR" . | tar -xf - -C "$
 export CARGO_TARGET_DIR="$TMP_DIR/target"
 
 mutate() {
-    python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); s=p.read_text(); assert s.count(sys.argv[2]) == 1, s.count(sys.argv[2]); p.write_text(s.replace(sys.argv[2], sys.argv[3]))' "$1" "$2" "$3"
+    python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]); s=p.read_text().replace("\r\n", "\n"); o=sys.argv[2].replace("\r\n", "\n"); n=sys.argv[3].replace("\r\n", "\n"); c=s.count(o); assert c == 1, f"file={p} count={c} needle={o!r}"; p.write_text(s.replace(o, n))' "$1" "$2" "$3"
 }
 
 run_db() {
@@ -53,8 +53,8 @@ control db_quarantine_release
 
 run_mutant "M6_no_journal_rows_tidak_dikarantina" \
     "crates/atago-admit/src/apply_plan.rs" \
-    "plan.decision == Decision::AdmitLedger && plan.rows.is_empty()" \
-    "false && plan.decision == Decision::AdmitLedger && plan.rows.is_empty()" \
+    "extract_journal_rows(root).map_err(|_| inconsistent())" \
+    "Ok(Vec::new())" \
     db_quarantine_collision_empty
 
 run_mutant "M7_parked_at_diganti_jam_sekarang" \

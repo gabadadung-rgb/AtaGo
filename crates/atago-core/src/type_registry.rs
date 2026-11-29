@@ -1,5 +1,5 @@
 //! admit() check #3, known type (SAD section 5; ADR-0013), step-up marker (ADR-0023),
-//! and per-type offline time policy (ADR-0111).
+//! per-type offline time policy (ADR-0111), and per-type journal policy (ADR-0119, ADR-0120).
 //!
 //! A type is known when it is registered and the payload schema is supported for it.
 //! The registry is a plain value passed into `admit()`: no global state, no I/O.
@@ -28,12 +28,26 @@ pub enum TimePolicy {
     OfflinePos,
 }
 
+/// Whether events of a type must carry journal rows (SAD 3.1, ADR-0119 item 2, ADR-0120).
+///
+/// The default is `Required`, which is today's behaviour (ADR-0114): the worker treats an
+/// `ADMIT_LEDGER` event without journal rows as permanent quarantine `NO_JOURNAL_ROWS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JournalPolicy {
+    /// Financial events (sale, reversal): journal rows are mandatory and must balance.
+    #[default]
+    Required,
+    /// Non-financial events (catalog, price): journal rows are forbidden; no money moves.
+    Forbidden,
+}
+
 /// Maps an event type name to the schema versions and policies supported for it.
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     supported: BTreeMap<String, BTreeSet<u64>>,
     step_up: BTreeSet<String>,
     time_policies: BTreeMap<String, TimePolicy>,
+    journal_policies: BTreeMap<String, JournalPolicy>,
 }
 
 impl TypeRegistry {
@@ -65,13 +79,32 @@ impl TypeRegistry {
         self.register_with_policies(event_type, schema_versions, policy, TimePolicy::OfflinePos)
     }
 
-    /// Registers a type with explicit step-up and time policies. Never overwrites.
+    /// Registers a type with explicit step-up and time policies and `JournalPolicy::Required`.
+    /// Never overwrites.
     pub fn register_with_policies(
         &mut self,
         event_type: &str,
         schema_versions: &[u64],
         step_up: StepUpPolicy,
         time_policy: TimePolicy,
+    ) -> Result<(), DomainError> {
+        self.register_with_all_policies(
+            event_type,
+            schema_versions,
+            step_up,
+            time_policy,
+            JournalPolicy::Required,
+        )
+    }
+
+    /// Registers a type with every policy given explicitly. Never overwrites.
+    pub fn register_with_all_policies(
+        &mut self,
+        event_type: &str,
+        schema_versions: &[u64],
+        step_up: StepUpPolicy,
+        time_policy: TimePolicy,
+        journal_policy: JournalPolicy,
     ) -> Result<(), DomainError> {
         if event_type.is_empty() {
             return Err(DomainError::EmptyEventType);
@@ -94,6 +127,8 @@ impl TypeRegistry {
         }
         self.time_policies
             .insert(event_type.to_owned(), time_policy);
+        self.journal_policies
+            .insert(event_type.to_owned(), journal_policy);
         Ok(())
     }
 
@@ -108,6 +143,15 @@ impl TypeRegistry {
             .get(event_type)
             .copied()
             .unwrap_or(TimePolicy::OfflinePos)
+    }
+
+    /// Returns the journal policy for a type. An unregistered type is `Required`, the strict
+    /// choice (ADR-0120): a type the registry does not know can never skip the journal.
+    pub fn journal_policy(&self, event_type: &str) -> JournalPolicy {
+        self.journal_policies
+            .get(event_type)
+            .copied()
+            .unwrap_or(JournalPolicy::Required)
     }
 
     fn supports(&self, event_type: &str, schema: u64) -> bool {

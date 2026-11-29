@@ -27,5 +27,8 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'atago_owner_reader') THEN
         CREATE ROLE atago_owner_reader NOSUPERUSER NOCREATEDB NOCREATEROLE LOGIN;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'atago_projector') THEN
+        CREATE ROLE atago_projector NOSUPERUSER NOCREATEDB NOCREATEROLE LOGIN;
+    END IF;
 END
 $$;

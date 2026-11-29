@@ -5,7 +5,10 @@ export LC_ALL=C
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+chmod 755 "$TMP"
+LOGDIR=/tmp/mut0120logs
+rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
+trap 'cp "$TMP"/*.log "$LOGDIR"/ 2>/dev/null || true; rm -rf "$TMP"' EXIT
 FILE="0019_projection_contract.sql"
 
 echo "== baseline (harus lulus) =="
@@ -27,11 +30,15 @@ else:
 PY
   if MIG_DIR="$TMP/m" bash scripts/test_db_projection.sh >"$TMP/$name.log" 2>&1; then
     echo "SELAMAT  $name"; SURVIVED=$((SURVIVED + 1))
+  elif grep -q '^GAGAL:' "$TMP/$name.log" && ! grep -q '^GAGAL: migrasi' "$TMP/$name.log"; then
+    echo "TERBUNUH $name"; KILLED=$((KILLED + 1))
   else
-    echo "TERBUNUH $name"
+    echo "GALAT SETUP $name"; SETUP_ERR=$((SETUP_ERR + 1))
   fi
 }
 SURVIVED=0
+KILLED=0
+SETUP_ERR=0
 run_case M1_trigger_forbidden_accepts_rows replace "IF v_count <> 0 THEN" "IF v_count < 0 THEN"
 run_case M2_required_accepts_empty replace "jsonb_array_length(p_entries) < 2" "jsonb_array_length(p_entries) < 0"
 run_case M3_no_policy_validation replace "IF p_journal_policy IS NULL OR p_journal_policy NOT IN ('REQUIRED', 'FORBIDDEN') THEN" "IF false THEN"
@@ -42,5 +49,5 @@ run_case M7_default_is_forbidden replace "text DEFAULT 'REQUIRED'" "text DEFAULT
 run_case M8_projector_can_insert_ledger append "" "GRANT INSERT ON atago.append_only_ledger TO atago_projector;"
 run_case M9_projector_can_execute_apply append "" "GRANT EXECUTE ON FUNCTION atago.apply_admitted(uuid,uuid,uuid,text,bytea,bytea,bytea,bigint,bytea,uuid,text,jsonb,text,bytea,text) TO atago_projector;"
 run_case M10_cashier_reads_cost append "" "GRANT SELECT ON atago.item_cost_projections TO atago_cashier_reader;"
-echo "== selamat: $SURVIVED =="
+echo "== terbunuh: $KILLED; selamat: $SURVIVED; galat setup: $SETUP_ERR =="
 [[ "$SURVIVED" -eq 0 ]]

@@ -77,7 +77,7 @@ cmp -s db/ext/atago_ed25519/atago_ed25519--1.0.sql "$EXT_SQL" || {
 }
 
 mapfile -t MIGRATIONS < <(
-    find db/migrations -maxdepth 1 -type f -name '*.sql' -print | sort -V
+    find "${MIG_DIR:-db/migrations}" -maxdepth 1 -type f -name '*.sql' -print | sort -V
 )
 
 if [[ "${#MIGRATIONS[@]}" -eq 0 ]]; then
@@ -153,7 +153,7 @@ printf '\n=== APPLY ALL MIGRATIONS ===\n'
 for migration in "${MIGRATIONS[@]}"; do
     printf '\n--- %s ---\n' "$(basename "$migration")"
     "$PG_BIN/psql" -X -v ON_ERROR_STOP=1 \
-        -d "$DB_NAME" -f "$ROOT_DIR/$migration"
+        -d "$DB_NAME" -f "$(case "$migration" in /*) printf '%s' "$migration";; *) printf '%s' "$ROOT_DIR/$migration";; esac)"
 done
 
 export PGDATABASE="$DB_NAME"

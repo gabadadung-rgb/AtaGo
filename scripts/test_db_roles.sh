@@ -138,7 +138,7 @@ sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ${TEST_
 
 while IFS= read -r mig; do
   sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" -f "$mig" >/dev/null
-done < <(find db/migrations -maxdepth 1 -type f -name '*.sql' | sort -V)
+done < <(find "${MIG_DIR:-db/migrations}" -maxdepth 1 -type f -name '*.sql' | sort -V)
 
 # Seed data dasar & sesi untuk Tenant 1 dan Tenant 2
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL

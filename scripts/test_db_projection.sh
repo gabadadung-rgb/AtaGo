@@ -82,7 +82,7 @@ ZERO64="decode(repeat('00',64),'hex')"
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -f "$BOOTSTRAP" >/dev/null
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ${DB} OWNER atago_migrator;" >/dev/null
 while IFS= read -r mig; do
-  sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${DB}" -f "$mig" >/dev/null 2>&1
+  sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${DB}" -f "$mig" >/dev/null || { echo "GAGAL: migrasi $(basename "$mig") gagal" >&2; exit 1; }
 done < <(find "$MIG_DIR" -maxdepth 1 -type f -name '*.sql' | sort -V)
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${DB}" >/dev/null <<SQL
@@ -226,6 +226,12 @@ expect_fail "RLS: projector tidak boleh menulis katalog tenant lain" "42501" "ro
   "$(as_role $PROJ "$S_WORKER" "INSERT INTO atago.cashier_catalog_projections (tenant_id,item_id) VALUES ('${T2}','019a1101-0000-7000-8000-000000000603');")"
 FN='atago.apply_admitted(uuid,uuid,uuid,text,bytea,bytea,bytea,bigint,bytea,uuid,text,jsonb,text,bytea,text)'
 [[ "$(scalar "SELECT has_function_privilege('atago_projector','${FN}','EXECUTE');")" == "f" ]] || { echo "GAGAL: projector boleh EXECUTE apply_admitted" >&2; exit 1; }
+for tbl in append_only_ledger ledger_entries quarantine_resolutions; do
+  for priv in INSERT UPDATE DELETE; do
+    [[ "$(scalar "SELECT has_table_privilege('atago_projector','atago.${tbl}','${priv}');")" == "f" ]] || { echo "GAGAL: hak langsung: projector punya ${priv} pada ${tbl}" >&2; exit 1; }
+  done
+done
+echo "OK: hak langsung projector tanpa INSERT/UPDATE/DELETE pada ledger, ledger_entries, quarantine_resolutions"
 [[ "$(scalar "SELECT has_function_privilege('atago_admit','${FN}','EXECUTE');")" == "t" ]] || { echo "GAGAL: atago_admit tidak boleh EXECUTE apply_admitted" >&2; exit 1; }
 [[ "$(scalar "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='atago' AND p.proname='apply_admitted';")" == "1" ]] || { echo "GAGAL: ada lebih dari satu apply_admitted" >&2; exit 1; }
 echo "OK: hak EXECUTE apply_admitted dan tanda tangan tunggal"

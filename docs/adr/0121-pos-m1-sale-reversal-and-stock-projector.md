@@ -1,6 +1,6 @@
 # ADR-0121: Kontrak POS M-1 (`sale`, `sale_reversal`), proyektor stok PN-Counter, jam server Jalur A, dan cache lokal
 
-- **Status:** Diusulkan (2026-11-29)
+- **Status:** Diimplementasikan — Tahap 1 Terverifikasi (2026-11-29, commit `d53dcc7`)
 - **Acuan SAD:** `docs/SAD-v0.4.6.md` Bagian 3.1, 4.1, 4.8, 5, 5.1, 5.2, 5.3, 6, 7.1, 7.5, 8.2, 9, 13, 14
 - **Berkaitan dengan:** `ADR-0007`, `ADR-0011`, `ADR-0019`, `ADR-0023`, `ADR-0024`, `ADR-0040`, `ADR-0041`, `ADR-0111`, `ADR-0112`, `ADR-0113`, `ADR-0119`, `ADR-0120`
 
@@ -71,8 +71,14 @@ ADR-0119 dan ADR-0120 mengunci `JournalPolicy`, skema proyeksi migrasi `0019`, d
 
 ## Bukti
 
-*(Diisi setelah seluruh irisan A–E, uji basis data, `scripts/gates.sh`, dan uji mutasi selesai dijalankan.)*
+- **Rangkaian gerbang workspace (`scripts/gates.sh`):** Lulus penuh (**13/13** gerbang lulus, `56 lolos, 0 gagal`, `advisories ok, bans ok, licenses ok, sources ok`, `OK gates`) setelah implementasi Tahap 1 `ADR-0121` dan perbaikan pemulihan/HLC di `atago-vault-sql`.
+- **Uji integrasi E2E PostgreSQL & `atago-projector`:** Terverifikasi pada basis data sementara yang menerapkan migrasi hingga `0020_pos_m1_projections.sql` dan menjalankan *binary* `atago-projector` sebagai *role* `atago_projector`:
+  - Proyeksi `"sale"` (`seq=1`): `stock_after_sale=8.0000` dan `active_catalog_count=1` pada `v_active_cashier_catalog`.
+  - Pembatasan `DELETE` pada `atago.projected_events` untuk `atago_projector`: ditolak sesuai kebijakan (`DELETE_STATUS=REJECTED_AS_EXPECTED`).
+  - Proyeksi `"sale_reversal"` (`seq=2`): `stock_after_reversal=10.0000`, `sale_event_status=REVERSED`, dan `last_ledger_seq=2` pada `projection_offsets`.
+- **Commit implementasi:** `d53dcc7` (`feat(pos-m1): implement sale and sale_reversal projection stage 1 (ADR-0121)`).
 
 ## Batas bukti (jujur)
 
 - Modul `M-1` hanya mencakup penjualan tunai minimal (`CASH` / `SALES`), pembatalan penuh (`sale_reversal` dengan `StepUpPolicy::Required`), dan proyeksi stok `cashier_catalog_projections`. Penulisan `item_cost_projections` (HPP/margin/payout), event manajemen katalog/harga (`StrictLww`), pembatalan parsial, serta integrasi UI Flutter berada di luar cakupan ADR ini.
+- Uji E2E basis data pada `ADR-0121` memverifikasi alur utama `"sale"` dan `"sale_reversal"`, pembatasan `DELETE` pada `projected_events`, serta *view* katalog aktif; pengujian kasus negatif tambahan di PostgreSQL (duplikasi *reversal*, *reversal* target tidak aktif/belum terproyeksi, atau *oversell_flag* saat stok kurang) belum dijalankan langsung pada skrip E2E tersebut.

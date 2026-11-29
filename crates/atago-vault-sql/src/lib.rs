@@ -12,6 +12,7 @@
 )]
 
 pub mod guarded;
+pub mod projection;
 pub mod record;
 pub mod recovery;
 pub mod schema;
@@ -120,6 +121,7 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_EVENTS,
         schema::CREATE_OUTBOX,
         schema::CREATE_CACHE,
+        schema::CREATE_CATALOG_CACHE,
         schema::TRIGGER_NO_UPDATE,
         schema::TRIGGER_NO_DELETE,
     ] {

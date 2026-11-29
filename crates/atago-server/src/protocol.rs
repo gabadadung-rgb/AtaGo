@@ -66,6 +66,7 @@ pub struct EventStatusEntry {
 pub struct SyncStatusReply {
     pub horizon: DeviceHorizon,
     pub statuses: Vec<EventStatusEntry>,
+    pub server_now_micros: i64,
 }
 
 impl SyncStatusReply {

@@ -6,12 +6,13 @@
 //! shift change, key wipe signal, or `Drop`, all handles are dropped immediately so key material
 //! is zeroized.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ids::{DeviceId, EventId};
+use atago_core::ids::{DeviceId, EventId, ItemId};
 use atago_core::ports::EntropyPort;
 use atago_core::signer::{
     ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
@@ -19,6 +20,10 @@ use atago_core::signer::{
 use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
+use crate::projection::{
+    list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
+    CatalogCacheSnapshotItem, LocalCatalogCacheRow, RebuildCacheReport,
+};
 use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
     load_or_provision_mldsa_signer, read_db_last_local_occurred_at, read_protection_report,
@@ -295,6 +300,53 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     pub fn outbox_entry(&self, event_id: &EventId) -> Result<Option<OutboxEntry>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         read_outbox_entry(db, event_id)
+    }
+
+    /// Rebuilds the local `catalog_projection_cache` via deterministic full-fold over a server
+    /// snapshot plus local `{ACKED, PENDING, SENT}` events, excluding rejected, superseded,
+    /// recovery-pending, and unreleased quarantined events (ADR-0121 Irisan E).
+    pub fn rebuild_projection_cache<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        snapshot: &[CatalogCacheSnapshotItem],
+        quarantined_unreleased_ids: &BTreeSet<EventId>,
+    ) -> Result<RebuildCacheReport, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let report = rebuild_catalog_projection_cache(
+            db,
+            &self.device_id,
+            snapshot,
+            quarantined_unreleased_ids,
+        )?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(report)
+    }
+
+    /// Reads one item from the materialized local `catalog_projection_cache`.
+    pub fn catalog_cache_item(
+        &self,
+        item_id: &ItemId,
+    ) -> Result<Option<LocalCatalogCacheRow>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_catalog_cache_item(db, item_id)
+    }
+
+    /// Lists active, complete catalog items (`sku`, `item_name`, `selling_price_minor` present).
+    pub fn active_cashier_catalog_cache(&self) -> Result<Vec<LocalCatalogCacheRow>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        list_active_complete_catalog_cache(db)
     }
 
     /// Reads the persisted local HLC high-water mark from `local_meta`.

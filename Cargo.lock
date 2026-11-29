@@ -69,6 +69,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-projector"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+ "postgres",
+]
+
+[[package]]
 name = "atago-server"
 version = "0.1.0"
 dependencies = [

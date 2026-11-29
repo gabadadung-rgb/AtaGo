@@ -47,6 +47,7 @@ pub mod payload_shape;
 pub mod pin_attempt_store;
 pub mod pin_guard;
 pub mod ports;
+pub mod pos_m1;
 pub mod preimage;
 pub mod quarantine_release;
 pub mod reversal_check;

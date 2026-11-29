@@ -360,6 +360,7 @@ async fn live_loopback_http_listener_serves_healthz_and_status_wire_encoding() {
     let ingest_cbor = encode_ingest_response(&IngestOutcome {
         accepted_ids: vec![[0x77; UUID_LEN]],
         newly_inserted_count: 1,
+        server_now_micros: 1_732_752_005_000_000,
     })
     .unwrap();
     assert!(!ingest_cbor.is_empty());
@@ -373,6 +374,7 @@ async fn live_loopback_http_listener_serves_healthz_and_status_wire_encoding() {
             event_id: [0x77; UUID_LEN],
             status: ServerEventStatus::Rejected(RejectCode::ClockDrift),
         }],
+        server_now_micros: 1_732_752_005_000_000,
     })
     .unwrap();
     assert!(!status_cbor.is_empty());

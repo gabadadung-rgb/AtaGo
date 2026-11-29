@@ -1263,6 +1263,7 @@ pub fn scenario_20_offline_multi_device_stale_and_recovery() -> Result<(), SimEr
                 status: SyncEventStatus::Missing,
             },
         ],
+        server_now_micros: 1_700_000_000_000_000,
     };
     let report = env.client.reconcile_sync_status(env.mono, &reply)?;
     if !report.chain_rebased || report.marked_needs_recovery_count != 1 {
@@ -1543,6 +1544,7 @@ fn s21_suspended_actor_chain_gap_and_recovery() -> Result<(), SimError> {
                 status: SyncEventStatus::Missing,
             },
         ],
+        server_now_micros: 1_700_000_000_000_000,
     };
     let report = env.client.reconcile_sync_status(env.mono, &reply)?;
     if !report.chain_rebased || report.marked_needs_recovery_count != 1 {

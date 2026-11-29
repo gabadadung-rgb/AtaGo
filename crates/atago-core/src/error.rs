@@ -118,6 +118,8 @@ pub enum DomainError {
     WindowsFallbackReasonRequired,
     /// Reported Windows fallback reason conflicts with platform or protection level (ADR-0116).
     InconsistentProtectionReport,
+    /// POS module payload violates item, quantity, or reversal rules (ADR-0121).
+    InvalidPosPayload,
 }
 
 impl fmt::Display for DomainError {
@@ -319,6 +321,10 @@ impl fmt::Display for DomainError {
             Self::InconsistentProtectionReport => write!(
                 f,
                 "Laporan status keamanan perangkat tidak konsisten dengan platform atau tingkat perlindungan yang dilaporkan."
+            ),
+            Self::InvalidPosPayload => write!(
+                f,
+                "Isi transaksi POS belum memenuhi aturan format, kuantitas, atau pembalikan jurnal."
             ),
         }
     }

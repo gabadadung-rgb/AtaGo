@@ -13,6 +13,8 @@ pub struct IngestOutcome {
     pub accepted_ids: Vec<[u8; UUID_LEN]>,
     /// Subset of `accepted_ids` newly inserted by this call.
     pub newly_inserted_count: usize,
+    /// Authoritative PostgreSQL server timestamp in Unix UTC microseconds (ADR-0121).
+    pub server_now_micros: i64,
 }
 
 const SQL_INSERT_INBOX: &str = "INSERT INTO atago.sync_inbox (
@@ -92,8 +94,23 @@ pub fn ingest_sync_batch(
         accepted_ids.push(event.event_id);
     }
 
+    let now_row = tx
+        .transaction()
+        .query_one(
+            "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000) AS bigint)",
+            &[],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    let server_now_micros: i64 = now_row
+        .try_get(0)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+    if server_now_micros < 0 {
+        return Err(ServerError::InvalidDatabaseValue);
+    }
+
     Ok(IngestOutcome {
         accepted_ids,
         newly_inserted_count,
+        server_now_micros,
     })
 }

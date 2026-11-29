@@ -92,6 +92,7 @@ pub struct DeviceHorizon {
 pub struct SyncStatusReply {
     pub horizon: DeviceHorizon,
     pub statuses: Vec<SyncStatusEntry>,
+    pub server_now_micros: i64,
 }
 
 /// Stored row in `sync_outbox`.
@@ -387,7 +388,14 @@ fn persist_status_updates(
     Ok(())
 }
 
-fn update_recovery_meta(tx: &Transaction<'_>, horizon: &DeviceHorizon) -> Result<(), DomainError> {
+fn update_recovery_meta(
+    tx: &Transaction<'_>,
+    horizon: &DeviceHorizon,
+    server_now_micros: i64,
+) -> Result<(), DomainError> {
+    if server_now_micros < 0 {
+        return Err(DomainError::InvalidTimestamp);
+    }
     let head_hex = encode_hex_lower(horizon.device_head_hash.as_bytes());
     upsert_meta(tx, META_KEY_DEVICE_HEAD, &head_hex)?;
     match horizon.last_accepted_occurred_at {
@@ -395,14 +403,25 @@ fn update_recovery_meta(tx: &Transaction<'_>, horizon: &DeviceHorizon) -> Result
             if ts < 0 {
                 return Err(DomainError::InvalidTimestamp);
             }
-            upsert_meta(tx, META_KEY_LAST_LOCAL_OCCURRED_AT, &ts.to_string())?;
+            let effective_hwm = ts.max(server_now_micros);
+            upsert_meta(
+                tx,
+                META_KEY_LAST_LOCAL_OCCURRED_AT,
+                &effective_hwm.to_string(),
+            )?;
         }
         None => {
-            tx.execute(
-                "DELETE FROM local_meta WHERE key = ?1",
-                params![META_KEY_LAST_LOCAL_OCCURRED_AT],
-            )
-            .map_err(map_statement_error)?;
+            let current_hwm = read_last_local_occurred_at(tx)?;
+            if server_now_micros > 0 {
+                let next_hwm = current_hwm.unwrap_or(0).max(server_now_micros);
+                upsert_meta(tx, META_KEY_LAST_LOCAL_OCCURRED_AT, &next_hwm.to_string())?;
+            } else if current_hwm.is_none() {
+                tx.execute(
+                    "DELETE FROM local_meta WHERE key = ?1",
+                    params![META_KEY_LAST_LOCAL_OCCURRED_AT],
+                )
+                .map_err(map_statement_error)?;
+            }
         }
     }
     Ok(())
@@ -415,7 +434,9 @@ pub(crate) fn reconcile_sync_status(
     device_id: &DeviceId,
     reply: &SyncStatusReply,
 ) -> Result<ReconcileReport, DomainError> {
-    if matches!(reply.horizon.last_accepted_occurred_at, Some(ts) if ts < 0) {
+    if reply.server_now_micros < 0
+        || matches!(reply.horizon.last_accepted_occurred_at, Some(ts) if ts < 0)
+    {
         return Err(DomainError::InvalidTimestamp);
     }
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
@@ -473,7 +494,13 @@ pub(crate) fn reconcile_sync_status(
                 changed_indices.insert(idx);
             }
         }
-        update_recovery_meta(&tx, &reply.horizon)?;
+        update_recovery_meta(&tx, &reply.horizon, reply.server_now_micros)?;
+    } else if reply.server_now_micros > 0 {
+        let current_hwm = read_last_local_occurred_at(&tx)?.unwrap_or(0);
+        let next_hwm = current_hwm.max(reply.server_now_micros);
+        if next_hwm > current_hwm {
+            upsert_meta(&tx, META_KEY_LAST_LOCAL_OCCURRED_AT, &next_hwm.to_string())?;
+        }
     }
 
     persist_status_updates(&tx, &nodes, &changed_indices)?;

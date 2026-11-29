@@ -200,6 +200,7 @@ fn reconcile_reject_rewinds_blocks_record_resigns_and_allows_continuation() {
                 status: SyncEventStatus::Pending,
             },
         ],
+        server_now_micros: OCCURRED_AT_MICROS + 100,
     };
     let report = g.reconcile_sync_status(&mut s, t(3), &reply).unwrap();
     assert!(report.chain_rebased);
@@ -213,7 +214,7 @@ fn reconcile_reject_rewinds_blocks_record_resigns_and_allows_continuation() {
     );
     assert_eq!(
         g.last_local_occurred_at().unwrap(),
-        Some(OCCURRED_AT_MICROS + 10)
+        Some(OCCURRED_AT_MICROS + 100)
     );
     assert_eq!(
         g.outbox_entry(&eid(0x12)).unwrap().unwrap().reject_code,
@@ -249,14 +250,14 @@ fn reconcile_reject_rewinds_blocks_record_resigns_and_allows_continuation() {
     let ok_resign = ResignInput {
         original_event_id: eid(0x13),
         new_event_id: eid(0x33),
-        occurred_at_micros: OCCURRED_AT_MICROS + 50,
+        occurred_at_micros: OCCURRED_AT_MICROS + 150,
         cert_validity: cert_window(),
         step_up: None,
     };
     let eff = g
         .resign_after_reject(&mut s, &dev, &mut ent, t(6), &ok_resign)
         .unwrap();
-    assert_eq!(eff, OCCURRED_AT_MICROS + 50);
+    assert_eq!(eff, OCCURRED_AT_MICROS + 150);
 
     // local_events remains append-only (3 original + 1 resigned = 4).
     assert_eq!(count_rows(&tmp, "local_events"), "4");
@@ -325,6 +326,7 @@ fn device_chain_gap_and_abandon_control_write_block() {
                 status: SyncEventStatus::Pending,
             },
         ],
+        server_now_micros: OCCURRED_AT_MICROS + 100,
     };
     g.reconcile_sync_status(&mut s, t(5), &reply).unwrap();
 
@@ -405,10 +407,14 @@ fn clock_drift_reconcile_restores_hlc_both_after_acked_and_at_genesis() {
                     status: SyncEventStatus::Rejected(RejectCode::ClockDrift),
                 },
             ],
+            server_now_micros: OCCURRED_AT_MICROS + 100,
         },
     )
     .unwrap();
-    assert_eq!(g.last_local_occurred_at().unwrap(), Some(t1));
+    assert_eq!(
+        g.last_local_occurred_at().unwrap(),
+        Some(OCCURRED_AT_MICROS + 100)
+    );
 
     let mut ent = TestEntropy(33);
     let repaired_ts = g
@@ -453,15 +459,36 @@ fn clock_drift_reconcile_restores_hlc_both_after_acked_and_at_genesis() {
                     event_id: eid(0x41),
                     status: SyncEventStatus::Rejected(RejectCode::ClockDrift),
                 }],
+                server_now_micros: 0,
             },
         )
         .unwrap();
-    assert_eq!(g_gen.last_local_occurred_at().unwrap(), None);
+    assert_eq!(g_gen.last_local_occurred_at().unwrap(), Some(t_future));
     assert_eq!(
         stored_head(&tmp_gen).as_deref(),
         Some(hex(&GENESIS_DEVICE_HEAD).as_str())
     );
-    rec_sale_at(&mut g_gen, &mut s, 9, 0x42, t1).unwrap();
+    let next_body = sale_body_cbor(&actor_signer().actor_id(), 10_000);
+    let mut next_ent = TestEntropy(0x42);
+    let next_occ = g_gen.last_local_occurred_at().unwrap().unwrap_or(t1) + 100;
+    let eff_42 = g_gen
+        .record(
+            &mut s,
+            &device_signer(),
+            &mut next_ent,
+            t(9),
+            &SignedRecordInput {
+                event_id: eid(0x42),
+                schema: 1,
+                event_type: "sale",
+                body_cbor: &next_body,
+                occurred_at_micros: next_occ,
+                cert_validity: cert_window(),
+                step_up: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(eff_42, next_occ);
 }
 
 #[test]
@@ -559,6 +586,7 @@ fn resign_enforces_reversal_safety_actor_and_step_up_matching() {
                     status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
                 },
             ],
+            server_now_micros: OCCURRED_AT_MICROS + 100,
         },
     )
     .unwrap();
@@ -683,11 +711,18 @@ fn resign_enforces_reversal_safety_actor_and_step_up_matching() {
         envelope_field_bytes(&entries_96, KEY_APPROVER_ACTOR_ID),
         app.actor_id().as_bytes()
     );
+    let occ_96 = entries_96
+        .iter()
+        .find_map(|(k, v)| match v {
+            CborValue::Uint(u) if *k == KEY_OCCURRED_AT => Some(*u),
+            _ => None,
+        })
+        .unwrap();
     let pre_96 = device_preimage(
         &dev.device_id(),
         &eid(0x96),
         &envelope_prev_hash(&tmp, 0x96),
-        OCCURRED_AT_MICROS + 90,
+        i64::try_from(occ_96).unwrap(),
         envelope_field_bytes(&entries_96, atago_core::constants::KEY_PAYLOAD),
     );
     let approver_sig: [u8; 64] = envelope_field_bytes(&entries_96, KEY_SIG_APPROVER_ED25519)
@@ -764,6 +799,7 @@ fn anti_rollback_pending_noop_idempotency_and_multi_round_recovery() {
                         status: SyncEventStatus::Pending,
                     },
                 ],
+                server_now_micros: OCCURRED_AT_MICROS + 100,
             },
         )
         .unwrap();
@@ -787,6 +823,7 @@ fn anti_rollback_pending_noop_idempotency_and_multi_round_recovery() {
                     event_id: eid(0x62),
                     status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
                 }],
+                server_now_micros: OCCURRED_AT_MICROS + 100,
             },
         )
         .err(),
@@ -815,6 +852,7 @@ fn anti_rollback_pending_noop_idempotency_and_multi_round_recovery() {
                     event_id: eid(0x62),
                     status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
                 }],
+                server_now_micros: OCCURRED_AT_MICROS + 100,
             },
         )
         .err(),
@@ -831,6 +869,7 @@ fn anti_rollback_pending_noop_idempotency_and_multi_round_recovery() {
             event_id: eid(0x62),
             status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
         }],
+        server_now_micros: OCCURRED_AT_MICROS + 100,
     };
     assert!(
         g.reconcile_sync_status(&mut s, t(7), &round1)
@@ -882,6 +921,7 @@ fn anti_rollback_pending_noop_idempotency_and_multi_round_recovery() {
                         status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
                     },
                 ],
+                server_now_micros: OCCURRED_AT_MICROS + 100,
             },
         )
         .unwrap();

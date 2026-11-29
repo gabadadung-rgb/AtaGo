@@ -6,7 +6,7 @@ use crate::error::DomainError;
 macro_rules! define_fixed_bytes {
     ($(#[$meta:meta])* $name:ident, $len:expr) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name([u8; $len]);
 
         impl $name {
@@ -44,6 +44,11 @@ define_fixed_bytes!(
 define_fixed_bytes!(
     /// Actor (person) identifier, 16 raw bytes in network order.
     ActorId,
+    UUID_LEN
+);
+define_fixed_bytes!(
+    /// Catalog item identifier, 16 raw bytes in network order.
+    ItemId,
     UUID_LEN
 );
 define_fixed_bytes!(

@@ -139,5 +139,22 @@ pub fn query_sync_recovery_reply(
 ) -> Result<SyncStatusReply, ServerError> {
     let horizon = query_device_horizon(tx)?;
     let statuses = query_device_event_statuses(tx, event_ids)?;
-    Ok(SyncStatusReply { horizon, statuses })
+    let now_row = tx
+        .transaction()
+        .query_one(
+            "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000) AS bigint)",
+            &[],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    let server_now_micros: i64 = now_row
+        .try_get(0)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+    if server_now_micros < 0 {
+        return Err(ServerError::InvalidDatabaseValue);
+    }
+    Ok(SyncStatusReply {
+        horizon,
+        statuses,
+        server_now_micros,
+    })
 }

@@ -35,6 +35,8 @@ const KEY_STATUS: &str = "status";
 const KEY_REJECT_CODE: &str = "reject_code";
 const KEY_ERROR_CODE: &str = "error_code";
 const KEY_MESSAGE: &str = "message";
+/// CBOR reply key carrying server Unix UTC microseconds (ADR-0121).
+pub const KEY_SERVER_NOW_MICROS: &str = "server_now_micros";
 
 const STATUS_TEXT_ACKED: &str = "ACKED";
 const STATUS_TEXT_REJECTED: &str = "REJECTED";
@@ -177,10 +179,13 @@ pub fn encode_ingest_response(outcome: &IngestOutcome) -> Result<Vec<u8>, Server
     let packed_ids = pack_uuid_list(&outcome.accepted_ids);
     let inserted = u64::try_from(outcome.newly_inserted_count)
         .map_err(|_| ServerError::InternalServerError)?;
+    let server_now =
+        u64::try_from(outcome.server_now_micros).map_err(|_| ServerError::InvalidDatabaseValue)?;
     let root = CborValue::Map(vec![
         (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
         (KEY_ACCEPTED_EVENT_IDS, CborValue::Bytes(&packed_ids)),
         (KEY_NEWLY_INSERTED_COUNT, CborValue::Uint(inserted)),
+        (KEY_SERVER_NOW_MICROS, CborValue::Uint(server_now)),
     ]);
     encode(&root).map_err(|_| ServerError::InternalServerError)
 }
@@ -216,6 +221,8 @@ pub fn encode_status_response(reply: &SyncStatusReply) -> Result<Vec<u8>, Server
     for entry in &reply.statuses {
         rows.push(status_row_entries(&entry.event_id, entry.status));
     }
+    let server_now =
+        u64::try_from(reply.server_now_micros).map_err(|_| ServerError::InvalidDatabaseValue)?;
     let mut root_entries = vec![
         (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
         (
@@ -223,6 +230,7 @@ pub fn encode_status_response(reply: &SyncStatusReply) -> Result<Vec<u8>, Server
             CborValue::Bytes(&reply.horizon.device_head_hash),
         ),
         (KEY_STATUSES, CborValue::MapList(rows)),
+        (KEY_SERVER_NOW_MICROS, CborValue::Uint(server_now)),
     ];
     if let Some(ts) = reply.horizon.last_accepted_occurred_at {
         let ts_u64 = u64::try_from(ts).map_err(|_| ServerError::InvalidDatabaseValue)?;

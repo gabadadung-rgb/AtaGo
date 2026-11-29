@@ -103,6 +103,7 @@ fn sync_status_reply_splits_acked_rejected_pending_and_missing() {
                 status: ServerEventStatus::Missing,
             },
         ],
+        server_now_micros: 1_732_752_000_000_000,
     };
 
     assert_eq!(reply.acked_ids(), vec![[1; UUID_LEN]]);

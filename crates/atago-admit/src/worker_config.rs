@@ -11,7 +11,7 @@ use atago_core::constants::{
     APPROVE_ACTION as RESERVED_TYPE_NAME, DEFAULT_OFFLINE_NORMAL_AGE_MICROS,
     DEFAULT_ROLLBACK_TOLERANCE_MICROS, MICROS_PER_SEC as CORE_MICROS_PER_SEC,
 };
-use atago_core::type_registry::TimePolicy;
+use atago_core::type_registry::{JournalPolicy, TimePolicy};
 
 use crate::config_error::ConfigError;
 
@@ -32,6 +32,9 @@ const STEP_UP_PREFIX: &str = "step_up=";
 const TIME_POLICY_PREFIX: &str = "time_policy=";
 const TIME_POLICY_OFFLINE_POS: &str = "offline_pos";
 const TIME_POLICY_STRICT_LWW: &str = "strict_lww";
+const JOURNAL_POLICY_PREFIX: &str = "journal_policy=";
+const JOURNAL_POLICY_REQUIRED: &str = "required";
+const JOURNAL_POLICY_FORBIDDEN: &str = "forbidden";
 const TENANT_MAX_AGE_PREFIX: &str = "max_age_secs=";
 const TENANT_ROLLBACK_PREFIX: &str = "rollback_secs=";
 const STEP_UP_YES: &str = "yes";
@@ -93,6 +96,7 @@ pub struct WorkerConfig {
     pub default_offline_policy: OfflinePolicy,
     pub tenant_offline_policies: BTreeMap<[u8; ID_LEN], OfflinePolicy>,
     pub event_time_policies: BTreeMap<String, TimePolicy>,
+    pub event_journal_policies: BTreeMap<String, JournalPolicy>,
     pub tenants: Vec<TenantEntry>,
     pub event_types: Vec<EventTypeEntry>,
 }
@@ -113,6 +117,15 @@ impl WorkerConfig {
             .copied()
             .unwrap_or(TimePolicy::OfflinePos)
     }
+
+    /// Returns the `JournalPolicy` for `event_type`, defaulting to `JournalPolicy::Required`
+    /// (ADR-0120): a type without the token keeps today's strict behaviour.
+    pub fn journal_policy_for(&self, event_type: &str) -> JournalPolicy {
+        self.event_journal_policies
+            .get(event_type)
+            .copied()
+            .unwrap_or(JournalPolicy::Required)
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +142,7 @@ struct Builder {
     tenant_overrides: BTreeMap<[u8; ID_LEN], TenantOverrideRaw>,
     event_types: Vec<EventTypeEntry>,
     event_time_policies: BTreeMap<String, TimePolicy>,
+    event_journal_policies: BTreeMap<String, JournalPolicy>,
 }
 
 impl Builder {
@@ -149,7 +163,7 @@ impl Builder {
     }
 
     fn add_event_type(&mut self, line: usize, value: &str) -> Result<(), ConfigError> {
-        let (entry, time_policy) = parse_event_type(line, value)?;
+        let (entry, time_policy, journal_policy) = parse_event_type(line, value)?;
         if self
             .event_types
             .iter()
@@ -159,6 +173,10 @@ impl Builder {
         }
         if let Some(policy) = time_policy {
             self.event_time_policies.insert(entry.name.clone(), policy);
+        }
+        if let Some(policy) = journal_policy {
+            self.event_journal_policies
+                .insert(entry.name.clone(), policy);
         }
         self.event_types.push(entry);
         Ok(())
@@ -215,6 +233,7 @@ impl Builder {
             default_offline_policy,
             tenant_offline_policies,
             event_time_policies: self.event_time_policies,
+            event_journal_policies: self.event_journal_policies,
             tenants: self.tenants,
             event_types: self.event_types,
         })
@@ -408,7 +427,7 @@ fn parse_tenant(
 fn parse_event_type(
     line: usize,
     value: &str,
-) -> Result<(EventTypeEntry, Option<TimePolicy>), ConfigError> {
+) -> Result<(EventTypeEntry, Option<TimePolicy>, Option<JournalPolicy>), ConfigError> {
     let invalid = || ConfigError::InvalidEventType { line };
     let mut parts = value.split_whitespace();
     let name = parts.next().ok_or_else(invalid)?;
@@ -423,16 +442,7 @@ fn parse_event_type(
         .next()
         .and_then(|part| part.strip_prefix(STEP_UP_PREFIX))
         .ok_or_else(invalid)?;
-    let time_policy = match parts.next() {
-        None => None,
-        Some(token) => {
-            if parts.next().is_some() {
-                return Err(invalid());
-            }
-            let raw = token.strip_prefix(TIME_POLICY_PREFIX).ok_or_else(invalid)?;
-            Some(parse_time_policy(raw).ok_or_else(invalid)?)
-        }
-    };
+    let (time_policy, journal_policy) = parse_optional_policies(parts).ok_or_else(invalid)?;
     Ok((
         EventTypeEntry {
             name: name.to_owned(),
@@ -440,7 +450,40 @@ fn parse_event_type(
             step_up: parse_step_up(step_up_text).ok_or_else(invalid)?,
         },
         time_policy,
+        journal_policy,
     ))
+}
+
+/// Optional `time_policy=` and `journal_policy=` tokens, in any order, each at most once.
+/// Any other token, a repeated token, or an unknown value makes the line invalid.
+fn parse_optional_policies<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+) -> Option<(Option<TimePolicy>, Option<JournalPolicy>)> {
+    let mut time = None;
+    let mut journal = None;
+    for token in tokens {
+        if let Some(raw) = token.strip_prefix(TIME_POLICY_PREFIX) {
+            if time.is_some() {
+                return None;
+            }
+            time = Some(parse_time_policy(raw)?);
+            continue;
+        }
+        let raw = token.strip_prefix(JOURNAL_POLICY_PREFIX)?;
+        if journal.is_some() {
+            return None;
+        }
+        journal = Some(parse_journal_policy(raw)?);
+    }
+    Some((time, journal))
+}
+
+fn parse_journal_policy(text: &str) -> Option<JournalPolicy> {
+    match text {
+        JOURNAL_POLICY_REQUIRED => Some(JournalPolicy::Required),
+        JOURNAL_POLICY_FORBIDDEN => Some(JournalPolicy::Forbidden),
+        _ => None,
+    }
 }
 
 fn parse_time_policy(text: &str) -> Option<TimePolicy> {

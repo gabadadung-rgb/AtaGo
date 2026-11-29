@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use atago_core::error::DomainError;
-use atago_core::type_registry::{StepUpPolicy, TimePolicy, TypeRegistry};
+use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
 
 use crate::config_error::ConfigError;
 use crate::constants::POLL_INTERVAL_MS;
@@ -30,7 +30,12 @@ pub fn build_type_registry(config: &WorkerConfig) -> Result<TypeRegistry, Config
     }
     let mut registry = TypeRegistry::new();
     for entry in &config.event_types {
-        register_entry(&mut registry, entry, config.time_policy_for(&entry.name))?;
+        register_entry(
+            &mut registry,
+            entry,
+            config.time_policy_for(&entry.name),
+            config.journal_policy_for(&entry.name),
+        )?;
     }
     Ok(registry)
 }
@@ -39,6 +44,7 @@ fn register_entry(
     registry: &mut TypeRegistry,
     entry: &EventTypeEntry,
     time_policy: TimePolicy,
+    journal_policy: JournalPolicy,
 ) -> Result<(), ConfigError> {
     if entry.schemas.is_empty()
         || entry
@@ -54,7 +60,13 @@ fn register_entry(
         StepUpPolicy::NotRequired
     };
     registry
-        .register_with_policies(&entry.name, &entry.schemas, policy, time_policy)
+        .register_with_all_policies(
+            &entry.name,
+            &entry.schemas,
+            policy,
+            time_policy,
+            journal_policy,
+        )
         .map_err(map_registry_error)
 }
 

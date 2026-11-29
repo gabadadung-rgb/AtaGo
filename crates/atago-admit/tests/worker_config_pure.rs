@@ -74,6 +74,7 @@ fn expected_config() -> WorkerConfig {
         default_offline_policy: OfflinePolicy::default(),
         tenant_offline_policies: BTreeMap::new(),
         event_time_policies: BTreeMap::new(),
+        event_journal_policies: BTreeMap::new(),
         tenants: vec![TenantEntry {
             tenant_id: [TENANT_BYTE; ID_LEN],
             session_id: [SESSION_BYTE; ID_LEN],

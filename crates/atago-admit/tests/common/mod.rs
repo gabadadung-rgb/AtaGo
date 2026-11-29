@@ -89,6 +89,7 @@ pub fn new_head(inbox: &InboxRow) -> Hash32 {
 
 pub fn ledger_event<'a>(inbox: &'a InboxRow, rows: &'a [JournalRow]) -> AdmittedEvent<'a> {
     AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox,
         new_device_head: Some(new_head(inbox)),

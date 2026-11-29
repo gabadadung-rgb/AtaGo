@@ -29,6 +29,7 @@ fn park(
     let inbox = inbox_row(t, 1);
     let rows: Vec<JournalRow> = Vec::new();
     let event = atago_admit::apply::AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &inbox,
         new_device_head: Some(new_head(&inbox)),

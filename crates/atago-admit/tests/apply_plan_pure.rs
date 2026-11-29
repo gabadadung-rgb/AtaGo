@@ -109,7 +109,11 @@ fn outcome_of(decision: Decision) -> AdmitOutcome {
 }
 
 fn plan_of(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, Box<dyn std::error::Error>> {
-    match plan_disposition(outcome_of(decision), inbox)? {
+    match plan_disposition(
+        outcome_of(decision),
+        inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
+    )? {
         Disposition::Apply(plan) => Ok(plan),
         Disposition::Reject(code) => Err(format!("expected a plan, got Reject({code:?})").into()),
     }
@@ -121,7 +125,11 @@ fn plan_of(decision: Decision, inbox: &InboxRow) -> Result<ApplyPlan, Box<dyn st
 fn every_reject_code_gives_a_reject_and_no_plan() -> TestResult {
     let inbox = inbox_with(payload(None, true)?);
     for code in RejectCode::ALL {
-        let disposition = plan_disposition(outcome_of(Decision::Reject(code)), &inbox)?;
+        let disposition = plan_disposition(
+            outcome_of(Decision::Reject(code)),
+            &inbox,
+            &atago_core::type_registry::TypeRegistry::new(),
+        )?;
         assert_eq!(disposition, Disposition::Reject(code));
     }
     Ok(())
@@ -130,8 +138,11 @@ fn every_reject_code_gives_a_reject_and_no_plan() -> TestResult {
 #[test]
 fn a_reject_does_not_need_a_readable_payload() -> TestResult {
     let inbox = inbox_with(vec![0xFF, 0x00]);
-    let disposition =
-        plan_disposition(outcome_of(Decision::Reject(RejectCode::Malformed)), &inbox)?;
+    let disposition = plan_disposition(
+        outcome_of(Decision::Reject(RejectCode::Malformed)),
+        &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
+    )?;
     assert_eq!(disposition, Disposition::Reject(RejectCode::Malformed));
     Ok(())
 }
@@ -226,7 +237,11 @@ fn pending_causal_keeps_the_parent_and_no_rows() -> TestResult {
 #[test]
 fn pending_causal_without_a_parent_is_inconsistent() -> TestResult {
     let inbox = inbox_with(payload(None, false)?);
-    let result = plan_disposition(outcome_of(Decision::PendingCausal), &inbox);
+    let result = plan_disposition(
+        outcome_of(Decision::PendingCausal),
+        &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
+    );
     assert_eq!(result, Err(WorkerError::AdmissionInconsistent));
     Ok(())
 }
@@ -275,7 +290,11 @@ fn a_decision_to_apply_with_an_unreadable_payload_is_inconsistent() {
         Decision::Quarantine,
     ] {
         assert_eq!(
-            plan_disposition(outcome_of(decision), &inbox),
+            plan_disposition(
+                outcome_of(decision),
+                &inbox,
+                &atago_core::type_registry::TypeRegistry::new()
+            ),
             Err(WorkerError::AdmissionInconsistent),
             "{decision:?}"
         );
@@ -286,7 +305,11 @@ fn a_decision_to_apply_with_an_unreadable_payload_is_inconsistent() {
 fn admit_ledger_with_an_unreadable_reversal_of_is_inconsistent() -> TestResult {
     let inbox = inbox_with(payload(Some(&PARENT[..15]), false)?);
     assert_eq!(
-        plan_disposition(outcome_of(Decision::AdmitLedger), &inbox),
+        plan_disposition(
+            outcome_of(Decision::AdmitLedger),
+            &inbox,
+            &atago_core::type_registry::TypeRegistry::new()
+        ),
         Err(WorkerError::AdmissionInconsistent)
     );
     Ok(())
@@ -308,7 +331,11 @@ fn admit_ledger_with_unbalanced_rows_is_inconsistent() -> TestResult {
     ]);
     let inbox = inbox_with(encode(&root)?);
     assert_eq!(
-        plan_disposition(outcome_of(Decision::AdmitLedger), &inbox),
+        plan_disposition(
+            outcome_of(Decision::AdmitLedger),
+            &inbox,
+            &atago_core::type_registry::TypeRegistry::new()
+        ),
         Err(WorkerError::AdmissionInconsistent)
     );
     Ok(())
@@ -339,6 +366,7 @@ fn quarantine_maps_rollback_and_offline_window_reasons() -> TestResult {
             quarantine_reason: Some(CoreQuarantineReason::ClockRollbackSuspected),
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     assert_eq!(
         match rollback {
@@ -354,6 +382,7 @@ fn quarantine_maps_rollback_and_offline_window_reasons() -> TestResult {
             quarantine_reason: Some(CoreQuarantineReason::OfflineWindowExceeded),
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     assert_eq!(
         match offline {
@@ -375,6 +404,7 @@ fn missing_or_unexpected_quarantine_reason_is_inconsistent() -> TestResult {
                 quarantine_reason: None,
             },
             &inbox,
+            &atago_core::type_registry::TypeRegistry::new(),
         ),
         Err(WorkerError::AdmissionInconsistent)
     );
@@ -385,6 +415,7 @@ fn missing_or_unexpected_quarantine_reason_is_inconsistent() -> TestResult {
                 quarantine_reason: Some(CoreQuarantineReason::OfflineWindowExceeded),
             },
             &inbox,
+            &atago_core::type_registry::TypeRegistry::new(),
         ),
         Err(WorkerError::AdmissionInconsistent)
     );

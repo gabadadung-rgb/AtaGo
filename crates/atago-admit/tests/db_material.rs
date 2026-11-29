@@ -326,6 +326,7 @@ fn applied_to_ledger(
     rows: &[JournalRow],
 ) -> TestResult {
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox,
         new_device_head: Some(Hash32::from_bytes([inbox.event_id[15]; 32])),

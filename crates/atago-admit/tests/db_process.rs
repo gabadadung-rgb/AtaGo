@@ -579,6 +579,7 @@ fn c1_replay_is_already_applied_and_head_unchanged() -> TestResult {
             quarantine_reason: None,
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
@@ -658,6 +659,7 @@ fn r91_replay_keeps_head_idempotent() -> TestResult {
             quarantine_reason: None,
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
@@ -921,6 +923,7 @@ fn r91_replay_after_manual_shift_does_not_regress_head() -> TestResult {
             quarantine_reason: None,
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
@@ -978,6 +981,7 @@ fn quarantine_replay_after_manual_shift_does_not_regress_head() -> TestResult {
             quarantine_reason: Some(CoreQuarantineReason::RevokedOrStaleDevice),
         },
         &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )?;
     let plan = match disposition {
         Disposition::Apply(p) => p,
@@ -1165,6 +1169,7 @@ impl SealSigner for RacingSigner {
 /// sees head zero.
 fn rival_event<'a>(inbox: &'a InboxRow, rows: &'a [JournalRow]) -> AdmittedEvent<'a> {
     AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox,
         new_device_head: Some(Hash32::ZERO),
@@ -1212,6 +1217,7 @@ fn c1_journal_rows(inbox: &InboxRow) -> Result<Vec<JournalRow>, Box<dyn std::err
             quarantine_reason: None,
         },
         inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
     )? {
         Disposition::Apply(plan) => Ok(plan.as_admitted(inbox).rows.to_vec()),
         _ => Err("expected an Apply plan".into()),

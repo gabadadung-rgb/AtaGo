@@ -9,6 +9,7 @@ use atago_core::journal_rows::{extract_journal_rows, JournalRow};
 use atago_core::payload_shape::decode_payload;
 use atago_core::preimage::device_preimage;
 use atago_core::reversal_check::extract_reversal_parent;
+use atago_core::type_registry::{JournalPolicy, TypeRegistry};
 
 use crate::apply::{AdmittedEvent, QuarantineReason};
 use crate::error::WorkerError;
@@ -26,6 +27,8 @@ pub struct ApplyPlan {
     pub quarantine_reason: Option<QuarantineReason>,
     /// Filled only for `AdmitLedger`.
     pub rows: Vec<JournalRow>,
+    /// From the type registry (ADR-0120). Never derived from `rows`.
+    pub journal_policy: JournalPolicy,
 }
 
 impl ApplyPlan {
@@ -38,6 +41,7 @@ impl ApplyPlan {
             reversal_of: self.reversal_of,
             quarantine_reason: self.quarantine_reason,
             rows: &self.rows,
+            journal_policy: self.journal_policy,
         }
     }
 }
@@ -98,10 +102,11 @@ fn resolve_quarantine_reason(
 fn plan_apply(
     outcome: AdmitOutcome,
     inbox: &InboxRow,
+    registry: &TypeRegistry,
     compute_head: bool,
 ) -> Result<ApplyPlan, WorkerError> {
     let quarantine_reason = resolve_quarantine_reason(outcome)?;
-    let (root, _view) = decode_payload(&inbox.payload).map_err(|_| inconsistent())?;
+    let (root, view) = decode_payload(&inbox.payload).map_err(|_| inconsistent())?;
     Ok(ApplyPlan {
         decision: outcome.decision,
         new_device_head: if compute_head {
@@ -112,6 +117,7 @@ fn plan_apply(
         reversal_of: reversal_for(outcome.decision, &root)?,
         quarantine_reason,
         rows: rows_for(outcome.decision, &root)?,
+        journal_policy: registry.journal_policy(view.event_type),
     })
 }
 
@@ -119,21 +125,24 @@ fn plan_apply(
 pub fn plan_disposition(
     outcome: AdmitOutcome,
     inbox: &InboxRow,
+    registry: &TypeRegistry,
 ) -> Result<Disposition, WorkerError> {
-    plan_disposition_with_head(outcome, inbox, true)
+    plan_disposition_with_head(outcome, inbox, registry, true)
 }
 
 /// Pending-causal reprocess path (ADR-0078). `new_device_head` is always `None`.
 pub fn plan_disposition_for_reprocess(
     outcome: AdmitOutcome,
     inbox: &InboxRow,
+    registry: &TypeRegistry,
 ) -> Result<Disposition, WorkerError> {
-    plan_disposition_with_head(outcome, inbox, false)
+    plan_disposition_with_head(outcome, inbox, registry, false)
 }
 
 fn plan_disposition_with_head(
     outcome: AdmitOutcome,
     inbox: &InboxRow,
+    registry: &TypeRegistry,
     compute_head: bool,
 ) -> Result<Disposition, WorkerError> {
     match outcome.decision {
@@ -143,7 +152,7 @@ fn plan_disposition_with_head(
             }
             Ok(Disposition::Reject(code))
         }
-        _ => plan_apply(outcome, inbox, compute_head).map(Disposition::Apply),
+        _ => plan_apply(outcome, inbox, registry, compute_head).map(Disposition::Apply),
     }
 }
 
@@ -162,17 +171,8 @@ pub fn plan_as_quarantine(
         reversal_of: plan.reversal_of,
         quarantine_reason: Some(reason),
         rows: Vec::new(),
+        journal_policy: plan.journal_policy,
     })
-}
-
-/// Converts an `ADMIT_LEDGER` plan with empty journal rows into a permanent `QUARANTINE` plan
-/// with reason `NO_JOURNAL_ROWS` before requesting a process seal or touching PostgreSQL
-/// (ADR-0114). Non-empty ledger plans and other decisions pass through unchanged.
-pub fn normalize_empty_ledger_plan(plan: &ApplyPlan) -> Result<ApplyPlan, WorkerError> {
-    if plan.decision == Decision::AdmitLedger && plan.rows.is_empty() {
-        return plan_as_quarantine(plan, QuarantineReason::NoJournalRows);
-    }
-    Ok(plan.clone())
 }
 
 /// Converts a `PENDING_CAUSAL` plan into a `QUARANTINE` plan (for example with reason
@@ -191,5 +191,6 @@ pub fn plan_pending_as_quarantine(
         reversal_of: plan.reversal_of,
         quarantine_reason: Some(reason),
         rows: Vec::new(),
+        journal_policy: plan.journal_policy,
     })
 }

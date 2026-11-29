@@ -301,6 +301,7 @@ fn pending_and_quarantine_are_sealed_with_zero_hashes_and_leave_the_head() -> Te
 
     let pending_inbox = inbox_row(t, 1);
     let pending = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &pending_inbox,
         new_device_head: Some(new_head(&pending_inbox)),
@@ -313,6 +314,7 @@ fn pending_and_quarantine_are_sealed_with_zero_hashes_and_leave_the_head() -> Te
 
     let held_inbox = inbox_row(t, 2);
     let held = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &held_inbox,
         new_device_head: Some(new_head(&held_inbox)),

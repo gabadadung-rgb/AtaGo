@@ -122,6 +122,7 @@ fn plan_pending_as_quarantine_converts_pending_and_refuses_non_pending() -> Test
     let head = Hash32::from_bytes([0x44; 32]);
     let parent = EventId::from_bytes([0x55; 16]);
     let pending_plan = ApplyPlan {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         new_device_head: Some(head),
         reversal_of: Some(parent),
@@ -141,6 +142,7 @@ fn plan_pending_as_quarantine_converts_pending_and_refuses_non_pending() -> Test
     assert!(converted.rows.is_empty());
 
     let ledger_plan = ApplyPlan {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         new_device_head: Some(head),
         reversal_of: None,

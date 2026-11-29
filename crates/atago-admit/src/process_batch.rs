@@ -12,14 +12,12 @@ use postgres::Client;
 use crate::admit_input::{build_admit_input, AdmitContext};
 use crate::admit_material::{gather_material, AdmitMaterial};
 use crate::apply::QuarantineReason;
-use crate::apply_plan::{
-    normalize_empty_ledger_plan, plan_disposition, plan_pending_as_quarantine, ApplyPlan,
-    Disposition,
-};
+use crate::apply_plan::{plan_disposition, plan_pending_as_quarantine, ApplyPlan, Disposition};
 use crate::batch_ports::{RejectLog, ServerClock};
 use crate::constants::stale_before_micros;
 use crate::error::WorkerError;
 use crate::inbox::{claim_batch, mark_processed, mark_reject_processed, InboxRow, MarkOutcome};
+use crate::journal_plan::normalize_journal_plan;
 use crate::lookup_event::read_event_already_recorded;
 use crate::owner_keys::TrustedOwnerKeys;
 use crate::pending_alarm::{read_pending_stats, PendingStats};
@@ -205,7 +203,7 @@ fn decide_and_finish(
         offline_policy: deps.offline_policy,
     };
     let outcome = admit_with_outcome(&build_admit_input(row, &material, &ctx));
-    let disposition = match plan_disposition(outcome, row) {
+    let disposition = match plan_disposition(outcome, row, deps.registry) {
         Ok(d) => d,
         Err(error) => return stuck_or_fatal(error),
     };
@@ -324,7 +322,7 @@ fn finish_apply(
             return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent))
         }
     };
-    let Ok(normalized) = normalize_empty_ledger_plan(raw_plan) else {
+    let Ok(normalized) = normalize_journal_plan(raw_plan) else {
         return Ok(EventResult::Stuck(StuckReason::AdmissionInconsistent));
     };
     let plan = match enforce_pending_capacity(client, session, deps, &normalized) {

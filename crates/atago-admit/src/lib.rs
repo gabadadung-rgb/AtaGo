@@ -27,6 +27,7 @@ pub mod error;
 pub mod file_owner_keys;
 pub mod http_response;
 pub mod inbox;
+pub mod journal_plan;
 pub mod lookup_actor;
 pub mod lookup_cert;
 pub mod lookup_device;

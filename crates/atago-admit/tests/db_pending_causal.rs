@@ -490,6 +490,7 @@ fn seed_ledger_event(
     let current = device_head_hash(admin)?;
     let head = Hash32::try_from_slice(&current).map_err(|_| "device head is not 32 bytes")?;
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox: &inbox,
         new_device_head: Some(head),
@@ -737,6 +738,7 @@ fn a_new_pending_with_a_null_head_is_refused() -> TestResult {
     let inbox = r91_inbox()?;
     let rows: Vec<JournalRow> = Vec::new();
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &inbox,
         new_device_head: None,
@@ -764,6 +766,7 @@ fn a_ledger_event_with_a_null_head_and_no_pending_row_is_refused() -> TestResult
     let inbox = synthetic_inbox(unique_id(0xEB, 0xB1, 0xD1, 0))?;
     let rows = journal_rows(8)?;
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox: &inbox,
         new_device_head: None,
@@ -791,6 +794,7 @@ fn a_quarantine_with_a_null_head_and_no_pending_row_is_refused() -> TestResult {
     let inbox = synthetic_inbox(unique_id(0xEB, 0xB1, 0xD2, 0))?;
     let rows: Vec<JournalRow> = Vec::new();
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &inbox,
         new_device_head: None,

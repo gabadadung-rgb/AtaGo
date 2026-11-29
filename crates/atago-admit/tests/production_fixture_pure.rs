@@ -130,7 +130,11 @@ fn c1_fixture_reaches_admit_ledger_through_real_admit() -> TestResult {
     let outcome = admit_with_outcome(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(outcome.decision, Decision::AdmitLedger);
 
-    let plan = match plan_disposition(outcome, &inbox)? {
+    let plan = match plan_disposition(
+        outcome,
+        &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
+    )? {
         Disposition::Apply(plan) => plan,
         Disposition::Reject(code) => return Err(format!("unexpected Reject({code:?})").into()),
     };
@@ -179,7 +183,11 @@ fn r91_fixture_without_parent_is_pending_causal() -> TestResult {
     let outcome = admit_with_outcome(&build_admit_input(&inbox, &material, &ctx));
     assert_eq!(outcome.decision, Decision::PendingCausal);
 
-    let plan = match plan_disposition(outcome, &inbox)? {
+    let plan = match plan_disposition(
+        outcome,
+        &inbox,
+        &atago_core::type_registry::TypeRegistry::new(),
+    )? {
         Disposition::Apply(plan) => plan,
         Disposition::Reject(code) => return Err(format!("unexpected Reject({code:?})").into()),
     };

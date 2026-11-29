@@ -4,9 +4,10 @@
 use atago_admit::apply::{
     QuarantineReason, QUARANTINE_REASON_ENTRY_ID_COLLISION, QUARANTINE_REASON_NO_JOURNAL_ROWS,
 };
-use atago_admit::apply_plan::{normalize_empty_ledger_plan, ApplyPlan, Disposition};
+use atago_admit::apply_plan::{ApplyPlan, Disposition};
 use atago_admit::error::WorkerError;
 use atago_admit::inbox::MarkOutcome;
+use atago_admit::journal_plan::normalize_journal_plan;
 use atago_admit::outcome::{ApplyFailure, ApplyOutcome, InvalidEvent};
 use atago_admit::process_event::{
     completion_from_apply, is_batch_fatal, Completion, EventResult, StuckReason,
@@ -48,6 +49,7 @@ fn two_rows() -> Vec<JournalRow> {
 
 fn plan(decision: Decision, rows: Vec<JournalRow>) -> ApplyPlan {
     ApplyPlan {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision,
         new_device_head: Some(Hash32::from_bytes([0x55; 32])),
         reversal_of: if matches!(decision, Decision::PendingCausal) {
@@ -294,7 +296,7 @@ fn worker_error_becomes_apply() {
 #[test]
 fn empty_admit_ledger_plan_becomes_no_journal_rows_quarantine() {
     let original = empty_ledger_plan();
-    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    let normalized = normalize_journal_plan(&original).expect("valid ledger plan");
     assert_eq!(normalized.decision, Decision::Quarantine);
     assert_eq!(
         normalized.quarantine_reason,
@@ -316,14 +318,14 @@ fn empty_admit_ledger_plan_becomes_no_journal_rows_quarantine() {
 #[test]
 fn non_empty_admit_ledger_plan_is_unchanged() {
     let original = plan(Decision::AdmitLedger, two_rows());
-    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    let normalized = normalize_journal_plan(&original).expect("valid ledger plan");
     assert_eq!(normalized, original);
 }
 
 #[test]
 fn single_row_admit_ledger_plan_is_unchanged_and_left_to_db() {
     let original = plan(Decision::AdmitLedger, vec![one_row()]);
-    let normalized = normalize_empty_ledger_plan(&original).expect("valid ledger plan");
+    let normalized = normalize_journal_plan(&original).expect("valid ledger plan");
     assert_eq!(normalized, original);
 }
 
@@ -331,12 +333,12 @@ fn single_row_admit_ledger_plan_is_unchanged_and_left_to_db() {
 fn pending_and_quarantine_plans_pass_through_normalize() {
     let pending = plan(Decision::PendingCausal, Vec::new());
     assert_eq!(
-        normalize_empty_ledger_plan(&pending).expect("pending plan"),
+        normalize_journal_plan(&pending).expect("pending plan"),
         pending
     );
     let quarantine = plan(Decision::Quarantine, Vec::new());
     assert_eq!(
-        normalize_empty_ledger_plan(&quarantine).expect("quarantine plan"),
+        normalize_journal_plan(&quarantine).expect("quarantine plan"),
         quarantine
     );
 }

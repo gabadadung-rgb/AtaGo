@@ -36,6 +36,7 @@ fn event<'a>(
     reason: Option<QuarantineReason>,
 ) -> AdmittedEvent<'a> {
     AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision,
         inbox: row,
         new_device_head: Some(Hash32::ZERO),

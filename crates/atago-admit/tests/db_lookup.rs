@@ -317,6 +317,7 @@ fn applied_to_ledger(
     rows: &[JournalRow],
 ) -> TestResult {
     let event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::AdmitLedger,
         inbox,
         new_device_head: Some(Hash32::from_bytes([inbox.event_id[15]; 32])),
@@ -554,6 +555,7 @@ fn parent_only_quarantined_or_only_pending_is_not_found() -> TestResult {
 
     let held = inbox_row(t, 1);
     let quarantined = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &held,
         new_device_head: Some(Hash32::from_bytes([1; 32])),
@@ -568,6 +570,7 @@ fn parent_only_quarantined_or_only_pending_is_not_found() -> TestResult {
 
     let waiting = inbox_row(t, 2);
     let pending = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &waiting,
         new_device_head: Some(Hash32::from_bytes([2; 32])),
@@ -738,6 +741,7 @@ fn event_pending_is_recorded_and_reading_writes_nothing() -> TestResult {
     let mut worker = connect_worker()?;
     let waiting = inbox_row(t, 1);
     let pending = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &waiting,
         new_device_head: Some(Hash32::from_bytes([1; 32])),
@@ -769,6 +773,7 @@ fn event_quarantined_is_recorded_and_reading_writes_nothing() -> TestResult {
     let mut worker = connect_worker()?;
     let held = inbox_row(t, 1);
     let quarantined = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &held,
         new_device_head: Some(Hash32::from_bytes([1; 32])),
@@ -804,6 +809,7 @@ fn absent_event_is_false_even_with_ledger_pending_and_quarantine_rows() -> TestR
 
     let held = inbox_row(t, 2);
     let quarantined = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &held,
         new_device_head: Some(Hash32::from_bytes([2; 32])),
@@ -818,6 +824,7 @@ fn absent_event_is_false_even_with_ledger_pending_and_quarantine_rows() -> TestR
 
     let waiting = inbox_row(t, 3);
     let pending = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &waiting,
         new_device_head: Some(Hash32::from_bytes([3; 32])),
@@ -861,6 +868,7 @@ fn pending_and_quarantined_events_of_another_tenant_are_not_visible() -> TestRes
 
     let waiting = inbox_row(t1, 1);
     let pending = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &waiting,
         new_device_head: Some(Hash32::from_bytes([1; 32])),
@@ -875,6 +883,7 @@ fn pending_and_quarantined_events_of_another_tenant_are_not_visible() -> TestRes
 
     let held = inbox_row(t1, 2);
     let quarantined = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::Quarantine,
         inbox: &held,
         new_device_head: Some(Hash32::from_bytes([2; 32])),

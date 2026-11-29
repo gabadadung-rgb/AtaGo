@@ -10,11 +10,13 @@ use atago_core::ids::{DeviceId, EventId, Hash32};
 use atago_core::journal_rows::JournalRow;
 use atago_core::preimage::chain_preimage;
 use atago_core::seal::seal_preimage;
+use atago_core::type_registry::JournalPolicy;
 
 use crate::chain_head::read_chain_head;
 use crate::entries_json::entries_to_json;
 use crate::error::WorkerError;
 use crate::inbox::InboxRow;
+use crate::journal_plan::journal_policy_label;
 use crate::outcome::{parse_outcome, ApplyFailure, ApplyOutcome, InvalidEvent};
 use crate::pg_error::{map_pg_error, pg_error_class, PgErrorClass};
 use crate::session::VerifiedTx;
@@ -34,6 +36,8 @@ pub const QUARANTINE_REASON_ENTRY_ID_COLLISION: &str = "ENTRY_ID_COLLISION";
 pub const QUARANTINE_REASON_NO_JOURNAL_ROWS: &str = "NO_JOURNAL_ROWS";
 /// `quarantine_reason` text when `PENDING_CAUSAL` reaches `max_pending_per_tenant` (ADR-0118, migration 0018).
 pub const QUARANTINE_REASON_PENDING_CAPACITY: &str = "PENDING_CAPACITY_EXCEEDED";
+/// `quarantine_reason` text when a `Forbidden` journal event carries journal rows (ADR-0120, migration 0019).
+pub const QUARANTINE_REASON_UNEXPECTED_JOURNAL_ROWS: &str = "UNEXPECTED_JOURNAL_ROWS";
 
 /// Why an event goes to quarantine. Unifies `atago-core` admission reasons and worker-level DB conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,7 @@ pub enum QuarantineReason {
     EntryIdCollision,
     NoJournalRows,
     PendingCapacityExceeded,
+    UnexpectedJournalRows,
 }
 
 impl QuarantineReason {
@@ -57,6 +62,7 @@ impl QuarantineReason {
             QuarantineReason::EntryIdCollision => QUARANTINE_REASON_ENTRY_ID_COLLISION,
             QuarantineReason::NoJournalRows => QUARANTINE_REASON_NO_JOURNAL_ROWS,
             QuarantineReason::PendingCapacityExceeded => QUARANTINE_REASON_PENDING_CAPACITY,
+            QuarantineReason::UnexpectedJournalRows => QUARANTINE_REASON_UNEXPECTED_JOURNAL_ROWS,
         }
     }
 }
@@ -93,6 +99,8 @@ pub struct AdmittedEvent<'a> {
     pub quarantine_reason: Option<QuarantineReason>,
     /// Journal rows, used only for `ADMIT_LEDGER`.
     pub rows: &'a [JournalRow],
+    /// Sent as `p_journal_policy`. Taken from the type registry, never from the rows (ADR-0120).
+    pub journal_policy: JournalPolicy,
 }
 
 /// Refuses an event the worker must not send. Pure.
@@ -179,6 +187,7 @@ fn call_apply_admitted(
     let entries: Option<String> =
         matches!(event.decision, Decision::AdmitLedger).then(|| entries_to_json(event.rows));
     let signature: &[u8] = &sealed.signature;
+    let policy: &str = journal_policy_label(event.journal_policy);
 
     let row = tx
         .transaction()
@@ -187,7 +196,7 @@ fn call_apply_admitted(
                 encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
                 encode($3::bytea, 'hex')::uuid, $4::text, $5::bytea, $6::bytea, $7::bytea, \
                 $8::bigint, $9::bytea, encode($10::bytea, 'hex')::uuid, $11::text, \
-                $12::text::jsonb, $13::text, $14::bytea)",
+                $12::text::jsonb, $13::text, $14::bytea, $15::text)",
             &[
                 &tenant,
                 &device,
@@ -203,6 +212,7 @@ fn call_apply_admitted(
                 &entries,
                 &sealed.key_id,
                 &signature,
+                &policy,
             ],
         )
         .map_err(|error| failure_from_pg(&error))?;

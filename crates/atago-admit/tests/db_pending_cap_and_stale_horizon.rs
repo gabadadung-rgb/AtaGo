@@ -476,6 +476,7 @@ fn worker_cap_quarantines_overflow_and_sql_hard_cap_blocks_above_10000() -> Test
     overflow_inbox.device_id = device;
     let empty_rows: Vec<JournalRow> = Vec::new();
     let overflow_event = AdmittedEvent {
+        journal_policy: atago_core::type_registry::JournalPolicy::Required,
         decision: Decision::PendingCausal,
         inbox: &overflow_inbox,
         new_device_head: Some(common::new_head(&overflow_inbox)),

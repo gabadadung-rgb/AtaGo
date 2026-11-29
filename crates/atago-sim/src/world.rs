@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use atago_admit::apply::QuarantineReason;
 use atago_admit::apply_plan::{
-    normalize_empty_ledger_plan, plan_as_quarantine, plan_disposition,
-    plan_disposition_for_reprocess, ApplyPlan, Disposition,
+    plan_as_quarantine, plan_disposition, plan_disposition_for_reprocess, ApplyPlan, Disposition,
 };
 use atago_admit::constants::{
     depth_allowed, MAX_QUARANTINE_RELEASES_PER_ROUND, SWEEP_LIMIT, SWEEP_RETRY_AFTER_MICROS,
 };
+use atago_admit::journal_plan::normalize_journal_plan;
 use atago_admit::unique::{
     classify_unique_violation, retry_allowed, UniqueViolationKind, CONSTRAINT_CHAIN_FORK,
     CONSTRAINT_DUPLICATE_REVERSAL, CONSTRAINT_ENTRY_ID, CONSTRAINT_EVENT_PK,
@@ -522,9 +522,9 @@ impl SimWorld {
             },
         );
         let inbox_row = env.to_inbox_row();
-        let plan = match plan_disposition(outcome, &inbox_row)? {
+        let plan = match plan_disposition(outcome, &inbox_row, &self.registry)? {
             Disposition::Reject(code) => return Ok(Err(code)),
-            Disposition::Apply(p) => normalize_empty_ledger_plan(&p)?,
+            Disposition::Apply(p) => normalize_journal_plan(&p)?,
         };
         let prev_event_hash = self.chain_head;
         let (event_hash, seal_sig) = self.seal_plan(&env, &plan, prev_event_hash)?;
@@ -869,9 +869,9 @@ impl SimWorld {
             },
         );
         let inbox_row = row.envelope.to_inbox_row();
-        let plan = match plan_disposition_for_reprocess(outcome, &inbox_row)? {
+        let plan = match plan_disposition_for_reprocess(outcome, &inbox_row, &self.registry)? {
             Disposition::Reject(_) => return Ok(()),
-            Disposition::Apply(p) => normalize_empty_ledger_plan(&p)?,
+            Disposition::Apply(p) => normalize_journal_plan(&p)?,
         };
         if plan.decision == Decision::PendingCausal {
             if let Some(entry) = self.pending.get_mut(&child_key) {
@@ -1087,9 +1087,9 @@ impl SimWorld {
 
         let outcome = self.evaluate_quarantine_release_admit(&qrow.envelope);
         let inbox_row = qrow.envelope.to_inbox_row();
-        let mut plan = match plan_disposition_for_reprocess(outcome, &inbox_row)? {
+        let mut plan = match plan_disposition_for_reprocess(outcome, &inbox_row, &self.registry)? {
             Disposition::Reject(code) => return Err(SimError::Reject(code)),
-            Disposition::Apply(p) => normalize_empty_ledger_plan(&p)?,
+            Disposition::Apply(p) => normalize_journal_plan(&p)?,
         };
         if plan.decision != Decision::AdmitLedger {
             return Err(SimError::Invariant(format!(

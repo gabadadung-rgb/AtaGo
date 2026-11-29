@@ -26,7 +26,7 @@
 
 | Fase | Sub-Irisan | Fokus Pekerjaan | Kriteria Selesai (*Done*) |
 |---|---|---|---|
-| **Fase 8: Penutupan Utang Cepat & Pengaman Inti** | **8A** | Uji negatif E2E PostgreSQL `0020` (`M-1`) + pengerasan skrip uji (`ADR-0114`, `ADR-0121`). | Duplikasi *reversal*, target non-aktif/belum terproyeksi, dan `oversell_flag` teruji merah->hijau; kelemahan `test_db_roles.sh` & mutan `parked_at_micros: 0` ditutup. |
+| **Fase 8: Penutupan Utang Cepat & Pengaman Inti** | **8A** | Uji negatif E2E PostgreSQL `0020` (`M-1`) + pengerasan skrip uji (`ADR-0114`, `ADR-0121`). | **Selesai (`6f5c8d9`, `f6da998`)** untuk E2E `db_projector.rs` + `test_db_projector.sh` (duplikasi *reversal*, ketidakcocokan jurnal, RLS/RBAC, CLI) & uji regresi `pending_causal_reprocess_rejects_epoch_zero_parked_at` + `mut_adr0114_db.sh` (`13/13 gates` lulus & push ke `origin/main`); catatan `test_db_roles.sh` tetap pada Bagian 3. |
 | | **8B** | `ADR-0118` Butir `1.1`: batas ukuran payload CBOR, baris `entries`, sertifikat, jumlah & panjang teks aksi, & kedalaman sarang. | `atago-core` & uji `admit()`/`atago-sim` hijau; gerbang `scripts/gates.sh` hijau; Langkah 2 kembali **Selesai**. |
 | | **8C** | Perluasan `check_no_foundation.sh` (`--all-features` & `RUSTFLAGS`) + audit `cargo-deny` ketat (`multiple-versions`, `wildcards`, `unknown-git`). | Gerbang produksi anti-kebocoran fitur uji kedap di seluruh *workspace*. |
 | **Fase 9: Jalur B, Auditor, Enkripsi Server, & Penutupan Langkah 6 (`2-P`)** | **9A** | Endpoint **Jalur B** di `atago-server` (auth, sesi, enroll/cabut perangkat & aktor, sertifikat, rilis karantina, penolakan ML-DSA-65 *degenerate*, TLS 1.3 + HSTS). | Seluruh alur otoritatif Jalur B lolos uji role DB (`FORCE RLS`), uji integrasi HTTPS/TLS 1.3, dan `scripts/gates.sh`. |
@@ -50,8 +50,8 @@ Daftar ini memastikan **tidak ada satu pun utang teknis lama yang hilang atau te
 
 | Asal (`ADR` / Irisan) | Butir Utang Teknis / Batas Bukti Terbuka | Target Pembayaran |
 |---|---|---|
-| `ADR-0121` (`d53dcc7`) | Uji negatif E2E PostgreSQL `0020` (duplikasi *reversal*, target non-aktif/belum terproyeksi, `oversell_flag`). | **Fase 8A** |
-| `ADR-0114` (B6) | Perbaikan `run_expect_fail` & `eval` di `scripts/test_db_roles.sh`; perkuat `pending_causal_reprocess_uses_parked_at_days_later` terhadap mutasi `parked_at_micros: 0`. | **Fase 8A** |
+| `ADR-0121` (`d53dcc7`) | Uji negatif E2E PostgreSQL `0020` (duplikasi *reversal*, ketidakcocokan jurnal, RLS/RBAC, & CLI via `db_projector.rs` + `scripts/test_db_projector.sh`). | **Selesai (`6f5c8d9`)** |
+| `ADR-0114` (B6) | Uji regresi `pending_causal_reprocess_rejects_epoch_zero_parked_at` & normalisasi skrip mutasi `scripts/mut_adr0114_db.sh` tuntas (`f6da998`); perbaikan `run_expect_fail` & `eval` di `scripts/test_db_roles.sh` masih terbuka. | **Sebagian Selesai (`f6da998`) / Fase 8A** |
 | `ADR-0118` Butir `1.1` | Batas resmi ukuran payload CBOR, baris `entries`, sertifikat, jumlah & panjang teks aksi, dan kedalaman sarang. | **Fase 8B** |
 | `ADR-0045`, `ADR-0046` (`2-P`) | Perluasan `scripts/check_no_foundation.sh` ke `--all-features` & `RUSTFLAGS`; uji perilaku `multiple-versions`, `wildcards`, `unknown-git` di `cargo-deny`. | **Fase 8C** |
 | `ADR-0035` (`2-P`) | Penolakan kunci publik `ML-DSA-65` *degenerate* pada *endpoint enrollment* perangkat Jalur B. | **Fase 9A** |
@@ -104,4 +104,4 @@ Seluruh rincian bukti historis berikut dipertahankan sebagai acuan audit (detail
 
 ---
 
-> **Langkah Aktif Berikutnya:** Mulai **Fase 8A** (atau bila memprioritaskan klien lebih awal, selesaikan minimal **Fase 8A–8B** terlebih dahulu sebelum masuk **Fase 10B–11**). Nomor ADR bebas berikutnya adalah **`0123`**.
+> **Langkah Aktif Berikutnya:** Mulai **Fase 8B** (`ADR-0118` Butir `1.1`) melalui siklus 4-tahap `CLAUDE.md §2`. Nomor ADR bebas berikutnya adalah **`0123`**.

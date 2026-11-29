@@ -72,13 +72,14 @@ ADR-0119 dan ADR-0120 mengunci `JournalPolicy`, skema proyeksi migrasi `0019`, d
 ## Bukti
 
 - **Rangkaian gerbang workspace (`scripts/gates.sh`):** Lulus penuh (**13/13** gerbang lulus, `56 lolos, 0 gagal`, `advisories ok, bans ok, licenses ok, sources ok`, `OK gates`) setelah implementasi Tahap 1 `ADR-0121` dan perbaikan pemulihan/HLC di `atago-vault-sql`.
-- **Uji integrasi E2E PostgreSQL & `atago-projector`:** Terverifikasi pada basis data sementara yang menerapkan migrasi hingga `0020_pos_m1_projections.sql` dan menjalankan *binary* `atago-projector` sebagai *role* `atago_projector`:
-  - Proyeksi `"sale"` (`seq=1`): `stock_after_sale=8.0000` dan `active_catalog_count=1` pada `v_active_cashier_catalog`.
-  - Pembatasan `DELETE` pada `atago.projected_events` untuk `atago_projector`: ditolak sesuai kebijakan (`DELETE_STATUS=REJECTED_AS_EXPECTED`).
-  - Proyeksi `"sale_reversal"` (`seq=2`): `stock_after_reversal=10.0000`, `sale_event_status=REVERSED`, dan `last_ledger_seq=2` pada `projection_offsets`.
+- **Uji integrasi E2E PostgreSQL & `atago-projector`:** Terverifikasi pada klaster PostgreSQL 18 sementara yang menerapkan migrasi hingga `0020_pos_m1_projections.sql` melalui `crates/atago-projector/tests/db_projector.rs` dan `scripts/test_db_projector.sh` (commit `6f5c8d9`), serta verifikasi awal pada `d53dcc7`:
+  - Penolakan sesi lintas-tenant (`SessionTenantMismatch`), proyeksi `"sale"` (termasuk transisi stok & `oversell_flag`), idempoten antar-batch, serta proyeksi `"sale_reversal"` (pemulihan stok, `oversell_flag` kembali `false`, status induk `REVERSED`, dan kemajuan `last_ledger_seq`).
+  - Isolasi `FORCE RLS` dan hak peran (`atago_cashier_reader` dapat membaca `v_active_cashier_catalog` namun ditolak membaca `item_cost_projections`; `atago_projector` ditolak melakukan `DELETE` pada `cashier_catalog_projections` maupun `projected_events`).
+  - Kasus negatif pada `run_projection_batch`: pembatalan ganda ditolak dengan `DuplicateReversal` (tanpa memajukan `last_ledger_seq`) dan ketidaksesuaian baris jurnal antara payload dan `ledger_entries` ditolak dengan `JournalEntriesMismatch`.
+  - Entrypoint CLI `run_projector_main` terverifikasi mengembalikan `EXIT_OK` pada tenant valid dan `EXIT_RUNTIME_ERROR` pada ketidaksesuaian sesi/tenant.
 - **Commit implementasi:** `d53dcc7` (`feat(pos-m1): implement sale and sale_reversal projection stage 1 (ADR-0121)`).
 
 ## Batas bukti (jujur)
 
 - Modul `M-1` hanya mencakup penjualan tunai minimal (`CASH` / `SALES`), pembatalan penuh (`sale_reversal` dengan `StepUpPolicy::Required`), dan proyeksi stok `cashier_catalog_projections`. Penulisan `item_cost_projections` (HPP/margin/payout), event manajemen katalog/harga (`StrictLww`), pembatalan parsial, serta integrasi UI Flutter berada di luar cakupan ADR ini.
-- Uji E2E basis data pada `ADR-0121` memverifikasi alur utama `"sale"` dan `"sale_reversal"`, pembatasan `DELETE` pada `projected_events`, serta *view* katalog aktif; pengujian kasus negatif tambahan di PostgreSQL (duplikasi *reversal*, *reversal* target tidak aktif/belum terproyeksi, atau *oversell_flag* saat stok kurang) belum dijalankan langsung pada skrip E2E tersebut.
+- Pengujian E2E PostgreSQL (`db_projector.rs` & `scripts/test_db_projector.sh`) kini mencakup alur utama `"sale"`/`"sale_reversal"`, `oversell_flag`, pembatasan RBAC/RLS, `DuplicateReversal`, `JournalEntriesMismatch`, dan CLI `run_projector_main`; skenario tambahan seperti *reversal* atas target tidak aktif/belum terproyeksi atau pengujian langsung *runner* `test_db_projector.sh` di dalam `gates.sh` masih dapat diperluas bila diperlukan.

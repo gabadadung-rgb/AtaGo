@@ -11,7 +11,8 @@ use crate::clock_drift_check::CertValidityWindow;
 use crate::constants::{
     CAP_CERT_ROOT_KEY_COUNT, CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX,
     ED25519_PUBKEY_LEN, ED25519_SIG_LEN, KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE,
-    KEY_SCHEMA, KEY_TENANT_ID, UUID_LEN,
+    KEY_SCHEMA, KEY_TENANT_ID, MAX_ACTION_NAME_BYTES, MAX_CAPABILITY_ACTIONS,
+    MAX_CAPABILITY_CERT_BYTES, UUID_LEN,
 };
 use crate::decision::RejectCode;
 use crate::error::DomainError;
@@ -145,6 +146,11 @@ fn read_time(entries: Entries<'_, '_>, key: &str) -> Result<i64, RejectCode> {
 fn read_actions(entries: Entries<'_, '_>) -> Result<Vec<String>, RejectCode> {
     match lookup(entries, KEY_ACTIONS) {
         Some(CborValue::TextList(items)) => {
+            if items.len() > MAX_CAPABILITY_ACTIONS
+                || items.iter().any(|item| item.len() > MAX_ACTION_NAME_BYTES)
+            {
+                return Err(FORBIDDEN);
+            }
             Ok(items.iter().map(|item| String::from(*item)).collect())
         }
         _ => Err(FORBIDDEN),
@@ -153,6 +159,9 @@ fn read_actions(entries: Entries<'_, '_>) -> Result<Vec<String>, RejectCode> {
 
 /// Root holds exactly six keys, all present (so no other key can exist), each of the right type.
 fn parse_cert(bytes: &[u8]) -> Result<Cert, RejectCode> {
+    if bytes.len() > MAX_CAPABILITY_CERT_BYTES {
+        return Err(FORBIDDEN);
+    }
     let root = decode_deterministic(bytes).map_err(map_cert_error)?;
     let entries = match &root {
         CborValue::Map(entries) => entries.as_slice(),
@@ -216,7 +225,7 @@ pub fn check_certificate(
     action: &str,
     occurred_at: i64,
 ) -> Result<(), RejectCode> {
-    if cert_input.revoked {
+    if cert_input.revoked || cert_input.bytes.len() > MAX_CAPABILITY_CERT_BYTES {
         return Err(FORBIDDEN);
     }
     verify_signature(cert_input.bytes, cert_input.owner_sig, owner_pub)?;
@@ -250,4 +259,195 @@ pub fn check_capability(
 pub fn cert_window_from_cbor(cert_bytes: &[u8]) -> Result<CertValidityWindow, DomainError> {
     let cert = parse_cert(cert_bytes).map_err(|_| DomainError::MalformedCbor)?;
     CertValidityWindow::new(cert.not_before, cert.not_after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbor::encode;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn sign_cert(key: &SigningKey, cert_bytes: &[u8]) -> [u8; ED25519_SIG_LEN] {
+        let msg = [CAP_CERT_SIGNATURE_PREFIX, cert_bytes].concat();
+        key.sign(&msg).to_bytes()
+    }
+
+    fn cert_input<'a>(
+        bytes: &'a [u8],
+        owner_sig: &'a [u8; ED25519_SIG_LEN],
+    ) -> CertificateInput<'a> {
+        CertificateInput {
+            bytes,
+            owner_sig,
+            revoked: false,
+        }
+    }
+
+    fn encode_cert(
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &[u8; UUID_LEN],
+        actions: &[&str],
+    ) -> Result<Vec<u8>, DomainError> {
+        encode(&CborValue::Map(vec![
+            (KEY_SCHEMA, CborValue::Uint(CAP_CERT_SCHEMA_VERSION)),
+            (KEY_TENANT_ID, CborValue::Bytes(tenant_id)),
+            (KEY_ACTOR_ID, CborValue::Bytes(actor_id)),
+            (KEY_ACTIONS, CborValue::TextList(actions.to_vec())),
+            (KEY_NOT_BEFORE, CborValue::Uint(1)),
+            (KEY_NOT_AFTER, CborValue::Uint(1_000)),
+        ]))
+    }
+
+    fn build_cert_pair_around_limit(
+        tenant: &[u8; UUID_LEN],
+        actor: &[u8; UUID_LEN],
+    ) -> Result<(Vec<u8>, Vec<u8>), DomainError> {
+        let filler = "x".repeat(62);
+        let mut actions = vec!["sale"];
+        actions.resize(63, filler.as_str());
+        let tail_probe = "y".repeat(30);
+        actions.push(tail_probe.as_str());
+        let probe_len = encode_cert(tenant, actor, &actions)?.len();
+        let diff = probe_len.abs_diff(MAX_CAPABILITY_CERT_BYTES);
+        let tail_len = if probe_len > MAX_CAPABILITY_CERT_BYTES {
+            30 - diff
+        } else {
+            30 + diff
+        };
+        let tail = "y".repeat(tail_len);
+        if let Some(last) = actions.last_mut() {
+            *last = tail.as_str();
+        }
+        let exact = encode_cert(tenant, actor, &actions)?;
+        let over_tail = "y".repeat(tail_len + 1);
+        if let Some(last) = actions.last_mut() {
+            *last = over_tail.as_str();
+        }
+        let over = encode_cert(tenant, actor, &actions)?;
+        Ok((exact, over))
+    }
+
+    #[test]
+    fn cert_bytes_boundary_4096_ok_4097_rejected_before_sig() -> Result<(), DomainError> {
+        let owner_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let owner_pub = owner_key.verifying_key().to_bytes();
+        let tenant = [0x11u8; UUID_LEN];
+        let actor = [0x22u8; UUID_LEN];
+
+        let (exact, over) = build_cert_pair_around_limit(&tenant, &actor)?;
+        assert_eq!(exact.len(), MAX_CAPABILITY_CERT_BYTES);
+        let sig = sign_cert(&owner_key, &exact);
+        assert_eq!(
+            check_certificate(
+                cert_input(&exact, &sig),
+                &owner_pub,
+                &tenant,
+                &actor,
+                "sale",
+                500
+            ),
+            Ok(())
+        );
+
+        assert_eq!(over.len(), MAX_CAPABILITY_CERT_BYTES + 1);
+        let bogus_sig = [0u8; ED25519_SIG_LEN];
+        let bogus_pub = [0u8; ED25519_PUBKEY_LEN];
+        assert_eq!(
+            check_certificate(
+                cert_input(&over, &bogus_sig),
+                &bogus_pub,
+                &tenant,
+                &actor,
+                "sale",
+                500
+            ),
+            Err(FORBIDDEN)
+        );
+        assert_eq!(
+            cert_window_from_cbor(&over),
+            Err(DomainError::MalformedCbor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cert_actions_count_64_ok_65_forbidden() -> Result<(), DomainError> {
+        let owner_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let owner_pub = owner_key.verifying_key().to_bytes();
+        let tenant = [0x11u8; UUID_LEN];
+        let actor = [0x22u8; UUID_LEN];
+
+        let mut ok_64 = vec!["sale"];
+        ok_64.resize(MAX_CAPABILITY_ACTIONS, "act");
+        let bytes_64 = encode_cert(&tenant, &actor, &ok_64)?;
+        let sig_64 = sign_cert(&owner_key, &bytes_64);
+        assert_eq!(
+            check_certificate(
+                cert_input(&bytes_64, &sig_64),
+                &owner_pub,
+                &tenant,
+                &actor,
+                "sale",
+                500
+            ),
+            Ok(())
+        );
+
+        let mut bad_65 = vec!["sale"];
+        bad_65.resize(MAX_CAPABILITY_ACTIONS + 1, "act");
+        let bytes_65 = encode_cert(&tenant, &actor, &bad_65)?;
+        let sig_65 = sign_cert(&owner_key, &bytes_65);
+        assert_eq!(
+            check_certificate(
+                cert_input(&bytes_65, &sig_65),
+                &owner_pub,
+                &tenant,
+                &actor,
+                "sale",
+                500
+            ),
+            Err(FORBIDDEN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cert_action_name_utf8_bytes_64_ok_66_forbidden() -> Result<(), DomainError> {
+        let owner_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let owner_pub = owner_key.verifying_key().to_bytes();
+        let tenant = [0x11u8; UUID_LEN];
+        let actor = [0x22u8; UUID_LEN];
+
+        let utf8_64 = "\u{00e9}".repeat(MAX_ACTION_NAME_BYTES / 2);
+        assert_eq!(utf8_64.len(), MAX_ACTION_NAME_BYTES);
+        let bytes_u64 = encode_cert(&tenant, &actor, &[utf8_64.as_str()])?;
+        let sig_u64 = sign_cert(&owner_key, &bytes_u64);
+        assert_eq!(
+            check_certificate(
+                cert_input(&bytes_u64, &sig_u64),
+                &owner_pub,
+                &tenant,
+                &actor,
+                utf8_64.as_str(),
+                500
+            ),
+            Ok(())
+        );
+
+        let utf8_66 = "\u{00e9}".repeat((MAX_ACTION_NAME_BYTES / 2) + 1);
+        let bytes_u66 = encode_cert(&tenant, &actor, &[utf8_66.as_str()])?;
+        let sig_u66 = sign_cert(&owner_key, &bytes_u66);
+        assert_eq!(
+            check_certificate(
+                cert_input(&bytes_u66, &sig_u66),
+                &owner_pub,
+                &tenant,
+                &actor,
+                utf8_66.as_str(),
+                500
+            ),
+            Err(FORBIDDEN)
+        );
+        Ok(())
+    }
 }

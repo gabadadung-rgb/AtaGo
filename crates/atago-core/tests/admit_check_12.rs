@@ -282,3 +282,17 @@ fn same_public_key_for_actor_and_approver_is_currently_accepted() -> TestResult 
     assert_eq!(run_base(&f, parts), OK);
     Ok(())
 }
+
+#[test]
+fn oversized_approver_cert_is_rejected_before_sig_as_step_up_required() -> TestResult {
+    let f = fx()?;
+    let oversized = vec![0u8; atago_core::constants::MAX_CAPABILITY_CERT_BYTES + 1];
+    let bogus_sig = [0u8; 64];
+    let parts = Parts {
+        cert: &oversized,
+        cert_sig: &bogus_sig,
+        ..base_parts(&f)
+    };
+    assert_eq!(run_base(&f, parts), REQUIRED);
+    Ok(())
+}

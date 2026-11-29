@@ -10,7 +10,7 @@ use crate::cbor::CborValue;
 use crate::constants::{
     ACCOUNT_CODE_MAX_LEN, DIRECTION_CREDIT, DIRECTION_DEBIT, JOURNAL_MIN_ENTRIES,
     JOURNAL_ROW_KEY_COUNT, KEY_ACCOUNT_CODE, KEY_AMOUNT_MINOR, KEY_BODY, KEY_DIRECTION,
-    KEY_ENTRIES, KEY_ENTRY_ID, MAX_AMOUNT_MINOR, UUID_LEN,
+    KEY_ENTRIES, KEY_ENTRY_ID, MAX_AMOUNT_MINOR, MAX_JOURNAL_ENTRIES, UUID_LEN,
 };
 use crate::decision::RejectCode;
 use crate::payload_shape::{as_map, lookup};
@@ -87,7 +87,7 @@ fn check_unique_entry_ids(rows: &[Vec<(&str, CborValue<'_>)>]) -> Result<(), Rej
 
 /// Debit minus credit in i128, so the sum of i64 amounts cannot overflow.
 fn check_balance(rows: &[Vec<(&str, CborValue<'_>)>]) -> Result<(), RejectCode> {
-    if rows.len() < JOURNAL_MIN_ENTRIES {
+    if !(JOURNAL_MIN_ENTRIES..=MAX_JOURNAL_ENTRIES).contains(&rows.len()) {
         return Err(RejectCode::Unbalanced);
     }
     check_unique_entry_ids(rows)?;
@@ -157,5 +157,72 @@ pub fn check_journal(root: &CborValue<'_>) -> Result<(), RejectCode> {
     match lookup(body, KEY_ENTRIES) {
         None => Ok(()),
         Some(entries) => check_entries(entries),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_balanced_root(pair_count: usize) -> CborValue<'static> {
+        let actor: &'static [u8] = &[0xa1u8; 16];
+        let mut ids = Vec::with_capacity(pair_count * 2);
+        for idx in 0..(pair_count * 2) {
+            ids.push((idx as u128).to_be_bytes());
+        }
+        let leaked: &'static [[u8; 16]] = Vec::leak(ids);
+        let mut rows = Vec::with_capacity(pair_count * 2);
+        let (pairs, _) = leaked.as_chunks::<2>();
+        for [dr_id, cr_id] in pairs {
+            rows.push(vec![
+                (KEY_ENTRY_ID, CborValue::Bytes(dr_id)),
+                (KEY_ACCOUNT_CODE, CborValue::Text("CASH")),
+                (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+                (KEY_AMOUNT_MINOR, CborValue::Uint(100)),
+            ]);
+            rows.push(vec![
+                (KEY_ENTRY_ID, CborValue::Bytes(cr_id)),
+                (KEY_ACCOUNT_CODE, CborValue::Text("SALES")),
+                (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
+                (KEY_AMOUNT_MINOR, CborValue::Uint(100)),
+            ]);
+        }
+        CborValue::Map(vec![
+            ("schema", CborValue::Uint(1)),
+            ("type", CborValue::Text("sale")),
+            (
+                KEY_BODY,
+                CborValue::Map(vec![
+                    ("actor_id", CborValue::Bytes(actor)),
+                    (KEY_ENTRIES, CborValue::MapList(rows)),
+                ]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn journal_entries_boundary_128_ok_and_over_rejected_unbalanced() {
+        let ok_128 = make_balanced_root(MAX_JOURNAL_ENTRIES / 2);
+        assert_eq!(check_journal(&ok_128), Ok(()));
+
+        let mut extra_row_root = make_balanced_root(MAX_JOURNAL_ENTRIES / 2);
+        if let CborValue::Map(ref mut root) = extra_row_root {
+            if let Some((_, CborValue::Map(ref mut body))) =
+                root.iter_mut().find(|(k, _)| *k == KEY_BODY)
+            {
+                if let Some((_, CborValue::MapList(ref mut rows))) =
+                    body.iter_mut().find(|(k, _)| *k == KEY_ENTRIES)
+                {
+                    rows.push(vec![
+                        (KEY_ENTRY_ID, CborValue::Bytes(&[0xffu8; 16])),
+                        (KEY_ACCOUNT_CODE, CborValue::Text("CASH")),
+                        (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+                        (KEY_AMOUNT_MINOR, CborValue::Uint(1)),
+                    ]);
+                    assert_eq!(rows.len(), MAX_JOURNAL_ENTRIES + 1);
+                }
+            }
+        }
+        assert_eq!(check_journal(&extra_row_root), Err(RejectCode::Unbalanced));
     }
 }

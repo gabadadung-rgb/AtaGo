@@ -3,7 +3,7 @@
 use crate::cbor::{decode_deterministic, encode, CborValue};
 use crate::constants::{
     FORBIDDEN_BODY_KEYS, FORBIDDEN_BODY_KEY_PREFIX, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
-    MIN_SCHEMA_VERSION, UUID_LEN,
+    MAX_EVENT_PAYLOAD_BYTES, MIN_SCHEMA_VERSION, UUID_LEN,
 };
 use crate::error::DomainError;
 use crate::ids::ActorId;
@@ -35,6 +35,9 @@ pub fn encode_validated_payload(
     if event_type.is_empty() {
         return Err(DomainError::EmptyEventType);
     }
+    if body_cbor.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(DomainError::CborLengthOverflow);
+    }
     let body_value = decode_deterministic(body_cbor)?;
     let entries = extract_body_entries(&body_value)?;
     validate_body_entries(entries, expected_actor_id)?;
@@ -48,6 +51,9 @@ fn encode_root(schema: u64, event_type: &str, body: CborValue<'_>) -> Result<Vec
         (KEY_BODY, body),
     ]);
     let encoded = encode(&root)?;
+    if encoded.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(DomainError::CborLengthOverflow);
+    }
     let _ = decode_deterministic(&encoded)?;
     Ok(encoded)
 }

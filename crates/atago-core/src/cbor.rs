@@ -4,6 +4,7 @@
 //! text keys. No float, no indefinite length, no tags (SAD 4.1). Integers use the
 //! shortest form. Map keys are sorted by the bytewise order of their encodings.
 
+use crate::constants::{MAX_CBOR_COLLECTION_ELEMENTS, MAX_CBOR_NESTING_DEPTH};
 use crate::error::DomainError;
 
 const MAJOR_UINT: u8 = 0;
@@ -176,8 +177,6 @@ fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainErr
     }
 }
 
-// TODO(spec): SAD does not define a maximum nesting depth. This is a safety bound only.
-const MAX_NESTING_DEPTH: usize = 16;
 const INFO_MASK: u8 = 0x1f;
 const WIDTH_UINT8: usize = 1;
 const WIDTH_UINT16: usize = 2;
@@ -269,7 +268,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_value(&mut self, depth: usize) -> Result<CborValue<'a>, DomainError> {
-        if depth > MAX_NESTING_DEPTH {
+        if depth > MAX_CBOR_NESTING_DEPTH {
             return Err(DomainError::MalformedCbor);
         }
         let (major, argument) = self.read_head()?;
@@ -291,9 +290,18 @@ impl<'a> Reader<'a> {
             .ok_or(DomainError::MalformedCbor)
     }
 
+    fn check_collection_len(count: u64) -> Result<usize, DomainError> {
+        let count = usize::try_from(count).map_err(|_| DomainError::MalformedCbor)?;
+        if count > MAX_CBOR_COLLECTION_ELEMENTS {
+            return Err(DomainError::MalformedCbor);
+        }
+        Ok(count)
+    }
+
     /// An empty array is a `TextList` (same byte as an empty `MapList`, ADR-0020).
     /// Otherwise the first element decides: text gives `TextList`, map gives `MapList`.
     fn read_array(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        let count = Self::check_collection_len(count)?;
         if count == 0 {
             return Ok(CborValue::TextList(Vec::new()));
         }
@@ -305,8 +313,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Every element must be a map. Rows are one level deeper than their array.
-    fn read_map_list(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
-        let mut rows = Vec::new();
+    fn read_map_list(&mut self, count: usize, depth: usize) -> Result<CborValue<'a>, DomainError> {
+        let mut rows = Vec::with_capacity(count);
         for _ in 0..count {
             match self.read_value(depth + 1)? {
                 CborValue::Map(entries) => rows.push(entries),
@@ -316,8 +324,8 @@ impl<'a> Reader<'a> {
         Ok(CborValue::MapList(rows))
     }
 
-    fn read_text_list(&mut self, count: u64) -> Result<CborValue<'a>, DomainError> {
-        let mut items = Vec::new();
+    fn read_text_list(&mut self, count: usize) -> Result<CborValue<'a>, DomainError> {
+        let mut items = Vec::with_capacity(count);
         for _ in 0..count {
             items.push(self.read_text()?);
         }
@@ -325,7 +333,8 @@ impl<'a> Reader<'a> {
     }
 
     fn read_map(&mut self, count: u64, depth: usize) -> Result<CborValue<'a>, DomainError> {
-        let mut entries = Vec::new();
+        let count = Self::check_collection_len(count)?;
+        let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let key = self.read_text()?;
             let value = self.read_value(depth + 1)?;
@@ -446,5 +455,49 @@ mod tests {
         let expected = b"\xa1\x67actions\x81\x61a".to_vec();
         assert_eq!(encode(&map)?, expected);
         Ok(())
+    }
+
+    #[test]
+    fn collection_elements_boundary_256_ok_257_rejected() -> Result<(), DomainError> {
+        let items_256 = vec!["a"; MAX_CBOR_COLLECTION_ELEMENTS];
+        let bytes_256 = encode(&CborValue::TextList(items_256))?;
+        assert!(decode_deterministic(&bytes_256).is_ok());
+
+        let items_257 = vec!["a"; MAX_CBOR_COLLECTION_ELEMENTS + 1];
+        let bytes_257 = encode(&CborValue::TextList(items_257))?;
+        assert_eq!(
+            decode_deterministic(&bytes_257),
+            Err(DomainError::MalformedCbor)
+        );
+
+        let keys_257: Vec<String> = (0..=MAX_CBOR_COLLECTION_ELEMENTS)
+            .map(|idx| format!("k{idx:03}"))
+            .collect();
+        let map_257 = CborValue::Map(
+            keys_257
+                .iter()
+                .map(|key| (key.as_str(), CborValue::Uint(1)))
+                .collect(),
+        );
+        let map_bytes_257 = encode(&map_257)?;
+        assert_eq!(
+            decode_deterministic(&map_bytes_257),
+            Err(DomainError::MalformedCbor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forged_huge_collection_header_rejected_without_allocation() {
+        let huge_array = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let huge_map = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(
+            decode_deterministic(&huge_array),
+            Err(DomainError::MalformedCbor)
+        );
+        assert_eq!(
+            decode_deterministic(&huge_map),
+            Err(DomainError::MalformedCbor)
+        );
     }
 }

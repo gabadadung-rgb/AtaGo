@@ -19,6 +19,22 @@ pub const MLDSA65_RHO_LEN: usize = 32;
 /// Minimum payload `schema` value (SAD 4.1: integer >= 1).
 pub const MIN_SCHEMA_VERSION: u64 = 1;
 
+// --- Core admission size limits (ADR-0118 item 1.1; SAD 4.1, 4.7, 5.3) ---
+/// Maximum raw CBOR payload size in bytes per event (64 KiB, inclusive).
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 65_536;
+/// Maximum CBOR nesting depth during decoding (inclusive).
+pub const MAX_CBOR_NESTING_DEPTH: usize = 16;
+/// Maximum key-value pairs in a CBOR map or elements in a CBOR array (inclusive).
+pub const MAX_CBOR_COLLECTION_ELEMENTS: usize = 256;
+/// Maximum number of journal rows in `body.entries` (inclusive).
+pub const MAX_JOURNAL_ENTRIES: usize = 128;
+/// Maximum raw CBOR capability certificate size in bytes (4 KiB, inclusive).
+pub const MAX_CAPABILITY_CERT_BYTES: usize = 4_096;
+/// Maximum number of action entries in a capability certificate (inclusive).
+pub const MAX_CAPABILITY_ACTIONS: usize = 64;
+/// Maximum UTF-8 byte length of each capability action name (inclusive).
+pub const MAX_ACTION_NAME_BYTES: usize = 64;
+
 /// Fixed part of the device preimage: device_id || event_id || device_prev_hash || occurred_at.
 pub const DEVICE_PREIMAGE_FIXED_LEN: usize = UUID_LEN + UUID_LEN + HASH_LEN + OCCURRED_AT_LEN;
 /// Fixed part of the chain preimage: prev_event_hash || device_prev_hash || event_id || occurred_at.

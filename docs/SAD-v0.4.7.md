@@ -240,7 +240,10 @@ Aturan bentuk payload (v0.4.2):
 - Urutan elemen array dipertahankan persis. Array kosong dibaca sebagai daftar teks kosong. (Asal: 0009, 0020)
 - Bentuk sah ditentukan oleh pembaca yang membaca byte, mengodekan ulang hasilnya, lalu membandingkan dengan byte asli. Beda satu byte adalah MALFORMED. (Asal: 0010)
 
-TODO(spec): batas kedalaman sarang 16 hanya pengaman tumpukan. Batas ukuran payload dan jumlah elemen belum ditentukan (`ADR-0118` Butir 1.1). (Asal: 0010, 0020)
+Batas ukuran dan kedalaman CBOR inti (`ADR-0118` Butir 1.1, `ADR-0123`, bersifat inklusif tanpa mengubah byte payload sah atau Vektor Emas `001`–`004`):
+- Ukuran mentah payload CBOR event (`MAX_EVENT_PAYLOAD_BYTES`): maksimal **65.536 byte** (`64 KiB`), diperiksa di `#2` sebelum dekode CBOR dan sebelum verifikasi tanda tangan (pelanggaran $\rightarrow$ `REJECT/MALFORMED`).
+- Kedalaman sarang CBOR resmi (`MAX_CBOR_NESTING_DEPTH`): maksimal **16** tingkat (`depth > 16` $\rightarrow$ `REJECT/MALFORMED`).
+- Jumlah elemen per koleksi CBOR (`MAX_CBOR_COLLECTION_ELEMENTS`): maksimal **256** entri map atau item array (`TextList`/`MapList`), diperiksa dari header panjang definit sebelum alokasi memori (pelanggaran $\rightarrow$ `REJECT/MALFORMED`). (Asal: 0010, 0020, `ADR-0118`, `ADR-0123`)
 
 ### 4.2 Preimage perangkat
 
@@ -304,7 +307,8 @@ Bentuk dan pencocokan (v0.4.2): (Asal: 0021)
 - `tenant_id` dan `actor_id` sertifikat harus sama dengan `tenant_id` dari sesi dan `actor_id` event. `tenant_id` adalah masukan `admit()` karena tidak masuk preimage mana pun (K12).
 - Aksi yang dibutuhkan sebuah event sama dengan nama tipenya. Pencocokan persis, peka huruf besar-kecil, tanpa wildcard, tanpa awalan, tanpa pemangkasan spasi.
 - Daftar `actions` kosong sah dan tidak memberi hak apa pun. Elemen ganda tidak ditolak. Urutan elemen tidak memengaruhi pencocokan, dan byte yang ditandatangani tetap apa adanya.
-- Semua kegagalan menghasilkan `FORBIDDEN_CAPABILITY`: tanda tangan salah, kunci owner tidak valid, sertifikat cacat bentuk, tenant atau aktor berbeda, di luar masa berlaku, dan aksi tidak tercakup.
+- Batas ukuran sertifikat kapabilitas (`ADR-0118` Butir 1.1, `ADR-0123`): ukuran mentah byte CBOR sertifikat maksimal **4.096 byte** (`MAX_CAPABILITY_CERT_BYTES`, diperiksa **sebelum** verifikasi tanda tangan *owner* Ed25519), daftar `actions` maksimal **64** entri (`MAX_CAPABILITY_ACTIONS`), dan panjang setiap nama aksi maksimal **64 byte** UTF-8 (`MAX_ACTION_NAME_BYTES`).
+- Semua kegagalan menghasilkan `FORBIDDEN_CAPABILITY` (dan `STEP_UP_REQUIRED` pada `#12` untuk sertifikat *approver*): tanda tangan salah, kunci owner tidak valid, sertifikat atau daftar aksi melampaui batas ukuran, sertifikat cacat bentuk, tenant atau aktor berbeda, di luar masa berlaku, dan aksi tidak tercakup.
 - Jabatan atau role yang tertulis di `body` tidak pernah dibaca.
 
 Nama aksi `approve` (`APPROVE_ACTION`) dicadangkan sebagai kata kunci protokol. `TypeRegistry::register_with_policy` menolak pendaftaran tipe event yang sama persis (peka huruf besar-kecil) dengan `approve` menggunakan `DomainError::ReservedEventType`, sehingga event bertipe `approve` ditolak pada pemeriksaan `#3` sebagai `UNKNOWN_TYPE` (Asal: `ADR-0022`, `ADR-0106`).
@@ -423,13 +427,13 @@ Bentuk `body.entries` (v0.4.2): (Asal: 0019)
 - `entries` adalah array CBOR berpanjang definit. Tiap elemen adalah map dengan tepat empat kunci: `entry_id` (bstr 16 byte), `account_code` (teks), `direction` (teks `DEBIT` atau `CREDIT`, huruf besar persis), `amount_minor` (integer tak bertanda).
 - `account_code` diperiksa per byte: hanya `A` sampai `Z`, `0` sampai `9`, dan `_`, panjang 1 sampai 32.
 - `amount_minor` lebih dari 0 dan paling besar `i64::MAX`.
-- Jika `entries` ada: minimal dua baris, dan jumlah seluruh DEBIT sama dengan jumlah seluruh CREDIT, dihitung tanpa luapan (`i128`).
+- Jika `entries` ada: minimal dua baris dan maksimal **128 baris** (`MAX_JOURNAL_ENTRIES`, rentang `2..=128`, diperiksa sebelum alokasi pemeriksaan keunikan `entry_id`; `ADR-0118` Butir 1.1, `ADR-0123`), dan jumlah seluruh DEBIT sama dengan jumlah seluruh CREDIT, dihitung tanpa luapan (`i128`).
 - Seluruh pelanggaran di atas, termasuk cacat bentuk baris, menghasilkan UNBALANCED di #10. Akar atau `body` yang bukan map adalah MALFORMED.
 - Tanpa `entries` di `body`, #10 lolos di `admit()`; selanjutnya worker (`atago-admit`) dan basis data menegakkan `JournalPolicy` (`Required` tanpa jurnal $\rightarrow$ karantina permanen `NO_JOURNAL_ROWS` sesuai `ADR-0114`, `Forbidden` dengan jurnal $\rightarrow$ karantina permanen `UNEXPECTED_JOURNAL_ROWS` sesuai `ADR-0120`).
 - Baris bersifat tertutup (tepat empat kunci). Evolusi bentuk dilakukan lewat kenaikan `schema`.
 - `entry_id` ganda di dalam satu event ditolak oleh pemeriksaan #10 sebagai `REJECT/UNBALANCED` (menggantikan kelonggaran ADR-0019). `admit()` bersifat murni dan hanya memeriksa keunikan `entry_id` di dalam satu event; larangan `entry_id` yang sama pada event berbeda dalam satu tenant menjadi tanggung jawab skema (`uq_ledger_entries_tenant_entry_id`, Langkah 5; bagian 7.5) dan ditangani worker dengan karantina permanen `ENTRY_ID_COLLISION` tanpa *retry* rantai (`ADR-0114`). (Asal: 0040, 0042, 0074, `ADR-0114`)
 
-TODO(spec): batas jumlah baris belum ditentukan (`ADR-0118` Butir 1.1). Pemeriksa umum pembalikan arah jurnal reversal antar-modul di luar `M-1` (`atago-core::pos_m1` & `atago-projector`, `ADR-0121`) belum ditentukan. Lihat bagian 14.
+TODO(spec): pemeriksa umum pembalikan arah jurnal reversal antar-modul di luar `M-1` (`atago-core::pos_m1` & `atago-projector`, `ADR-0121`) belum ditentukan. Batas jumlah baris `entries` (`128` baris) telah ditutup oleh `ADR-0123` (`ADR-0118` Butir 1.1). Lihat bagian 14.
 
 ### 5.4 Profil admit()
 
@@ -793,18 +797,19 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0112-post-reject-device-chain-recovery.md` | Pemulihan rantai perangkat pasca-`REJECT`, protokol Jalur A, `inbox_rejections`, vault klien (Paket B) | 6, 7.1, 7.3, 7.5, 14 | Diratifikasi (v0.4.5) |
 | `0113`–`0116` | Transport HTTP/TLS/`zstd` Jalur A (`0113`), karantina `ENTRY_ID_COLLISION`/`NO_JOURNAL_ROWS` (`0114`), `atago-sim` (`0115`), `VaultTierPolicy` & `WindowsFallbackReason` (`0116`) | 6, 7.1, 7.3, 7.5, 9.2, 12, 14 | Diratifikasi (v0.4.7) |
 | `0117-actor-status-and-certificate-revocation.md` | Penegakan `actors.status` dan tabel *append-only* `capability_cert_revocations` (`#11`, `#12`, dan pelepasan karantina) | 5, 7.5, 8.1, 9.2, 14 | Diratifikasi (v0.4.5) |
-| `0118-size-limits-and-worker-guards.md` | Butir 1.2: kapasitas *pending* `10.000`/tenant, promosi `STALE -> REVOKED` 90 hari, `STUCK_ALARM` (migrasi `0018`); Butir 1.1 (batas ukuran inti) masih terbuka | 4.1, 5.3, 7.4, 7.5, 14 | Diratifikasi Butir 1.2 (v0.4.6); Butir 1.1 terbuka |
+| `0118-size-limits-and-worker-guards.md` | Butir 1.2: kapasitas *pending* `10.000`/tenant, promosi `STALE -> REVOKED` 90 hari, `STUCK_ALARM` (migrasi `0018`); Butir 1.1: batas ukuran inti (diimplementasikan di `ADR-0123`) | 4.1, 4.7, 5.3, 7.4, 7.5, 14 | Diratifikasi & diimplementasikan (Butir 1.2 v0.4.6; Butir 1.1 via `ADR-0123`) |
 | `0119-crdt-projection-convergence-rules.md` | Kontrak reduksi proyeksi CRDT (*Pure CmRDT*) & enam penutup celah | 3.1, 5, 6, 7.1, 7.5, 8.2, 12, 13, 14 | Diratifikasi (v0.4.6) |
 | `0120-journal-policy-and-projection-schema.md` | `JournalPolicy` (`Required`/`Forbidden`), trigger saldo per kebijakan, `apply_admitted()` 15 parameter, `UNEXPECTED_JOURNAL_ROWS`, *watermark* LWW proyeksi, dan *role* `atago_projector` (migrasi `0019`) | 3.1, 5, 7.3, 7.5, 8.2, 14 | Diratifikasi (v0.4.7) |
 | `0121-pos-m1-sale-reversal-and-stock-projector.md` | Modul POS pertama `M-1` (`"sale"`, `"sale_reversal"`, `QTY_SCALE = 10_000`), *crate* `atago-projector`, migrasi `0020` (`projected_events`, `v_active_cashier_catalog`), `server_now_micros`, & `rebuild_projection_cache` | 2, 3.1, 5.2, 5.3, 6, 7.1, 7.5, 8.2, 12 | Diratifikasi (v0.4.7) |
 | `0122-multiplatform-thin-ui-and-web-cashier-security.md` | Perluasan Lapis 1 ke 5 platform (*Shared Rust Core* `atago-client-engine` + *Thin UI*), kebijakan Linux tanpa TPM (`1B`), mode Web Kasir `atago-agent` & `WEB_VIRTUAL_TERMINAL` (`2B` via *KMS Virtual Terminal Signer* + FIDO2 witness), *non-blocking* UI/HAL/`ReceiptViewState`, serta spesifikasi enkripsi lalu lintas data sensitif | 1, 2, 2.1, 3, 4.11, 6, 8.1, 8.3, 10, 11, 12, 13, 14 | Diratifikasi (v0.4.7) |
+| `0123-implement-core-size-limits-adr-0118-1-1.md` | Penutupan `ADR-0118` Butir 1.1: 7 batas ukuran & kedalaman inti (`65.536` B payload, `16` sarang, `256` elemen CBOR, `128` baris `entries`, `4.096` B sertifikat pra-tanda-tangan, `64` aksi / `64` B nama aksi) | 4.1, 4.7, 5.3, 12, 14 | Diimplementasikan (Fase 8B) |
 
 ---
 
 ## 12. Urutan membangun
 
 1. Vektor emas bagian 4, termasuk hash dengan urutan payload lalu occurred_at. **Selesai.**
-2. admit() bagian 5 dan uji bagian 9. **Selesai** (sempat dibuka kembali secara terkendali sesuai `ADR-0051` butir 4 untuk `ADR-0111`, `ADR-0117`, `ADR-0118` Butir 1.2, dan akan dibuka terkendali sekali lagi untuk `ADR-0118` Butir 1.1).
+2. admit() bagian 5 dan uji bagian 9. **Selesai** (sempat dibuka kembali secara terkendali sesuai `ADR-0051` butir 4 untuk `ADR-0111`, `ADR-0117`, `ADR-0118` Butir 1.2, serta `ADR-0118` Butir 1.1 via `ADR-0123`).
 3. Mesin jurnal tanpa bagan akun. **Selesai.**
 4. Vault, kunci aktor, idle lock, tanpa HTTP. **Selesai** (`ADR-0104`, `ADR-0116`; jembatan native keystore/TPM terikat ke proyek klien platform).
 5. Migrasi skema bagian 7 plus uji role dan uji harga pokok. **Selesai** (ADR-0073, ADR-0074; `db/migrations/0001..0009.sql`).
@@ -815,7 +820,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 Setelah langkah 7, modul pertama yang sah adalah satu event jual dan satu reversal (**`M-1`**, sudah diimplementasikan pada `ADR-0121` commit `d53dcc7`). Bukan aplikasi POS lengkap.
 
 **Urutan prioritas lanjutan pasca-`M-1` Tahap 1 (`ADR-0122`):**
-1. **Penutupan Pondasi & Server Inti:** (a) uji negatif PostgreSQL `0020`, `ADR-0118` Butir 1.1 (batas ukuran CBOR/entries/cert), dan gerbang `2-P` CI; (b) *endpoint* **Jalur B** di `atago-server` (auth, perangkat, sertifikat, rilis karantina, `device_kind` + *FIDO2 witness* untuk `WEB_VIRTUAL_TERMINAL`) + `atago-auditor` + penutup KMS cloud (`ADR-0098`); (c) modul Katalog/Harga **`StrictLww`** + `item_cost_projections`.
+1. **Penutupan Pondasi & Server Inti:** (a) uji negatif PostgreSQL `0020` (**Selesai**, Fase 8A), `ADR-0118` Butir 1.1 batas ukuran CBOR/entries/cert (**Selesai**, `ADR-0123` / Fase 8B), dan gerbang `2-P` CI (Fase 8C/9C); (b) *endpoint* **Jalur B** di `atago-server` (auth, perangkat, sertifikat, rilis karantina, `device_kind` + *FIDO2 witness* untuk `WEB_VIRTUAL_TERMINAL`) + `atago-auditor` + penutup KMS cloud (`ADR-0098`); (c) modul Katalog/Harga **`StrictLww`** + `item_cost_projections`.
 2. **Inti Klien Terpusat:** Perluasan `VaultPlatform::Linux` (`1B`) di `atago-core`/`atago-vault-platform` serta pembangunan *crate* **`atago-client-engine`** (termasuk `AppViewState`, `ReceiptViewState`, dan sinyal `SessionLocked`).
 3. **Klien Multiplatform Bertahap (satu target per siklus):** UI tipis pertama (**Android** Kotlin/Compose + `UniFFI` `atago-ffi`, atau **Desktop/Web** via Rust UI / `atago-agent`), diikuti platform desktop & **iOS** SwiftUI berikutnya, lalu **Web Backoffice** & `WEB_VIRTUAL_TERMINAL` (`atago-wasm` *read-only* + FIDO2).
 
@@ -852,7 +857,7 @@ Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode
 | Reversal | Reversal ke diri sendiri (`MALFORMED`, `ADR-0044`), karantina `DUPLICATE_REVERSAL` (`ADR-0074`, `ADR-0088`), dan validasi kesimetrian `M-1` (`ADR-0121`) sudah diimplementasikan. Masih `TODO(spec)`: (1) pemeriksa pembalikan arah jurnal umum untuk modul di luar `M-1`; (2) penegakan ganda antar-batch dan konkurensi worker lanjutan; dan (3) pelepasan karantina serta nasib reversal `DUPLICATE_REVERSAL` setelah ditinjau. (Asal: 0024, 0041, 0044, 0074, `ADR-0121`) |
 | Pending dan karantina | Pemrosesan ulang kausal (`ADR-0078`), sapuan pending yatim (`ADR-0087`), alarm jumlah/umur (`ADR-0108`), pelepasan karantina usia/rollback (`ADR-0111`), karantina permanen `NO_JOURNAL_ROWS` (`ADR-0114`), batas horizon `STALE` 90 hari + kapasitas `10.000`/tenant + `STUCK_ALARM` (`ADR-0118` 1.2), dan `UNEXPECTED_JOURNAL_ROWS` (`ADR-0120`) telah **diimplementasikan**. Masih `TODO(spec)`: pelepasan karantina dan nasib event karantina `REVOKED_OR_STALE_DEVICE` bila perangkat kembali `ACTIVE`. (Asal: `0024`, `0025`, `0027`, `0031`, `0078`, `0087`, `0108`, `ADR-0111`, `ADR-0114`, `ADR-0118`, `ADR-0120`) |
 | `entry_id` ganda | **Ditutup** (`ADR-0042` intra-event `UNBALANCED`; `ADR-0074` unik skema; `ADR-0088` tanpa retry; `ADR-0114` karantina permanen `ENTRY_ID_COLLISION`). (Asal: `0019`, `0040`, `0042`, `0074`, `0088`, `ADR-0114`) |
-| Batas ukuran (`ADR-0118` Butir 1.1) | Ukuran payload CBOR, jumlah baris `entries`, ukuran sertifikat, jumlah aksi, panjang teks aksi, dan batas resmi kedalaman sarang. (Asal: 0010, 0019, 0020, 0021, 0033, `ADR-0118`) |
+| Batas ukuran (`ADR-0118` Butir 1.1) | **Ditutup oleh `ADR-0123`** (Fase 8B): payload CBOR maks. `65.536` byte, kedalaman sarang CBOR maks. `16`, elemen koleksi CBOR maks. `256`, baris `entries` maks. `128` (`2..=128`), sertifikat kapabilitas maks. `4.096` byte (diperiksa sebelum tanda tangan *owner*), daftar `actions` maks. `64`, panjang nama aksi maks. `64` byte UTF-8. (Asal: 0010, 0019, 0020, 0021, 0033, `ADR-0118`, `ADR-0123`) |
 | Tipe non-step-up dengan field approver | Sementara diabaikan. Kunci publik approver sama dengan kunci aktor tidak dilarang pada tipe non-step-up. (Asal: 0023) |
 | Pemulihan perangkat setelah REJECT | **Ditutup** oleh `ADR-0112` (Paket B, migrasi `0015`) dan `ADR-0113` (transport HTTP/TLS & `zstd` pada `atago-server`). |
 | Kunci ML-DSA-65 di klien | Penyimpanan benih 32-byte terbungkus DEK vault dan penandatanganan *hedged* pure FIPS 204 sudah diimplementasikan (`ADR-0093`). Adapter kunci perangkat keras masih `TODO(spec)` menunggu dukungan keystore pasca-kuantum platform. (Asal: 0034, 0093) |

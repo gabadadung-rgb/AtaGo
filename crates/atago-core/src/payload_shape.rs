@@ -6,7 +6,7 @@
 use crate::cbor::{decode_deterministic, CborValue};
 use crate::constants::{
     FORBIDDEN_BODY_KEYS, FORBIDDEN_BODY_KEY_PREFIX, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
-    MIN_SCHEMA_VERSION, REQUIRED_ROOT_KEYS,
+    MAX_EVENT_PAYLOAD_BYTES, MIN_SCHEMA_VERSION, REQUIRED_ROOT_KEYS,
 };
 use crate::decision::RejectCode;
 use crate::error::DomainError;
@@ -165,6 +165,9 @@ fn map_decode_error(error: DomainError) -> RejectCode {
 /// admit() check #2 from raw payload bytes, keeping the decoded tree for later checks
 /// (#10, #13) so the payload is decoded once (ADR-0026). Every failure is MALFORMED.
 pub fn decode_payload(bytes: &[u8]) -> Result<(CborValue<'_>, PayloadView<'_>), RejectCode> {
+    if bytes.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(RejectCode::Malformed);
+    }
     let root = decode_deterministic(bytes).map_err(map_decode_error)?;
     let view = check_required_keys(&root)?;
     Ok((root, view))
@@ -173,4 +176,43 @@ pub fn decode_payload(bytes: &[u8]) -> Result<(CborValue<'_>, PayloadView<'_>), 
 /// admit() check #2 from raw payload bytes: decode, then check shape. Every failure is MALFORMED.
 pub fn check_payload_bytes(bytes: &[u8]) -> Result<PayloadView<'_>, RejectCode> {
     decode_payload(bytes).map(|(_, view)| view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cbor::encode;
+
+    fn make_payload_with_note_len(note_len: usize) -> Result<Vec<u8>, DomainError> {
+        let actor = [0x11u8; 16];
+        let note = vec![0x41u8; note_len];
+        let root = CborValue::Map(vec![
+            (KEY_SCHEMA, CborValue::Uint(1)),
+            (KEY_TYPE, CborValue::Text("sale")),
+            (
+                KEY_BODY,
+                CborValue::Map(vec![
+                    (KEY_ACTOR_ID, CborValue::Bytes(&actor)),
+                    ("note", CborValue::Bytes(&note)),
+                ]),
+            ),
+        ]);
+        encode(&root)
+    }
+
+    #[test]
+    fn payload_size_boundary_65536_ok_65537_malformed() -> Result<(), DomainError> {
+        let probe_len = 65_000;
+        let probe = make_payload_with_note_len(probe_len)?;
+        let overhead = probe.len() - probe_len;
+
+        let exact = make_payload_with_note_len(MAX_EVENT_PAYLOAD_BYTES - overhead)?;
+        assert_eq!(exact.len(), MAX_EVENT_PAYLOAD_BYTES);
+        assert!(decode_payload(&exact).is_ok());
+
+        let over = make_payload_with_note_len(MAX_EVENT_PAYLOAD_BYTES - overhead + 1)?;
+        assert_eq!(over.len(), MAX_EVENT_PAYLOAD_BYTES + 1);
+        assert_eq!(decode_payload(&over), Err(RejectCode::Malformed));
+        Ok(())
+    }
 }

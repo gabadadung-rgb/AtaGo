@@ -491,3 +491,8 @@ pub fn set_mldsa_pub(scenario: &mut Scenario, key: [u8; MLDSA65_PUBKEY_LEN]) {
 pub fn set_mldsa(scenario: &mut Scenario, signature: Vec<u8>) {
     scenario.mldsa = signature;
 }
+
+/// Replaces the actor capability certificate and its owner signature.
+pub fn set_cert(scenario: &mut Scenario, cert: Vec<u8>, owner_sig: [u8; ED25519_SIG_LEN]) {
+    scenario.cert = Some((cert, owner_sig));
+}

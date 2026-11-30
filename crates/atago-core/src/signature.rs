@@ -17,6 +17,26 @@ pub fn verify_ed25519(
         .map_err(|_| DomainError::BadSignature)
 }
 
+/// Validates a 32-byte Ed25519 public key at enrollment time, rejecting wrong lengths,
+/// invalid curve encodings, and weak small-order keys (SAD 4.9, 8.1; ADR-0125).
+pub fn validate_ed25519_enrollment_key(
+    public_key: &[u8],
+) -> Result<[u8; ED25519_PUBKEY_LEN], DomainError> {
+    let fixed: [u8; ED25519_PUBKEY_LEN] =
+        public_key
+            .try_into()
+            .map_err(|_| DomainError::InvalidLength {
+                field: "ed25519_pub",
+                expected: ED25519_PUBKEY_LEN,
+                actual: public_key.len(),
+            })?;
+    let key = VerifyingKey::from_bytes(&fixed).map_err(|_| DomainError::InvalidPublicKey)?;
+    if key.is_weak() {
+        return Err(DomainError::InvalidPublicKey);
+    }
+    Ok(fixed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +85,31 @@ mod tests {
             <[u8; ED25519_SIG_LEN]>::try_from(hex::decode(RFC8032_TEST1_EMPTY_SIG)?.as_slice())?;
         let result = verify_ed25519(&public, b"x", &signature);
         assert_eq!(result, Err(DomainError::BadSignature));
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_rejects_wrong_length_and_weak_keys() -> TestResult {
+        assert_eq!(
+            validate_ed25519_enrollment_key(&[0u8; 31]),
+            Err(DomainError::InvalidLength {
+                field: "ed25519_pub",
+                expected: ED25519_PUBKEY_LEN,
+                actual: 31,
+            })
+        );
+        let identity_key = first_byte_one::<ED25519_PUBKEY_LEN>();
+        assert_eq!(
+            validate_ed25519_enrollment_key(&identity_key),
+            Err(DomainError::InvalidPublicKey)
+        );
+        assert_eq!(
+            validate_ed25519_enrollment_key(&[0u8; ED25519_PUBKEY_LEN]),
+            Err(DomainError::InvalidPublicKey)
+        );
+        let public =
+            <[u8; ED25519_PUBKEY_LEN]>::try_from(hex::decode(RFC8032_TEST1_PUBLIC)?.as_slice())?;
+        assert_eq!(validate_ed25519_enrollment_key(&public), Ok(public));
         Ok(())
     }
 }

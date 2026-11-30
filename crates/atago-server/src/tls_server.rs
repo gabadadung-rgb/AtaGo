@@ -14,7 +14,7 @@ use hyper::body::Incoming;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use openssl::ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod};
+use openssl::ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVersion};
 use postgres::config::SslMode;
 use postgres::{Client, Config, NoTls};
 use postgres_openssl::MakeTlsConnector;
@@ -24,6 +24,7 @@ use tower::Service;
 
 use crate::api_error::{map_pg_error, ServerError};
 use crate::http_transport::ApiDbConnector;
+use crate::lane_b_session::{begin_lane_b_tx, AuthDbConnector, LaneBSession, VerifiedLaneBTx};
 use crate::session::{begin_api_tx, ApiSession, VerifiedApiTx};
 
 /// Default bind host (loopback only).
@@ -34,6 +35,8 @@ pub const DEFAULT_BIND_PORT: u16 = 8443;
 pub const DEFAULT_DB_PORT: u16 = 5432;
 /// Maximum duration allowed for a client TLS handshake before dropping the socket.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Strict AEAD ciphersuites allowed on TLS 1.3 client connections (SAD 2.1, ADR-0125).
+pub const STRICT_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
 
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 const UNIX_SOCKET_PREFIX: char = '/';
@@ -121,6 +124,12 @@ pub enum StartupConfigError {
         addr: SocketAddr,
         io_kind: ErrorKind,
     },
+    TlsRequiredForLaneB,
+    AuthDbPasswordWithoutUser,
+    OwnerKeysLoadFailed {
+        path: String,
+        io_kind: ErrorKind,
+    },
 }
 
 impl fmt::Display for StartupConfigError {
@@ -181,6 +190,18 @@ impl fmt::Display for StartupConfigError {
             Self::BindFailed { addr, io_kind } => write!(
                 f,
                 "Server gagal mengikat soket pada {addr} ({io_kind:?}). Proses belum dimulai."
+            ),
+            Self::TlsRequiredForLaneB => write!(
+                f,
+                "Opsi Jalur B (--auth-db-user / --owner-keys) wajib memakai TLS dan tidak dapat digabung dengan --allow-insecure-loopback-http. Proses belum dimulai."
+            ),
+            Self::AuthDbPasswordWithoutUser => write!(
+                f,
+                "Opsi --auth-db-password-file memerlukan --auth-db-user. Proses belum dimulai."
+            ),
+            Self::OwnerKeysLoadFailed { path, io_kind } => write!(
+                f,
+                "Berkas kunci publik pemilik '{path}' gagal dimuat atau tidak valid ({io_kind:?}). Proses belum dimulai."
             ),
         }
     }
@@ -287,7 +308,16 @@ fn build_ssl_acceptor(
         path: key_path.display().to_string(),
         io_kind: e.kind(),
     })?;
-    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())
+    let mut builder = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server())
+        .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+    builder
+        .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
         .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
     builder.set_certificate_chain_file(cert_path).map_err(|_| {
         StartupConfigError::TlsAssetLoadFailed {
@@ -388,6 +418,35 @@ impl ApiDbConnector for PostgresApiConnector {
         let out = op(&mut tx)?;
         tx.commit()?;
         Ok(out)
+    }
+}
+
+/// Session-scoped PostgreSQL connector for `atago_auth_user` (Jalur B, ADR-0125).
+#[derive(Debug, Clone)]
+pub struct PostgresAuthConnector {
+    inner: PostgresApiConnector,
+}
+
+impl PostgresAuthConnector {
+    /// Validates database TLS settings and reads the optional password file once at startup.
+    pub fn from_config(config: ServerDbConfig) -> Result<Self, StartupConfigError> {
+        Ok(Self {
+            inner: PostgresApiConnector::from_config(config)?,
+        })
+    }
+}
+
+impl AuthDbConnector for PostgresAuthConnector {
+    fn run_in_lane_b_session_dyn(
+        &self,
+        session: &LaneBSession,
+        op: &mut (dyn FnMut(&mut VerifiedLaneBTx<'_>) -> Result<(), ServerError> + Send),
+    ) -> Result<(), ServerError> {
+        let mut client = self.inner.connect()?;
+        let mut tx = begin_lane_b_tx(&mut client, session)?;
+        op(&mut tx)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 

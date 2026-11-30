@@ -16,6 +16,7 @@ use crate::constants::{
 };
 use crate::decision::RejectCode;
 use crate::error::DomainError;
+use crate::ids::ActorId;
 use crate::payload_shape::{lookup, PayloadView};
 use crate::signature::verify_ed25519;
 
@@ -110,14 +111,22 @@ fn map_cert_error(error: DomainError) -> RejectCode {
     }
 }
 
+fn verify_owner_signature_domain(
+    cert_bytes: &[u8],
+    cert_sig: &[u8; ED25519_SIG_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+) -> Result<(), DomainError> {
+    let message = [CAP_CERT_SIGNATURE_PREFIX, cert_bytes].concat();
+    verify_ed25519(owner_pub, &message, cert_sig)
+}
+
 /// Owner signature over UTF-8 prefix || raw certificate bytes, strict mode (SAD 4.7, 4.9).
 fn verify_signature(
     cert_bytes: &[u8],
     cert_sig: &[u8; ED25519_SIG_LEN],
     owner_pub: &[u8; ED25519_PUBKEY_LEN],
 ) -> Result<(), RejectCode> {
-    let message = [CAP_CERT_SIGNATURE_PREFIX, cert_bytes].concat();
-    verify_ed25519(owner_pub, &message, cert_sig).map_err(map_cert_error)
+    verify_owner_signature_domain(cert_bytes, cert_sig, owner_pub).map_err(map_cert_error)
 }
 
 fn check_schema(entries: Entries<'_, '_>) -> Result<(), RejectCode> {
@@ -259,6 +268,38 @@ pub fn check_capability(
 pub fn cert_window_from_cbor(cert_bytes: &[u8]) -> Result<CertValidityWindow, DomainError> {
     let cert = parse_cert(cert_bytes).map_err(|_| DomainError::MalformedCbor)?;
     CertValidityWindow::new(cert.not_before, cert.not_after)
+}
+
+/// Validates a signed capability certificate for Jalur B issuance (SAD 4.7, 7.1; ADR-0125).
+/// Empty `actions` and future `not_before` windows remain allowed at issuance time.
+pub fn validate_capability_cert_for_issuance(
+    cert_bytes: &[u8],
+    owner_sig: &[u8],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    tenant_id: &[u8; UUID_LEN],
+    subject_actor_id: &[u8; UUID_LEN],
+) -> Result<ActorId, DomainError> {
+    if cert_bytes.is_empty() || cert_bytes.len() > MAX_CAPABILITY_CERT_BYTES {
+        return Err(DomainError::InvalidLength {
+            field: "cert_cbor",
+            expected: MAX_CAPABILITY_CERT_BYTES,
+            actual: cert_bytes.len(),
+        });
+    }
+    let sig_fixed: [u8; ED25519_SIG_LEN] =
+        owner_sig
+            .try_into()
+            .map_err(|_| DomainError::InvalidLength {
+                field: "owner_sig_ed25519",
+                expected: ED25519_SIG_LEN,
+                actual: owner_sig.len(),
+            })?;
+    verify_owner_signature_domain(cert_bytes, &sig_fixed, owner_pub)?;
+    let cert = parse_cert(cert_bytes).map_err(|_| DomainError::MalformedCbor)?;
+    if cert.tenant_id != *tenant_id || cert.actor_id != *subject_actor_id {
+        return Err(DomainError::MalformedCbor);
+    }
+    Ok(ActorId::from_bytes(cert.actor_id))
 }
 
 #[cfg(test)]
@@ -447,6 +488,62 @@ mod tests {
                 500
             ),
             Err(FORBIDDEN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn issuance_validation_accepts_empty_actions_and_future_window() -> Result<(), DomainError> {
+        let owner_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let owner_pub = owner_key.verifying_key().to_bytes();
+        let tenant = [0x11u8; UUID_LEN];
+        let actor = [0x22u8; UUID_LEN];
+        let cert_bytes = encode(&CborValue::Map(vec![
+            (KEY_SCHEMA, CborValue::Uint(CAP_CERT_SCHEMA_VERSION)),
+            (KEY_TENANT_ID, CborValue::Bytes(&tenant)),
+            (KEY_ACTOR_ID, CborValue::Bytes(&actor)),
+            (KEY_ACTIONS, CborValue::TextList(vec![])),
+            (KEY_NOT_BEFORE, CborValue::Uint(9_000_000)),
+            (KEY_NOT_AFTER, CborValue::Uint(9_999_999)),
+        ]))?;
+        let sig = sign_cert(&owner_key, &cert_bytes);
+
+        let issued_for =
+            validate_capability_cert_for_issuance(&cert_bytes, &sig, &owner_pub, &tenant, &actor)?;
+        assert_eq!(issued_for, ActorId::from_bytes(actor));
+
+        let other_actor = [0x99u8; UUID_LEN];
+        assert_eq!(
+            validate_capability_cert_for_issuance(
+                &cert_bytes,
+                &sig,
+                &owner_pub,
+                &tenant,
+                &other_actor
+            ),
+            Err(DomainError::MalformedCbor)
+        );
+        assert_eq!(
+            validate_capability_cert_for_issuance(&[], &sig, &owner_pub, &tenant, &actor),
+            Err(DomainError::InvalidLength {
+                field: "cert_cbor",
+                expected: MAX_CAPABILITY_CERT_BYTES,
+                actual: 0,
+            })
+        );
+        assert_eq!(
+            validate_capability_cert_for_issuance(
+                &cert_bytes,
+                &[0u8; 63],
+                &owner_pub,
+                &tenant,
+                &actor
+            ),
+            Err(DomainError::InvalidLength {
+                field: "owner_sig_ed25519",
+                expected: ED25519_SIG_LEN,
+                actual: 63,
+            })
         );
         Ok(())
     }

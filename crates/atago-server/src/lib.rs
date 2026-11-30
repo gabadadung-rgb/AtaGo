@@ -16,6 +16,11 @@
 pub mod api_error;
 pub mod cli;
 pub mod http_transport;
+pub mod lane_b_ops;
+pub mod lane_b_protocol;
+pub mod lane_b_session;
+pub mod lane_b_wire;
+pub mod owner_keys;
 pub mod protocol;
 pub mod session;
 pub mod sync_ingest;

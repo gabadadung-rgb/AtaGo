@@ -28,6 +28,16 @@ pub enum ServerError {
     DecompressedPayloadTooLarge { max: usize },
     MalformedWirePayload,
     InvalidSessionHeaders,
+    TlsRequiredForLaneB,
+    LaneBAuthConnectorUnavailable,
+    LaneBPayloadTooLarge { actual: usize, max: usize },
+    UnsupportedLaneBContentEncoding,
+    OwnerKeyUnavailable,
+    InvalidEnrollmentPublicKey,
+    InvalidCapabilityCertificate,
+    Conflict,
+    ResourceNotFound,
+    DomainRuleRejected,
     InternalServerError,
 }
 
@@ -54,6 +64,16 @@ impl ServerError {
             Self::DecompressedPayloadTooLarge { .. } => "DECOMPRESSED_PAYLOAD_TOO_LARGE",
             Self::MalformedWirePayload => "MALFORMED_WIRE_PAYLOAD",
             Self::InvalidSessionHeaders => "INVALID_SESSION_HEADERS",
+            Self::TlsRequiredForLaneB => "TLS_REQUIRED_FOR_LANE_B",
+            Self::LaneBAuthConnectorUnavailable => "LANE_B_UNAVAILABLE",
+            Self::LaneBPayloadTooLarge { .. } => "LANE_B_PAYLOAD_TOO_LARGE",
+            Self::UnsupportedLaneBContentEncoding => "UNSUPPORTED_LANE_B_CONTENT_ENCODING",
+            Self::OwnerKeyUnavailable => "OWNER_KEY_UNAVAILABLE",
+            Self::InvalidEnrollmentPublicKey => "INVALID_ENROLLMENT_PUBLIC_KEY",
+            Self::InvalidCapabilityCertificate => "INVALID_CAPABILITY_CERTIFICATE",
+            Self::Conflict => "CONFLICT",
+            Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
+            Self::DomainRuleRejected => "DOMAIN_RULE_REJECTED",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -71,14 +91,23 @@ impl ServerError {
             Self::SessionNotActive => StatusCode::UNAUTHORIZED,
             Self::DeviceSessionMismatch
             | Self::SessionTenantMismatch
-            | Self::DatabasePermissionDenied => StatusCode::FORBIDDEN,
-            Self::CompressedPayloadTooLarge { .. } | Self::DecompressedPayloadTooLarge { .. } => {
-                StatusCode::PAYLOAD_TOO_LARGE
+            | Self::DatabasePermissionDenied
+            | Self::TlsRequiredForLaneB
+            | Self::OwnerKeyUnavailable => StatusCode::FORBIDDEN,
+            Self::ResourceNotFound => StatusCode::NOT_FOUND,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::CompressedPayloadTooLarge { .. }
+            | Self::DecompressedPayloadTooLarge { .. }
+            | Self::LaneBPayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType
+            | Self::UnsupportedContentEncoding
+            | Self::UnsupportedLaneBContentEncoding => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::InvalidEnrollmentPublicKey
+            | Self::InvalidCapabilityCertificate
+            | Self::DomainRuleRejected => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::DatabaseUnavailable | Self::LaneBAuthConnectorUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::UnsupportedMediaType | Self::UnsupportedContentEncoding => {
-                StatusCode::UNSUPPORTED_MEDIA_TYPE
-            }
-            Self::DatabaseUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -165,6 +194,16 @@ impl fmt::Display for ServerError {
                 f,
                 "Header otentikasi sesi, tenant, atau perangkat tidak lengkap atau tidak valid."
             ),
+            Self::TlsRequiredForLaneB
+            | Self::LaneBAuthConnectorUnavailable
+            | Self::LaneBPayloadTooLarge { .. }
+            | Self::UnsupportedLaneBContentEncoding
+            | Self::OwnerKeyUnavailable
+            | Self::InvalidEnrollmentPublicKey
+            | Self::InvalidCapabilityCertificate
+            | Self::Conflict
+            | Self::ResourceNotFound
+            | Self::DomainRuleRejected => fmt_lane_b_error(self, f),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."
@@ -199,6 +238,77 @@ pub(crate) fn map_pg_error(error: &postgres::Error) -> ServerError {
     if let Some(db_err) = error.as_db_error() {
         let code = db_err.code().code();
         return match code {
+            "42501" => ServerError::DatabasePermissionDenied,
+            "57P01" => ServerError::DatabaseUnavailable,
+            _ if code.starts_with("08") => ServerError::DatabaseUnavailable,
+            _ => ServerError::DatabaseOther {
+                sqlstate: code.to_owned(),
+            },
+        };
+    }
+    if error.is_closed() {
+        ServerError::DatabaseUnavailable
+    } else {
+        ServerError::DatabaseOther {
+            sqlstate: String::new(),
+        }
+    }
+}
+
+fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        ServerError::TlsRequiredForLaneB => write!(
+            f,
+            "Endpoint Jalur B wajib diakses melalui koneksi TLS 1.3 yang aktif."
+        ),
+        ServerError::LaneBAuthConnectorUnavailable => write!(
+            f,
+            "Koneksi layanan otentikasi Jalur B belum tersedia pada konfigurasi server ini."
+        ),
+        ServerError::LaneBPayloadTooLarge { actual, max } => write!(
+            f,
+            "Ukuran badan permintaan Jalur B ({actual} byte) melebihi batas maksimum {max} byte."
+        ),
+        ServerError::UnsupportedLaneBContentEncoding => write!(
+            f,
+            "Permintaan Jalur B tidak mendukung pengkodean konten terkompresi."
+        ),
+        ServerError::OwnerKeyUnavailable => write!(
+            f,
+            "Kunci publik pemilik tenant belum tersedia untuk memverifikasi sertifikat kapabilitas."
+        ),
+        ServerError::InvalidEnrollmentPublicKey => write!(
+            f,
+            "Kunci publik pendaftaran perangkat atau aktor tidak valid atau tergolong lemah/degenerate."
+        ),
+        ServerError::InvalidCapabilityCertificate => write!(
+            f,
+            "Sertifikat kapabilitas atau tanda tangan pemilik tidak sah."
+        ),
+        ServerError::Conflict => write!(
+            f,
+            "Data dengan identitas tersebut sudah tercatat atau tindakan tidak dapat diulang."
+        ),
+        ServerError::ResourceNotFound => write!(
+            f,
+            "Data perangkat, aktor, atau sertifikat yang dimaksud tidak ditemukan pada tenant ini."
+        ),
+        ServerError::DomainRuleRejected => write!(
+            f,
+            "Permintaan ditolak karena melanggar aturan validitas atau status domain Jalur B."
+        ),
+        _ => write!(f, "Terjadi kesalahan layanan Jalur B."),
+    }
+}
+
+pub(crate) fn map_lane_b_pg_error(error: &postgres::Error) -> ServerError {
+    if let Some(db_err) = error.as_db_error() {
+        let code = db_err.code().code();
+        return match code {
+            "23505" => ServerError::Conflict,
+            "23514" => ServerError::InvalidEnrollmentPublicKey,
+            "P0002" => ServerError::ResourceNotFound,
+            "P0001" => ServerError::DomainRuleRejected,
             "42501" => ServerError::DatabasePermissionDenied,
             "57P01" => ServerError::DatabaseUnavailable,
             _ if code.starts_with("08") => ServerError::DatabaseUnavailable,

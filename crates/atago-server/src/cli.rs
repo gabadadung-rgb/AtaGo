@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::http_transport::{build_jalur_a_router, ServerAppState};
+use crate::lane_b_session::AuthDbConnector;
+use crate::owner_keys::{EmptyOwnerPubResolver, FileOwnerPubMap, OwnerPubResolver};
 use crate::tls_server::{
     bind_jalur_a_listener, serve_on_listener, validate_server_tls_mode, DbSslMode,
-    PostgresApiConnector, ServerDbConfig, ServerTlsMode, StartupConfigError, DEFAULT_BIND_HOST,
-    DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
+    PostgresApiConnector, PostgresAuthConnector, ServerDbConfig, ServerTlsMode, StartupConfigError,
+    DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
 };
 
 /// Exit code when `--help` is printed or server shuts down cleanly.
@@ -36,6 +38,9 @@ const FLAG_DB_USER: &str = "--db-user";
 const FLAG_DB_PASSWORD_FILE: &str = "--db-password-file";
 const FLAG_DB_SSL_MODE: &str = "--db-ssl-mode";
 const FLAG_DB_SSL_ROOT_CERT: &str = "--db-ssl-root-cert";
+const FLAG_AUTH_DB_USER: &str = "--auth-db-user";
+const FLAG_AUTH_DB_PASSWORD_FILE: &str = "--auth-db-password-file";
+const FLAG_OWNER_KEYS: &str = "--owner-keys";
 
 const USAGE_TEXT: &str =
     "Pemakaian: atago-server --db-host <HOST> --db-name <DBNAME> --db-user <USER> [OPSI]
@@ -57,6 +62,11 @@ Opsi database:
   --db-password-file <PATH>          Berkas satu baris kata sandi database
   --db-ssl-mode <MODE>               TLS database: disable (bawaan) atau verify-full
   --db-ssl-root-cert <PATH>          Berkas CA root untuk verify-full
+
+Opsi Jalur B (opsional, wajib TLS 1.3):
+  --auth-db-user <USER>              Peran database Jalur B (misal atago_auth_user)
+  --auth-db-password-file <PATH>     Berkas satu baris kata sandi peran auth
+  --owner-keys <PATH>                Berkas peta kunci publik Ed25519 pemilik tenant
   -h, --help                         Tampilkan bantuan ini
 ";
 
@@ -66,6 +76,8 @@ pub struct ServerCliArgs {
     pub bind_addr: SocketAddr,
     pub tls_mode: ServerTlsMode,
     pub db: ServerDbConfig,
+    pub auth_db: Option<ServerDbConfig>,
+    pub owner_keys_path: Option<PathBuf>,
 }
 
 /// Outcome of CLI argument parsing.
@@ -148,6 +160,9 @@ struct RawServerCliBuilder {
     db_password_file: Option<PathBuf>,
     db_ssl_mode: Option<DbSslMode>,
     db_ssl_root_cert: Option<PathBuf>,
+    auth_db_user: Option<String>,
+    auth_db_password_file: Option<PathBuf>,
+    owner_keys: Option<PathBuf>,
 }
 
 fn set_unique_string(
@@ -275,6 +290,22 @@ where
                 let v = next_arg_value(&mut iter, FLAG_DB_SSL_ROOT_CERT)?;
                 set_unique_path(&mut builder.db_ssl_root_cert, FLAG_DB_SSL_ROOT_CERT, v)?;
             }
+            FLAG_AUTH_DB_USER => {
+                let v = next_arg_value(&mut iter, FLAG_AUTH_DB_USER)?;
+                set_unique_string(&mut builder.auth_db_user, FLAG_AUTH_DB_USER, v)?;
+            }
+            FLAG_AUTH_DB_PASSWORD_FILE => {
+                let v = next_arg_value(&mut iter, FLAG_AUTH_DB_PASSWORD_FILE)?;
+                set_unique_path(
+                    &mut builder.auth_db_password_file,
+                    FLAG_AUTH_DB_PASSWORD_FILE,
+                    v,
+                )?;
+            }
+            FLAG_OWNER_KEYS => {
+                let v = next_arg_value(&mut iter, FLAG_OWNER_KEYS)?;
+                set_unique_path(&mut builder.owner_keys, FLAG_OWNER_KEYS, v)?;
+            }
             other if other.starts_with('-') => {
                 return Err(ServerCliParseError::UnknownFlag {
                     flag: other.to_owned(),
@@ -320,10 +351,41 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         ssl_root_cert: b.db_ssl_root_cert,
     };
     crate::tls_server::validate_server_db_config(&db).map_err(ServerCliParseError::Startup)?;
+    if matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp)
+        && (b.auth_db_user.is_some() || b.owner_keys.is_some())
+    {
+        return Err(ServerCliParseError::Startup(
+            StartupConfigError::TlsRequiredForLaneB,
+        ));
+    }
+    if b.auth_db_password_file.is_some() && b.auth_db_user.is_none() {
+        return Err(ServerCliParseError::Startup(
+            StartupConfigError::AuthDbPasswordWithoutUser,
+        ));
+    }
+    let auth_db = match b.auth_db_user {
+        Some(auth_user) => {
+            let cfg = ServerDbConfig {
+                host: db.host.clone(),
+                port: db.port,
+                dbname: db.dbname.clone(),
+                user: auth_user,
+                password_file: b.auth_db_password_file,
+                ssl_mode: db.ssl_mode,
+                ssl_root_cert: db.ssl_root_cert.clone(),
+            };
+            crate::tls_server::validate_server_db_config(&cfg)
+                .map_err(ServerCliParseError::Startup)?;
+            Some(cfg)
+        }
+        None => None,
+    };
     Ok(ServerCliOutcome::Run(Box::new(ServerCliArgs {
         bind_addr,
         tls_mode,
         db,
+        auth_db,
+        owner_keys_path: b.owner_keys,
     })))
 }
 
@@ -345,8 +407,8 @@ where
             return EXIT_CONFIG_OR_USAGE;
         }
     };
-    let connector = match PostgresApiConnector::from_config(parsed.db) {
-        Ok(c) => Arc::new(c),
+    let app_state = match build_app_state_from_args(&parsed) {
+        Ok(state) => state,
         Err(err) => {
             let _ = writeln!(stderr, "{err}");
             return EXIT_CONFIG_OR_USAGE;
@@ -365,7 +427,7 @@ where
     let outcome = runtime.block_on(async move {
         let (listener, acceptor) =
             bind_jalur_a_listener(parsed.bind_addr, &parsed.tls_mode).await?;
-        let app = build_jalur_a_router(ServerAppState::new(connector));
+        let app = build_jalur_a_router(app_state);
         serve_on_listener(listener, acceptor, app, async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -378,4 +440,30 @@ where
             EXIT_CONFIG_OR_USAGE
         }
     }
+}
+
+fn build_app_state_from_args(
+    parsed: &ServerCliArgs,
+) -> Result<ServerAppState<PostgresApiConnector>, StartupConfigError> {
+    let connector = Arc::new(PostgresApiConnector::from_config(parsed.db.clone())?);
+    let mut state = ServerAppState::new(connector)
+        .with_tls_enabled(matches!(parsed.tls_mode, ServerTlsMode::Tls { .. }));
+    if let Some(auth_cfg) = parsed.auth_db.clone() {
+        let auth_conn: Arc<dyn AuthDbConnector> =
+            Arc::new(PostgresAuthConnector::from_config(auth_cfg)?);
+        state = state.with_auth_connector(auth_conn);
+    }
+    let owner_keys: Arc<dyn OwnerPubResolver> = match parsed.owner_keys_path.as_deref() {
+        Some(path) => {
+            let loaded = FileOwnerPubMap::load_from_path(path).map_err(|e| {
+                StartupConfigError::OwnerKeysLoadFailed {
+                    path: path.display().to_string(),
+                    io_kind: e.kind(),
+                }
+            })?;
+            Arc::new(loaded)
+        }
+        None => Arc::new(EmptyOwnerPubResolver),
+    };
+    Ok(state.with_owner_keys(owner_keys))
 }

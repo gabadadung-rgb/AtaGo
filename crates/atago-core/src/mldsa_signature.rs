@@ -54,3 +54,62 @@ pub fn verify_mldsa65(
     key.verify(message, &parsed)
         .map_err(|_| DomainError::BadSignature)
 }
+
+/// Validates an ML-DSA-65 public key at enrollment time (SAD 4.10, 8.1; ADR-0035, ADR-0125).
+/// Rejects wrong lengths, degenerate keys whose `t1` is all zero, and undecodable keys.
+pub fn validate_mldsa65_enrollment_key(
+    public_key: &[u8],
+) -> Result<[u8; MLDSA65_PUBKEY_LEN], DomainError> {
+    let fixed: [u8; MLDSA65_PUBKEY_LEN] =
+        public_key
+            .try_into()
+            .map_err(|_| DomainError::InvalidLength {
+                field: "mldsa65_pub",
+                expected: MLDSA65_PUBKEY_LEN,
+                actual: public_key.len(),
+            })?;
+    if is_degenerate_mldsa65_pubkey(&fixed) {
+        return Err(DomainError::InvalidPublicKey);
+    }
+    let _ = decode_key(&fixed)?;
+    Ok(fixed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_dsa::{Seed, SigningKey as MlDsaSigningKey};
+
+    #[test]
+    fn enrollment_rejects_wrong_length_and_degenerate_mldsa65() {
+        assert_eq!(
+            validate_mldsa65_enrollment_key(&[0u8; 1951]),
+            Err(DomainError::InvalidLength {
+                field: "mldsa65_pub",
+                expected: MLDSA65_PUBKEY_LEN,
+                actual: 1951,
+            })
+        );
+        assert_eq!(
+            validate_mldsa65_enrollment_key(&[0u8; MLDSA65_PUBKEY_LEN]),
+            Err(DomainError::InvalidPublicKey)
+        );
+        let mut rho_nonzero_t1_zero = [0u8; MLDSA65_PUBKEY_LEN];
+        if let Some(rho) = rho_nonzero_t1_zero.get_mut(..MLDSA65_RHO_LEN) {
+            rho.fill(0xAA);
+        }
+        assert_eq!(
+            validate_mldsa65_enrollment_key(&rho_nonzero_t1_zero),
+            Err(DomainError::InvalidPublicKey)
+        );
+    }
+
+    #[test]
+    fn enrollment_accepts_genuine_mldsa65_key() {
+        let seed = Seed::from([0x55u8; 32]);
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed);
+        let encoded = sk.as_ref().encode();
+        assert_eq!(encoded.as_slice().len(), MLDSA65_PUBKEY_LEN);
+        assert!(validate_mldsa65_enrollment_key(encoded.as_slice()).is_ok());
+    }
+}

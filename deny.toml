@@ -1,8 +1,7 @@
-# Supply-chain policy for cargo-deny 0.21.0 (ADR-0046).
+# Supply-chain policy for cargo-deny 0.21.0 (ADR-0046, ADR-0124).
 # Every key here was exercised against this workspace before it was locked.
 # scripts/test_check_deny.sh pins the effective lines of this file: change it only through a new ADR.
-# Exceptions (bans.skip) must carry a written reason. The two syn entries predate
-# this rule (ADR-0046); new entries must include one.
+# Every exception in bans.skip must carry a written reason (enforced by check_deny.sh, ADR-0124).
 
 [advisories]
 ignore = []
@@ -19,8 +18,8 @@ registries = []
 multiple-versions = "deny"
 wildcards = "deny"
 skip = [
-    { crate = "syn@2.0.119" },
-    { crate = "syn@3.0.10" },
+    { crate = "syn@2.0.119", reason = "ADR-0046/ADR-0124: proc-macro transitive dependency split (syn 2.x vs 3.x across proc-macro crates); compile-time only, not linked into runtime binaries" },
+    { crate = "syn@3.0.10", reason = "ADR-0046/ADR-0124: proc-macro transitive dependency split (syn 2.x vs 3.x across proc-macro crates); compile-time only, not linked into runtime binaries" },
     # ADR-0079a
     { crate = "getrandom@0.2.17", reason = "ADR-0079a: lockfile has getrandom 0.2.17 (atago-vault-platform) and 0.4.3 (via rand 0.10.4 -> postgres-protocol); both read OS CSPRNG; risk is dependency hygiene, not crypto weakness; postgres path is in atago-admit, outside check_core_no_getrandom.sh scope" },
     { crate = "wasi@0.11.1", reason = "ADR-0079a: wasm-only target; not compiled on Linux; cargo deny checks all targets" },

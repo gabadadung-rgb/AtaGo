@@ -441,9 +441,9 @@ TODO(spec): pemeriksa umum pembalikan arah jurnal reversal antar-modul di luar `
 
 - Profil `Production` selalu ada. Ia memverifikasi ML-DSA-65 (#5) dan menolak tanda tangan bernilai nol.
 - Profil `Foundation` hanya ada bila fitur Cargo `foundation-ed25519` aktif, dan melewati #5. Tidak ada profil bawaan; pemanggil wajib memilih.
-- Build produksi tidak boleh memuat fitur `foundation-ed25519`. Gerbangnya adalah `scripts/check_no_foundation.sh`, yang memverifikasi graf normal dan build workspace (`ADR-0045`).
+- Build produksi tidak boleh memuat fitur `foundation-ed25519` maupun `insecure-test-seal-key`. Gerbangnya adalah `scripts/check_no_foundation.sh`, yang memverifikasi graf normal, audit manifes serta propagasi `--all-features` per anggota workspace, pemblokiran `RUSTFLAGS`/`CARGO_*_RUSTFLAGS`/`.cargo/config*`, sekering kompilasi `forbid-test-features`, serta build/clippy workspace (`ADR-0045`, `ADR-0101`, `ADR-0124`).
 
-TODO(spec): fitur Cargo bersifat aditif; `scripts/check_no_foundation.sh` belum menutup `--all-features` dan `RUSTFLAGS`, serta penegakan resmi CI Langkah 7 belum aktif (`ADR-0045`, Bagian 14).
+TODO(spec): penegakan resmi CI Langkah 7 lintas mesin belum aktif (`ADR-0045`, Bagian 14).
 
 ### 5.5 Kontrak pemanggil admit()
 
@@ -802,6 +802,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0120-journal-policy-and-projection-schema.md` | `JournalPolicy` (`Required`/`Forbidden`), trigger saldo per kebijakan, `apply_admitted()` 15 parameter, `UNEXPECTED_JOURNAL_ROWS`, *watermark* LWW proyeksi, dan *role* `atago_projector` (migrasi `0019`) | 3.1, 5, 7.3, 7.5, 8.2, 14 | Diratifikasi (v0.4.7) |
 | `0121-pos-m1-sale-reversal-and-stock-projector.md` | Modul POS pertama `M-1` (`"sale"`, `"sale_reversal"`, `QTY_SCALE = 10_000`), *crate* `atago-projector`, migrasi `0020` (`projected_events`, `v_active_cashier_catalog`), `server_now_micros`, & `rebuild_projection_cache` | 2, 3.1, 5.2, 5.3, 6, 7.1, 7.5, 8.2, 12 | Diratifikasi (v0.4.7) |
 | `0122-multiplatform-thin-ui-and-web-cashier-security.md` | Perluasan Lapis 1 ke 5 platform (*Shared Rust Core* `atago-client-engine` + *Thin UI*), kebijakan Linux tanpa TPM (`1B`), mode Web Kasir `atago-agent` & `WEB_VIRTUAL_TERMINAL` (`2B` via *KMS Virtual Terminal Signer* + FIDO2 witness), *non-blocking* UI/HAL/`ReceiptViewState`, serta spesifikasi enkripsi lalu lintas data sensitif | 1, 2, 2.1, 3, 4.11, 6, 8.1, 8.3, 10, 11, 12, 13, 14 | Diratifikasi (v0.4.7) |
+| `0124-harden-no-foundation-and-cargo-deny-gates.md` | Sekering `forbid-test-features` (`--all-features`), blokir `RUSTFLAGS`/`.cargo/config*`, audit manifes & graf `--all-features`, kunci kebijakan `deny.toml`, serta uji `multiple-versions`/`wildcards`/`unknown-git` | 5.4, 12, 14 | Diratifikasi (Fase 8C) |
 | `0123-implement-core-size-limits-adr-0118-1-1.md` | Penutupan `ADR-0118` Butir 1.1: 7 batas ukuran & kedalaman inti (`65.536` B payload, `16` sarang, `256` elemen CBOR, `128` baris `entries`, `4.096` B sertifikat pra-tanda-tangan, `64` aksi / `64` B nama aksi) | 4.1, 4.7, 5.3, 12, 14 | Diimplementasikan (Fase 8B) |
 
 ---
@@ -815,7 +816,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 5. Migrasi skema bagian 7 plus uji role dan uji harga pokok. **Selesai** (ADR-0073, ADR-0074; `db/migrations/0001..0009.sql`).
 6. Worker, KMS (atau kunci uji), retry, pending. **Berjalan** (inti fungsional & OpenBao Transit lokal selesai sampai `ADR-0120`; menunggu penutupan resmi pemilik terkait verifikasi KMS cloud `ADR-0098` & kebijakan NTP/log audit).
 7. atago-sim hijau. **Selesai** (`ADR-0115`, `ADR-0117`; `21` skenario hijau + determinisme `--seed`).
-   - *Kesiapan produksi `admit()` (`2-P`):* **Berjalan** (target `cargo-fuzz` `#4`–`#15`, penegakan CI Langkah 7 lintas mesin, perluasan `check_no_foundation.sh` `--all-features`, dan penolakan ML-DSA *degenerate* di Jalur B).
+   - *Kesiapan produksi `admit()` (`2-P`):* **Berjalan** (perluasan `check_no_foundation.sh` `--all-features`/`RUSTFLAGS` & pengetatan `cargo-deny` selesai pada `ADR-0124`; tersisa target `cargo-fuzz` `#4`–`#15`, penegakan CI Langkah 7 lintas mesin, dan penolakan ML-DSA *degenerate* di Jalur B).
 
 Setelah langkah 7, modul pertama yang sah adalah satu event jual dan satu reversal (**`M-1`**, sudah diimplementasikan pada `ADR-0121` commit `d53dcc7`). Bukan aplikasi POS lengkap.
 
@@ -861,7 +862,7 @@ Daftar ini sengaja dibiarkan terbuka. Setiap butir ditandai `TODO(spec)` di kode
 | Tipe non-step-up dengan field approver | Sementara diabaikan. Kunci publik approver sama dengan kunci aktor tidak dilarang pada tipe non-step-up. (Asal: 0023) |
 | Pemulihan perangkat setelah REJECT | **Ditutup** oleh `ADR-0112` (Paket B, migrasi `0015`) dan `ADR-0113` (transport HTTP/TLS & `zstd` pada `atago-server`). |
 | Kunci ML-DSA-65 di klien | Penyimpanan benih 32-byte terbungkus DEK vault dan penandatanganan *hedged* pure FIPS 204 sudah diimplementasikan (`ADR-0093`). Adapter kunci perangkat keras masih `TODO(spec)` menunggu dukungan keystore pasca-kuantum platform. (Asal: 0034, 0093) |
-| Syarat produksi `admit()` (`2-P`) | `cargo-fuzz` target `#4`–`#15` & lari panjang, penegakan CI Langkah 7 lintas mesin (determinisme, `cargo-deny`), perluasan `check_no_foundation.sh` untuk `--all-features`/`RUSTFLAGS`, serta penolakan ML-DSA-65 *degenerate* pada endpoint *enrollment* Jalur B. (Asal: 0034, 0035, 0036, 0037, 0045, 0046, 0050) |
+| Syarat produksi `admit()` (`2-P`) | Perluasan `check_no_foundation.sh` (`--all-features`/`RUSTFLAGS`) dan pengetatan/uji `cargo-deny` telah **ditutup oleh `ADR-0124`**. Tersisa: `cargo-fuzz` target `#4`–`#15` & lari panjang, penegakan CI Langkah 7 lintas mesin (determinisme, `cargo-deny`), serta penolakan ML-DSA-65 *degenerate* pada endpoint *enrollment* Jalur B. (Asal: 0034, 0035, 0036, 0037, 0045, 0046, 0050, `ADR-0124`) |
 | KMS cloud & retensi log audit (`ADR-0098`) | Verifikasi langsung dengan KMS cloud produksi (AWS/GCP KMS selain OpenBao lokal), kebijakan sinkronisasi `chrony`/NTP produksi, dan konfirmasi hukum retensi log kode tolak S3 min. 5 tahun. |
 | Sumber kunci owner, pemilihan sertifikat, dan sesi worker | Pembacaan daftar `(tenant_id, session_id)` berurutan dari konfigurasi (`ADR-0097`) dan pemuatan kunci publik owner dari berkas *read-only* (`ADR-0099`) telah ditetapkan. Masih `TODO(spec)`: aturan pemilihan sertifikat bila 1 aktor memiliki >1 sertifikat, serta rotasi & sumber DB kunci owner. (Asal: 0021, 0030, 0073, 0082, 0097, 0099) |
 | Jalur B, Auditor, & Modul Lanjutan | Endpoint Jalur B di `atago-server` (auth, sesi, enroll/cabut perangkat & aktor, sertifikat, rilis karantina, migrasi `device_kind` + bukti *FIDO2 witness* + KMS *Virtual Terminal Signer* untuk `WEB_VIRTUAL_TERMINAL`, QRIS/VA, payout, tutup buku), crate `atago-auditor` + jangkar WORM, modul katalog/harga `StrictLww` + `item_cost_projections`, uji negatif/RLS `0020`, serta sinkronisasi LAN & Merkle-bucket. (Asal: `ADR-0120`, `ADR-0121`, `ADR-0122`) |

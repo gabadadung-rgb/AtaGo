@@ -277,5 +277,121 @@ bash -c 'source "$1" && graph_has_forbidden "$2" "atago-admit" "insecure-test-se
 if [[ $got == 1 ]]; then record "matcher admit: tanpa fitur lolos" ok
 else record "matcher admit: tanpa fitur lolos (didapat $got)" bad; fi
 
+echo "== kasus RUSTFLAGS dan --all-features (ADR-0124)"
+
+run_gate_env() { # run_gate_env <dir> <env assignments...> -- [gate args...]
+  local dir=$1 code=0
+  shift
+  local -a env_args=()
+  while (($# > 0)) && [[ $1 != "--" ]]; do
+    env_args+=("$1")
+    shift
+  done
+  [[ ${1:-} == "--" ]] && shift
+  (cd "$dir" && env "${env_args[@]}" bash scripts/check_no_foundation.sh "$@") >"$dir/gate.log" 2>&1 || code=$?
+  printf '%s\n' "$code"
+}
+
+expect_gate_env() { # expect_gate_env <name> <dir> <want-code> <env...> -- [args...]
+  local name=$1 dir=$2 want=$3 got
+  shift 3
+  got=$(run_gate_env "$dir" "$@")
+  if [[ $got == "$want" ]]; then
+    record "$name" ok
+  else
+    record "$name (diharapkan $want, didapat $got)" bad
+    tail -n 12 "$dir/gate.log" | sed 's/^/        | /'
+  fi
+}
+
+dir=$(new_copy)
+expect_gate_env "RUSTFLAGS menyuntikkan cfg ditolak" "$dir" 1 \
+  'RUSTFLAGS=--cfg feature="foundation-ed25519"' -- --fast
+expect_log "RUSTFLAGS ditolak mencetak GAGAL" "$dir" "RUSTFLAGS terisi"
+
+dir=$(new_copy)
+expect_gate_env "RUSTFLAGS umum (-D warnings) ditolak di gerbang produksi" "$dir" 1 \
+  'RUSTFLAGS=-D warnings' -- --fast
+
+dir=$(new_copy)
+expect_gate_env "CARGO_ENCODED_RUSTFLAGS ditolak" "$dir" 1 \
+  $'CARGO_ENCODED_RUSTFLAGS=--cfg\x1ffeature="foundation-ed25519"' -- --fast
+
+dir=$(new_copy)
+expect_gate_env "CARGO_BUILD_RUSTFLAGS ditolak" "$dir" 1 \
+  'CARGO_BUILD_RUSTFLAGS=--cfg feature="foundation-ed25519"' -- --fast
+
+dir=$(new_copy)
+expect_gate_env "CARGO_TARGET_*_RUSTFLAGS ditolak" "$dir" 1 \
+  'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=--cfg feature="foundation-ed25519"' -- --fast
+
+dir=$(new_copy)
+mkdir -p "$dir/.cargo"
+cat >"$dir/.cargo/config.toml" <<'CFGEOF'
+[build]
+rustflags = ["--cfg", "feature=\"foundation-ed25519\""]
+CFGEOF
+expect_gate ".cargo/config.toml berisi rustflags ditolak" "$dir" 1 --fast
+
+dir=$(new_copy)
+mkdir -p "$dir/.cargo"
+cat >"$dir/.cargo/config" <<'CFGEOF'
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["--cfg", "feature=\"foundation-ed25519\""]
+CFGEOF
+expect_gate ".cargo/config legacy berisi rustflags ditolak" "$dir" 1 --fast
+
+make_feature_leak_probe() { # make_feature_leak_probe <dir> <Cargo.toml feature block>
+  local dir=$1 feat_block=$2
+  mkdir -p "$dir/crates/probe/src"
+  cat >"$dir/crates/probe/Cargo.toml" <<EOF
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+$feat_block
+
+[dependencies]
+atago-core = { path = "../atago-core", optional = true }
+atago-admit = { path = "../atago-admit", optional = true }
+EOF
+  : >"$dir/crates/probe/src/lib.rs"
+  replace_once "$dir/Cargo.toml" '"crates/atago-admit"' '"crates/atago-admit", "crates/probe"'
+  refresh_lock "$dir"
+}
+
+dir=$(new_copy)
+make_feature_leak_probe "$dir" 'leak = ["atago-core/foundation-ed25519"]'
+expect_gate "fitur non-default crate lain meneruskan foundation-ed25519 gagal" "$dir" 1 --fast
+
+dir=$(new_copy)
+make_feature_leak_probe "$dir" 'leak = ["atago-core?/foundation-ed25519"]'
+expect_gate "fitur opsional crate lain meneruskan foundation-ed25519 gagal" "$dir" 1 --fast
+
+dir=$(new_copy)
+make_feature_leak_probe "$dir" 'leak = ["atago-admit/insecure-test-seal-key"]'
+expect_gate "fitur non-default crate lain meneruskan insecure-test-seal-key gagal" "$dir" 1 --fast
+
+dir=$(new_copy)
+make_feature_leak_probe "$dir" 'foundation-ed25519 = []'
+expect_gate "crate lain mendefinisikan foundation-ed25519 gagal" "$dir" 1 --fast
+
+dir=$(new_copy)
+replace_once "$dir/crates/atago-core/Cargo.toml" 'forbid-test-features = []' ''
+expect_gate "penghapusan forbid-test-features dari atago-core ditolak" "$dir" 1 --fast
+
+dir=$(new_copy)
+compile_code=0
+(cd "$dir" && cargo check -p atago-core --all-features --offline --locked) >"$dir/all_features.log" 2>&1 || compile_code=$?
+if ((compile_code != 0)) && grep -qF -- "ADR-0124" "$dir/all_features.log"; then
+  record "cargo check -p atago-core --all-features gagal dikompilasi (sekering ADR-0124)" ok
+else
+  record "cargo check -p atago-core --all-features gagal dikompilasi (didapat kode $compile_code)" bad
+  tail -n 12 "$dir/all_features.log" | sed 's/^/        | /'
+fi
+
 echo "== ringkasan: lolos $passed, gagal $failed"
 ((failed == 0))

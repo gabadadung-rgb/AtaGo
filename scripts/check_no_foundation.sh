@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Production build gate (ADR-0036, ADR-0045, ADR-0101).
+# Production build gate (ADR-0036, ADR-0045, ADR-0101, ADR-0124).
 # Test-only features (foundation-ed25519 on atago-core, insecure-test-seal-key on atago-admit)
-# must never appear in a production build graph.
+# must never appear in a production build graph, manifest propagation, --all-features build, or RUSTFLAGS.
 #
 # Usage: scripts/check_no_foundation.sh [--fast]
-#   (no argument)  matcher self-test, feature-graph check, graph self-test, build, clippy
+#   (no argument)  rustflags guard, matcher self-test, feature-graph check, manifest & --all-features check,
+#                  graph self-test, build, clippy
 #   --fast         same, but compiles nothing
 # Exit codes: 0 passed, 1 gate failed, 2 wrong usage.
 set -euo pipefail
@@ -14,9 +15,113 @@ readonly DEFAULT_FORBIDDEN_FEATURE="foundation-ed25519"
 readonly DEFAULT_GUARDED_PACKAGE="atago-core"
 readonly ADMIT_FORBIDDEN_FEATURE="insecure-test-seal-key"
 readonly ADMIT_GUARDED_PACKAGE="atago-admit"
+readonly GUARD_FEATURE="forbid-test-features"
 readonly TREE_FORMAT='{p} {f}'
 readonly EXIT_GATE_FAILED=1
 readonly EXIT_USAGE=2
+
+readonly MANIFEST_AUDIT_PY='
+import json
+import sys
+
+FORBIDDEN = {
+    "foundation-ed25519": "atago-core",
+    "insecure-test-seal-key": "atago-admit",
+}
+GUARD_FEATURE = "forbid-test-features"
+GUARDED_PKGS = {"atago-core", "atago-admit"}
+
+try:
+    meta = json.load(sys.stdin)
+    packages = meta["packages"]
+except (ValueError, KeyError, TypeError):
+    print("cargo metadata tidak dapat dibaca.")
+    sys.exit(2)
+
+if not isinstance(packages, list) or not packages:
+    print("daftar paket workspace kosong.")
+    sys.exit(2)
+
+problems = []
+pkg_names = set()
+for pkg in packages:
+    name = pkg.get("name", "")
+    pkg_names.add(name)
+    features = pkg.get("features") or {}
+    if name in GUARDED_PKGS:
+        if GUARD_FEATURE not in features:
+            problems.append(f"{name}: fitur pengaman {GUARD_FEATURE} belum dideklarasikan")
+        elif GUARD_FEATURE in (features.get("default") or []):
+            problems.append(f"{name}: fitur pengaman {GUARD_FEATURE} tidak boleh ada di default")
+
+    for fname, fvals in features.items():
+        if fname in FORBIDDEN and name != FORBIDDEN[fname]:
+            problems.append(f"{name}: mendefinisikan fitur terlarang {fname}")
+        for item in (fvals or []):
+            if not isinstance(item, str):
+                continue
+            if item in FORBIDDEN and not (name == FORBIDDEN[item] and fname == item):
+                problems.append(f"{name}: fitur {fname!r} mengaktifkan {item!r}")
+            for forb in FORBIDDEN:
+                if item.endswith(f"/{forb}"):
+                    problems.append(f"{name}: fitur {fname!r} meneruskan {item!r}")
+
+    for dep in (pkg.get("dependencies") or []):
+        kind = dep.get("kind")
+        if kind == "dev":
+            continue
+        dep_name = dep.get("name", "")
+        for feat in (dep.get("features") or []):
+            if feat in FORBIDDEN:
+                problems.append(
+                    f"{name}: dependensi {dep_name} ({kind or '''normal'''}) menyalakan fitur uji {feat!r}"
+                )
+
+for line in problems:
+    print(line)
+sys.exit(1 if problems else 0)
+'
+
+readonly CARGO_CONFIG_AUDIT_PY='
+import pathlib
+import sys
+import tomllib
+
+FORBIDDEN_TOKENS = (
+    "--cfg",
+    "foundation-ed25519",
+    "foundation_ed25519",
+    "insecure-test-seal-key",
+    "insecure_test_seal_key",
+)
+
+for rel in (".cargo/config.toml", ".cargo/config"):
+    p = pathlib.Path(rel)
+    if not p.exists():
+        continue
+    raw = p.read_text(encoding="utf-8", errors="replace")
+    low = raw.lower()
+    for tok in FORBIDDEN_TOKENS:
+        if tok in low:
+            print(f"{rel}: memuat token terlarang {tok!r}")
+            sys.exit(1)
+    try:
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        print(f"{rel}: TOML tidak dapat diurai ({exc})")
+        sys.exit(1)
+    build = data.get("build")
+    if isinstance(build, dict) and build.get("rustflags"):
+        print(f"{rel}: [build].rustflags dilarang pada build produksi")
+        sys.exit(1)
+    target = data.get("target")
+    if isinstance(target, dict):
+        for tname, tcfg in target.items():
+            if isinstance(tcfg, dict) and tcfg.get("rustflags"):
+                print(f"{rel}: [target.{tname}].rustflags dilarang pada build produksi")
+                sys.exit(1)
+sys.exit(0)
+'
 
 usage() {
   echo "Pemakaian: scripts/check_no_foundation.sh [--fast]" >&2
@@ -26,11 +131,39 @@ fail() {
   echo "GAGAL: $*" >&2
 }
 
+collect_rustflags_vars() {
+  local v
+  for v in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS; do
+    printf '%s
+' "$v"
+  done
+  while IFS= read -r v; do
+    [[ $v == *_RUSTFLAGS ]] && printf '%s
+' "$v"
+  done < <(compgen -v CARGO_TARGET_ || true)
+}
+
+check_rustflags_clean() {
+  local v
+  echo "== audit RUSTFLAGS dan konfigurasi Cargo lokal"
+  while IFS= read -r v; do
+    [[ -z $v ]] && continue
+    if [[ -n ${!v:-} ]]; then
+      fail "$v terisi pada lingkungan build produksi. Kosongkan flag compiler sebelum menjalankan gerbang."
+      return "$EXIT_GATE_FAILED"
+    fi
+  done < <(collect_rustflags_vars | sort -u)
+  if ! python3 -c "$CARGO_CONFIG_AUDIT_PY"; then
+    fail "konfigurasi Cargo lokal (.cargo/config*) memuat rustflags atau flag terlarang."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
 graph_has_forbidden() {
   local text=$1
   local pkg=${2:-$DEFAULT_GUARDED_PACKAGE}
   local forbidden=${3:-$DEFAULT_FORBIDDEN_FEATURE}
-  local line_pattern="^${pkg} v[^ ]+ \\(.+\\)( [^ ]+)?\$"
+  local line_pattern="^${pkg} v[^ ]+ \(.+\)( [^ ]+)?\$"
   local line features feature
   local seen=0 found=1
   local -a list
@@ -75,15 +208,12 @@ self_test_matcher() {
   expect_matcher "keluaran kosong" 2 "" || return 1
 
   local base_admit="${ADMIT_GUARDED_PACKAGE} v0.1.0 (/w/crates/${ADMIT_GUARDED_PACKAGE})"
-  expect_matcher "fitur aktif admit" 0 "$base_admit $ADMIT_FORBIDDEN_FEATURE" \
-    "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
-  expect_matcher "fitur tidak ada admit" 1 "$base_admit" \
-    "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
+  expect_matcher "fitur aktif admit" 0 "$base_admit $ADMIT_FORBIDDEN_FEATURE"     "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
+  expect_matcher "fitur tidak ada admit" 1 "$base_admit"     "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return 1
 }
 
 resolved_graph() {
-  cargo tree --workspace --edges normal,build --prefix none --no-dedupe --locked \
-    --format "$TREE_FORMAT"
+  cargo tree --workspace --edges normal,build --prefix none --no-dedupe --locked     --format "$TREE_FORMAT"
 }
 
 check_one_pair() {
@@ -114,10 +244,49 @@ check_production_graph() {
   check_one_pair "$text" "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" "ADR-0101" || return "$EXIT_GATE_FAILED"
 }
 
+check_workspace_feature_manifests() {
+  local meta
+  echo "== audit manifes fitur seluruh anggota workspace (anti --all-features)"
+  if ! meta=$(cargo metadata --format-version 1 --no-deps --locked); then
+    fail "cargo metadata tidak dapat membaca manifes workspace."
+    return "$EXIT_GATE_FAILED"
+  fi
+  if ! python3 -c "$MANIFEST_AUDIT_PY" <<<"$meta"; then
+    fail "manifes workspace melanggar aturan isolasi fitur uji (ADR-0124)."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+check_all_features_propagation() {
+  local meta pkg text
+  local -a pkgs=()
+  echo "== graf --all-features per paket workspace (normal dan build)"
+  if ! meta=$(cargo metadata --format-version 1 --no-deps --locked); then
+    fail "cargo metadata gagal saat memeriksa propagasi --all-features."
+    return "$EXIT_GATE_FAILED"
+  fi
+  mapfile -t pkgs < <(python3 -c 'import json,sys; print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' <<<"$meta")
+  if ((${#pkgs[@]} == 0)); then
+    fail "daftar paket workspace kosong."
+    return "$EXIT_GATE_FAILED"
+  fi
+  for pkg in "${pkgs[@]}"; do
+    if ! text=$(cargo tree --package "$pkg" --all-features --edges normal,build --prefix none --no-dedupe --locked --format "$TREE_FORMAT"); then
+      fail "cargo tree --all-features gagal untuk paket $pkg."
+      return "$EXIT_GATE_FAILED"
+    fi
+    if [[ $pkg != "$DEFAULT_GUARDED_PACKAGE" ]] && grep -q "^${DEFAULT_GUARDED_PACKAGE} " <<<"$text"; then
+      check_one_pair "$text" "$DEFAULT_GUARDED_PACKAGE" "$DEFAULT_FORBIDDEN_FEATURE" "ADR-0036/--all-features($pkg)" >/dev/null         || { fail "$DEFAULT_FORBIDDEN_FEATURE bocor saat $pkg dibangun dengan --all-features."; return "$EXIT_GATE_FAILED"; }
+    fi
+    if [[ $pkg != "$ADMIT_GUARDED_PACKAGE" ]] && grep -q "^${ADMIT_GUARDED_PACKAGE} " <<<"$text"; then
+      check_one_pair "$text" "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" "ADR-0101/--all-features($pkg)" >/dev/null         || { fail "$ADMIT_FORBIDDEN_FEATURE bocor saat $pkg dibangun dengan --all-features."; return "$EXIT_GATE_FAILED"; }
+    fi
+  done
+}
+
 self_test_one_graph() {
   local pkg=$1 feature=$2 text status=0
-  if ! text=$(cargo tree --package "$pkg" --features "$feature" \
-    --edges normal,build --prefix none --no-dedupe --locked --format "$TREE_FORMAT"); then
+  if ! text=$(cargo tree --package "$pkg" --features "$feature"     --edges normal,build --prefix none --no-dedupe --locked --format "$TREE_FORMAT"); then
     fail "uji diri graf ($pkg/$feature): cargo tree tidak dapat dijalankan."
     return "$EXIT_GATE_FAILED"
   fi
@@ -135,13 +304,19 @@ self_test_graph() {
 }
 
 run_build_and_lint() {
+  local v
+  local -a unset_args=()
+  while IFS= read -r v; do
+    [[ -n $v ]] && unset_args+=(-u "$v")
+  done < <(collect_rustflags_vars | sort -u)
+
   echo "== build produksi (workspace, tanpa fitur)"
-  if ! cargo build --workspace --locked; then
+  if ! env "${unset_args[@]}" cargo build --workspace --locked; then
     fail "build produksi tidak lolos."
     return "$EXIT_GATE_FAILED"
   fi
   echo "== clippy produksi (workspace, tanpa fitur)"
-  if ! cargo clippy --workspace --locked -- -D warnings; then
+  if ! env "${unset_args[@]}" cargo clippy --workspace --locked -- -D warnings; then
     fail "clippy produksi tidak lolos."
     return "$EXIT_GATE_FAILED"
   fi
@@ -162,8 +337,11 @@ main() {
     fi
   fi
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  check_rustflags_clean || return "$EXIT_GATE_FAILED"
   self_test_matcher || return "$EXIT_GATE_FAILED"
   check_production_graph || return "$EXIT_GATE_FAILED"
+  check_workspace_feature_manifests || return "$EXIT_GATE_FAILED"
+  check_all_features_propagation || return "$EXIT_GATE_FAILED"
   self_test_graph || return "$EXIT_GATE_FAILED"
   if ((fast == 0)); then
     run_build_and_lint || return "$EXIT_GATE_FAILED"

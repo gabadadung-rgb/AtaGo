@@ -103,7 +103,8 @@ run_mutant M17_unreadable_json_ok pure "JSON rusak ditolak" \
   $'    print("cargo metadata tidak dapat dibaca.")\n    sys.exit(2)' \
   $'    print("cargo metadata tidak dapat dibaca.")\n    sys.exit(0)'
 run_mutant M18_problems_not_fatal pure "lisensi tidak dikenal ditolak" \
-  'sys.exit(1 if problems else 0)' 'sys.exit(0)'
+  $'        problems.append(f"{name} {version}: lisensi {lic!r} tidak ada di daftar yang dikunci")\nfor line in problems:\n    print(line)\nsys.exit(1 if problems else 0)' \
+  $'        problems.append(f"{name} {version}: lisensi {lic!r} tidak ada di daftar yang dikunci")\nfor line in problems:\n    print(line)\nsys.exit(0)'
 run_mutant M19_check_not_offline full "check memakai basis data hasil unduhan tanpa jaringan sendiri" \
   '--workspace --offline --config' '--workspace --config'
 # shellcheck disable=SC2016
@@ -113,6 +114,18 @@ run_mutant M21_timeout_label_dropped full "waktu habis tercatat per percobaan" \
   '    if ((status == EXIT_FETCH_TIMEOUT)); then' '    if false; then'
 run_mutant M22_timeout_raised pure "batas waktu unduhan terkunci" \
   'readonly FETCH_TIMEOUT_SECS=60' 'readonly FETCH_TIMEOUT_SECS=100000'
+run_mutant M23_policy_audit_skipped full "pelonggaran multiple-versions ditolak sebelum cargo deny" \
+  $'  check_policy_config || return "$EXIT_GATE_FAILED"' '  true'
+run_mutant M24_policy_mv_relaxed full "pelonggaran multiple-versions ditolak sebelum cargo deny" \
+  'if bans.get("multiple-versions") != "deny":' 'if False:'
+run_mutant M25_policy_wc_relaxed full "pelonggaran wildcards ditolak sebelum cargo deny" \
+  'if bans.get("wildcards") != "deny":' 'if False:'
+run_mutant M26_policy_git_relaxed full "pelonggaran unknown-git ditolak sebelum cargo deny" \
+  'if sources.get("unknown-git") != "deny":' 'if False:'
+run_mutant M27_policy_allow_git_relaxed full "allow-git tidak kosong ditolak sebelum cargo deny" \
+  'if sources.get("allow-git") != []:' 'if False:'
+run_mutant M28_policy_skip_reason_relaxed full "bans.skip tanpa reason ditolak" \
+  'if not isinstance(reason, str) or not reason.strip():' 'if False:'
 
 echo
 echo "$TOTAL mutan: $KILLED terbunuh, $BAD selamat atau tidak valid"

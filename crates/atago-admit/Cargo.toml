@@ -14,6 +14,8 @@ default = []
 # ADR-0100 item 6 / ADR-0101 / ADR-0102: test-only Ed25519 seal signer from an external seed file.
 # Forbidden on production build graphs (enforced by scripts/check_no_foundation.sh).
 insecure-test-seal-key = ["dep:ed25519-dalek"]
+# Non-default compile-time guard (ADR-0124): causes --all-features builds to fail closed.
+forbid-test-features = []
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }

@@ -10,6 +10,8 @@ description = "AtaGO core: frozen byte contract (SAD v0.4.0 section 4)"
 # (ML-DSA-65). Never add this to `default` and never enable it in a production build
 # (scripts/check_no_foundation.sh, ADR-0036).
 foundation-ed25519 = []
+# Non-default compile-time guard (ADR-0124): causes --all-features builds to fail closed.
+forbid-test-features = []
 
 [dependencies]
 blake3 = "1.8.7"

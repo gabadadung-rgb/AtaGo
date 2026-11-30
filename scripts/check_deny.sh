@@ -79,6 +79,56 @@ for line in problems:
 sys.exit(1 if problems else 0)
 '
 
+readonly POLICY_AUDIT_PY='
+import sys
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as f:
+        cfg = tomllib.load(f)
+except (OSError, tomllib.TOMLDecodeError) as exc:
+    print(f"deny.toml tidak dapat diurai: {exc}")
+    sys.exit(1)
+
+problems = []
+adv = cfg.get("advisories")
+if not isinstance(adv, dict) or adv.get("ignore") != []:
+    problems.append("advisories.ignore harus daftar kosong []")
+
+bans = cfg.get("bans")
+if not isinstance(bans, dict):
+    problems.append("bagian [bans] harus ada")
+else:
+    if bans.get("multiple-versions") != "deny":
+        problems.append("bans.multiple-versions harus bernilai \"deny\"")
+    if bans.get("wildcards") != "deny":
+        problems.append("bans.wildcards harus bernilai \"deny\"")
+    skips = bans.get("skip")
+    if not isinstance(skips, list):
+        problems.append("bans.skip harus berupa daftar")
+    else:
+        for idx, item in enumerate(skips):
+            reason = item.get("reason") if isinstance(item, dict) else None
+            if not isinstance(reason, str) or not reason.strip():
+                crate = item.get("crate", f"#{idx}") if isinstance(item, dict) else f"#{idx}"
+                problems.append(f"bans.skip[{crate}] wajib memiliki reason tertulis")
+
+sources = cfg.get("sources")
+if not isinstance(sources, dict):
+    problems.append("bagian [sources] harus ada")
+else:
+    if sources.get("unknown-registry") != "deny":
+        problems.append("sources.unknown-registry harus bernilai \"deny\"")
+    if sources.get("unknown-git") != "deny":
+        problems.append("sources.unknown-git harus bernilai \"deny\"")
+    if sources.get("allow-git") != []:
+        problems.append("sources.allow-git harus daftar kosong []")
+
+for line in problems:
+    print(line)
+sys.exit(1 if problems else 0)
+'
+
 usage() {
   echo "Pemakaian: scripts/check_deny.sh (tanpa argumen)" >&2
 }
@@ -116,6 +166,14 @@ check_config_present() {
   echo "== ${DENY_CONFIG}"
   if [[ ! -s $DENY_CONFIG ]]; then
     fail "${DENY_CONFIG} tidak ada atau kosong."
+    return "$EXIT_GATE_FAILED"
+  fi
+}
+
+check_policy_config() {
+  echo "== kebijakan ketat ${DENY_CONFIG}"
+  if ! python3 -c "$POLICY_AUDIT_PY" "$DENY_CONFIG"; then
+    fail "${DENY_CONFIG} melanggar kebijakan supply-chain minimum (ADR-0124)."
     return "$EXIT_GATE_FAILED"
   fi
 }
@@ -180,6 +238,7 @@ main() {
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
   check_tool_version || return "$EXIT_GATE_FAILED"
   check_config_present || return "$EXIT_GATE_FAILED"
+  check_policy_config || return "$EXIT_GATE_FAILED"
   check_licenses_independently || return "$EXIT_GATE_FAILED"
   fetch_advisory_db || return "$EXIT_GATE_FAILED"
   run_deny_check || return "$EXIT_GATE_FAILED"

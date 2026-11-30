@@ -76,10 +76,10 @@ run_in() {
   if [[ $LEAK == 1 ]]; then
     (cd "$repo" && env PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
       FAKE_PROD_FAIL="$PROD_FAIL" GATE_CMD_FMT=false GATE_CMD_PROD=false GATE_CMD_PROD_FAST=false \
-      GATE_CMD_CLIPPY=false GATE_CMD_TEST=false GATE_CMD_TEST_CHECK_DENY=false "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
+      GATE_CMD_CLIPPY=false GATE_CMD_TEST=false GATE_CMD_TEST_CHECK_DENY=false SKIP_GATE_CASES=1 "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
   else
     (cd "$repo" && env -u GATE_CMD_FMT -u GATE_CMD_PROD -u GATE_CMD_PROD_FAST -u GATE_CMD_CLIPPY \
-      -u GATE_CMD_TEST -u GATE_CMD_TEST_CHECK_DENY PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
+      -u GATE_CMD_TEST -u GATE_CMD_TEST_CHECK_DENY -u SKIP_GATE_CASES PATH="$BIN:$PATH" CALLS_LOG="$LOG" FAKE_CARGO_FAIL="$CARGO_FAIL" \
       FAKE_PROD_FAIL="$PROD_FAIL" "$@" >"$OUT" 2>"$ERR" </dev/null) || CODE=$?
   fi
   CARGO_FAIL=""; PROD_FAIL=""; LEAK=0
@@ -103,6 +103,7 @@ new_repo() {
   printf '#!/usr/bin/env bash\nprintf "cng:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/check_core_no_getrandom.sh"
   printf '#!/usr/bin/env bash\nprintf "tucng:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/test_check_core_no_getrandom.sh"
   printf '#!/usr/bin/env bash\nprintf "deny:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/check_deny.sh"
+  printf '#!/usr/bin/env bash\nif [[ -n ${SKIP_GATE_CASES+x} ]]; then echo "SKIP_GATE_CASES leaked" >&2; exit 1; fi\nprintf "test_check_deny:%%s\\n" "$*" >>"$CALLS_LOG"\nexit 0\n' >"$d/scripts/test_check_deny.sh"
 
   chmod +x "$d/scripts/"*.sh
   git -C "$d" init -q
@@ -117,7 +118,7 @@ R=$(new_repo)
 echo "== gates.sh: perintah nyata lewat cargo tiruan"
 run_in "$R" bash scripts/gates.sh
 assert "semua lulus: keluar 0" code_is 0
-assert "urutan dan argumen persis: 12 gerbang" log_is "$EXP_FULL"
+assert "urutan dan argumen persis: 13 gerbang" log_is "$EXP_FULL"
 assert "semua lulus: stderr kosong" err_empty
 assert "semua lulus: OK gates dan ringkasan di stdout" out_has "OK gates"
 assert "semua lulus: ada ringkasan" out_has "== ringkasan"
@@ -219,8 +220,12 @@ assert "bersih dan lulus: OK gates di stdout" out_has "OK gates"
 assert "bersih dan lulus: pemeriksa mode berjalan (14 skrip)" out_has "OK check_exec_modes (14 skrip)"
 
 LEAK=1 run_in "$Rh" bash scripts/hooks/pre-push
-assert "enam GATE_CMD_* bocor: hook tetap keluar 0" code_is 0
-assert "enam GATE_CMD_* bocor: perintah nyata tetap dipakai" log_is "$EXP_FULL"
+assert "enam GATE_CMD_* dan SKIP_GATE_CASES bocor: hook tetap keluar 0" code_is 0
+assert "enam GATE_CMD_* dan SKIP_GATE_CASES bocor: perintah nyata tetap dipakai" log_is "$EXP_FULL"
+
+run_in "$R" env SKIP_GATE_CASES=1 bash scripts/gates.sh
+assert "SKIP_GATE_CASES=1 dibuang gates.sh: keluar 0" code_is 0
+assert "SKIP_GATE_CASES=1 dibuang gates.sh: semua gerbang jalan" log_is "$EXP_FULL"
 
 CARGO_FAIL=clippy run_in "$Rh" bash scripts/hooks/pre-push
 assert "clippy gagal: hook keluar 1" code_is 1

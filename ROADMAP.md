@@ -12,7 +12,7 @@
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (`fmt`, `clippy`, test hijau) |
 | 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Selesai** (`ADR-0051` butir 2 & 4; mencakup `ADR-0111`, `ADR-0117`, `ADR-0118` Butir 1.2, serta penutupan `ADR-0118` Butir 1.1 via `ADR-0123`; `scripts/gates.sh` & `atago-sim` lulus) |
-| 2-P | Kesiapan produksi `admit()` | **Berjalan** (dipisahkan oleh `ADR-0051`; target `cargo-fuzz` `#4`–`#15`, perluasan `--all-features`/`RUSTFLAGS`, penolakan ML-DSA *degenerate* di Jalur B, dan CI lintas mesin — dijadwalkan ke **Fase 8C & 9**) |
+| 2-P | Kesiapan produksi `admit()` | **Berjalan** (dipisahkan oleh `ADR-0051`; perluasan `--all-features`/`RUSTFLAGS` & `cargo-deny` selesai pada **Fase 8C** via `ADR-0124`; tersisa target `cargo-fuzz` `#4`–`#15`, penolakan ML-DSA *degenerate* di Jalur B, dan CI lintas mesin — dijadwalkan ke **Fase 9**) |
 | 3 | Mesin jurnal tanpa bagan akun | **Selesai** (`ADR-0052`; `JournalPolicy` & pagar `0019` ditambah di `ADR-0120`) |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | **Selesai** (`ADR-0104`, `ADR-0116`; `12df211`, `85bc16f`; `scripts/gates.sh` lulus; adaptor native OS & `Linux 1B` masuk **Fase 10–11**) |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | **Selesai** (`ADR-0073`, `ADR-0074`, `db/migrations/0001..0009.sql`; dilanjutkan migrasi `0010..0020` hingga `ADR-0121`) |
@@ -28,7 +28,7 @@
 |---|---|---|---|
 | **Fase 8: Penutupan Utang Cepat & Pengaman Inti** | **8A** | Uji negatif E2E PostgreSQL `0020` (`M-1`) + pengerasan skrip uji (`ADR-0114`, `ADR-0121`). | **Selesai (`6f5c8d9`, `f6da998`)** untuk E2E `db_projector.rs` + `test_db_projector.sh` (duplikasi *reversal*, ketidakcocokan jurnal, RLS/RBAC, CLI) & uji regresi `pending_causal_reprocess_rejects_epoch_zero_parked_at` + `mut_adr0114_db.sh` (`13/13 gates` lulus & push ke `origin/main`); catatan `test_db_roles.sh` tetap pada Bagian 3. |
 | | **8B** | `ADR-0118` Butir `1.1`: batas ukuran payload CBOR, baris `entries`, sertifikat, jumlah & panjang teks aksi, & kedalaman sarang. | **Selesai (`ADR-0123`)**: `atago-core` (uji unit + `admit_size_limits_0118.rs` + `admit_check_12.rs`), `atago-sim`, & `13/13` gerbang `scripts/gates.sh` hijau; Langkah 2 kembali **Selesai**. |
-| | **8C** | Perluasan `check_no_foundation.sh` (`--all-features` & `RUSTFLAGS`) + audit `cargo-deny` ketat (`multiple-versions`, `wildcards`, `unknown-git`). | Gerbang produksi anti-kebocoran fitur uji kedap di seluruh *workspace*. |
+| | **8C** | Perluasan `check_no_foundation.sh` (`--all-features` & `RUSTFLAGS`) + audit `cargo-deny` ketat (`multiple-versions`, `wildcards`, `unknown-git`). | **Selesai (`ADR-0124`)**: sekering `forbid-test-features` di `atago-core`/`atago-admit`, audit manifes & graf `--all-features` per anggota + blokir `RUSTFLAGS`/`.cargo/config*`, kunci kebijakan `deny.toml` + uji `multiple-versions`/`wildcards`/`unknown-git` (`68/68` `test_check_deny.sh`), `atago-sim`, & `13/13` `scripts/gates.sh` hijau (plus pembaruan `curve25519-dalek v5.1.0` atas `RUSTSEC-2026-0620`). |
 | **Fase 9: Jalur B, Auditor, Enkripsi Server, & Penutupan Langkah 6 (`2-P`)** | **9A** | Endpoint **Jalur B** di `atago-server` (auth, sesi, enroll/cabut perangkat & aktor, sertifikat, rilis karantina, penolakan ML-DSA-65 *degenerate*, TLS 1.3 + HSTS). | Seluruh alur otoritatif Jalur B lolos uji role DB (`FORCE RLS`), uji integrasi HTTPS/TLS 1.3, dan `scripts/gates.sh`. |
 | | **9B** | Migrasi `device_kind` (`OFFLINE_VAULT` vs `WEB_VIRTUAL_TERMINAL`) + *FIDO2 assertion witness* + KMS *Virtual Terminal Signer* + **`atago-auditor`** & jangkar WORM S3 (`SSE-KMS`). | `atago-auditor` memverifikasi rantai, segel, tanda tangan perangkat Kelas A, dan bukti FIDO2 `WEB_VIRTUAL_TERMINAL`; WORM S3 teruji. |
 | | **9C** | Penutupan `ADR-0098` (KMS cloud produksi AWS/GCP, kebijakan `chrony`/NTP, retensi log S3 min. 5 tahun), `cargo-fuzz` `#4`–`#15` lari panjang, & CI lintas mesin (`2-P`). | **Langkah 6 resmi Selesai** dan **`2-P` Kesiapan Produksi `admit()` resmi Selesai**. |
@@ -53,7 +53,7 @@ Daftar ini memastikan **tidak ada satu pun utang teknis lama yang hilang atau te
 | `ADR-0121` (`d53dcc7`) | Uji negatif E2E PostgreSQL `0020` (duplikasi *reversal*, ketidakcocokan jurnal, RLS/RBAC, & CLI via `db_projector.rs` + `scripts/test_db_projector.sh`). | **Selesai (`6f5c8d9`)** |
 | `ADR-0114` (B6) | Uji regresi `pending_causal_reprocess_rejects_epoch_zero_parked_at` & normalisasi skrip mutasi `scripts/mut_adr0114_db.sh` tuntas (`f6da998`); perbaikan `run_expect_fail` & `eval` di `scripts/test_db_roles.sh` masih terbuka. | **Sebagian Selesai (`f6da998`) / Fase 8A** |
 | `ADR-0118` Butir `1.1` | Batas resmi ukuran payload CBOR (`65.536` B), kedalaman sarang (`16`), elemen koleksi (`256`), baris `entries` (`128`), sertifikat (`4.096` B), aksi (`64`), dan panjang nama aksi (`64` B UTF-8). | **Selesai (`ADR-0123` / Fase 8B)** |
-| `ADR-0045`, `ADR-0046` (`2-P`) | Perluasan `scripts/check_no_foundation.sh` ke `--all-features` & `RUSTFLAGS`; uji perilaku `multiple-versions`, `wildcards`, `unknown-git` di `cargo-deny`. | **Fase 8C** |
+| `ADR-0045`, `ADR-0046` (`2-P`) | Perluasan `scripts/check_no_foundation.sh` ke `--all-features` & `RUSTFLAGS`; uji perilaku `multiple-versions`, `wildcards`, `unknown-git` di `cargo-deny`. | **Selesai (`ADR-0124` / Fase 8C)** |
 | `ADR-0035` (`2-P`) | Penolakan kunci publik `ML-DSA-65` *degenerate* pada *endpoint enrollment* perangkat Jalur B. | **Fase 9A** |
 | `ADR-0122` (`2B`) | Skema `device_kind` (`OFFLINE_VAULT` vs `WEB_VIRTUAL_TERMINAL`), tabel/log *FIDO2 witness*, & *KMS Virtual Terminal Signer* + pemeriksaan oleh `atago-auditor`. | **Fase 9B** |
 | `ADR-0098`, `ADR-0102`, `ADR-0103` | Uji langsung KMS cloud produksi (AWS/GCP), kebijakan `chrony`/NTP produksi, konfirmasi hukum retensi S3 min. 5 tahun, serta mTLS/CRL bila diperlukan di produksi. | **Fase 9C** |
@@ -71,10 +71,10 @@ Daftar ini memastikan **tidak ada satu pun utang teknis lama yang hilang atau te
 ## 4. Ringkasan Syarat Produksi `admit()` (`2-P`, SAD §12)
 
 - **Pembanding independen `ml-dsa`:** Terpenuhi untuk kondisi sekarang (`ADR-0043`: Wycheproof, `dilithium-py`, uji acak).
-- **`cargo-deny`:** Aktif pada `gates.sh` (`ADR-0046`), penyempurnaan ekspresi di **Fase 8C**.
+- **`cargo-deny`:** Aktif & diperketat pada `gates.sh` (`ADR-0046`, `ADR-0124`: kunci kebijakan `check_policy_config` + uji `multiple-versions`, `wildcards`, `unknown-git`); penegakan lintas mesin di CI masuk **Fase 9C**.
 - **`cargo-fuzz`:** Target `#1`–`#3` berjalan (`ADR-0050`); target dalam `#4`–`#15` & lari panjang di **Fase 9C**.
 - **Penolakan ML-DSA-65 *degenerate* di Jalur B:** **Fase 9A**.
-- **Perluasan `scripts/check_no_foundation.sh` (`--all-features` & `RUSTFLAGS`):** **Fase 8C**.
+- **Perluasan `scripts/check_no_foundation.sh` (`--all-features` & `RUSTFLAGS`):** **Selesai (`ADR-0124`)** — blokir `RUSTFLAGS`/`CARGO_*_RUSTFLAGS`/`.cargo/config*`, audit manifes & `cargo tree --all-features` per anggota, serta sekering kompilasi `forbid-test-features`.
 - **Determinisme lintas mesin di CI:** **Fase 9C**.
 
 ---
@@ -104,4 +104,4 @@ Seluruh rincian bukti historis berikut dipertahankan sebagai acuan audit (detail
 
 ---
 
-> **Langkah Aktif Berikutnya:** Mulai **Fase 8C** (perluasan `scripts/check_no_foundation.sh` ke `--all-features` & `RUSTFLAGS` + audit `cargo-deny` ketat) melalui siklus 4-tahap `CLAUDE.md §2`. Nomor ADR bebas berikutnya adalah **`0124`**.
+> **Langkah Aktif Berikutnya:** Mulai **Fase 9A** (*endpoint* Jalur B di `atago-server`, penolakan `ML-DSA-65` *degenerate*, dan TLS 1.3 + HSTS) melalui siklus 4-tahap `CLAUDE.md §2`. Nomor ADR bebas berikutnya adalah **`0125`**.

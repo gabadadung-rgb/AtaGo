@@ -74,8 +74,8 @@ registries = []
 multiple-versions = "deny"
 wildcards = "deny"
 skip = [
-    { crate = "syn@2.0.119" },
-    { crate = "syn@3.0.10" },
+    { crate = "syn@2.0.119", reason = "ADR-0046/ADR-0124: proc-macro transitive dependency split (syn 2.x vs 3.x across proc-macro crates); compile-time only, not linked into runtime binaries" },
+    { crate = "syn@3.0.10", reason = "ADR-0046/ADR-0124: proc-macro transitive dependency split (syn 2.x vs 3.x across proc-macro crates); compile-time only, not linked into runtime binaries" },
     { crate = "getrandom@0.2.17", reason = "ADR-0079a: lockfile has getrandom 0.2.17 (atago-vault-platform) and 0.4.3 (via rand 0.10.4 -> postgres-protocol); both read OS CSPRNG; risk is dependency hygiene, not crypto weakness; postgres path is in atago-admit, outside check_core_no_getrandom.sh scope" },
     { crate = "wasi@0.11.1", reason = "ADR-0079a: wasm-only target; not compiled on Linux; cargo deny checks all targets" },
     { crate = "fallible-iterator@0.3.0", reason = "ADR-0079a: postgres requires 0.2, rusqlite 0.43.0 requires 0.3; no shared call chain" },
@@ -181,6 +181,53 @@ expect_gate "crate terlarang ditolak" 1 "error[banned]"
 
 d=$(new_case no_registry); sed -i 's#^allow-registry = .*#allow-registry = []#' "$d/deny.toml"; run_gate "$d"
 expect_gate "registry tidak diizinkan ditolak" 1 "sources FAILED"
+
+d=$(new_case multiple_versions); sed -i '/fallible-iterator@0.3.0/d' "$d/deny.toml"; run_gate "$d"
+expect_gate "versi ganda tanpa skip ditolak (multiple-versions)" 1 "bans FAILED"
+expect_out "versi ganda menyebut crate fallible-iterator" "fallible-iterator"
+
+d=$(new_case wildcards); sed -i 's/^blake3 = "1.8.7"$/blake3 = "*"/' "$d/crates/atago-core/Cargo.toml"; run_gate "$d"
+expect_gate "dependensi wildcard ditolak (wildcards)" 1 "bans FAILED"
+expect_out "wildcard menyebut crate blake3" "blake3"
+
+GIT_PROBE_REPO="$TMP_ROOT/git_probe_repo"
+rm -rf "$GIT_PROBE_REPO" && mkdir -p "$GIT_PROBE_REPO/src"
+cat > "$GIT_PROBE_REPO/Cargo.toml" <<'GPEOF'
+[package]
+name = "atago-git-probe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+GPEOF
+: > "$GIT_PROBE_REPO/src/lib.rs"
+git -C "$GIT_PROBE_REPO" init -q
+git -C "$GIT_PROBE_REPO" add -A
+git -C "$GIT_PROBE_REPO" -c user.name=t -c user.email=t@t commit -qm probe
+
+d=$(new_case unknown_git)
+printf 'atago-git-probe = { git = "file://%s" }\n' "$GIT_PROBE_REPO" >> "$d/crates/atago-core/Cargo.toml"
+(cd "$d" && cargo metadata --format-version 1 >/dev/null 2>&1)
+run_gate "$d"
+expect_gate "sumber git tidak diizinkan ditolak (unknown-git)" 1 "sources FAILED"
+expect_out "unknown-git menyebut crate atago-git-probe" "atago-git-probe"
+
+d=$(new_case policy_mv_warn); sed -i 's/^multiple-versions = "deny"$/multiple-versions = "warn"/' "$d/deny.toml"; run_gate "$d"
+expect_gate "pelonggaran multiple-versions ditolak sebelum cargo deny" 1 "bans.multiple-versions"
+
+d=$(new_case policy_wc_allow); sed -i 's/^wildcards = "deny"$/wildcards = "allow"/' "$d/deny.toml"; run_gate "$d"
+expect_gate "pelonggaran wildcards ditolak sebelum cargo deny" 1 "bans.wildcards"
+
+d=$(new_case policy_git_allow); sed -i 's/^unknown-git = "deny"$/unknown-git = "allow"/' "$d/deny.toml"; run_gate "$d"
+expect_gate "pelonggaran unknown-git ditolak sebelum cargo deny" 1 "sources.unknown-git"
+
+d=$(new_case policy_allow_git_nonempty); sed -i 's#^allow-git = \[\]$#allow-git = ["https://example.invalid/x.git"]#' "$d/deny.toml"; run_gate "$d"
+expect_gate "allow-git tidak kosong ditolak sebelum cargo deny" 1 "sources.allow-git"
+
+d=$(new_case policy_skip_no_reason); sed -i 's/reason = "ADR-0079a: wasm-only target; not compiled on Linux; cargo deny checks all targets"/note = "x"/' "$d/deny.toml"; run_gate "$d"
+expect_gate "bans.skip tanpa reason ditolak" 1 "wajib memiliki reason"
+
+d=$(new_case policy_adv_ignore); sed -i 's/^ignore = \[\]$/ignore = ["RUSTSEC-0000-0000"]/' "$d/deny.toml"; run_gate "$d"
+expect_gate "advisories.ignore tidak kosong ditolak" 1 "advisories.ignore"
 
 d=$(new_case version); SHIM_MODE=version PATH="$TMP_ROOT/shim:$PATH" run_gate "$d"
 expect_gate "versi alat berbeda ditolak" 1 "versi persis"

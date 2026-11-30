@@ -74,6 +74,7 @@ main() {
     fi
   fi
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
+  unset SKIP_GATE_CASES
   run_gate "fmt" "$CMD_FMT"
   run_gate "secrets" "$CMD_SECRETS"
   if ((fast == 1)); then

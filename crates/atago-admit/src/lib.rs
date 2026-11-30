@@ -12,6 +12,8 @@
     clippy::fallible_impl_from
 )]
 
+#[cfg(all(feature = "forbid-test-features", feature = "insecure-test-seal-key"))]
+compile_error!("ADR-0124: test-only feature 'insecure-test-seal-key' cannot be combined with 'forbid-test-features' (e.g. via --all-features).");
 pub mod admit_input;
 pub mod admit_material;
 pub mod apply;

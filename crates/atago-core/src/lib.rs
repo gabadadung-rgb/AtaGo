@@ -16,6 +16,8 @@
     clippy::fallible_impl_from
 )]
 
+#[cfg(all(feature = "forbid-test-features", feature = "foundation-ed25519"))]
+compile_error!("ADR-0124: test-only feature 'foundation-ed25519' cannot be combined with 'forbid-test-features' (e.g. via --all-features).");
 pub mod actor_record;
 pub mod actor_sig_check;
 pub mod admit_stages;

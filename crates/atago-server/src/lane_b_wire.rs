@@ -1,14 +1,16 @@
 //! Deterministic CBOR wire encoding and decoding for Jalur B endpoints (ADR-0125).
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
-use atago_core::constants::UUID_LEN;
+use atago_core::constants::{ED25519_SIG_LEN, UUID_LEN};
 
 use crate::api_error::ServerError;
 use crate::lane_b_protocol::{
     build_enroll_actor_request, build_enroll_device_request, build_issue_cert_request,
     EnrollActorReply, EnrollActorRequest, EnrollDeviceReply, EnrollDeviceRequest,
-    IssueCapCertReply, IssueCapCertRequest, RevokeActorReply, RevokeActorRequest,
-    RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply, RevokeDeviceRequest,
+    IssueCapCertReply, IssueCapCertRequest, LaneBChallengeReply, LaneBChallengeRequest,
+    LaneBLoginReply, LaneBLoginRequest, LaneBRevokeSessionReply, RevokeActorReply,
+    RevokeActorRequest, RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply,
+    RevokeDeviceRequest,
 };
 use crate::wire_cbor::{KEY_SERVER_NOW_MICROS, WIRE_SCHEMA_V1};
 
@@ -31,6 +33,12 @@ const KEY_REVOKED_AT_US: &str = "revoked_at_us";
 const KEY_CREATED_AT_US: &str = "created_at_us";
 const KEY_ISSUED_AT_US: &str = "issued_at_us";
 const KEY_REVOKED_BY_ACTOR_ID: &str = "revoked_by_actor_id";
+const KEY_CHALLENGE_ID: &str = "challenge_id";
+const KEY_CHALLENGE: &str = "challenge";
+const KEY_EXPIRES_AT_US: &str = "expires_at_us";
+const KEY_SESSION_ID: &str = "session_id";
+const KEY_SIG_DEVICE_ED25519: &str = "sig_device_ed25519";
+const KEY_SIG_ACTOR_ED25519: &str = "sig_actor_ed25519";
 
 type MapEntries<'a> = &'a [(&'a str, CborValue<'a>)];
 
@@ -77,6 +85,15 @@ fn require_uuid16(
 ) -> Result<[u8; UUID_LEN], ServerError> {
     let raw = require_bytes(entries, key)?;
     <[u8; UUID_LEN]>::try_from(raw).map_err(|_| ServerError::InvalidFieldLength { field: key })
+}
+
+fn require_sig64(
+    entries: MapEntries<'_>,
+    key: &'static str,
+) -> Result<[u8; ED25519_SIG_LEN], ServerError> {
+    let raw = require_bytes(entries, key)?;
+    <[u8; ED25519_SIG_LEN]>::try_from(raw)
+        .map_err(|_| ServerError::InvalidFieldLength { field: key })
 }
 
 fn require_i64_uint(entries: MapEntries<'_>, key: &str) -> Result<i64, ServerError> {
@@ -275,6 +292,115 @@ pub fn encode_revoke_cert_reply(reply: &RevokeCapCertReply) -> Result<Vec<u8>, S
             KEY_REVOKED_BY_ACTOR_ID,
             CborValue::Bytes(&reply.revoked_by_actor_id),
         ),
+        (
+            KEY_REVOKED_AT_US,
+            CborValue::Uint(u64_time(reply.revoked_at_us)?),
+        ),
+        (
+            KEY_SERVER_NOW_MICROS,
+            CborValue::Uint(u64_time(reply.server_now_micros)?),
+        ),
+    ]);
+    encode(&root).map_err(|_| ServerError::InternalServerError)
+}
+
+/// Decodes `POST /v1/b/session/challenge` CBOR body.
+pub fn decode_lane_b_challenge_request(bytes: &[u8]) -> Result<LaneBChallengeRequest, ServerError> {
+    let root = decode_deterministic(bytes).map_err(|_| ServerError::MalformedWirePayload)?;
+    let entries = expect_root_map(
+        &root,
+        &[KEY_SCHEMA, KEY_TENANT_ID, KEY_DEVICE_ID, KEY_ACTOR_ID],
+    )?;
+    Ok(LaneBChallengeRequest {
+        tenant_id: require_uuid16(entries, KEY_TENANT_ID)?,
+        device_id: require_uuid16(entries, KEY_DEVICE_ID)?,
+        actor_id: require_uuid16(entries, KEY_ACTOR_ID)?,
+    })
+}
+
+/// Encodes `LaneBChallengeReply` as deterministic CBOR.
+pub fn encode_lane_b_challenge_reply(reply: &LaneBChallengeReply) -> Result<Vec<u8>, ServerError> {
+    let root = CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (KEY_TENANT_ID, CborValue::Bytes(&reply.tenant_id)),
+        (KEY_DEVICE_ID, CborValue::Bytes(&reply.device_id)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&reply.actor_id)),
+        (KEY_CHALLENGE_ID, CborValue::Bytes(&reply.challenge_id)),
+        (KEY_CHALLENGE, CborValue::Bytes(&reply.challenge)),
+        (
+            KEY_EXPIRES_AT_US,
+            CborValue::Uint(u64_time(reply.expires_at_us)?),
+        ),
+        (
+            KEY_SERVER_NOW_MICROS,
+            CborValue::Uint(u64_time(reply.server_now_micros)?),
+        ),
+    ]);
+    encode(&root).map_err(|_| ServerError::InternalServerError)
+}
+
+/// Decodes `POST /v1/b/session/login` CBOR body.
+pub fn decode_lane_b_login_request(bytes: &[u8]) -> Result<LaneBLoginRequest, ServerError> {
+    let root = decode_deterministic(bytes).map_err(|_| ServerError::MalformedWirePayload)?;
+    let entries = expect_root_map(
+        &root,
+        &[
+            KEY_SCHEMA,
+            KEY_TENANT_ID,
+            KEY_DEVICE_ID,
+            KEY_ACTOR_ID,
+            KEY_CHALLENGE_ID,
+            KEY_SIG_DEVICE_ED25519,
+            KEY_SIG_ACTOR_ED25519,
+        ],
+    )?;
+    Ok(LaneBLoginRequest {
+        tenant_id: require_uuid16(entries, KEY_TENANT_ID)?,
+        device_id: require_uuid16(entries, KEY_DEVICE_ID)?,
+        actor_id: require_uuid16(entries, KEY_ACTOR_ID)?,
+        challenge_id: require_uuid16(entries, KEY_CHALLENGE_ID)?,
+        sig_device_ed25519: require_sig64(entries, KEY_SIG_DEVICE_ED25519)?,
+        sig_actor_ed25519: require_sig64(entries, KEY_SIG_ACTOR_ED25519)?,
+    })
+}
+
+/// Encodes `LaneBLoginReply` as deterministic CBOR.
+pub fn encode_lane_b_login_reply(reply: &LaneBLoginReply) -> Result<Vec<u8>, ServerError> {
+    let root = CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (KEY_SESSION_ID, CborValue::Bytes(&reply.session_id)),
+        (KEY_TENANT_ID, CborValue::Bytes(&reply.tenant_id)),
+        (KEY_DEVICE_ID, CborValue::Bytes(&reply.device_id)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&reply.actor_id)),
+        (
+            KEY_EXPIRES_AT_US,
+            CborValue::Uint(u64_time(reply.expires_at_us)?),
+        ),
+        (
+            KEY_SERVER_NOW_MICROS,
+            CborValue::Uint(u64_time(reply.server_now_micros)?),
+        ),
+    ]);
+    encode(&root).map_err(|_| ServerError::InternalServerError)
+}
+
+/// Decodes `POST /v1/b/session/revoke` CBOR body.
+pub fn decode_lane_b_revoke_session_request(bytes: &[u8]) -> Result<(), ServerError> {
+    let root = decode_deterministic(bytes).map_err(|_| ServerError::MalformedWirePayload)?;
+    let _ = expect_root_map(&root, &[KEY_SCHEMA])?;
+    Ok(())
+}
+
+/// Encodes `LaneBRevokeSessionReply` as deterministic CBOR.
+pub fn encode_lane_b_revoke_session_reply(
+    reply: &LaneBRevokeSessionReply,
+) -> Result<Vec<u8>, ServerError> {
+    let root = CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (KEY_SESSION_ID, CborValue::Bytes(&reply.session_id)),
+        (KEY_TENANT_ID, CborValue::Bytes(&reply.tenant_id)),
+        (KEY_DEVICE_ID, CborValue::Bytes(&reply.device_id)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&reply.actor_id)),
         (
             KEY_REVOKED_AT_US,
             CborValue::Uint(u64_time(reply.revoked_at_us)?),

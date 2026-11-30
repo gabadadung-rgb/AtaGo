@@ -28,6 +28,7 @@ pub enum ServerError {
     DecompressedPayloadTooLarge { max: usize },
     MalformedWirePayload,
     InvalidSessionHeaders,
+    LaneBAuthFailed,
     TlsRequiredForLaneB,
     LaneBAuthConnectorUnavailable,
     LaneBPayloadTooLarge { actual: usize, max: usize },
@@ -64,6 +65,7 @@ impl ServerError {
             Self::DecompressedPayloadTooLarge { .. } => "DECOMPRESSED_PAYLOAD_TOO_LARGE",
             Self::MalformedWirePayload => "MALFORMED_WIRE_PAYLOAD",
             Self::InvalidSessionHeaders => "INVALID_SESSION_HEADERS",
+            Self::LaneBAuthFailed => "LANE_B_AUTH_FAILED",
             Self::TlsRequiredForLaneB => "TLS_REQUIRED_FOR_LANE_B",
             Self::LaneBAuthConnectorUnavailable => "LANE_B_UNAVAILABLE",
             Self::LaneBPayloadTooLarge { .. } => "LANE_B_PAYLOAD_TOO_LARGE",
@@ -88,7 +90,7 @@ impl ServerError {
             | Self::InvalidCompression
             | Self::MalformedWirePayload
             | Self::InvalidSessionHeaders => StatusCode::BAD_REQUEST,
-            Self::SessionNotActive => StatusCode::UNAUTHORIZED,
+            Self::SessionNotActive | Self::LaneBAuthFailed => StatusCode::UNAUTHORIZED,
             Self::DeviceSessionMismatch
             | Self::SessionTenantMismatch
             | Self::DatabasePermissionDenied
@@ -194,7 +196,8 @@ impl fmt::Display for ServerError {
                 f,
                 "Header otentikasi sesi, tenant, atau perangkat tidak lengkap atau tidak valid."
             ),
-            Self::TlsRequiredForLaneB
+            Self::LaneBAuthFailed
+            | Self::TlsRequiredForLaneB
             | Self::LaneBAuthConnectorUnavailable
             | Self::LaneBPayloadTooLarge { .. }
             | Self::UnsupportedLaneBContentEncoding
@@ -257,6 +260,10 @@ pub(crate) fn map_pg_error(error: &postgres::Error) -> ServerError {
 
 fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match err {
+        ServerError::LaneBAuthFailed => write!(
+            f,
+            "Otentikasi sesi Jalur B tidak sah, dibekukan, atau dikunci sementara."
+        ),
         ServerError::TlsRequiredForLaneB => write!(
             f,
             "Endpoint Jalur B wajib diakses melalui koneksi TLS 1.3 yang aktif."

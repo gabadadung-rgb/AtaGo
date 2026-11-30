@@ -65,6 +65,13 @@ pub trait AuthDbConnector: Send + Sync + 'static {
         session: &LaneBSession,
         op: &mut (dyn FnMut(&mut VerifiedLaneBTx<'_>) -> Result<(), ServerError> + Send),
     ) -> Result<(), ServerError>;
+
+    /// Opens a pre-authentication `atago_auth_user` transaction without requiring an
+    /// active `app.current_session_id`, executes `op`, and commits on success.
+    fn run_lane_b_auth_tx_dyn(
+        &self,
+        op: &mut (dyn FnMut(&mut Transaction<'_>) -> Result<(), ServerError> + Send),
+    ) -> Result<(), ServerError>;
 }
 
 impl<'a> dyn AuthDbConnector + 'a {
@@ -87,6 +94,24 @@ impl<'a> dyn AuthDbConnector + 'a {
             Ok(())
         };
         self.run_in_lane_b_session_dyn(session, &mut wrapper)?;
+        out_slot.ok_or(ServerError::InternalServerError)
+    }
+
+    /// Runs a typed pre-authentication transaction for Jalur B challenge and login RPCs.
+    pub fn run_lane_b_auth_tx<F, T>(&self, op: F) -> Result<T, ServerError>
+    where
+        F: FnOnce(&mut Transaction<'_>) -> Result<T, ServerError> + Send,
+        T: Send,
+    {
+        let mut op_slot = Some(op);
+        let mut out_slot: Option<T> = None;
+        let mut wrapper = |tx: &mut Transaction<'_>| -> Result<(), ServerError> {
+            let f = op_slot.take().ok_or(ServerError::InternalServerError)?;
+            let val = f(tx)?;
+            out_slot = Some(val);
+            Ok(())
+        };
+        self.run_lane_b_auth_tx_dyn(&mut wrapper)?;
         out_slot.ok_or(ServerError::InternalServerError)
     }
 }

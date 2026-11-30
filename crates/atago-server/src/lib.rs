@@ -16,6 +16,7 @@
 pub mod api_error;
 pub mod cli;
 pub mod http_transport;
+mod lane_b_http;
 pub mod lane_b_ops;
 pub mod lane_b_protocol;
 pub mod lane_b_session;

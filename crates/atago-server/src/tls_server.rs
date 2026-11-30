@@ -16,13 +16,13 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use openssl::ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVersion};
 use postgres::config::SslMode;
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, Config, NoTls, Transaction};
 use postgres_openssl::MakeTlsConnector;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_openssl::SslStream;
 use tower::Service;
 
-use crate::api_error::{map_pg_error, ServerError};
+use crate::api_error::{map_lane_b_pg_error, map_pg_error, ServerError};
 use crate::http_transport::ApiDbConnector;
 use crate::lane_b_session::{begin_lane_b_tx, AuthDbConnector, LaneBSession, VerifiedLaneBTx};
 use crate::session::{begin_api_tx, ApiSession, VerifiedApiTx};
@@ -446,6 +446,17 @@ impl AuthDbConnector for PostgresAuthConnector {
         let mut tx = begin_lane_b_tx(&mut client, session)?;
         op(&mut tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn run_lane_b_auth_tx_dyn(
+        &self,
+        op: &mut (dyn FnMut(&mut Transaction<'_>) -> Result<(), ServerError> + Send),
+    ) -> Result<(), ServerError> {
+        let mut client = self.inner.connect()?;
+        let mut tx = client.transaction().map_err(|e| map_lane_b_pg_error(&e))?;
+        op(&mut tx)?;
+        tx.commit().map_err(|e| map_lane_b_pg_error(&e))?;
         Ok(())
     }
 }

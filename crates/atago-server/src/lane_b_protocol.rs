@@ -6,7 +6,8 @@ use atago_core::constants::{
 };
 use atago_core::error::DomainError;
 use atago_core::mldsa_signature::validate_mldsa65_enrollment_key;
-use atago_core::signature::validate_ed25519_enrollment_key;
+use atago_core::signature::{validate_ed25519_enrollment_key, verify_ed25519};
+use openssl::rand::rand_bytes;
 
 use crate::api_error::ServerError;
 
@@ -216,5 +217,138 @@ pub fn verify_cert_issuance(
         &req.subject_actor_id,
     )
     .map_err(map_cert_domain_error)?;
+    Ok(())
+}
+
+/// Raw challenge entropy length in bytes (ADR-0126).
+pub const LANE_B_CHALLENGE_LEN: usize = 32;
+/// Challenge time-to-live in seconds (ADR-0126).
+pub const LANE_B_CHALLENGE_TTL_SECS: i32 = 60;
+/// Jalur B `OWNER` session time-to-live in seconds (15 minutes, ADR-0126).
+pub const LANE_B_SESSION_TTL_SECS: i32 = 900;
+/// Consecutive failed Ed25519 login attempts before actor lockout (ADR-0126).
+pub const LANE_B_MAX_LOGIN_ATTEMPTS: i32 = 5;
+/// Actor lockout window duration in seconds (15 minutes, ADR-0126).
+pub const LANE_B_LOCKOUT_SECS: i32 = 900;
+/// Domain-separation prefix for Jalur B dual-signature login preimages (ADR-0126).
+pub const LANE_B_LOGIN_PREIMAGE_PREFIX: &[u8] = b"ATAGO_LANE_B_LOGIN_V1:";
+/// Exact byte length of a Jalur B login signature preimage (118 bytes).
+pub const LANE_B_LOGIN_PREIMAGE_LEN: usize =
+    LANE_B_LOGIN_PREIMAGE_PREFIX.len() + (UUID_LEN * 4) + LANE_B_CHALLENGE_LEN;
+
+const UUID_VERSION_BYTE_INDEX: usize = 6;
+const UUID_VARIANT_BYTE_INDEX: usize = 8;
+
+/// Validated `POST /v1/b/session/challenge` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBChallengeRequest {
+    pub tenant_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+}
+
+/// Reply for `POST /v1/b/session/challenge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBChallengeReply {
+    pub tenant_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub challenge_id: [u8; UUID_LEN],
+    pub challenge: [u8; LANE_B_CHALLENGE_LEN],
+    pub expires_at_us: i64,
+    pub server_now_micros: i64,
+}
+
+/// Validated `POST /v1/b/session/login` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBLoginRequest {
+    pub tenant_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub challenge_id: [u8; UUID_LEN],
+    pub sig_device_ed25519: [u8; ED25519_SIG_LEN],
+    pub sig_actor_ed25519: [u8; ED25519_SIG_LEN],
+}
+
+/// Reply for `POST /v1/b/session/login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBLoginReply {
+    pub session_id: [u8; UUID_LEN],
+    pub tenant_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub expires_at_us: i64,
+    pub server_now_micros: i64,
+}
+
+/// Reply for `POST /v1/b/session/revoke`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneBRevokeSessionReply {
+    pub session_id: [u8; UUID_LEN],
+    pub tenant_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub revoked_at_us: i64,
+    pub server_now_micros: i64,
+}
+
+/// Generates an RFC 4122 UUID v4 using OpenSSL CSPRNG (`RAND_bytes`).
+pub fn generate_csprng_uuid_v4() -> Result<[u8; UUID_LEN], ServerError> {
+    let mut out = [0u8; UUID_LEN];
+    rand_bytes(&mut out).map_err(|_| ServerError::InternalServerError)?;
+    let ver = out
+        .get_mut(UUID_VERSION_BYTE_INDEX)
+        .ok_or(ServerError::InternalServerError)?;
+    *ver = (*ver & 0x0f) | 0x40;
+    let var = out
+        .get_mut(UUID_VARIANT_BYTE_INDEX)
+        .ok_or(ServerError::InternalServerError)?;
+    *var = (*var & 0x3f) | 0x80;
+    Ok(out)
+}
+
+/// Generates 32-byte random challenge entropy using OpenSSL CSPRNG (`RAND_bytes`).
+pub fn generate_challenge_bytes() -> Result<[u8; LANE_B_CHALLENGE_LEN], ServerError> {
+    let mut out = [0u8; LANE_B_CHALLENGE_LEN];
+    rand_bytes(&mut out).map_err(|_| ServerError::InternalServerError)?;
+    Ok(out)
+}
+
+/// Builds the domain-separated Jalur B login signature preimage (ADR-0126).
+pub fn build_lane_b_login_preimage(
+    tenant_id: &[u8; UUID_LEN],
+    device_id: &[u8; UUID_LEN],
+    actor_id: &[u8; UUID_LEN],
+    challenge_id: &[u8; UUID_LEN],
+    challenge: &[u8; LANE_B_CHALLENGE_LEN],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LANE_B_LOGIN_PREIMAGE_LEN);
+    out.extend_from_slice(LANE_B_LOGIN_PREIMAGE_PREFIX);
+    out.extend_from_slice(tenant_id);
+    out.extend_from_slice(device_id);
+    out.extend_from_slice(actor_id);
+    out.extend_from_slice(challenge_id);
+    out.extend_from_slice(challenge);
+    out
+}
+
+/// Strictly verifies both device and actor Ed25519 signatures over the login preimage.
+pub fn verify_lane_b_login_signatures(
+    device_pub: &[u8; ED25519_PUBKEY_LEN],
+    actor_pub: &[u8; ED25519_PUBKEY_LEN],
+    req: &LaneBLoginRequest,
+    challenge: &[u8; LANE_B_CHALLENGE_LEN],
+) -> Result<(), ServerError> {
+    let preimage = build_lane_b_login_preimage(
+        &req.tenant_id,
+        &req.device_id,
+        &req.actor_id,
+        &req.challenge_id,
+        challenge,
+    );
+    verify_ed25519(device_pub, &preimage, &req.sig_device_ed25519)
+        .map_err(|_| ServerError::LaneBAuthFailed)?;
+    verify_ed25519(actor_pub, &preimage, &req.sig_actor_ed25519)
+        .map_err(|_| ServerError::LaneBAuthFailed)?;
     Ok(())
 }

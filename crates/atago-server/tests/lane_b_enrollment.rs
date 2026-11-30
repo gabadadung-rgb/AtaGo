@@ -94,6 +94,14 @@ impl AuthDbConnector for RecordingAuth {
         *self.calls.lock().unwrap() += 1;
         Err(ServerError::SessionNotActive)
     }
+
+    fn run_lane_b_auth_tx_dyn(
+        &self,
+        _op: &mut (dyn FnMut(&mut postgres::Transaction<'_>) -> Result<(), ServerError> + Send),
+    ) -> Result<(), ServerError> {
+        *self.calls.lock().unwrap() += 1;
+        Err(ServerError::DatabaseUnavailable)
+    }
 }
 
 #[test]
@@ -428,8 +436,8 @@ fn live_postgres_jalur_b_enrollment_revocation_certs_and_frozen_session() -> Tes
         &[&tb, &db, &owner_dev_ed_s, &owner_mldsa_s],
     )?;
     admin.execute(
-        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status)
-         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE')
+        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status, role_name)
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', 'OWNER')
          ON CONFLICT (tenant_id, actor_id) DO NOTHING",
         &[&tb, &ab, &owner_actor_ed_s],
     )?;

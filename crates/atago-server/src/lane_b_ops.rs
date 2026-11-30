@@ -2,16 +2,20 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use atago_core::constants::UUID_LEN;
-use postgres::Row;
+use atago_core::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
+use postgres::{Row, Transaction};
 
 use crate::api_error::{map_lane_b_pg_error, ServerError};
 use crate::lane_b_protocol::{
+    generate_challenge_bytes, generate_csprng_uuid_v4, verify_lane_b_login_signatures,
     EnrollActorReply, EnrollActorRequest, EnrollDeviceReply, EnrollDeviceRequest,
-    IssueCapCertReply, IssueCapCertRequest, RevokeActorReply, RevokeActorRequest,
-    RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply, RevokeDeviceRequest,
+    IssueCapCertReply, IssueCapCertRequest, LaneBChallengeReply, LaneBChallengeRequest,
+    LaneBLoginReply, LaneBLoginRequest, LaneBRevokeSessionReply, RevokeActorReply,
+    RevokeActorRequest, RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply,
+    RevokeDeviceRequest, LANE_B_CHALLENGE_LEN, LANE_B_CHALLENGE_TTL_SECS, LANE_B_LOCKOUT_SECS,
+    LANE_B_MAX_LOGIN_ATTEMPTS, LANE_B_SESSION_TTL_SECS,
 };
-use crate::lane_b_session::VerifiedLaneBTx;
+use crate::lane_b_session::{AuthDbConnector, VerifiedLaneBTx};
 
 fn uuid_col(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ServerError> {
     let raw: Vec<u8> = row
@@ -42,12 +46,23 @@ fn micros_col(row: &Row, idx: usize) -> Result<i64, ServerError> {
     i64::try_from(elapsed.as_micros()).map_err(|_| ServerError::InvalidDatabaseValue)
 }
 
-fn read_server_now_micros(tx: &mut VerifiedLaneBTx<'_>) -> Result<i64, ServerError> {
+fn opt_fixed_bytes<const N: usize>(row: &Row, idx: usize) -> Result<[u8; N], ServerError> {
+    let raw: Option<Vec<u8>> = row
+        .try_get(idx)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+    let bytes = raw.ok_or(ServerError::InvalidDatabaseValue)?;
+    <[u8; N]>::try_from(bytes).map_err(|_| ServerError::InvalidDatabaseValue)
+}
+
+fn read_server_now_from_tx(tx: &mut Transaction<'_>) -> Result<i64, ServerError> {
     let row = tx
-        .transaction()
         .query_one("SELECT clock_timestamp()", &[])
         .map_err(|e| map_lane_b_pg_error(&e))?;
     micros_col(&row, 0)
+}
+
+fn read_server_now_micros(tx: &mut VerifiedLaneBTx<'_>) -> Result<i64, ServerError> {
+    read_server_now_from_tx(tx.transaction())
 }
 
 /// Executes `atago.lane_b_enroll_device` within a verified Jalur B `OWNER` transaction.
@@ -242,6 +257,196 @@ pub fn revoke_capability_cert(
         cert_id: uuid_col(&row, 1)?,
         revoked_by_actor_id: uuid_col(&row, 2)?,
         revoked_at_us: micros_col(&row, 3)?,
+        server_now_micros: read_server_now_micros(tx)?,
+    })
+}
+
+enum ConsumedChallenge {
+    Ready {
+        challenge: [u8; LANE_B_CHALLENGE_LEN],
+        device_pub: [u8; ED25519_PUBKEY_LEN],
+        actor_pub: [u8; ED25519_PUBKEY_LEN],
+    },
+    Rejected,
+}
+
+/// Issues a single-use Jalur B login challenge (anti-enumeration on non-eligible tuples).
+pub fn issue_lane_b_challenge(
+    auth: &dyn AuthDbConnector,
+    req: &LaneBChallengeRequest,
+) -> Result<LaneBChallengeReply, ServerError> {
+    let challenge_id = generate_csprng_uuid_v4()?;
+    let challenge = generate_challenge_bytes()?;
+    let tenant_bytes: &[u8] = &req.tenant_id;
+    let device_bytes: &[u8] = &req.device_id;
+    let actor_bytes: &[u8] = &req.actor_id;
+    let cid_bytes: &[u8] = &challenge_id;
+    let ch_bytes: &[u8] = &challenge;
+
+    let (expires_at_us, server_now_micros) = auth.run_lane_b_auth_tx(|tx| {
+        let row = tx
+            .query_one(
+                "SELECT stored, expires_at                  FROM atago.lane_b_issue_challenge(                     encode($1::bytea, 'hex')::uuid,                      encode($2::bytea, 'hex')::uuid,                      encode($3::bytea, 'hex')::uuid,                      encode($4::bytea, 'hex')::uuid,                      $5, $6)",
+                &[
+                    &tenant_bytes,
+                    &device_bytes,
+                    &actor_bytes,
+                    &cid_bytes,
+                    &ch_bytes,
+                    &LANE_B_CHALLENGE_TTL_SECS,
+                ],
+            )
+            .map_err(|e| map_lane_b_pg_error(&e))?;
+        let _stored: bool = row
+            .try_get(0)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        let exp = micros_col(&row, 1)?;
+        let now = read_server_now_from_tx(tx)?;
+        Ok((exp, now))
+    })?;
+
+    Ok(LaneBChallengeReply {
+        tenant_id: req.tenant_id,
+        device_id: req.device_id,
+        actor_id: req.actor_id,
+        challenge_id,
+        challenge,
+        expires_at_us,
+        server_now_micros,
+    })
+}
+
+fn consume_login_challenge_tx(
+    auth: &dyn AuthDbConnector,
+    req: &LaneBLoginRequest,
+) -> Result<ConsumedChallenge, ServerError> {
+    let tenant_bytes: &[u8] = &req.tenant_id;
+    let device_bytes: &[u8] = &req.device_id;
+    let actor_bytes: &[u8] = &req.actor_id;
+    let cid_bytes: &[u8] = &req.challenge_id;
+
+    auth.run_lane_b_auth_tx(|tx| {
+        let row = tx
+            .query_one(
+                "SELECT outcome, challenge_bytes, device_ed25519_pub, actor_ed25519_pub                  FROM atago.lane_b_consume_login_challenge(                     encode($1::bytea, 'hex')::uuid,                      encode($2::bytea, 'hex')::uuid,                      encode($3::bytea, 'hex')::uuid,                      encode($4::bytea, 'hex')::uuid)",
+                &[&tenant_bytes, &device_bytes, &actor_bytes, &cid_bytes],
+            )
+            .map_err(|e| map_lane_b_pg_error(&e))?;
+        let outcome = text_col(&row, 0)?;
+        match outcome.as_str() {
+            "OK" => Ok(ConsumedChallenge::Ready {
+                challenge: opt_fixed_bytes(&row, 1)?,
+                device_pub: opt_fixed_bytes(&row, 2)?,
+                actor_pub: opt_fixed_bytes(&row, 3)?,
+            }),
+            "NO_CHALLENGE" | "LOCKED" | "DENIED" => Ok(ConsumedChallenge::Rejected),
+            _ => Err(ServerError::InvalidDatabaseValue),
+        }
+    })
+}
+
+fn record_login_failure_tx(
+    auth: &dyn AuthDbConnector,
+    tenant_id: &[u8; UUID_LEN],
+    actor_id: &[u8; UUID_LEN],
+) -> Result<(), ServerError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let actor_bytes: &[u8] = actor_id;
+    auth.run_lane_b_auth_tx(|tx| {
+        let _row = tx
+            .query_one(
+                "SELECT failed_attempts, locked_until                  FROM atago.lane_b_record_login_failure(                     encode($1::bytea, 'hex')::uuid,                      encode($2::bytea, 'hex')::uuid,                      $3, $4)",
+                &[
+                    &tenant_bytes,
+                    &actor_bytes,
+                    &LANE_B_MAX_LOGIN_ATTEMPTS,
+                    &LANE_B_LOCKOUT_SECS,
+                ],
+            )
+            .map_err(|e| map_lane_b_pg_error(&e))?;
+        Ok(())
+    })
+}
+
+fn create_owner_session_tx(
+    auth: &dyn AuthDbConnector,
+    req: &LaneBLoginRequest,
+) -> Result<LaneBLoginReply, ServerError> {
+    let session_id = generate_csprng_uuid_v4()?;
+    let sid_bytes: &[u8] = &session_id;
+    let tenant_bytes: &[u8] = &req.tenant_id;
+    let device_bytes: &[u8] = &req.device_id;
+    let actor_bytes: &[u8] = &req.actor_id;
+
+    let maybe_reply = auth.run_lane_b_auth_tx(|tx| {
+        let maybe_row = tx
+            .query_opt(
+                "SELECT uuid_send(session_id), uuid_send(tenant_id), uuid_send(device_id),                         uuid_send(actor_id), expires_at, server_now                  FROM atago.lane_b_create_owner_session(                     encode($1::bytea, 'hex')::uuid,                      encode($2::bytea, 'hex')::uuid,                      encode($3::bytea, 'hex')::uuid,                      encode($4::bytea, 'hex')::uuid,                      $5)",
+                &[
+                    &sid_bytes,
+                    &tenant_bytes,
+                    &device_bytes,
+                    &actor_bytes,
+                    &LANE_B_SESSION_TTL_SECS,
+                ],
+            )
+            .map_err(|e| map_lane_b_pg_error(&e))?;
+        match maybe_row {
+            Some(row) => Ok(Some(LaneBLoginReply {
+                session_id: uuid_col(&row, 0)?,
+                tenant_id: uuid_col(&row, 1)?,
+                device_id: uuid_col(&row, 2)?,
+                actor_id: uuid_col(&row, 3)?,
+                expires_at_us: micros_col(&row, 4)?,
+                server_now_micros: micros_col(&row, 5)?,
+            })),
+            None => Ok(None),
+        }
+    })?;
+    maybe_reply.ok_or(ServerError::LaneBAuthFailed)
+}
+
+/// Consumes the challenge atomically, verifies dual Ed25519 signatures, tracks lockout,
+/// and issues a new Jalur B `OWNER` session on success (ADR-0126).
+pub fn login_lane_b_session(
+    auth: &dyn AuthDbConnector,
+    req: &LaneBLoginRequest,
+) -> Result<LaneBLoginReply, ServerError> {
+    let ConsumedChallenge::Ready {
+        challenge,
+        device_pub,
+        actor_pub,
+    } = consume_login_challenge_tx(auth, req)?
+    else {
+        return Err(ServerError::LaneBAuthFailed);
+    };
+    if let Err(err) = verify_lane_b_login_signatures(&device_pub, &actor_pub, req, &challenge) {
+        record_login_failure_tx(auth, &req.tenant_id, &req.actor_id)?;
+        return Err(err);
+    }
+    create_owner_session_tx(auth, req)
+}
+
+/// Executes `atago.lane_b_revoke_current_session` inside the active Jalur B `OWNER` session.
+pub fn revoke_lane_b_session(
+    tx: &mut VerifiedLaneBTx<'_>,
+) -> Result<LaneBRevokeSessionReply, ServerError> {
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let row = tx
+        .transaction()
+        .query_one(
+            "SELECT uuid_send(session_id), uuid_send(tenant_id), uuid_send(device_id),                     uuid_send(actor_id), revoked_at              FROM atago.lane_b_revoke_current_session(encode($1::bytea, 'hex')::uuid)",
+            &[&tenant_bytes],
+        )
+        .map_err(|e| map_lane_b_pg_error(&e))?;
+
+    Ok(LaneBRevokeSessionReply {
+        session_id: uuid_col(&row, 0)?,
+        tenant_id: uuid_col(&row, 1)?,
+        device_id: uuid_col(&row, 2)?,
+        actor_id: uuid_col(&row, 3)?,
+        revoked_at_us: micros_col(&row, 4)?,
         server_now_micros: read_server_now_micros(tx)?,
     })
 }

@@ -18,19 +18,13 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use crate::api_error::ServerError;
-use crate::lane_b_ops::{
-    enroll_actor, enroll_device, issue_capability_cert, revoke_actor, revoke_capability_cert,
-    revoke_device,
+use crate::lane_b_http::{
+    handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
+    handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
+    handle_lane_b_session_challenge, handle_lane_b_session_login, handle_lane_b_session_revoke,
 };
-use crate::lane_b_protocol::verify_cert_issuance;
-use crate::lane_b_session::{AuthDbConnector, LaneBSession};
-use crate::lane_b_wire::{
-    decode_enroll_actor_request, decode_enroll_device_request, decode_issue_cert_request,
-    decode_revoke_actor_request, decode_revoke_cert_request, decode_revoke_device_request,
-    encode_enroll_actor_reply, encode_enroll_device_reply, encode_issue_cert_reply,
-    encode_revoke_actor_reply, encode_revoke_cert_reply, encode_revoke_device_reply,
-    MAX_LANE_B_BODY_BYTES,
-};
+use crate::lane_b_session::AuthDbConnector;
+use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
 use crate::session::{ApiSession, VerifiedApiTx};
 use crate::sync_ingest::ingest_sync_batch;
@@ -59,11 +53,16 @@ pub const ROUTE_LANE_B_ACTOR_ENROLL: &str = "/v1/b/actors/enroll";
 pub const ROUTE_LANE_B_ACTOR_REVOKE: &str = "/v1/b/actors/revoke";
 /// HTTP route for Jalur B capability certificate issuance.
 pub const ROUTE_LANE_B_CERT_ISSUE: &str = "/v1/b/certs/issue";
+/// HTTP route for Jalur B login challenge issuance.
+pub const ROUTE_LANE_B_SESSION_CHALLENGE: &str = "/v1/b/session/challenge";
+/// HTTP route for Jalur B dual-signature session login.
+pub const ROUTE_LANE_B_SESSION_LOGIN: &str = "/v1/b/session/login";
+/// HTTP route for Jalur B active session revocation.
+pub const ROUTE_LANE_B_SESSION_REVOKE: &str = "/v1/b/session/revoke";
 /// HTTP route for Jalur B capability certificate revocation.
 pub const ROUTE_LANE_B_CERT_REVOKE: &str = "/v1/b/certs/revoke";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
-const CONTENT_ENCODING_IDENTITY: &str = "identity";
 
 /// Header carrying the 32-hex tenant identifier.
 pub const HEADER_TENANT_ID: &str = "x-tenant-id";
@@ -175,6 +174,18 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
             ROUTE_LANE_B_CERT_REVOKE,
             post(handle_lane_b_cert_revoke::<C>),
         )
+        .route(
+            ROUTE_LANE_B_SESSION_CHALLENGE,
+            post(handle_lane_b_session_challenge::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_SESSION_LOGIN,
+            post(handle_lane_b_session_login::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_SESSION_REVOKE,
+            post(handle_lane_b_session_revoke::<C>),
+        )
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(
             state.clone(),
@@ -183,14 +194,14 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .with_state(state)
 }
 
-fn cbor_response(status: StatusCode, body: Vec<u8>) -> Response {
+pub(crate) fn cbor_response(status: StatusCode, body: Vec<u8>) -> Response {
     let mut resp = (status, body).into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE_CBOR));
     resp
 }
 
-fn error_response(error: &ServerError) -> Response {
+pub(crate) fn error_response(error: &ServerError) -> Response {
     cbor_response(error.status_code(), encode_error_response(error))
 }
 
@@ -363,197 +374,4 @@ async fn apply_hsts_middleware<C: ApiDbConnector>(
         );
     }
     response
-}
-
-fn validate_lane_b_headers(headers: &HeaderMap) -> Result<(), ServerError> {
-    let raw_ct = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(ServerError::UnsupportedMediaType)?;
-    let media_type = raw_ct.split(';').next().unwrap_or("").trim();
-    if !media_type.eq_ignore_ascii_case(MEDIA_TYPE_CBOR) {
-        return Err(ServerError::UnsupportedMediaType);
-    }
-    if let Some(raw_ce) = headers.get(CONTENT_ENCODING) {
-        let ce = raw_ce
-            .to_str()
-            .map_err(|_| ServerError::UnsupportedLaneBContentEncoding)?
-            .trim();
-        if !ce.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
-            return Err(ServerError::UnsupportedLaneBContentEncoding);
-        }
-    }
-    Ok(())
-}
-
-fn prepare_lane_b_call<C: ApiDbConnector>(
-    state: &ServerAppState<C>,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(LaneBSession, Arc<dyn AuthDbConnector>), ServerError> {
-    if !state.tls_enabled {
-        return Err(ServerError::TlsRequiredForLaneB);
-    }
-    validate_lane_b_headers(headers)?;
-    if body.len() > state.max_lane_b_body_bytes {
-        return Err(ServerError::LaneBPayloadTooLarge {
-            actual: body.len(),
-            max: state.max_lane_b_body_bytes,
-        });
-    }
-    let api = extract_api_session(headers)?;
-    let session = LaneBSession {
-        session_id: api.session_id,
-        tenant_id: api.tenant_id,
-        device_id: api.device_id,
-    };
-    let auth = state
-        .auth_connector
-        .as_ref()
-        .map(Arc::clone)
-        .ok_or(ServerError::LaneBAuthConnectorUnavailable)?;
-    Ok((session, auth))
-}
-
-async fn run_lane_b_blocking<F>(
-    auth: Arc<dyn AuthDbConnector>,
-    session: LaneBSession,
-    op: F,
-) -> Response
-where
-    F: FnOnce(&mut crate::lane_b_session::VerifiedLaneBTx<'_>) -> Result<Vec<u8>, ServerError>
-        + Send
-        + 'static,
-{
-    let res = tokio::task::spawn_blocking(move || auth.run_in_lane_b_session(&session, op)).await;
-    match res {
-        Ok(Ok(encoded)) => cbor_response(StatusCode::OK, encoded),
-        Ok(Err(err)) => error_response(&err),
-        Err(_) => error_response(&ServerError::InternalServerError),
-    }
-}
-
-async fn handle_lane_b_device_enroll<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_enroll_device_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    run_lane_b_blocking(auth, session, move |tx| {
-        let reply = enroll_device(tx, &req)?;
-        encode_enroll_device_reply(&reply)
-    })
-    .await
-}
-
-async fn handle_lane_b_device_revoke<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_revoke_device_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    run_lane_b_blocking(auth, session, move |tx| {
-        let reply = revoke_device(tx, &req)?;
-        encode_revoke_device_reply(&reply)
-    })
-    .await
-}
-
-async fn handle_lane_b_actor_enroll<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_enroll_actor_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    run_lane_b_blocking(auth, session, move |tx| {
-        let reply = enroll_actor(tx, &req)?;
-        encode_enroll_actor_reply(&reply)
-    })
-    .await
-}
-
-async fn handle_lane_b_actor_revoke<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_revoke_actor_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    run_lane_b_blocking(auth, session, move |tx| {
-        let reply = revoke_actor(tx, &req)?;
-        encode_revoke_actor_reply(&reply)
-    })
-    .await
-}
-
-async fn handle_lane_b_cert_issue<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_issue_cert_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    let owner_keys = Arc::clone(&state.owner_keys);
-    run_lane_b_blocking(auth, session, move |tx| {
-        let owner_pub = owner_keys
-            .owner_pub(&tx.tenant_id())?
-            .ok_or(ServerError::OwnerKeyUnavailable)?;
-        verify_cert_issuance(&req, &owner_pub, &tx.tenant_id())?;
-        let reply = issue_capability_cert(tx, &req)?;
-        encode_issue_cert_reply(&reply)
-    })
-    .await
-}
-
-async fn handle_lane_b_cert_revoke<C: ApiDbConnector>(
-    State(state): State<ServerAppState<C>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
-        Ok(ctx) => ctx,
-        Err(err) => return error_response(&err),
-    };
-    let req = match decode_revoke_cert_request(&body) {
-        Ok(r) => r,
-        Err(err) => return error_response(&err),
-    };
-    run_lane_b_blocking(auth, session, move |tx| {
-        let reply = revoke_capability_cert(tx, &req)?;
-        encode_revoke_cert_reply(&reply)
-    })
-    .await
 }

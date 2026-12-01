@@ -223,6 +223,13 @@ Untuk menjaga biaya *replay* tetap konstan ($O(1)$ *checkpoint* + $\Delta$ epoch
 - **Anti-*Stall* Karantina (`quarantine_ttl_us`):** Batas maksimal `<= 90 hari` dihitung **secara absolut sejak `occurred_at_us`** (bukan `received_at_us`); melewati batas tersebut tanpa rilis *owner*, statusnya menjadi terminal `QUARANTINE_EXPIRED` (non-releasable).
 - **Verifikasi Silang & Formal:** `atago-auditor` memverifikasi kecocokan `checkpoint_digest` terhadap lipatan *ledger* hingga `last_server_seq`. Konkurensi & *compaction* dibuktikan dengan `TLA+` (`formal/tla/`, maks. 2 berkas `< 200` baris) dan `Kani` fungsi murni (`atago-core`, `pncounter`, *counter* `ADR-0055/0059/0065`) berstatus gerbang `[B]`.
 
+### 3.3 Sidecar AI Terisolasi (`atago-neuro v0`, Pasca-Fase 10, Asal: `docs/rfc/atago-neuro-v0.md`)
+
+Kecerdasan buatan beroperasi murni sebagai *sidecar* non-deterministik (*draft-only*) di luar `atago-core` (`admit()`, `append_only_ledger`, dan Golden Vectors tetap tak tersentuh):
+- **Isolasi Peran (*Type-State*) & Anti-TOCTOU:** `RoleScopedNeuroBridge` memisahkan `CashierContextView` (nol HPP/margin/omzet secara tipe data) dari `OwnerContextView` (`ZeroizeOnDrop`), diikat ke `epoch_session_gen` sehingga `SessionLocked`/ganti akun langsung membuang state & *KV-cache* (`munmap` + `zeroize`).
+- **Jalur Kritis & Verifikasi Integer:** `atago-neuro-core` bebas `f32`/`f64` (*Tier-0* `aho-corasick`/BM25, GBNF, `SymbolicCritic` `qty_milli`/`amount_minor`/`bps`, cek anti-halusinasi SKU); setiap proposal wajib menjadi `DraftTicket` yang dikonfirmasi 1-ketuk manusia sebelum masuk `atago_core::admit()`.
+- **Bounded FSM & OTA Zero-Trust:** Pada perangkat `< 6 GB`, *Single-Slot FSM* melarang sensor (OS/ML Kit) aktif bersamaan dengan SLM `Q4_K_M` (`CancellationToken < 50 ms`). Unduhan/kebijakan diverifikasi *streaming* `BLAKE3` + manifes `Ed25519` anti-rollback, *eval gate* `atago-neuro-eval`, dan jalur Cloud `Kelas B` opsional memakai *allowlist PII*.
+
 ---
 
 ## 4. Kontrak byte (dibekukan)
@@ -833,6 +840,7 @@ Setelah langkah 7, modul pertama yang sah adalah satu event jual dan satu revers
 1. **Penutupan Pondasi & Server Inti:** (a) uji negatif PostgreSQL `0020` (**Selesai**, Fase 8A), `ADR-0118` Butir 1.1 batas ukuran CBOR/entries/cert (**Selesai**, `ADR-0123` / Fase 8B), dan gerbang `2-P` CI (Fase 8C/9C); (b) *endpoint* **Jalur B** di `atago-server` (auth, perangkat, sertifikat, rilis karantina, `device_kind` + *FIDO2 witness* untuk `WEB_VIRTUAL_TERMINAL`) + `atago-auditor` + penutup KMS cloud (`ADR-0098`); (b2) **Fase 9D (`ADR-0134`, pra-10A):** (`9D-1`) `TLA+` (`AdmitConcurrency.tla`, `CausalStabilityCompaction.tla`) + `Kani` fungsi murni (`atago-core`, `pncounter`, *counter* `ADR-0055/0059/0065`); (`9D-2`) `projection_epoch_checkpoints` (`NO_RAW_LEDGER_DELETE`, `frontier_us` monoton, koordinat ganda `occurred_at_us`/`server_seq`, TTL 90h absolut sejak `occurred_at_us`), verifikasi silang `atago-auditor`, & *rebuild* klien; dan (c) modul Katalog/Harga **`StrictLww`** + `item_cost_projections`.
 2. **Inti Klien Terpusat:** Perluasan `VaultPlatform::Linux` (`1B`) di `atago-core`/`atago-vault-platform` serta pembangunan *crate* **`atago-client-engine`** (termasuk `AppViewState`, `ReceiptViewState`, dan sinyal `SessionLocked`).
 3. **Klien Multiplatform Bertahap (satu target per siklus):** UI tipis pertama (**Android** Kotlin/Compose + `UniFFI` `atago-ffi`, atau **Desktop/Web** via Rust UI / `atago-agent`), diikuti platform desktop & **iOS** SwiftUI berikutnya, lalu **Web Backoffice** & `WEB_VIRTUAL_TERMINAL` (`atago-wasm` *read-only* + FIDO2).
+4. **Sidecar AI Terisolasi (`atago-neuro v0`, Fase `13A`–`13C`, pasca-`10C`/`11A`):** (`13A`) Pure Rust Tier-0 + `SymbolicCritic` integer + *eval harness* (`0 MB` ML); (`13B`) sensor OS/ML Kit + kompilator konteks epoch (`ADR-0134`) + pratinjau `DraftTicket` 1-ketuk; (`13C`) SLM `Q4_K_M` opsional (`Single-Slot FSM`), OTA `BLAKE3/Ed25519` anti-rollback, & Cloud Escalation `Kelas B` (*allowlist PII*).
 
 Pondasi selesai bila, tanpa layar: preimage cocok dengan vektor emas, admit() satu-satunya aturan, uang hanya bergerak lewat prosedur bersegel, fork tidak bisa ditulis, role API tidak menyentuh ledger, kasir tidak membaca harga pokok, dan simulator hijau.
 

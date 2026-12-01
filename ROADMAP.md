@@ -12,7 +12,7 @@
 |---|---|---|
 | 1 | Vektor emas Bagian 4 (preimage, hash rantai, tanda tangan) | **Selesai** (`fmt`, `clippy`, test hijau) |
 | 2 | `admit()` Bagian 5 dan uji Bagian 9 | **Selesai** (`ADR-0051` butir 2 & 4; mencakup `ADR-0111`, `ADR-0117`, `ADR-0118` Butir 1.2, serta penutupan `ADR-0118` Butir 1.1 via `ADR-0123`; `scripts/gates.sh` & `atago-sim` lulus) |
-| 2-P | Kesiapan produksi `admit()` | **Berjalan** (dipisahkan oleh `ADR-0051`; perluasan `--all-features`/`RUSTFLAGS` & `cargo-deny` selesai pada **Fase 8C** via `ADR-0124`; tersisa target `cargo-fuzz` `#4`–`#15`, penolakan ML-DSA *degenerate* di Jalur B, dan CI lintas mesin — dijadwalkan ke **Fase 9**) |
+| 2-P | Kesiapan produksi `admit()` | **Selesai** (`--all-features`/`RUSTFLAGS` & `cargo-deny` via `ADR-0124`; penolakan ML-DSA-65 *degenerate* Jalur B via `6aa923b`/`ADR-0125`; target `cargo-fuzz` `#4`–`#15`, `fuzz_targets_smoke`, & CI `2-P` lintas mesin via `ADR-0132` — lari panjang `libFuzzer` nightly berjalan di CI `[B]`) |
 | 3 | Mesin jurnal tanpa bagan akun | **Selesai** (`ADR-0052`; `JournalPolicy` & pagar `0019` ditambah di `ADR-0120`) |
 | 4 | Vault, kunci aktor, idle lock (tanpa HTTP) | **Selesai** (`ADR-0104`, `ADR-0116`; `12df211`, `85bc16f`; `scripts/gates.sh` lulus; adaptor native OS & `Linux 1B` masuk **Fase 10–11**) |
 | 5 | Migrasi skema Bagian 7, uji role, uji harga pokok | **Selesai** (`ADR-0073`, `ADR-0074`, `db/migrations/0001..0009.sql`; dilanjutkan migrasi `0010..0020` hingga `ADR-0121`) |

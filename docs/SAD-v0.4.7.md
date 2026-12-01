@@ -214,6 +214,15 @@ Struktur CRDT yang tetap:
 
 Merkle-bucket dan sinkronisasi LAN tetap ada di arsitektur, tetapi tidak boleh memperkenalkan preimage kedua. Keduanya menyusul setelah jalur server & klien dasar stabil.
 
+### 3.2 Causal Stability, Epoch Compaction, dan Verifikasi Formal (Asal: `ADR-0134`)
+
+Untuk menjaga biaya *replay* tetap konstan ($O(1)$ *checkpoint* + $\Delta$ epoch aktif) tanpa menyentuh *hot path* `admit()` dan **tanpa menghapus/memutasi baris `append_only_ledger`** (`NO_RAW_LEDGER_DELETE`):
+
+- **Rumus *Frontier* & Monotonisitas:** `raw_candidate_frontier_us(T) = min(server_now_us - max(offline_window_us(T), 90d), min_pending_causal_occurred_at_us(T), min_releasable_quarantine_occurred_at_us(T))`. Nilai `new_checkpoint.frontier_us >= prev_checkpoint.frontier_us` wajib monoton tak-menurun; jika kenaikan `offline_window_us` membuat kandidat mundur, *sealing* epoch baru ditahan.
+- **Koordinat Ganda (`occurred_at_us` vs `server_seq`):** `frontier_us` diukur pada `occurred_at_us`, sedangkan pemotongan *replay* (`atago-projector` & `rebuild_projection_cache`) diindeks pada `server_seq <= checkpoint.last_server_seq` (di bawah seluruh `pending_causal`/`releasable_quarantine` aktif). Event *late arrival* (`occurred_at_us <= checkpoint.frontier_us` **dan** `server_seq > checkpoint.last_server_seq`) masuk jalur *forward adjustment* pada epoch aktif tanpa pernah menulis ulang *checkpoint* tersegel.
+- **Anti-*Stall* Karantina (`quarantine_ttl_us`):** Batas maksimal `<= 90 hari` dihitung **secara absolut sejak `occurred_at_us`** (bukan `received_at_us`); melewati batas tersebut tanpa rilis *owner*, statusnya menjadi terminal `QUARANTINE_EXPIRED` (non-releasable).
+- **Verifikasi Silang & Formal:** `atago-auditor` memverifikasi kecocokan `checkpoint_digest` terhadap lipatan *ledger* hingga `last_server_seq`. Konkurensi & *compaction* dibuktikan dengan `TLA+` (`formal/tla/`, maks. 2 berkas `< 200` baris) dan `Kani` fungsi murni (`atago-core`, `pncounter`, *counter* `ADR-0055/0059/0065`) berstatus gerbang `[B]`.
+
 ---
 
 ## 4. Kontrak byte (dibekukan)
@@ -804,9 +813,9 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 | `0122-multiplatform-thin-ui-and-web-cashier-security.md` | Perluasan Lapis 1 ke 5 platform (*Shared Rust Core* `atago-client-engine` + *Thin UI*), kebijakan Linux tanpa TPM (`1B`), mode Web Kasir `atago-agent` & `WEB_VIRTUAL_TERMINAL` (`2B` via *KMS Virtual Terminal Signer* + FIDO2 witness), *non-blocking* UI/HAL/`ReceiptViewState`, serta spesifikasi enkripsi lalu lintas data sensitif | 1, 2, 2.1, 3, 4.11, 6, 8.1, 8.3, 10, 11, 12, 13, 14 | Diratifikasi (v0.4.7) |
 | `0124-harden-no-foundation-and-cargo-deny-gates.md` | Sekering `forbid-test-features` (`--all-features`), blokir `RUSTFLAGS`/`.cargo/config*`, audit manifes & graf `--all-features`, kunci kebijakan `deny.toml`, serta uji `multiple-versions`/`wildcards`/`unknown-git` | 5.4, 12, 14 | Diratifikasi (Fase 8C) |
 | `0123-implement-core-size-limits-adr-0118-1-1.md` | Penutupan `ADR-0118` Butir 1.1: 7 batas ukuran & kedalaman inti (`65.536` B payload, `16` sarang, `256` elemen CBOR, `128` baris `entries`, `4.096` B sertifikat pra-tanda-tangan, `64` aksi / `64` B nama aksi) | 4.1, 4.7, 5.3, 12, 14 | Diimplementasikan (Fase 8B) |
+| `0134-causal-stability-epoch-compaction-and-formal-verification.md` | Causal stability monoton, koordinat ganda `occurred_at_us`/`server_seq`, TTL karantina 90h absolut, & TLA+/Kani terbatas | 3.2, 7.2–7.4, 12, 13 | Diterima (Fase 9D) |
 
 ---
-
 ## 12. Urutan membangun
 
 1. Vektor emas bagian 4, termasuk hash dengan urutan payload lalu occurred_at. **Selesai.**
@@ -821,7 +830,7 @@ Dirujuk dengan nama berkas di `docs/adr/`, bukan dengan nomor SAD di atas, supay
 Setelah langkah 7, modul pertama yang sah adalah satu event jual dan satu reversal (**`M-1`**, sudah diimplementasikan pada `ADR-0121` commit `d53dcc7`). Bukan aplikasi POS lengkap.
 
 **Urutan prioritas lanjutan pasca-`M-1` Tahap 1 (`ADR-0122`):**
-1. **Penutupan Pondasi & Server Inti:** (a) uji negatif PostgreSQL `0020` (**Selesai**, Fase 8A), `ADR-0118` Butir 1.1 batas ukuran CBOR/entries/cert (**Selesai**, `ADR-0123` / Fase 8B), dan gerbang `2-P` CI (Fase 8C/9C); (b) *endpoint* **Jalur B** di `atago-server` (auth, perangkat, sertifikat, rilis karantina, `device_kind` + *FIDO2 witness* untuk `WEB_VIRTUAL_TERMINAL`) + `atago-auditor` + penutup KMS cloud (`ADR-0098`); (c) modul Katalog/Harga **`StrictLww`** + `item_cost_projections`.
+1. **Penutupan Pondasi & Server Inti:** (a) uji negatif PostgreSQL `0020` (**Selesai**, Fase 8A), `ADR-0118` Butir 1.1 batas ukuran CBOR/entries/cert (**Selesai**, `ADR-0123` / Fase 8B), dan gerbang `2-P` CI (Fase 8C/9C); (b) *endpoint* **Jalur B** di `atago-server` (auth, perangkat, sertifikat, rilis karantina, `device_kind` + *FIDO2 witness* untuk `WEB_VIRTUAL_TERMINAL`) + `atago-auditor` + penutup KMS cloud (`ADR-0098`); (b2) **Fase 9D (`ADR-0134`, pra-10A):** (`9D-1`) `TLA+` (`AdmitConcurrency.tla`, `CausalStabilityCompaction.tla`) + `Kani` fungsi murni (`atago-core`, `pncounter`, *counter* `ADR-0055/0059/0065`); (`9D-2`) `projection_epoch_checkpoints` (`NO_RAW_LEDGER_DELETE`, `frontier_us` monoton, koordinat ganda `occurred_at_us`/`server_seq`, TTL 90h absolut sejak `occurred_at_us`), verifikasi silang `atago-auditor`, & *rebuild* klien; dan (c) modul Katalog/Harga **`StrictLww`** + `item_cost_projections`.
 2. **Inti Klien Terpusat:** Perluasan `VaultPlatform::Linux` (`1B`) di `atago-core`/`atago-vault-platform` serta pembangunan *crate* **`atago-client-engine`** (termasuk `AppViewState`, `ReceiptViewState`, dan sinyal `SessionLocked`).
 3. **Klien Multiplatform Bertahap (satu target per siklus):** UI tipis pertama (**Android** Kotlin/Compose + `UniFFI` `atago-ffi`, atau **Desktop/Web** via Rust UI / `atago-agent`), diikuti platform desktop & **iOS** SwiftUI berikutnya, lalu **Web Backoffice** & `WEB_VIRTUAL_TERMINAL` (`atago-wasm` *read-only* + FIDO2).
 
@@ -838,6 +847,7 @@ Pemisahan Langkah 2 dan kesiapan produksi `admit()` (Asal: 0051): Langkah 2 menc
 - Jangan menyimpan privat segel atau privat aktor di tabel, migrasi, atau env produksi.
 - Jangan memakai pg_advisory_xact_lock.
 - Jangan UPDATE/DELETE ledger atau ledger_entries (dan jangan DELETE `projected_events`).
+- Jangan menghapus, meng-`UPDATE`, atau me-`TRUNCATE` baris `append_only_ledger`, `ledger_entries`, atau `projected_events` saat *projection epoch compaction* (`ADR-0134`: `NO_RAW_LEDGER_DELETE`); arsip WORM S3 butuh ADR terpisah + verifikasi `atago-auditor`.
 - Jangan memberi atago_api_user atau sesi kasir hak tulis ledger, atau hak SELECT harga pokok.
 - Setiap migrasi wajib lulus uji role. Setiap ubah atago-core wajib lulus atago-sim.
 - Modul tidak boleh menambah preimage, algoritma hash, atau jalan tulis selain apply_admitted().

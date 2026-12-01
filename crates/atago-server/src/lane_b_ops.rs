@@ -465,9 +465,64 @@ fn hex_uuid16(bytes: &[u8; UUID_LEN]) -> String {
 
 /// Verifies `req` against active actor material and non-revoked capability certificates,
 /// then idempotently enqueues the quarantine release request into PostgreSQL (ADR-0127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneBDbOwnerKeys {
+    NotProvisioned,
+    Authoritative {
+        active: Option<[u8; ED25519_PUBKEY_LEN]>,
+        trusted: Vec<[u8; ED25519_PUBKEY_LEN]>,
+    },
+}
+
+/// Reads `atago.tenant_owner_keys` via Jalur B SECURITY DEFINER RPC.
+pub fn read_lane_b_db_owner_keys(
+    tx: &mut VerifiedLaneBTx<'_>,
+) -> Result<LaneBDbOwnerKeys, ServerError> {
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let rows = tx
+        .transaction()
+        .query(
+            "SELECT ed25519_pub, status FROM atago.lane_b_list_owner_keys(encode($1::bytea, 'hex')::uuid)",
+            &[&tenant_bytes],
+        )
+        .map_err(|e| map_lane_b_pg_error(&e))?;
+    if rows.is_empty() {
+        return Ok(LaneBDbOwnerKeys::NotProvisioned);
+    }
+    let mut active = None;
+    let mut trusted = Vec::new();
+    for row in &rows {
+        let raw_pub: Vec<u8> = row
+            .try_get(0)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        let pub_key = <[u8; ED25519_PUBKEY_LEN]>::try_from(raw_pub)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        let status = text_col(row, 1)?;
+        match status.as_str() {
+            "ACTIVE" => {
+                active = Some(pub_key);
+                trusted.push(pub_key);
+            }
+            "GRACE" => trusted.push(pub_key),
+            "REVOKED" => {}
+            _ => return Err(ServerError::InvalidDatabaseValue),
+        }
+    }
+    Ok(LaneBDbOwnerKeys::Authoritative { active, trusted })
+}
+
 pub fn enqueue_quarantine_release(
     tx: &mut VerifiedLaneBTx<'_>,
     owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    req: &QuarantineReleaseRequest,
+) -> Result<QuarantineReleaseReply, ServerError> {
+    enqueue_quarantine_release_with_keys(tx, &[*owner_pub], req)
+}
+
+pub fn enqueue_quarantine_release_with_keys(
+    tx: &mut VerifiedLaneBTx<'_>,
+    owner_pubs: &[[u8; ED25519_PUBKEY_LEN]],
     req: &QuarantineReleaseRequest,
 ) -> Result<QuarantineReleaseReply, ServerError> {
     let tenant_id = tx.tenant_id();
@@ -523,14 +578,28 @@ pub fn enqueue_quarantine_release(
         .map(|(cbor, sig)| (cbor.as_slice(), sig))
         .collect();
 
-    verify_quarantine_release_request(
-        req,
-        &tenant_id,
-        owner_pub,
-        &actor_pub,
-        &cert_refs,
-        clock_now_micros,
-    )?;
+    if owner_pubs.is_empty() {
+        return Err(ServerError::OwnerKeyUnavailable);
+    }
+    let mut verified = false;
+    for candidate_owner_pub in owner_pubs {
+        if verify_quarantine_release_request(
+            req,
+            &tenant_id,
+            candidate_owner_pub,
+            &actor_pub,
+            &cert_refs,
+            clock_now_micros,
+        )
+        .is_ok()
+        {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
 
     let release_bytes: &[u8] = &req.release_id;
     let sig_bytes: &[u8] = &req.owner_sig_ed25519;

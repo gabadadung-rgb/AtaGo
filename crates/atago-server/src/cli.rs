@@ -10,13 +10,15 @@ use crate::http_transport::{build_jalur_a_router, ServerAppState};
 use crate::lane_b_session::AuthDbConnector;
 use crate::owner_keys::{EmptyOwnerPubResolver, FileOwnerPubMap, OwnerPubResolver};
 use crate::tls_server::{
-    bind_jalur_a_listener, serve_on_listener, validate_server_tls_mode, DbSslMode,
-    PostgresApiConnector, PostgresAuthConnector, ServerDbConfig, ServerTlsMode, StartupConfigError,
-    DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
+    bind_jalur_a_listener_with_mtls, serve_on_listener, validate_server_client_mtls,
+    validate_server_tls_mode, DbSslMode, PostgresApiConnector, PostgresAuthConnector,
+    ServerClientMtlsConfig, ServerDbConfig, ServerTlsMode, StartupConfigError, DEFAULT_BIND_HOST,
+    DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
 };
 use crate::vt_signer::{
-    load_openbao_vt_config, validate_webauthn_origin, OpenBaoVirtualTerminalSigner,
-    VirtualTerminalSigner,
+    load_openbao_vt_config, parse_vt_mtls_crl_params, validate_vt_mtls_crl_params,
+    validate_webauthn_origin, OpenBaoVirtualTerminalSigner, VirtualTerminalSigner, VtMtlsCrlParams,
+    VtTlsPaths,
 };
 
 /// Exit code when `--help` is printed or server shuts down cleanly.
@@ -34,6 +36,8 @@ const FLAG_BIND_HOST: &str = "--bind-host";
 const FLAG_BIND_PORT: &str = "--bind-port";
 const FLAG_TLS_CERT: &str = "--tls-cert";
 const FLAG_TLS_KEY: &str = "--tls-key";
+const FLAG_TLS_CLIENT_CA: &str = "--tls-client-ca";
+const FLAG_TLS_CLIENT_CRL: &str = "--tls-client-crl";
 const FLAG_ALLOW_INSECURE_LOOPBACK: &str = "--allow-insecure-loopback-http";
 const FLAG_DB_HOST: &str = "--db-host";
 const FLAG_DB_PORT: &str = "--db-port";
@@ -48,6 +52,9 @@ const FLAG_OWNER_KEYS: &str = "--owner-keys";
 const FLAG_VT_KMS_URL: &str = "--vt-kms-url";
 const FLAG_VT_KMS_TOKEN_FILE: &str = "--vt-kms-token-file";
 const FLAG_VT_KMS_CA_CERT: &str = "--vt-kms-ca-cert";
+const FLAG_VT_KMS_CRL: &str = "--vt-kms-crl";
+const FLAG_VT_KMS_CLIENT_CERT: &str = "--vt-kms-client-cert";
+const FLAG_VT_KMS_CLIENT_KEY: &str = "--vt-kms-client-key";
 const FLAG_VT_KMS_MOUNT: &str = "--vt-kms-mount";
 const FLAG_VT_KMS_DEV_ED_PREFIX: &str = "--vt-kms-device-ed25519-prefix";
 const FLAG_VT_KMS_DEV_MLDSA_PREFIX: &str = "--vt-kms-device-mldsa65-prefix";
@@ -67,6 +74,8 @@ Opsi server & TLS:
   --bind-port <PORT>                 Port bind server (bawaan: 8443)
   --tls-cert <PATH>                  Berkas rantai sertifikat TLS PEM
   --tls-key <PATH>                   Berkas kunci privat TLS PEM
+  --tls-client-ca <PATH>             Berkas CA PEM opsional untuk verifikasi mTLS klien
+  --tls-client-crl <PATH>            Berkas CRL PEM opsional untuk pencabutan sertifikat klien
   --allow-insecure-loopback-http     Izinkan HTTP polos khusus alamat loopback
 
 Opsi database:
@@ -82,6 +91,9 @@ Opsi Jalur B (opsional, wajib TLS 1.3):
   --vt-kms-url <URL>                 Alamat OpenBao Transit KMS untuk WEB_VIRTUAL_TERMINAL
   --vt-kms-token-file <PATH>         Berkas satu baris token KMS VT
   --vt-kms-ca-cert <PATH>            Berkas CA root untuk --vt-kms-url https://
+  --vt-kms-crl <PATH>                Berkas CRL PEM opsional untuk koneksi OpenBao VT
+  --vt-kms-client-cert <PATH>        Berkas sertifikat klien mTLS PEM untuk OpenBao VT
+  --vt-kms-client-key <PATH>         Berkas kunci privat klien mTLS PEM untuk OpenBao VT
   --vt-kms-mount <NAME>              Nama mount Transit KMS VT (bawaan: transit)
   --vt-kms-device-ed25519-prefix <P> Awalan key ID Ed25519 perangkat VT
   --vt-kms-device-mldsa65-prefix <P> Awalan key ID ML-DSA-65 perangkat VT
@@ -96,6 +108,7 @@ pub struct VtKmsCliConfig {
     pub url: String,
     pub token_file: PathBuf,
     pub ca_cert: Option<PathBuf>,
+    pub mtls_crl: VtMtlsCrlParams,
     pub mount: Option<String>,
     pub device_ed25519_prefix: Option<String>,
     pub device_mldsa65_prefix: Option<String>,
@@ -107,6 +120,7 @@ pub struct VtKmsCliConfig {
 pub struct ServerCliArgs {
     pub bind_addr: SocketAddr,
     pub tls_mode: ServerTlsMode,
+    pub client_mtls: Option<ServerClientMtlsConfig>,
     pub db: ServerDbConfig,
     pub auth_db: Option<ServerDbConfig>,
     pub owner_keys_path: Option<PathBuf>,
@@ -185,6 +199,8 @@ struct RawServerCliBuilder {
     bind_port: Option<u16>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
+    tls_client_crl: Option<PathBuf>,
     allow_insecure_loopback: bool,
     db_host: Option<String>,
     db_port: Option<u16>,
@@ -199,6 +215,9 @@ struct RawServerCliBuilder {
     vt_kms_url: Option<String>,
     vt_kms_token_file: Option<PathBuf>,
     vt_kms_ca_cert: Option<PathBuf>,
+    vt_kms_crl: Option<PathBuf>,
+    vt_kms_client_cert: Option<PathBuf>,
+    vt_kms_client_key: Option<PathBuf>,
     vt_kms_mount: Option<String>,
     vt_kms_dev_ed_prefix: Option<String>,
     vt_kms_dev_mldsa_prefix: Option<String>,
@@ -297,6 +316,14 @@ where
                 let v = next_arg_value(&mut iter, FLAG_TLS_KEY)?;
                 set_unique_path(&mut builder.tls_key, FLAG_TLS_KEY, v)?;
             }
+            FLAG_TLS_CLIENT_CA => {
+                let v = next_arg_value(&mut iter, FLAG_TLS_CLIENT_CA)?;
+                set_unique_path(&mut builder.tls_client_ca, FLAG_TLS_CLIENT_CA, v)?;
+            }
+            FLAG_TLS_CLIENT_CRL => {
+                let v = next_arg_value(&mut iter, FLAG_TLS_CLIENT_CRL)?;
+                set_unique_path(&mut builder.tls_client_crl, FLAG_TLS_CLIENT_CRL, v)?;
+            }
             FLAG_DB_HOST => {
                 let v = next_arg_value(&mut iter, FLAG_DB_HOST)?;
                 set_unique_string(&mut builder.db_host, FLAG_DB_HOST, v)?;
@@ -358,6 +385,18 @@ where
             FLAG_VT_KMS_CA_CERT => {
                 let v = next_arg_value(&mut iter, FLAG_VT_KMS_CA_CERT)?;
                 set_unique_path(&mut builder.vt_kms_ca_cert, FLAG_VT_KMS_CA_CERT, v)?;
+            }
+            FLAG_VT_KMS_CRL => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_CRL)?;
+                set_unique_path(&mut builder.vt_kms_crl, FLAG_VT_KMS_CRL, v)?;
+            }
+            FLAG_VT_KMS_CLIENT_CERT => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_CLIENT_CERT)?;
+                set_unique_path(&mut builder.vt_kms_client_cert, FLAG_VT_KMS_CLIENT_CERT, v)?;
+            }
+            FLAG_VT_KMS_CLIENT_KEY => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_CLIENT_KEY)?;
+                set_unique_path(&mut builder.vt_kms_client_key, FLAG_VT_KMS_CLIENT_KEY, v)?;
             }
             FLAG_VT_KMS_MOUNT => {
                 let v = next_arg_value(&mut iter, FLAG_VT_KMS_MOUNT)?;
@@ -426,6 +465,8 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         b.allow_insecure_loopback,
     )
     .map_err(ServerCliParseError::Startup)?;
+    let client_mtls = validate_server_client_mtls(&tls_mode, b.tls_client_ca, b.tls_client_crl)
+        .map_err(ServerCliParseError::Startup)?;
     let db = ServerDbConfig {
         host: db_host,
         port: b.db_port.unwrap_or(DEFAULT_DB_PORT),
@@ -439,6 +480,9 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
     let any_vt_flag = b.vt_kms_url.is_some()
         || b.vt_kms_token_file.is_some()
         || b.vt_kms_ca_cert.is_some()
+        || b.vt_kms_crl.is_some()
+        || b.vt_kms_client_cert.is_some()
+        || b.vt_kms_client_key.is_some()
         || b.vt_kms_mount.is_some()
         || b.vt_kms_dev_ed_prefix.is_some()
         || b.vt_kms_dev_mldsa_prefix.is_some()
@@ -494,7 +538,7 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
                 message: e.to_string(),
             })
         })?;
-        let _ = load_openbao_vt_config(
+        let loaded_vt = load_openbao_vt_config(
             &url,
             b.vt_kms_mount.as_deref(),
             b.vt_kms_dev_ed_prefix.as_deref(),
@@ -508,10 +552,26 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
                 message: e.to_string(),
             })
         })?;
+        let vt_mtls_crl = parse_vt_mtls_crl_params(
+            b.vt_kms_crl.as_deref(),
+            b.vt_kms_client_cert.as_deref(),
+            b.vt_kms_client_key.as_deref(),
+        )
+        .map_err(|e| {
+            ServerCliParseError::Startup(StartupConfigError::VtKmsConfigInvalid {
+                message: e.to_string(),
+            })
+        })?;
+        validate_vt_mtls_crl_params(loaded_vt.endpoint.scheme, &vt_mtls_crl).map_err(|e| {
+            ServerCliParseError::Startup(StartupConfigError::VtKmsConfigInvalid {
+                message: e.to_string(),
+            })
+        })?;
         Some(VtKmsCliConfig {
             url,
             token_file,
             ca_cert: b.vt_kms_ca_cert,
+            mtls_crl: vt_mtls_crl,
             mount: b.vt_kms_mount,
             device_ed25519_prefix: b.vt_kms_dev_ed_prefix,
             device_mldsa65_prefix: b.vt_kms_dev_mldsa_prefix,
@@ -524,6 +584,7 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
     Ok(ServerCliOutcome::Run(Box::new(ServerCliArgs {
         bind_addr,
         tls_mode,
+        client_mtls,
         db,
         auth_db,
         owner_keys_path: b.owner_keys,
@@ -567,8 +628,12 @@ where
         }
     };
     let outcome = runtime.block_on(async move {
-        let (listener, acceptor) =
-            bind_jalur_a_listener(parsed.bind_addr, &parsed.tls_mode).await?;
+        let (listener, acceptor) = bind_jalur_a_listener_with_mtls(
+            parsed.bind_addr,
+            &parsed.tls_mode,
+            parsed.client_mtls.as_ref(),
+        )
+        .await?;
         let app = build_jalur_a_router(app_state);
         serve_on_listener(listener, acceptor, app, async {
             let _ = tokio::signal::ctrl_c().await;
@@ -610,14 +675,17 @@ fn build_app_state_from_args(
     let state = state.with_owner_keys(owner_keys);
     if let Some(vt_cfg) = parsed.vt_kms.as_ref() {
         let signer: Arc<dyn VirtualTerminalSigner> = Arc::new(
-            OpenBaoVirtualTerminalSigner::from_paths(
+            OpenBaoVirtualTerminalSigner::from_paths_with_mtls(
                 &vt_cfg.url,
                 vt_cfg.mount.as_deref(),
                 vt_cfg.device_ed25519_prefix.as_deref(),
                 vt_cfg.device_mldsa65_prefix.as_deref(),
                 vt_cfg.actor_ed25519_prefix.as_deref(),
                 &vt_cfg.token_file,
-                vt_cfg.ca_cert.as_deref(),
+                VtTlsPaths {
+                    ca_cert: vt_cfg.ca_cert.as_deref(),
+                    mtls_crl: &vt_cfg.mtls_crl,
+                },
             )
             .map_err(|e| StartupConfigError::VtKmsConfigInvalid {
                 message: e.to_string(),

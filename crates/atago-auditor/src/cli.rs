@@ -1,4 +1,5 @@
-//! CLI parser for `atago-auditor` (`audit-once`, `anchor-once`, `verify-worm`, `daemon`).
+//! CLI parser for `atago-auditor`
+//! (`audit-once`, `anchor-once`, `verify-worm`, `daemon`, `archive-reject-log`, `verify-reject-logs`).
 
 use std::path::PathBuf;
 
@@ -7,9 +8,11 @@ use zeroize::Zeroizing;
 
 use crate::db::DbConnectParams;
 use crate::error::AuditorError;
+use crate::reject_log_archive::{validate_archive_date, DEFAULT_REJECT_LOG_PREFIX};
 use crate::session::AuditorSession;
 use crate::tls_config::{
-    check_db_host_for_mode, validate_db_tls_params, DbSslMode, DbTlsCliParams,
+    check_db_host_for_mode, validate_db_tls_params, validate_mtls_crl_params, DbSslMode,
+    DbTlsCliParams, MtlsCrlParams, TlsConfigError,
 };
 use crate::worm_s3::{
     ObjectLockMode, S3EndpointConfig, S3UrlStyle, WormSecurityProfile, DEFAULT_WORM_RETAIN_DAYS,
@@ -21,16 +24,22 @@ pub enum AuditorCommand {
     AnchorOnce,
     VerifyWorm,
     Daemon,
+    ArchiveRejectLog,
+    VerifyRejectLogs,
 }
 
 #[derive(Debug, Clone)]
 pub struct AuditorCliConfig {
     pub command: AuditorCommand,
     pub db: DbConnectParams,
+    pub db_mtls: MtlsCrlParams,
     pub session: AuditorSession,
     pub expected_webauthn_origin: Option<String>,
     pub s3: Option<S3EndpointConfig>,
+    pub s3_mtls: MtlsCrlParams,
     pub interval_secs: u64,
+    pub reject_log_file: Option<PathBuf>,
+    pub archive_date: Option<String>,
 }
 
 #[derive(Default)]
@@ -38,11 +47,14 @@ struct S3Draft {
     endpoint_url: Option<String>,
     region: Option<String>,
     bucket: Option<String>,
-    key_prefix: String,
+    key_prefix: Option<String>,
     access_key_env: Option<String>,
     secret_key_env: Option<String>,
     session_token_env: Option<String>,
     ca_cert_path: Option<PathBuf>,
+    crl_path: Option<PathBuf>,
+    client_cert_path: Option<PathBuf>,
+    client_key_path: Option<PathBuf>,
     url_style: S3UrlStyle,
     kms_key_id: Option<String>,
     lock_mode: Option<ObjectLockMode>,
@@ -53,7 +65,7 @@ struct S3Draft {
 
 pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError> {
     let first = args.first().ok_or_else(|| AuditorError::InvalidArgument {
-        detail: "subperintah wajib diisi (audit-once | anchor-once | verify-worm | daemon)"
+        detail: "subperintah wajib diisi (audit-once | anchor-once | verify-worm | daemon | archive-reject-log | verify-reject-logs)"
             .to_owned(),
     })?;
     let command = match first.as_str() {
@@ -61,6 +73,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
         "anchor-once" => AuditorCommand::AnchorOnce,
         "verify-worm" => AuditorCommand::VerifyWorm,
         "daemon" => AuditorCommand::Daemon,
+        "archive-reject-log" => AuditorCommand::ArchiveRejectLog,
+        "verify-reject-logs" => AuditorCommand::VerifyRejectLogs,
         other => {
             return Err(AuditorError::InvalidArgument {
                 detail: format!("subperintah tidak dikenal: {other}"),
@@ -75,14 +89,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
     let mut db_password_env: Option<String> = None;
     let mut db_ssl_mode = DbSslMode::Disable;
     let mut db_ssl_root_cert: Option<PathBuf> = None;
+    let mut db_ssl_crl: Option<PathBuf> = None;
+    let mut db_ssl_cert: Option<PathBuf> = None;
+    let mut db_ssl_key: Option<PathBuf> = None;
 
     let mut tenant_id: Option<[u8; UUID_LEN]> = None;
     let mut session_id: Option<[u8; UUID_LEN]> = None;
     let mut expected_webauthn_origin: Option<String> = None;
     let mut interval_secs: u64 = 3_600;
+    let mut reject_log_file: Option<PathBuf> = None;
+    let mut archive_date: Option<String> = None;
 
     let mut s3_draft = S3Draft {
-        key_prefix: "anchors".to_owned(),
         retain_days: DEFAULT_WORM_RETAIN_DAYS,
         ..S3Draft::default()
     };
@@ -118,6 +136,15 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
                     "--db-ssl-root-cert",
                 )?));
             }
+            "--db-ssl-crl" => {
+                db_ssl_crl = Some(PathBuf::from(take_value(args, &mut idx, "--db-ssl-crl")?));
+            }
+            "--db-ssl-cert" => {
+                db_ssl_cert = Some(PathBuf::from(take_value(args, &mut idx, "--db-ssl-cert")?));
+            }
+            "--db-ssl-key" => {
+                db_ssl_key = Some(PathBuf::from(take_value(args, &mut idx, "--db-ssl-key")?));
+            }
             "--tenant-id" => {
                 let raw = take_value(args, &mut idx, "--tenant-id")?;
                 tenant_id = Some(parse_uuid_hex(&raw)?);
@@ -143,6 +170,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
                     });
                 }
             }
+            "--reject-log-file" => {
+                reject_log_file = Some(PathBuf::from(take_value(
+                    args,
+                    &mut idx,
+                    "--reject-log-file",
+                )?));
+            }
+            "--archive-date" => {
+                let raw = take_value(args, &mut idx, "--archive-date")?;
+                archive_date = Some(validate_archive_date(&raw)?);
+            }
             "--worm-s3-endpoint" => {
                 s3_draft.endpoint_url = Some(take_value(args, &mut idx, "--worm-s3-endpoint")?);
             }
@@ -153,7 +191,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
                 s3_draft.bucket = Some(take_value(args, &mut idx, "--worm-s3-bucket")?);
             }
             "--worm-s3-prefix" => {
-                s3_draft.key_prefix = take_value(args, &mut idx, "--worm-s3-prefix")?;
+                s3_draft.key_prefix = Some(take_value(args, &mut idx, "--worm-s3-prefix")?);
             }
             "--worm-s3-access-key-env" => {
                 s3_draft.access_key_env =
@@ -172,6 +210,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
                     args,
                     &mut idx,
                     "--worm-s3-ca-cert",
+                )?));
+            }
+            "--worm-s3-crl" => {
+                s3_draft.crl_path =
+                    Some(PathBuf::from(take_value(args, &mut idx, "--worm-s3-crl")?));
+            }
+            "--worm-s3-client-cert" => {
+                s3_draft.client_cert_path = Some(PathBuf::from(take_value(
+                    args,
+                    &mut idx,
+                    "--worm-s3-client-cert",
+                )?));
+            }
+            "--worm-s3-client-key" => {
+                s3_draft.client_key_path = Some(PathBuf::from(take_value(
+                    args,
+                    &mut idx,
+                    "--worm-s3-client-key",
                 )?));
             }
             "--worm-s3-kms-key-id" => {
@@ -204,6 +260,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
     validate_db_tls_params(db_ssl_mode, db_ssl_root_cert.as_deref())
         .map_err(AuditorError::TlsConfig)?;
     check_db_host_for_mode(&db_host, db_ssl_mode).map_err(AuditorError::TlsConfig)?;
+    let db_mtls = validate_mtls_crl_params(
+        db_ssl_crl.as_deref(),
+        db_ssl_cert.as_deref(),
+        db_ssl_key.as_deref(),
+    )
+    .map_err(AuditorError::TlsConfig)?;
+    if db_ssl_mode == DbSslMode::Disable
+        && (db_mtls.crl_path.is_some() || db_mtls.client_identity.is_some())
+    {
+        return Err(AuditorError::TlsConfig(
+            TlsConfigError::UnexpectedCrlOrClientIdentityWhenDisabled,
+        ));
+    }
 
     let password = match db_password_env {
         Some(ref var) => Some(read_nonempty_env(var)?),
@@ -213,10 +282,41 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
     let tenant_id = tenant_id.ok_or_else(|| AuditorError::InvalidArgument {
         detail: "--tenant-id wajib diisi".to_owned(),
     })?;
-    let session_id = session_id.ok_or_else(|| AuditorError::InvalidArgument {
-        detail: "--session-id wajib diisi".to_owned(),
-    })?;
 
+    let needs_db_session = matches!(
+        command,
+        AuditorCommand::AuditOnce
+            | AuditorCommand::AnchorOnce
+            | AuditorCommand::VerifyWorm
+            | AuditorCommand::Daemon
+    );
+    let resolved_session_id = if needs_db_session {
+        session_id.ok_or_else(|| AuditorError::InvalidArgument {
+            detail: "--session-id wajib diisi".to_owned(),
+        })?
+    } else {
+        session_id.unwrap_or([0u8; UUID_LEN])
+    };
+
+    if command == AuditorCommand::ArchiveRejectLog {
+        if reject_log_file.is_none() {
+            return Err(AuditorError::InvalidArgument {
+                detail: "--reject-log-file wajib diisi untuk archive-reject-log".to_owned(),
+            });
+        }
+        if archive_date.is_none() {
+            return Err(AuditorError::InvalidArgument {
+                detail: "--archive-date wajib diisi untuk archive-reject-log".to_owned(),
+            });
+        }
+    }
+
+    let s3_mtls = validate_mtls_crl_params(
+        s3_draft.crl_path.as_deref(),
+        s3_draft.client_cert_path.as_deref(),
+        s3_draft.client_key_path.as_deref(),
+    )
+    .map_err(AuditorError::TlsConfig)?;
     let s3 = finalize_s3_config(command, &s3_draft)?;
 
     Ok(AuditorCliConfig {
@@ -232,13 +332,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<AuditorCliConfig, AuditorError>
                 root_cert: db_ssl_root_cert,
             },
         },
+        db_mtls,
         session: AuditorSession {
-            session_id,
+            session_id: resolved_session_id,
             tenant_id,
         },
         expected_webauthn_origin,
         s3,
+        s3_mtls,
         interval_secs,
+        reject_log_file,
+        archive_date,
     })
 }
 
@@ -255,11 +359,15 @@ fn finalize_s3_config(
     if !any_s3 {
         if matches!(
             command,
-            AuditorCommand::AnchorOnce | AuditorCommand::VerifyWorm | AuditorCommand::Daemon
+            AuditorCommand::AnchorOnce
+                | AuditorCommand::VerifyWorm
+                | AuditorCommand::Daemon
+                | AuditorCommand::ArchiveRejectLog
+                | AuditorCommand::VerifyRejectLogs
         ) {
             return Err(AuditorError::InvalidArgument {
                 detail:
-                    "konfigurasi WORM S3 wajib diisi untuk subperintah anchor/verify-worm/daemon"
+                    "konfigurasi WORM S3 wajib diisi untuk subperintah anchor/verify-worm/daemon/reject-log"
                         .to_owned(),
             });
         }
@@ -319,11 +427,21 @@ fn finalize_s3_config(
         }
     };
 
+    let default_prefix = match command {
+        AuditorCommand::ArchiveRejectLog | AuditorCommand::VerifyRejectLogs => {
+            DEFAULT_REJECT_LOG_PREFIX
+        }
+        _ => "anchors",
+    };
+
     Ok(Some(S3EndpointConfig {
         endpoint_url,
         region,
         bucket,
-        key_prefix: draft.key_prefix.clone(),
+        key_prefix: draft
+            .key_prefix
+            .clone()
+            .unwrap_or_else(|| default_prefix.to_owned()),
         access_key_id,
         secret_access_key,
         session_token,

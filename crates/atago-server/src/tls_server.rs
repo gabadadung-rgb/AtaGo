@@ -14,7 +14,10 @@ use hyper::body::Incoming;
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use openssl::ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVersion};
+use openssl::ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
+use openssl::x509::store::X509Lookup;
+use openssl::x509::verify::X509VerifyFlags;
+use openssl::x509::X509Crl;
 use postgres::config::SslMode;
 use postgres::{Client, Config, NoTls, Transaction};
 use postgres_openssl::MakeTlsConnector;
@@ -40,6 +43,13 @@ pub const STRICT_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20
 
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 const UNIX_SOCKET_PREFIX: char = '/';
+
+/// Optional mTLS client verification and CRL configuration for `atago-server` (ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerClientMtlsConfig {
+    pub client_ca_cert: PathBuf,
+    pub client_crl: Option<PathBuf>,
+}
 
 /// Server TLS mode (ADR-0113 item 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +143,8 @@ pub enum StartupConfigError {
     VtKmsConfigInvalid {
         message: String,
     },
+    ClientMtlsRequiresServerTls,
+    MissingClientCaCertForCrl,
 }
 
 impl fmt::Display for StartupConfigError {
@@ -207,6 +219,14 @@ impl fmt::Display for StartupConfigError {
                 "Berkas kunci publik pemilik '{path}' gagal dimuat atau tidak valid ({io_kind:?}). Proses belum dimulai."
             ),
             Self::VtKmsConfigInvalid { message } => write!(f, "{message}"),
+            Self::ClientMtlsRequiresServerTls => write!(
+                f,
+                "Opsi --tls-client-ca / --tls-client-crl memerlukan TLS server (--tls-cert dan --tls-key). Proses belum dimulai."
+            ),
+            Self::MissingClientCaCertForCrl => write!(
+                f,
+                "Opsi --tls-client-crl memerlukan --tls-client-ca. Proses belum dimulai."
+            ),
         }
     }
 }
@@ -300,9 +320,37 @@ pub fn validate_server_db_config(cfg: &ServerDbConfig) -> Result<(), StartupConf
     }
 }
 
-fn build_ssl_acceptor(
+/// Validates optional `--tls-client-ca` and `--tls-client-crl` flags against server TLS mode.
+pub fn validate_server_client_mtls(
+    tls_mode: &ServerTlsMode,
+    client_ca: Option<PathBuf>,
+    client_crl: Option<PathBuf>,
+) -> Result<Option<ServerClientMtlsConfig>, StartupConfigError> {
+    match (client_ca, client_crl) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(StartupConfigError::MissingClientCaCertForCrl),
+        (Some(ca), crl) => {
+            if matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp) {
+                return Err(StartupConfigError::ClientMtlsRequiresServerTls);
+            }
+            if ca.as_os_str().is_empty() {
+                return Err(StartupConfigError::TlsAssetLoadFailed {
+                    path: String::new(),
+                    io_kind: ErrorKind::InvalidInput,
+                });
+            }
+            Ok(Some(ServerClientMtlsConfig {
+                client_ca_cert: ca,
+                client_crl: crl,
+            }))
+        }
+    }
+}
+
+fn build_ssl_acceptor_with_mtls(
     cert_path: &Path,
     key_path: &Path,
+    client_mtls: Option<&ServerClientMtlsConfig>,
 ) -> Result<SslAcceptor, StartupConfigError> {
     std::fs::metadata(cert_path).map_err(|e| StartupConfigError::TlsAssetLoadFailed {
         path: cert_path.display().to_string(),
@@ -338,6 +386,68 @@ fn build_ssl_acceptor(
     builder
         .check_private_key()
         .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+
+    if let Some(mtls) = client_mtls {
+        std::fs::metadata(&mtls.client_ca_cert).map_err(|e| {
+            StartupConfigError::TlsAssetLoadFailed {
+                path: mtls.client_ca_cert.display().to_string(),
+                io_kind: e.kind(),
+            }
+        })?;
+        builder.set_ca_file(&mtls.client_ca_cert).map_err(|_| {
+            StartupConfigError::TlsAssetLoadFailed {
+                path: mtls.client_ca_cert.display().to_string(),
+                io_kind: ErrorKind::InvalidData,
+            }
+        })?;
+        builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+
+        if let Some(crl_path) = mtls.client_crl.as_deref() {
+            let Some(path_str) = crl_path.to_str() else {
+                return Err(StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidInput,
+                });
+            };
+            if path_str.as_bytes().contains(&0) {
+                return Err(StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidInput,
+                });
+            }
+            let pem_bytes =
+                std::fs::read(crl_path).map_err(|e| StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: e.kind(),
+                })?;
+            let _parsed = X509Crl::from_pem(&pem_bytes).map_err(|_| {
+                StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                }
+            })?;
+            let store = builder.cert_store_mut();
+            let lookup = store
+                .add_lookup(X509Lookup::file())
+                .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+            let loaded = lookup
+                .load_crl_file(crl_path, SslFiletype::PEM)
+                .map_err(|_| StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                })?;
+            if loaded <= 0 {
+                return Err(StartupConfigError::TlsAssetLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                });
+            }
+            store
+                .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL)
+                .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+        }
+    }
+
     Ok(builder.build())
 }
 
@@ -470,12 +580,30 @@ pub async fn bind_jalur_a_listener(
     addr: SocketAddr,
     tls_mode: &ServerTlsMode,
 ) -> Result<(TcpListener, Option<Arc<SslAcceptor>>), StartupConfigError> {
+    bind_jalur_a_listener_with_mtls(addr, tls_mode, None).await
+}
+
+/// Binds a `TcpListener` with optional mTLS client certificate + CRL verification.
+pub async fn bind_jalur_a_listener_with_mtls(
+    addr: SocketAddr,
+    tls_mode: &ServerTlsMode,
+    client_mtls: Option<&ServerClientMtlsConfig>,
+) -> Result<(TcpListener, Option<Arc<SslAcceptor>>), StartupConfigError> {
     let acceptor = match tls_mode {
         ServerTlsMode::Tls {
             cert_path,
             key_path,
-        } => Some(Arc::new(build_ssl_acceptor(cert_path, key_path)?)),
-        ServerTlsMode::InsecureLoopbackHttp => None,
+        } => Some(Arc::new(build_ssl_acceptor_with_mtls(
+            cert_path,
+            key_path,
+            client_mtls,
+        )?)),
+        ServerTlsMode::InsecureLoopbackHttp => {
+            if client_mtls.is_some() {
+                return Err(StartupConfigError::ClientMtlsRequiresServerTls);
+            }
+            None
+        }
     };
     let listener = TcpListener::bind(addr)
         .await

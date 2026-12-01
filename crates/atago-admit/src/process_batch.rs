@@ -65,6 +65,8 @@ pub struct BatchReport {
     pub pending_stats: Result<PendingStats, WorkerError>,
     /// Aggregate `U3` (`sync_inbox`) stuck row count and oldest age for this tenant (ADR-0118).
     pub stuck_stats: Result<StuckStats, WorkerError>,
+    /// Rejected events caused by an unknown actor record (`material.actor.is_none()`, ADR-0029).
+    pub unknown_actor_rejects: u64,
 }
 
 /// Pendings reprocessed after an `Applied` event, and why that could not run, if it could not.
@@ -90,9 +92,14 @@ pub fn process_batch(
     let claimed = rows.len();
     let mut halted_devices: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut events = Vec::with_capacity(claimed);
+    let mut unknown_actor_rejects = 0u64;
 
     for row in &rows {
-        let result = process_row(client, session, worker_id, row, deps, &mut halted_devices)?;
+        let (result, is_unknown_actor_reject) =
+            process_row(client, session, worker_id, row, deps, &mut halted_devices)?;
+        if is_unknown_actor_reject {
+            unknown_actor_rejects = unknown_actor_rejects.saturating_add(1);
+        }
         events.push(EventReport {
             event_id: row.event_id,
             device_id: row.device_id,
@@ -109,6 +116,7 @@ pub fn process_batch(
         sweep,
         pending_stats,
         stuck_stats,
+        unknown_actor_rejects,
     })
 }
 
@@ -172,15 +180,23 @@ fn process_row(
     row: &InboxRow,
     deps: &BatchDeps<'_>,
     halted_devices: &mut BTreeSet<[u8; 16]>,
-) -> Result<EventResult, WorkerError> {
+) -> Result<(EventResult, bool), WorkerError> {
     if halted_devices.contains(&row.device_id) {
-        return Ok(EventResult::SkippedDeviceHalted);
+        return Ok((EventResult::SkippedDeviceHalted, false));
     }
-    let result = decide_and_finish(client, session, worker_id, row, deps)?;
+    let (result, is_unknown_actor_reject) =
+        decide_and_finish(client, session, worker_id, row, deps)?;
     if matches!(result, EventResult::Stuck(_)) {
         halted_devices.insert(row.device_id);
     }
-    Ok(result)
+    Ok((result, is_unknown_actor_reject))
+}
+
+/// Returns `true` when `admit()` failed closed with `BadActorSig` because no actor record
+/// existed for the event (ADR-0029), distinguishing unknown-actor spikes from valid actors
+/// with forged signatures.
+pub const fn is_unknown_actor_reject(actor_missing: bool, code: RejectCode) -> bool {
+    actor_missing && matches!(code, RejectCode::BadActorSig)
 }
 
 fn decide_and_finish(
@@ -189,14 +205,15 @@ fn decide_and_finish(
     worker_id: &str,
     row: &InboxRow,
     deps: &BatchDeps<'_>,
-) -> Result<EventResult, WorkerError> {
+) -> Result<(EventResult, bool), WorkerError> {
     if let Some(done) = finish_if_already_recorded(client, session, worker_id, row, deps)? {
-        return Ok(done);
+        return Ok((done, false));
     }
     let material = match read_material(client, session, row, deps.owner_keys)? {
         Ok(material) => material,
-        Err(error) => return stuck_or_fatal(error),
+        Err(error) => return stuck_or_fatal(error).map(|r| (r, false)),
     };
+    let actor_missing = material.actor.is_none();
     let ctx = AdmitContext {
         registry: deps.registry,
         clock_now_micros: deps.clock.now_micros()?,
@@ -205,11 +222,18 @@ fn decide_and_finish(
     let outcome = admit_with_outcome(&build_admit_input(row, &material, &ctx));
     let disposition = match plan_disposition(outcome, row, deps.registry) {
         Ok(d) => d,
-        Err(error) => return stuck_or_fatal(error),
+        Err(error) => return stuck_or_fatal(error).map(|r| (r, false)),
     };
     match &disposition {
-        Disposition::Reject(code) => finish_reject(client, session, worker_id, row, deps, *code),
-        Disposition::Apply(_) => finish_apply(client, session, worker_id, row, deps, &disposition),
+        Disposition::Reject(code) => {
+            let res = finish_reject(client, session, worker_id, row, deps, *code)?;
+            let counted = matches!(res, EventResult::Done { .. })
+                && is_unknown_actor_reject(actor_missing, *code);
+            Ok((res, counted))
+        }
+        Disposition::Apply(_) => {
+            finish_apply(client, session, worker_id, row, deps, &disposition).map(|r| (r, false))
+        }
     }
 }
 

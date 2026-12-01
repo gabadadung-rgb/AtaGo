@@ -19,7 +19,7 @@ use crate::error::WorkerError;
 use crate::process_batch::BatchReport;
 use crate::round_log::RoundLogError;
 use crate::session::WorkerSession;
-use crate::worker_config::{EventTypeEntry, TenantEntry, WorkerConfig};
+use crate::worker_config::{EventTypeEntry, TenantEntry, TenantErrorPolicy, WorkerConfig};
 
 const MIN_SCHEMA_VERSION: u64 = 1;
 
@@ -87,6 +87,26 @@ pub const fn is_tenant_evictable(error: &WorkerError) -> bool {
             | WorkerError::SessionTenantMismatch
             | WorkerError::InvalidWorkerId
     )
+}
+
+/// True when `error` isolates/evicts only the failing tenant under `policy` (ADR-0097, ADR-0133).
+/// Global infrastructure and audit errors (`DatabaseUnavailable`, `DatabasePermissionDenied`,
+/// `DatabaseOther`, `ClockUnavailable`, `SealSignerUnavailable`, `RejectLogFailed`) remain
+/// strictly fatal in all policies.
+pub const fn is_tenant_isolatable(error: &WorkerError, policy: TenantErrorPolicy) -> bool {
+    if is_tenant_evictable(error) {
+        return true;
+    }
+    match policy {
+        TenantErrorPolicy::HaltAll => false,
+        TenantErrorPolicy::QuarantineTenant => matches!(
+            error,
+            WorkerError::OwnerKeyUnavailable
+                | WorkerError::InvalidDatabaseValue
+                | WorkerError::AdmissionInconsistent
+                | WorkerError::ReprocessDepthExceeded
+        ),
+    }
 }
 
 /// Record of one tenant removed from the active list due to an evictable session/worker error.
@@ -165,6 +185,7 @@ impl From<RoundLogError> for LoopStopError {
 pub struct TenantLoopRunner {
     worker_id: String,
     active_tenants: Vec<TenantEntry>,
+    error_policy: TenantErrorPolicy,
 }
 
 impl TenantLoopRunner {
@@ -185,7 +206,13 @@ impl TenantLoopRunner {
         Ok(Self {
             worker_id: config.worker_id.clone(),
             active_tenants: config.tenants.clone(),
+            error_policy: config.tenant_error_policy,
         })
+    }
+
+    /// Configured multi-tenant error isolation policy.
+    pub const fn error_policy(&self) -> TenantErrorPolicy {
+        self.error_policy
     }
 
     /// Number of tenants still active in this process.
@@ -223,7 +250,7 @@ impl TenantLoopRunner {
                     });
                     still_active.push(entry);
                 }
-                Err(error) if is_tenant_evictable(&error) => {
+                Err(error) if is_tenant_isolatable(&error, self.error_policy) => {
                     evicted.push(TenantEviction {
                         tenant_id: entry.tenant_id,
                         session_id: entry.session_id,

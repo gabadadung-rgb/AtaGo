@@ -14,9 +14,9 @@ use crate::http_transport::{
     MEDIA_TYPE_CBOR,
 };
 use crate::lane_b_ops::{
-    enqueue_quarantine_release, enroll_actor, enroll_device, issue_capability_cert,
-    issue_lane_b_challenge, login_lane_b_session, revoke_actor, revoke_capability_cert,
-    revoke_device, revoke_lane_b_session,
+    enqueue_quarantine_release_with_keys, enroll_actor, enroll_device, issue_capability_cert,
+    issue_lane_b_challenge, login_lane_b_session, read_lane_b_db_owner_keys, revoke_actor,
+    revoke_capability_cert, revoke_device, revoke_lane_b_session, LaneBDbOwnerKeys,
 };
 use crate::lane_b_protocol::verify_cert_issuance;
 use crate::lane_b_session::{AuthDbConnector, LaneBSession, VerifiedLaneBTx};
@@ -296,9 +296,14 @@ pub(crate) async fn handle_lane_b_cert_issue<C: ApiDbConnector>(
     };
     let owner_keys = Arc::clone(&state.owner_keys);
     run_lane_b_blocking(auth, session, move |tx| {
-        let owner_pub = owner_keys
-            .owner_pub(&tx.tenant_id())?
-            .ok_or(ServerError::OwnerKeyUnavailable)?;
+        let owner_pub = match read_lane_b_db_owner_keys(tx)? {
+            LaneBDbOwnerKeys::Authoritative { active, .. } => {
+                active.ok_or(ServerError::OwnerKeyUnavailable)?
+            }
+            LaneBDbOwnerKeys::NotProvisioned => owner_keys
+                .owner_pub(&tx.tenant_id())?
+                .ok_or(ServerError::OwnerKeyUnavailable)?,
+        };
         verify_cert_issuance(&req, &owner_pub, &tx.tenant_id())?;
         let reply = issue_capability_cert(tx, &req)?;
         encode_issue_cert_reply(&reply)
@@ -341,10 +346,14 @@ pub(crate) async fn handle_lane_b_quarantine_release<C: ApiDbConnector>(
     };
     let owner_keys = Arc::clone(&state.owner_keys);
     run_lane_b_blocking(auth, session, move |tx| {
-        let owner_pub = owner_keys
-            .owner_pub(&tx.tenant_id())?
-            .ok_or(ServerError::OwnerKeyUnavailable)?;
-        let reply = enqueue_quarantine_release(tx, &owner_pub, &req)?;
+        let owner_pubs = match read_lane_b_db_owner_keys(tx)? {
+            LaneBDbOwnerKeys::Authoritative { trusted, .. } => trusted,
+            LaneBDbOwnerKeys::NotProvisioned => owner_keys.trusted_owner_pubs(&tx.tenant_id())?,
+        };
+        if owner_pubs.is_empty() {
+            return Err(ServerError::OwnerKeyUnavailable);
+        }
+        let reply = enqueue_quarantine_release_with_keys(tx, &owner_pubs, &req)?;
         encode_quarantine_release_reply(&reply)
     })
     .await

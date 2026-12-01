@@ -64,6 +64,7 @@ fn batch(claimed: usize, events: Vec<EventReport>, sweep: SweepReport) -> BatchR
             count: 0,
             oldest_age_micros: None,
         }),
+        unknown_actor_rejects: 0,
     }
 }
 

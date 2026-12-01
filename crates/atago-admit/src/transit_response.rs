@@ -354,3 +354,51 @@ fn decode_sextet(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Strictly extracts a top-level unescaped string member `target_key` from a JSON object,
+/// rejecting any member named in `reject_keys`, duplicate `target_key`, or trailing data.
+pub(crate) fn extract_json_top_string(
+    json_body: &str,
+    target_key: &str,
+    reject_keys: &[&str],
+) -> Option<String> {
+    let mut reader = Reader::new(json_body);
+    reader.skip_ws();
+    let mut found: Option<&str> = None;
+    reader.read_members(|inner, key| {
+        if key.escaped {
+            return None;
+        }
+        if reject_keys.contains(&key.raw) {
+            return None;
+        }
+        if key.raw == target_key {
+            if found.is_some() {
+                return None;
+            }
+            let value = inner.parse_string()?;
+            if value.escaped {
+                return None;
+            }
+            found = Some(value.raw);
+            Some(())
+        } else {
+            inner.skip_value(ROOT_DEPTH)
+        }
+    })?;
+    reader.skip_ws();
+    if !reader.at_end() {
+        return None;
+    }
+    found.map(str::to_owned)
+}
+
+/// Decodes canonical base64 into an exact 64-byte non-zero Ed25519 signature.
+pub(crate) fn decode_non_zero_ed25519_sig(b64: &str) -> Option<[u8; SIGNATURE_BYTE_LEN]> {
+    let decoded = decode_base64_canonical(b64)?;
+    let sig = <[u8; SIGNATURE_BYTE_LEN]>::try_from(decoded.as_slice()).ok()?;
+    if sig.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(sig)
+}

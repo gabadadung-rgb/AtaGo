@@ -6,8 +6,8 @@ use postgres::{Client, Config, NoTls, Row};
 use crate::error::AuditorError;
 use crate::session::{begin_auditor_readonly_tx, AuditorSession};
 use crate::tls_config::{
-    build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
-    DbSslMode, DbTlsCliParams,
+    build_postgres_verify_full_connector_with_mtls, check_db_host_for_mode, validate_db_tls_params,
+    DbSslMode, DbTlsCliParams, MtlsCrlParams, TlsConfigError,
 };
 use crate::verifier::{
     AuditActor, AuditChainHead, AuditDevice, AuditInboxRow, AuditInput, AuditJournalEntry,
@@ -27,9 +27,24 @@ pub struct DbConnectParams {
 
 /// Connects to PostgreSQL enforcing `--db-ssl-mode` + host rules (`ADR-0103`).
 pub fn connect_auditor_postgres(params: &DbConnectParams) -> Result<Client, AuditorError> {
+    connect_auditor_postgres_with_mtls(params, &MtlsCrlParams::default())
+}
+
+/// Connects to PostgreSQL enforcing `--db-ssl-mode`, optional CRL, and optional mTLS identity.
+pub fn connect_auditor_postgres_with_mtls(
+    params: &DbConnectParams,
+    mtls_crl: &MtlsCrlParams,
+) -> Result<Client, AuditorError> {
     validate_db_tls_params(params.tls.mode, params.tls.root_cert.as_deref())
         .map_err(AuditorError::TlsConfig)?;
     check_db_host_for_mode(&params.host, params.tls.mode).map_err(AuditorError::TlsConfig)?;
+    if params.tls.mode == DbSslMode::Disable
+        && (mtls_crl.crl_path.is_some() || mtls_crl.client_identity.is_some())
+    {
+        return Err(AuditorError::TlsConfig(
+            TlsConfigError::UnexpectedCrlOrClientIdentityWhenDisabled,
+        ));
+    }
 
     let mut cfg = Config::new();
     cfg.host(&params.host);
@@ -50,10 +65,10 @@ pub fn connect_auditor_postgres(params: &DbConnectParams) -> Result<Client, Audi
                 .root_cert
                 .as_deref()
                 .ok_or(AuditorError::TlsConfig(
-                    crate::tls_config::TlsConfigError::MissingDbSslRootCert,
+                    TlsConfigError::MissingDbSslRootCert,
                 ))?;
-            let connector =
-                build_postgres_verify_full_connector(root_cert).map_err(AuditorError::TlsConfig)?;
+            let connector = build_postgres_verify_full_connector_with_mtls(root_cert, mtls_crl)
+                .map_err(AuditorError::TlsConfig)?;
             cfg.connect(connector)
                 .map_err(|e| AuditorError::DatabaseError {
                     detail: e.to_string(),

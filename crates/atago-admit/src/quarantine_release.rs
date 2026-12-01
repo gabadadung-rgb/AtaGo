@@ -34,6 +34,7 @@ use crate::inbox::{read_inbox_by_event_id, InboxRow};
 use crate::journal_plan::journal_policy_label;
 use crate::lookup_actor::read_actor;
 use crate::lookup_cert::{read_all_certs, CertMaterial};
+use crate::owner_keys::{read_db_owner_keys, DbOwnerKeysLookup};
 use crate::pending_reprocess::reprocess_pendings_for;
 use crate::pg_error::{map_pg_error, pg_error_class, PgErrorClass};
 use crate::process_batch::{process_batch, read_material, BatchDeps, BatchReport};
@@ -614,6 +615,40 @@ fn outcome_json_fields(outcome: &EventReleaseOutcome) -> (&'static str, Option<&
     }
 }
 
+/// Verifies a quarantine-release command against one or more trusted owner public keys
+/// (`ACTIVE` and `GRACE`, ADR-0099 / ADR-0133). Returns `OwnerKeyUnavailable` if `owner_pubs`
+/// is empty, or the non-auth validation error if every key fails with `ForbiddenOrBadSignature`.
+pub fn verify_release_command_with_keys(
+    tenant_id: &[u8; 16],
+    owner_pubs: &[[u8; ED25519_PUBKEY_LEN]],
+    actor_record: &ActorRecord,
+    actor_certs: &[CertMaterial],
+    clock_now_micros: i64,
+    request: &SignedQuarantineRelease,
+) -> Result<(), ReleaseAuthError> {
+    if owner_pubs.is_empty() {
+        return Err(ReleaseAuthError::OwnerKeyUnavailable);
+    }
+    let mut last_err = ReleaseAuthError::ForbiddenOrBadSignature;
+    for owner_pub in owner_pubs {
+        match verify_release_command_pure(
+            tenant_id,
+            owner_pub,
+            actor_record,
+            actor_certs,
+            clock_now_micros,
+            request,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err @ ReleaseAuthError::EmptyEventList)
+            | Err(err @ ReleaseAuthError::InvalidTimestamp)
+            | Err(err @ ReleaseAuthError::FutureIssuedAt) => return Err(err),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
 fn verify_command_with_db(
     client: &mut Client,
     session: &WorkerSession,
@@ -621,19 +656,26 @@ fn verify_command_with_db(
     request: &SignedQuarantineRelease,
 ) -> Result<Result<(), ReleaseAuthError>, WorkerError> {
     let now_us = deps.clock.now_micros()?;
-    let owner_pub = match deps.owner_keys.owner_pub(&session.tenant_id) {
-        Ok(Some(pub_key)) => pub_key,
-        Ok(None) => return Ok(Err(ReleaseAuthError::OwnerKeyUnavailable)),
+    let configured_pubs = match deps.owner_keys.trusted_owner_pubs(&session.tenant_id) {
+        Ok(pubs) => pubs,
         Err(err) if is_batch_fatal(&err) => return Err(err),
         Err(err) => return Ok(Err(ReleaseAuthError::Worker(err))),
     };
-    let (actor, certs) = match read_actor_and_certs(client, session, &request.actor_id)? {
-        Ok(pair) => pair,
+    let (actor, certs, db_lookup) = match read_actor_and_certs(client, session, &request.actor_id)?
+    {
+        Ok(triple) => triple,
         Err(auth_err) => return Ok(Err(auth_err)),
     };
-    Ok(verify_release_command_pure(
+    let owner_pubs: Vec<[u8; ED25519_PUBKEY_LEN]> = match db_lookup {
+        DbOwnerKeysLookup::Authoritative(keys) => keys.into_iter().map(|k| k.pub_key).collect(),
+        DbOwnerKeysLookup::NotProvisioned => configured_pubs,
+    };
+    if owner_pubs.is_empty() {
+        return Ok(Err(ReleaseAuthError::OwnerKeyUnavailable));
+    }
+    Ok(verify_release_command_with_keys(
         &session.tenant_id,
-        &owner_pub,
+        &owner_pubs,
         &actor,
         &certs,
         now_us,
@@ -641,7 +683,8 @@ fn verify_command_with_db(
     ))
 }
 
-type ActorCertsResult = Result<(ActorRecord, Vec<CertMaterial>), ReleaseAuthError>;
+type ActorCertsResult =
+    Result<(ActorRecord, Vec<CertMaterial>, DbOwnerKeysLookup), ReleaseAuthError>;
 
 fn read_actor_and_certs(
     client: &mut Client,
@@ -649,6 +692,13 @@ fn read_actor_and_certs(
     actor_id: &[u8; 16],
 ) -> Result<ActorCertsResult, WorkerError> {
     let mut tx = begin_worker_tx(client, session)?;
+    let db_lookup = match read_db_owner_keys(&mut tx) {
+        Ok(found) => found,
+        Err(err) => {
+            tx.rollback()?;
+            return map_lookup_auth_err(err);
+        }
+    };
     let aid = ActorId::from_bytes(*actor_id);
     let actor = match read_actor(&mut tx, &aid) {
         Ok(Some(found)) => found,
@@ -673,7 +723,7 @@ fn read_actor_and_certs(
         }
     };
     tx.commit()?;
-    Ok(Ok((actor, certs)))
+    Ok(Ok((actor, certs, db_lookup)))
 }
 
 fn map_lookup_auth_err(err: WorkerError) -> Result<ActorCertsResult, WorkerError> {

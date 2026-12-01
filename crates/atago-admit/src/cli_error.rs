@@ -4,10 +4,13 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+use crate::aws_kms_seal_signer::AwsKmsInitError;
 use crate::cli::{EXIT_CONFIG_OR_USAGE, EXIT_RUNTIME_ERROR};
 use crate::config_error::ConfigError;
 use crate::file_owner_keys::OwnerKeyLoadError;
+use crate::gcp_kms_seal_signer::GcpKmsInitError;
 use crate::openbao_seal_signer::OpenBaoInitError;
+use crate::remote_kms_seal_signer::RemoteKmsInitError;
 use crate::tenant_loop::LoopStopError;
 use crate::test_seal_signer::SealSignerError;
 use crate::tls_config::TlsConfigError;
@@ -78,6 +81,9 @@ pub enum BinaryError {
     ConfigInvalid(ConfigError),
     OwnerKeys(OwnerKeyLoadError),
     OpenBaoInit(OpenBaoInitError),
+    RemoteKmsInit(RemoteKmsInitError),
+    AwsKmsInit(AwsKmsInitError),
+    GcpKmsInit(GcpKmsInitError),
     Tls(TlsConfigError),
     SealSigner(SealSignerError),
     PasswordReadFailed { io_kind: ErrorKind },
@@ -96,6 +102,9 @@ impl BinaryError {
             | Self::ConfigInvalid(_)
             | Self::OwnerKeys(_)
             | Self::OpenBaoInit(_)
+            | Self::RemoteKmsInit(_)
+            | Self::AwsKmsInit(_)
+            | Self::GcpKmsInit(_)
             | Self::Tls(_)
             | Self::SealSigner(_)
             | Self::PasswordReadFailed { .. }
@@ -115,6 +124,9 @@ impl fmt::Display for BinaryError {
             Self::ConfigInvalid(err) => write!(f, "{err}"),
             Self::OwnerKeys(err) => write!(f, "{err}"),
             Self::OpenBaoInit(err) => write!(f, "{err}"),
+            Self::RemoteKmsInit(err) => write!(f, "{err}"),
+            Self::AwsKmsInit(err) => write!(f, "{err}"),
+            Self::GcpKmsInit(err) => write!(f, "{err}"),
             Self::Tls(err) => write!(f, "{err}"),
             Self::SealSigner(err) => write!(f, "{err}"),
             Self::PasswordReadFailed { io_kind } => write!(

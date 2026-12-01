@@ -62,6 +62,7 @@ fn batch_with_stuck(stuck: Result<StuckStats, WorkerError>) -> BatchReport {
             oldest_age_micros: None,
         }),
         stuck_stats: stuck,
+        unknown_actor_rejects: 0,
     }
 }
 

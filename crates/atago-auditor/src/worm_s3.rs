@@ -16,7 +16,7 @@ use openssl::sign::Signer;
 use zeroize::Zeroizing;
 
 use crate::error::AuditorError;
-use crate::tls_config::build_verified_tls13_connector;
+use crate::tls_config::{build_verified_tls13_connector_with_mtls, MtlsCrlParams, TlsConfigError};
 
 /// Exact WORM anchor payload size: `tenant_id (16) || head_event_hash (32)`.
 pub const WORM_ANCHOR_PAYLOAD_LEN: usize = UUID_LEN + HASH_LEN;
@@ -231,11 +231,25 @@ struct S3SignRequestParams<'a> {
 pub struct S3SigV4WormAnchorStore {
     config: S3EndpointConfig,
     endpoint: ParsedEndpoint,
+    mtls_crl: MtlsCrlParams,
 }
 
 impl S3SigV4WormAnchorStore {
     pub fn new(config: S3EndpointConfig) -> Result<Self, AuditorError> {
+        Self::new_with_mtls(config, MtlsCrlParams::default())
+    }
+
+    pub fn new_with_mtls(
+        config: S3EndpointConfig,
+        mtls_crl: MtlsCrlParams,
+    ) -> Result<Self, AuditorError> {
         let endpoint = parse_and_validate_endpoint(&config.endpoint_url)?;
+        if !endpoint.is_https && (mtls_crl.crl_path.is_some() || mtls_crl.client_identity.is_some())
+        {
+            return Err(AuditorError::TlsConfig(
+                TlsConfigError::UnexpectedCrlOrClientIdentityWhenDisabled,
+            ));
+        }
         if config.region.trim().is_empty()
             || config.bucket.trim().is_empty()
             || config.access_key_id.trim().is_empty()
@@ -255,7 +269,65 @@ impl S3SigV4WormAnchorStore {
                 });
             }
         }
-        Ok(Self { config, endpoint })
+        Ok(Self {
+            config,
+            endpoint,
+            mtls_crl,
+        })
+    }
+
+    /// Returns the active WORM security profile configured for this store.
+    pub const fn security_profile(&self) -> &WormSecurityProfile {
+        &self.config.security_profile
+    }
+
+    /// Uploads an arbitrary object payload with the configured WORM/Object Lock headers.
+    pub fn put_raw_object(
+        &self,
+        key: &str,
+        content_type: &str,
+        payload: &[u8],
+    ) -> Result<WormAnchorReceipt, AuditorError> {
+        if key.trim().is_empty() {
+            return Err(AuditorError::InvalidArgument {
+                detail: "object key WORM tidak boleh kosong".to_owned(),
+            });
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| AuditorError::WormAnchorError {
+                detail: "jam sistem sebelum UNIX_EPOCH".to_owned(),
+            })?
+            .as_secs();
+        let extra = build_put_object_extra_headers(
+            &self.config.security_profile,
+            content_type,
+            payload,
+            now_secs,
+        )?;
+        let resp = self.execute_signed("PUT", Some(key), &[], payload, &extra)?;
+        if resp.status != 200 && resp.status != 201 {
+            return Err(AuditorError::WormAnchorError {
+                detail: format!("S3 PutObject ditolak dengan status HTTP {}", resp.status),
+            });
+        }
+        let payload_sha256_hex = hex_lower(&sha256(payload));
+        Ok(WormAnchorReceipt {
+            key: key.to_owned(),
+            payload_sha256_hex,
+            etag: find_header(&resp.headers, "etag"),
+            version_id: find_header(&resp.headers, "x-amz-version-id"),
+        })
+    }
+
+    /// Lists object keys under `prefix` using paginated S3 `ListObjectsV2`.
+    pub fn list_object_keys(&self, prefix: &str) -> Result<Vec<String>, AuditorError> {
+        self.list_anchor_keys(prefix)
+    }
+
+    /// Downloads raw object bytes for `key` via S3 `GetObject`.
+    pub fn get_object(&self, key: &str) -> Result<Vec<u8>, AuditorError> {
+        self.get_anchor(key)
     }
 
     fn execute_signed(
@@ -284,10 +356,79 @@ impl S3SigV4WormAnchorStore {
         let raw_resp = send_s3_request(
             &self.endpoint,
             self.config.ca_cert_path.as_deref(),
+            &self.mtls_crl,
             &raw_req,
         )?;
         parse_s3_http_response(&raw_resp)
     }
+}
+
+fn build_put_object_extra_headers(
+    profile: &WormSecurityProfile,
+    content_type: &str,
+    payload: &[u8],
+    now_secs: u64,
+) -> Result<Vec<(&'static str, String)>, AuditorError> {
+    let mut extra = Vec::new();
+    extra.push(("content-type", content_type.to_owned()));
+
+    match profile {
+        WormSecurityProfile::StrictAwsKmsObjectLock {
+            kms_key_id,
+            lock_mode,
+            retain_days,
+        } => {
+            let md5_digest =
+                hash(MessageDigest::md5(), payload).map_err(|_| AuditorError::WormAnchorError {
+                    detail: "gagal menghitung Content-MD5".to_owned(),
+                })?;
+            extra.push(("content-md5", base64_std_encode(&md5_digest)));
+            extra.push(("x-amz-server-side-encryption", "aws:kms".to_owned()));
+            extra.push(("x-amz-bucket-key-enabled", "true".to_owned()));
+            if let Some(kid) = kms_key_id {
+                if !kid.trim().is_empty() {
+                    extra.push((
+                        "x-amz-server-side-encryption-aws-kms-key-id",
+                        kid.trim().to_owned(),
+                    ));
+                }
+            }
+            let retain_secs = now_secs.saturating_add(u64::from(*retain_days) * SECS_PER_DAY);
+            extra.push(("x-amz-object-lock-mode", lock_mode.as_str().to_owned()));
+            extra.push((
+                "x-amz-object-lock-retain-until-date",
+                format_iso8601_utc(retain_secs),
+            ));
+        }
+        WormSecurityProfile::S3Compatible {
+            sse_aes256,
+            object_lock,
+        } => {
+            if *sse_aes256 {
+                extra.push(("x-amz-server-side-encryption", "AES256".to_owned()));
+            }
+            if let Some((lock_mode, retain_days)) = object_lock {
+                if *retain_days == 0 {
+                    return Err(AuditorError::InvalidArgument {
+                        detail: "retain_days Object Lock harus >= 1".to_owned(),
+                    });
+                }
+                let md5_digest = hash(MessageDigest::md5(), payload).map_err(|_| {
+                    AuditorError::WormAnchorError {
+                        detail: "gagal menghitung Content-MD5".to_owned(),
+                    }
+                })?;
+                extra.push(("content-md5", base64_std_encode(&md5_digest)));
+                let retain_secs = now_secs.saturating_add(u64::from(*retain_days) * SECS_PER_DAY);
+                extra.push(("x-amz-object-lock-mode", lock_mode.as_str().to_owned()));
+                extra.push((
+                    "x-amz-object-lock-retain-until-date",
+                    format_iso8601_utc(retain_secs),
+                ));
+            }
+        }
+    }
+    Ok(extra)
 }
 
 impl WormAnchorStore for S3SigV4WormAnchorStore {
@@ -296,93 +437,7 @@ impl WormAnchorStore for S3SigV4WormAnchorStore {
         key: &str,
         payload: &[u8; WORM_ANCHOR_PAYLOAD_LEN],
     ) -> Result<WormAnchorReceipt, AuditorError> {
-        if key.trim().is_empty() {
-            return Err(AuditorError::InvalidArgument {
-                detail: "object key WORM tidak boleh kosong".to_owned(),
-            });
-        }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AuditorError::WormAnchorError {
-                detail: "jam sistem sebelum UNIX_EPOCH".to_owned(),
-            })?
-            .as_secs();
-
-        let mut extra = Vec::new();
-        extra.push(("content-type", "application/octet-stream".to_owned()));
-
-        match &self.config.security_profile {
-            WormSecurityProfile::StrictAwsKmsObjectLock {
-                kms_key_id,
-                lock_mode,
-                retain_days,
-            } => {
-                let md5_digest = hash(MessageDigest::md5(), payload).map_err(|_| {
-                    AuditorError::WormAnchorError {
-                        detail: "gagal menghitung Content-MD5".to_owned(),
-                    }
-                })?;
-                extra.push(("content-md5", base64_std_encode(&md5_digest)));
-                extra.push(("x-amz-server-side-encryption", "aws:kms".to_owned()));
-                extra.push(("x-amz-bucket-key-enabled", "true".to_owned()));
-                if let Some(kid) = kms_key_id {
-                    if !kid.trim().is_empty() {
-                        extra.push((
-                            "x-amz-server-side-encryption-aws-kms-key-id",
-                            kid.trim().to_owned(),
-                        ));
-                    }
-                }
-                let retain_secs = now_secs.saturating_add(u64::from(*retain_days) * SECS_PER_DAY);
-                extra.push(("x-amz-object-lock-mode", lock_mode.as_str().to_owned()));
-                extra.push((
-                    "x-amz-object-lock-retain-until-date",
-                    format_iso8601_utc(retain_secs),
-                ));
-            }
-            WormSecurityProfile::S3Compatible {
-                sse_aes256,
-                object_lock,
-            } => {
-                if *sse_aes256 {
-                    extra.push(("x-amz-server-side-encryption", "AES256".to_owned()));
-                }
-                if let Some((lock_mode, retain_days)) = object_lock {
-                    if *retain_days == 0 {
-                        return Err(AuditorError::InvalidArgument {
-                            detail: "retain_days Object Lock harus >= 1".to_owned(),
-                        });
-                    }
-                    let md5_digest = hash(MessageDigest::md5(), payload).map_err(|_| {
-                        AuditorError::WormAnchorError {
-                            detail: "gagal menghitung Content-MD5".to_owned(),
-                        }
-                    })?;
-                    extra.push(("content-md5", base64_std_encode(&md5_digest)));
-                    let retain_secs =
-                        now_secs.saturating_add(u64::from(*retain_days) * SECS_PER_DAY);
-                    extra.push(("x-amz-object-lock-mode", lock_mode.as_str().to_owned()));
-                    extra.push((
-                        "x-amz-object-lock-retain-until-date",
-                        format_iso8601_utc(retain_secs),
-                    ));
-                }
-            }
-        }
-
-        let resp = self.execute_signed("PUT", Some(key), &[], payload, &extra)?;
-        if resp.status != 200 && resp.status != 201 {
-            return Err(AuditorError::WormAnchorError {
-                detail: format!("S3 PutObject ditolak dengan status HTTP {}", resp.status),
-            });
-        }
-        let payload_sha256_hex = hex_lower(&sha256(payload));
-        Ok(WormAnchorReceipt {
-            key: key.to_owned(),
-            payload_sha256_hex,
-            etag: find_header(&resp.headers, "etag"),
-            version_id: find_header(&resp.headers, "x-amz-version-id"),
-        })
+        self.put_raw_object(key, "application/octet-stream", payload)
     }
 
     fn list_anchor_keys(&self, prefix: &str) -> Result<Vec<String>, AuditorError> {
@@ -746,6 +801,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; HASH_LEN], AuditorError> 
 fn send_s3_request(
     endpoint: &ParsedEndpoint,
     ca_cert_path: Option<&std::path::Path>,
+    mtls_crl: &MtlsCrlParams,
     raw_req: &[u8],
 ) -> Result<Vec<u8>, AuditorError> {
     let connect_host = endpoint.host.trim_start_matches('[').trim_end_matches(']');
@@ -757,8 +813,8 @@ fn send_s3_request(
     let _ = tcp.set_write_timeout(Some(S3_IO_TIMEOUT));
 
     if endpoint.is_https {
-        let connector =
-            build_verified_tls13_connector(ca_cert_path).map_err(AuditorError::TlsConfig)?;
+        let connector = build_verified_tls13_connector_with_mtls(ca_cert_path, mtls_crl)
+            .map_err(AuditorError::TlsConfig)?;
         let mut tls_stream =
             connector
                 .connect(connect_host, tcp)

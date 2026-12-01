@@ -25,6 +25,9 @@ const KEY_MAX_PENDING_PER_TENANT: &str = "max_pending_per_tenant";
 const KEY_STUCK_ALARM_MAX_AGE_SECS: &str = "stuck_alarm_max_age_secs";
 const KEY_OFFLINE_MAX_AGE_SECS: &str = "offline_max_normal_age_secs";
 const KEY_ROLLBACK_TOLERANCE_SECS: &str = "rollback_tolerance_secs";
+const KEY_TENANT_ERROR_POLICY: &str = "tenant_error_policy";
+const POLICY_HALT_ALL: &str = "halt_all";
+const POLICY_QUARANTINE_TENANT: &str = "quarantine_tenant";
 const MIN_POSITIVE_SETTING: u64 = 1;
 const MICROS_PER_SEC: u64 = 1_000_000;
 const SCHEMAS_PREFIX: &str = "schemas=";
@@ -85,7 +88,18 @@ struct TenantOverrideRaw {
     rollback_secs: Option<u64>,
 }
 
-/// A configuration that passed every rule of ADR-0100 item 2, ADR-0108, ADR-0111, and ADR-0118.
+/// Multi-tenant error isolation mode for `TenantLoopRunner` (ADR-0097, ADR-0133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TenantErrorPolicy {
+    /// Any non-session worker error halts the entire process immediately.
+    #[default]
+    HaltAll,
+    /// Tenant-scoped errors quarantine/evict only the failing tenant; infrastructure and audit
+    /// failures still halt the process immediately.
+    QuarantineTenant,
+}
+
+/// A configuration that passed every rule of ADR-0100 item 2, ADR-0108, ADR-0111, ADR-0118, and ADR-0133.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub worker_id: String,
@@ -93,6 +107,7 @@ pub struct WorkerConfig {
     pub pending_alarm: PendingAlarmThresholds,
     pub max_pending_per_tenant: u64,
     pub stuck_alarm: StuckAlarmThresholds,
+    pub tenant_error_policy: TenantErrorPolicy,
     pub default_offline_policy: OfflinePolicy,
     pub tenant_offline_policies: BTreeMap<[u8; ID_LEN], OfflinePolicy>,
     pub event_time_policies: BTreeMap<String, TimePolicy>,
@@ -136,6 +151,7 @@ struct Builder {
     pending_alarm_max_age_secs: Option<u64>,
     max_pending_per_tenant: Option<u64>,
     stuck_alarm_max_age_secs: Option<u64>,
+    tenant_error_policy: Option<TenantErrorPolicy>,
     default_max_age_secs: Option<(usize, u64)>,
     default_rollback_secs: Option<(usize, u64)>,
     tenants: Vec<TenantEntry>,
@@ -230,6 +246,7 @@ impl Builder {
             stuck_alarm: StuckAlarmThresholds {
                 max_age_secs: stuck_max_age_secs,
             },
+            tenant_error_policy: self.tenant_error_policy.unwrap_or_default(),
             default_offline_policy,
             tenant_offline_policies,
             event_time_policies: self.event_time_policies,
@@ -310,10 +327,30 @@ fn apply_line(
         KEY_ROLLBACK_TOLERANCE_SECS => {
             set_once_policy_secs(&mut builder.default_rollback_secs, line, value)
         }
+        KEY_TENANT_ERROR_POLICY => {
+            set_once_tenant_error_policy(&mut builder.tenant_error_policy, line, value)
+        }
         KEY_TENANT => builder.add_tenant(line, value),
         KEY_EVENT_TYPE => builder.add_event_type(line, value),
         _ => Err(ConfigError::UnknownKey { line }),
     }
+}
+
+fn set_once_tenant_error_policy(
+    slot: &mut Option<TenantErrorPolicy>,
+    line: usize,
+    value: &str,
+) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(ConfigError::DuplicateKey { line });
+    }
+    let policy = match value {
+        POLICY_HALT_ALL => TenantErrorPolicy::HaltAll,
+        POLICY_QUARANTINE_TENANT => TenantErrorPolicy::QuarantineTenant,
+        _ => return Err(ConfigError::InvalidValue { line }),
+    };
+    *slot = Some(policy);
+    Ok(())
 }
 
 fn set_once_policy_secs(

@@ -71,6 +71,7 @@ fn expected_config() -> WorkerConfig {
         },
         max_pending_per_tenant: 1000,
         stuck_alarm: StuckAlarmThresholds { max_age_secs: 300 },
+        tenant_error_policy: atago_admit::worker_config::TenantErrorPolicy::HaltAll,
         default_offline_policy: OfflinePolicy::default(),
         tenant_offline_policies: BTreeMap::new(),
         event_time_policies: BTreeMap::new(),

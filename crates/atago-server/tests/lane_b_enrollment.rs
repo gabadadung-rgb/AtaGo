@@ -789,3 +789,36 @@ fn live_postgres_jalur_b_enrollment_revocation_certs_and_frozen_session() -> Tes
 
     Ok(())
 }
+
+#[test]
+fn owner_keys_parser_supports_active_plus_grace_and_enforces_single_active() {
+    let tenant_a = [0x44u8; 16];
+    let active_sk = ed25519_dalek::SigningKey::from_bytes(&[0x51u8; 32]);
+    let grace_sk = ed25519_dalek::SigningKey::from_bytes(&[0x52u8; 32]);
+    let active_pub = active_sk.verifying_key().to_bytes();
+    let grace_pub = grace_sk.verifying_key().to_bytes();
+    let t_hex = format!("{:02x}", tenant_a[0]).repeat(16);
+    let to_hex = |b: &[u8; 32]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+
+    let text = format!(
+        "{t_hex} {} active\n{t_hex} {} grace\n",
+        to_hex(&active_pub),
+        to_hex(&grace_pub),
+    );
+    let parsed = FileOwnerPubMap::from_str_strict(&text).expect("active + grace");
+    assert_eq!(parsed.owner_pub(&tenant_a), Ok(Some(active_pub)));
+    assert_eq!(
+        parsed.trusted_owner_pubs(&tenant_a),
+        Ok(vec![active_pub, grace_pub])
+    );
+
+    let two_active = format!(
+        "{t_hex} {} active\n{t_hex} {} active\n",
+        to_hex(&active_pub),
+        to_hex(&grace_pub),
+    );
+    assert_eq!(
+        FileOwnerPubMap::from_str_strict(&two_active),
+        Err(OwnerKeyConfigError::DuplicateTenantKey { line: 2 })
+    );
+}

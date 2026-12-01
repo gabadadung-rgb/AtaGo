@@ -255,18 +255,26 @@ fn is_quiet(report: &BatchReport) -> bool {
         && report.events.is_empty()
         && report.sweep.reports.is_empty()
         && report.sweep.sweep_error.is_none()
+        && report.unknown_actor_rejects == 0
 }
 
 fn push_batch_lines(out: &mut Vec<String>, tenant: &str, report: &BatchReport) {
     if is_quiet(report) {
         return;
     }
-    out.push(format!(
+    let mut round_line = format!(
         "{KEY_ROUND} tenant={tenant} claimed={} events={} pending={}",
         report.claimed,
         report.events.len(),
         report.sweep.reports.len()
-    ));
+    );
+    if report.unknown_actor_rejects > 0 {
+        round_line.push_str(&format!(
+            " unknown_actor_rejects={}",
+            report.unknown_actor_rejects
+        ));
+    }
+    out.push(round_line);
     for pending in &report.sweep.reports {
         push_pending_lines(out, tenant, pending);
     }

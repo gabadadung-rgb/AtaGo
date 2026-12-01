@@ -7,11 +7,14 @@
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use atago_core::constants::{ED25519_SIG_LEN, MLDSA65_SIG_LEN, UUID_LEN};
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
+use openssl::x509::store::X509Lookup;
+use openssl::x509::verify::X509VerifyFlags;
+use openssl::x509::X509Crl;
 use zeroize::Zeroizing;
 
 use crate::api_error::ServerError;
@@ -103,6 +106,31 @@ pub enum VtSignerInitError {
     TokenReadFailed { io_kind: ErrorKind },
     InvalidTokenFile,
     InvalidWebAuthnOrigin,
+    UnpairedClientIdentity,
+    UnexpectedMtlsOrCrlForHttp,
+    CrlLoadFailed { path: String, io_kind: ErrorKind },
+    ClientIdentityLoadFailed { path: String, io_kind: ErrorKind },
+}
+
+/// Client identity certificate and private key pair for OpenBao VT mTLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtClientIdentityParams {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// Optional mTLS + CRL parameters for OpenBao VT HTTPS connections (ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VtMtlsCrlParams {
+    pub crl_path: Option<PathBuf>,
+    pub client_identity: Option<VtClientIdentityParams>,
+}
+
+/// Borrowed TLS CA + mTLS/CRL paths for OpenBao VT signer initialization.
+#[derive(Debug, Clone, Copy)]
+pub struct VtTlsPaths<'a> {
+    pub ca_cert: Option<&'a Path>,
+    pub mtls_crl: &'a VtMtlsCrlParams,
 }
 
 impl fmt::Display for VtSignerInitError {
@@ -151,6 +179,22 @@ impl fmt::Display for VtSignerInitError {
             Self::InvalidWebAuthnOrigin => write!(
                 f,
                 "Nilai --vt-webauthn-origin tidak valid (wajib https:// atau http:// loopback tanpa path/query). Proses belum dimulai."
+            ),
+            Self::UnpairedClientIdentity => write!(
+                f,
+                "Opsi --vt-kms-client-cert dan --vt-kms-client-key harus diberikan berpasangan. Proses belum dimulai."
+            ),
+            Self::UnexpectedMtlsOrCrlForHttp => write!(
+                f,
+                "Opsi mTLS/CRL VT KMS tidak boleh dipakai pada URL http://. Proses belum dimulai."
+            ),
+            Self::CrlLoadFailed { path, io_kind } => write!(
+                f,
+                "Berkas CRL VT KMS '{path}' gagal dimuat ({io_kind:?}). Proses belum dimulai."
+            ),
+            Self::ClientIdentityLoadFailed { path, io_kind } => write!(
+                f,
+                "Berkas identitas klien mTLS VT KMS '{path}' gagal dimuat ({io_kind:?}). Proses belum dimulai."
             ),
         }
     }
@@ -202,6 +246,13 @@ pub struct TlsVtTransport {
 
 impl TlsVtTransport {
     pub fn new(ca_cert: &Path) -> Result<Self, VtSignerInitError> {
+        Self::new_with_mtls(ca_cert, &VtMtlsCrlParams::default())
+    }
+
+    pub fn new_with_mtls(
+        ca_cert: &Path,
+        mtls_crl: &VtMtlsCrlParams,
+    ) -> Result<Self, VtSignerInitError> {
         let load_err = |io_kind: ErrorKind| VtSignerInitError::CaCertLoadFailed {
             path: ca_cert.display().to_string(),
             io_kind,
@@ -222,6 +273,84 @@ impl TlsVtTransport {
         builder
             .set_ca_file(ca_cert)
             .map_err(|_| load_err(ErrorKind::InvalidData))?;
+
+        if let Some(crl_path) = mtls_crl.crl_path.as_deref() {
+            let Some(path_str) = crl_path.to_str() else {
+                return Err(VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidInput,
+                });
+            };
+            if path_str.as_bytes().contains(&0) {
+                return Err(VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidInput,
+                });
+            }
+            let pem_bytes =
+                std::fs::read(crl_path).map_err(|e| VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: e.kind(),
+                })?;
+            let _parsed =
+                X509Crl::from_pem(&pem_bytes).map_err(|_| VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                })?;
+            let store = builder.cert_store_mut();
+            let lookup = store
+                .add_lookup(X509Lookup::file())
+                .map_err(|_| VtSignerInitError::SslConnectorInitFailed)?;
+            let loaded = lookup
+                .load_crl_file(crl_path, SslFiletype::PEM)
+                .map_err(|_| VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                })?;
+            if loaded <= 0 {
+                return Err(VtSignerInitError::CrlLoadFailed {
+                    path: crl_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                });
+            }
+            store
+                .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL)
+                .map_err(|_| VtSignerInitError::SslConnectorInitFailed)?;
+        }
+
+        if let Some(identity) = mtls_crl.client_identity.as_ref() {
+            std::fs::metadata(&identity.cert_path).map_err(|e| {
+                VtSignerInitError::ClientIdentityLoadFailed {
+                    path: identity.cert_path.display().to_string(),
+                    io_kind: e.kind(),
+                }
+            })?;
+            std::fs::metadata(&identity.key_path).map_err(|e| {
+                VtSignerInitError::ClientIdentityLoadFailed {
+                    path: identity.key_path.display().to_string(),
+                    io_kind: e.kind(),
+                }
+            })?;
+            builder
+                .set_certificate_chain_file(&identity.cert_path)
+                .map_err(|_| VtSignerInitError::ClientIdentityLoadFailed {
+                    path: identity.cert_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                })?;
+            builder
+                .set_private_key_file(&identity.key_path, SslFiletype::PEM)
+                .map_err(|_| VtSignerInitError::ClientIdentityLoadFailed {
+                    path: identity.key_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                })?;
+            builder.check_private_key().map_err(|_| {
+                VtSignerInitError::ClientIdentityLoadFailed {
+                    path: identity.key_path.display().to_string(),
+                    io_kind: ErrorKind::InvalidData,
+                }
+            })?;
+        }
+
         Ok(Self {
             connector: builder.build(),
         })
@@ -307,6 +436,30 @@ impl OpenBaoVirtualTerminalSigner<SelectedVtTransport> {
         token_path: &Path,
         ca_cert: Option<&Path>,
     ) -> Result<Self, VtSignerInitError> {
+        let default_mtls = VtMtlsCrlParams::default();
+        Self::from_paths_with_mtls(
+            base_url,
+            mount,
+            device_ed25519_prefix,
+            device_mldsa65_prefix,
+            actor_ed25519_prefix,
+            token_path,
+            VtTlsPaths {
+                ca_cert,
+                mtls_crl: &default_mtls,
+            },
+        )
+    }
+
+    pub fn from_paths_with_mtls(
+        base_url: &str,
+        mount: Option<&str>,
+        device_ed25519_prefix: Option<&str>,
+        device_mldsa65_prefix: Option<&str>,
+        actor_ed25519_prefix: Option<&str>,
+        token_path: &Path,
+        tls: VtTlsPaths<'_>,
+    ) -> Result<Self, VtSignerInitError> {
         let cfg = load_openbao_vt_config(
             base_url,
             mount,
@@ -314,14 +467,52 @@ impl OpenBaoVirtualTerminalSigner<SelectedVtTransport> {
             device_mldsa65_prefix,
             actor_ed25519_prefix,
             token_path,
-            ca_cert,
+            tls.ca_cert,
         )?;
-        let transport = match ca_cert {
-            Some(ca) => SelectedVtTransport::Tls(TlsVtTransport::new(ca)?),
+        validate_vt_mtls_crl_params(cfg.endpoint.scheme, tls.mtls_crl)?;
+        let transport = match tls.ca_cert {
+            Some(ca) => SelectedVtTransport::Tls(TlsVtTransport::new_with_mtls(ca, tls.mtls_crl)?),
             None => SelectedVtTransport::Tcp(TcpVtTransport),
         };
         Ok(Self::with_transport(cfg, transport))
     }
+}
+
+/// Validates mTLS client cert/key pairing and HTTPS requirement for OpenBao VT signer.
+pub fn parse_vt_mtls_crl_params(
+    crl: Option<&Path>,
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+) -> Result<VtMtlsCrlParams, VtSignerInitError> {
+    let client_identity = match (client_cert, client_key) {
+        (None, None) => None,
+        (Some(c), Some(k)) => {
+            if c.as_os_str().is_empty() || k.as_os_str().is_empty() {
+                return Err(VtSignerInitError::UnpairedClientIdentity);
+            }
+            Some(VtClientIdentityParams {
+                cert_path: c.to_path_buf(),
+                key_path: k.to_path_buf(),
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => return Err(VtSignerInitError::UnpairedClientIdentity),
+    };
+    Ok(VtMtlsCrlParams {
+        crl_path: crl.map(Path::to_path_buf),
+        client_identity,
+    })
+}
+
+pub fn validate_vt_mtls_crl_params(
+    scheme: VtEndpointScheme,
+    params: &VtMtlsCrlParams,
+) -> Result<(), VtSignerInitError> {
+    if scheme == VtEndpointScheme::Http
+        && (params.crl_path.is_some() || params.client_identity.is_some())
+    {
+        return Err(VtSignerInitError::UnexpectedMtlsOrCrlForHttp);
+    }
+    Ok(())
 }
 
 impl<T: VtTransitTransport> OpenBaoVirtualTerminalSigner<T> {

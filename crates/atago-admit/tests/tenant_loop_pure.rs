@@ -53,6 +53,7 @@ fn empty_report(claimed: usize) -> BatchReport {
             count: 0,
             oldest_age_micros: None,
         }),
+        unknown_actor_rejects: 0,
     }
 }
 

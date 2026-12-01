@@ -1,6 +1,6 @@
-//! Read-only trusted tenant owner public key loader for Jalur B certificate issuance (ADR-0125).
+//! Read-only trusted tenant owner public key loader for Jalur B (ADR-0125, ADR-0133).
 //!
-//! Format per non-empty non-`#` line: `<32-hex tenant_id> <64-hex ed25519_public_key>`.
+//! Format per non-empty non-`#` line: `<32-hex tenant_id> <64-hex ed25519_public_key> [active|grace]`.
 //! Every parsed key is verified with `atago_core::signature::validate_ed25519_enrollment_key`.
 
 use std::collections::BTreeMap;
@@ -16,14 +16,51 @@ const COMMENT_PREFIX: char = '#';
 const HEX_CHARS_PER_BYTE: usize = 2;
 const HEX_RADIX: u32 = 16;
 const NIBBLE_BITS: u32 = 4;
+const STATUS_ACTIVE: &str = "active";
+const STATUS_GRACE: &str = "grace";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRole {
+    Active,
+    Grace,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TenantPubSet {
+    active: Option<[u8; ED25519_PUBKEY_LEN]>,
+    grace: Vec<[u8; ED25519_PUBKEY_LEN]>,
+}
+
+impl TenantPubSet {
+    fn contains_pub(&self, key: &[u8; ED25519_PUBKEY_LEN]) -> bool {
+        self.active.as_ref() == Some(key) || self.grace.iter().any(|existing| existing == key)
+    }
+
+    fn all_trusted(&self) -> Vec<[u8; ED25519_PUBKEY_LEN]> {
+        let mut out = Vec::with_capacity(usize::from(self.active.is_some()) + self.grace.len());
+        if let Some(active) = self.active {
+            out.push(active);
+        }
+        out.extend(self.grace.iter().copied());
+        out
+    }
+}
 
 /// Lookup source for trusted tenant owner Ed25519 public keys.
 pub trait OwnerPubResolver: Send + Sync + 'static {
-    /// Returns `Ok(None)` when no trusted owner key is registered for `tenant_id`.
+    /// Returns `Ok(None)` when no active trusted owner key is registered for `tenant_id`.
     fn owner_pub(
         &self,
         tenant_id: &[u8; UUID_LEN],
     ) -> Result<Option<[u8; ED25519_PUBKEY_LEN]>, ServerError>;
+
+    /// Returns active followed by grace keys usable to verify pre-rotation certificates.
+    fn trusted_owner_pubs(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<Vec<[u8; ED25519_PUBKEY_LEN]>, ServerError> {
+        Ok(self.owner_pub(tenant_id)?.into_iter().collect())
+    }
 }
 
 /// Fail-closed resolver used when `--owner-keys` is not configured.
@@ -69,7 +106,7 @@ impl OwnerKeyConfigError {
                 "Berkas kunci publik pemilik tenant kosong. Proses belum dimulai."
             }
             Self::MalformedLine { .. } => {
-                "baris belum berbentuk 'tenant_id kunci_publik'. Proses belum dimulai."
+                "baris belum berbentuk 'tenant_id kunci_publik [active|grace]'. Proses belum dimulai."
             }
             Self::InvalidTenantId { .. } => {
                 "tenant_id belum berbentuk 32 karakter heksadesimal. Proses belum dimulai."
@@ -81,7 +118,7 @@ impl OwnerKeyConfigError {
                 "kunci publik Ed25519 pemilik tidak valid atau tergolong titik lemah. Proses belum dimulai."
             }
             Self::DuplicateTenantKey { .. } => {
-                "tenant_id ini sudah memiliki kunci pada baris sebelumnya. Proses belum dimulai."
+                "tenant_id ini sudah memiliki kunci aktif atau kunci publik yang sama pada baris sebelumnya. Proses belum dimulai."
             }
         }
     }
@@ -101,24 +138,33 @@ impl std::error::Error for OwnerKeyConfigError {}
 /// In-memory map of validated tenant owner Ed25519 public keys.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileOwnerPubMap {
-    keys: BTreeMap<[u8; UUID_LEN], [u8; ED25519_PUBKEY_LEN]>,
+    keys: BTreeMap<[u8; UUID_LEN], TenantPubSet>,
 }
 
 impl FileOwnerPubMap {
     /// Parses and cryptographically validates owner keys from UTF-8 file text.
     pub fn from_str_strict(text: &str) -> Result<Self, OwnerKeyConfigError> {
-        let mut keys = BTreeMap::new();
+        let mut keys: BTreeMap<[u8; UUID_LEN], TenantPubSet> = BTreeMap::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = idx.saturating_add(1);
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with(COMMENT_PREFIX) {
                 continue;
             }
-            let (tenant_id, public_key) = parse_key_line(line, trimmed)?;
-            if keys.contains_key(&tenant_id) {
+            let (tenant_id, public_key, role) = parse_key_line(line, trimmed)?;
+            let entry = keys.entry(tenant_id).or_default();
+            if entry.contains_pub(&public_key) {
                 return Err(OwnerKeyConfigError::DuplicateTenantKey { line });
             }
-            keys.insert(tenant_id, public_key);
+            match role {
+                KeyRole::Active => {
+                    if entry.active.is_some() {
+                        return Err(OwnerKeyConfigError::DuplicateTenantKey { line });
+                    }
+                    entry.active = Some(public_key);
+                }
+                KeyRole::Grace => entry.grace.push(public_key),
+            }
         }
         if keys.is_empty() {
             return Err(OwnerKeyConfigError::EmptyFile);
@@ -133,7 +179,7 @@ impl FileOwnerPubMap {
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
     }
 
-    /// Returns the number of loaded tenant owner keys.
+    /// Returns the number of loaded tenant entries.
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -149,7 +195,17 @@ impl OwnerPubResolver for FileOwnerPubMap {
         &self,
         tenant_id: &[u8; UUID_LEN],
     ) -> Result<Option<[u8; ED25519_PUBKEY_LEN]>, ServerError> {
-        Ok(self.keys.get(tenant_id).copied())
+        Ok(self.keys.get(tenant_id).and_then(|set| set.active))
+    }
+
+    fn trusted_owner_pubs(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<Vec<[u8; ED25519_PUBKEY_LEN]>, ServerError> {
+        Ok(self
+            .keys
+            .get(tenant_id)
+            .map_or_else(Vec::new, TenantPubSet::all_trusted))
     }
 }
 
@@ -164,10 +220,15 @@ impl fmt::Debug for FileOwnerPubMap {
 fn parse_key_line(
     line: usize,
     trimmed: &str,
-) -> Result<([u8; UUID_LEN], [u8; ED25519_PUBKEY_LEN]), OwnerKeyConfigError> {
+) -> Result<([u8; UUID_LEN], [u8; ED25519_PUBKEY_LEN], KeyRole), OwnerKeyConfigError> {
     let mut parts = trimmed.split_whitespace();
-    let (Some(tenant_hex), Some(key_hex), None) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(tenant_hex), Some(key_hex)) = (parts.next(), parts.next()) else {
         return Err(OwnerKeyConfigError::MalformedLine { line });
+    };
+    let role = match (parts.next(), parts.next()) {
+        (None, _) => KeyRole::Active,
+        (Some(raw), None) => parse_role(raw).ok_or(OwnerKeyConfigError::MalformedLine { line })?,
+        (Some(_), Some(_)) => return Err(OwnerKeyConfigError::MalformedLine { line }),
     };
     let tenant_id = parse_hex_array::<UUID_LEN>(tenant_hex)
         .ok_or(OwnerKeyConfigError::InvalidTenantId { line })?;
@@ -175,7 +236,17 @@ fn parse_key_line(
         .ok_or(OwnerKeyConfigError::InvalidPublicKey { line })?;
     let validated = validate_ed25519_enrollment_key(&key_bytes)
         .map_err(|_| OwnerKeyConfigError::WeakOrInvalidPublicKey { line })?;
-    Ok((tenant_id, validated))
+    Ok((tenant_id, validated, role))
+}
+
+fn parse_role(raw: &str) -> Option<KeyRole> {
+    if raw.eq_ignore_ascii_case(STATUS_ACTIVE) {
+        Some(KeyRole::Active)
+    } else if raw.eq_ignore_ascii_case(STATUS_GRACE) {
+        Some(KeyRole::Grace)
+    } else {
+        None
+    }
 }
 
 fn parse_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {

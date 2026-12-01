@@ -246,7 +246,7 @@ run_db_test() {
         db_worker|db_apply|db_lookup|db_material)
             cargo test -p atago-admit --test "$1" -- --ignored --nocapture
             ;;
-        db_process|db_pending_causal|db_pending_sweep|db_pending_alarm|db_pending_cap_and_stale_horizon|db_quarantine_release|db_quarantine_collision_empty|db_journal_policy)
+        db_process|db_pending_causal|db_pending_sweep|db_pending_alarm|db_pending_cap_and_stale_horizon|db_quarantine_release|db_quarantine_collision_empty|db_journal_policy|db_phase9c_rotation_and_multicert)
             cargo test -p atago-admit --test "$1" -- --ignored --nocapture --test-threads=1
             ;;
         db_binary)

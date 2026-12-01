@@ -1,16 +1,15 @@
-//! Gathers everything `admit()` reads for one inbox row (SAD 5.5, ADR-0084).
+//! Gathers everything `admit()` reads for one inbox row (SAD 5.5, ADR-0082, ADR-0084, ADR-0099, ADR-0133).
 //!
 //! The readers of Step 6D-1 do the SQL; this module decides which of them to call and keeps
 //! their answers apart. `None` always means "looked up and not found". `parent: None` is the one
 //! exception: it means "not looked up", because the payload names no reversal parent (SAD 5.5
 //! item 5). Every `Err` of a reader or port stops the gathering, so `admit()` is never called
 //! with a lookup that failed (SAD 5.5 item 4).
-// TODO(spec): the production source of the owner public key is not decided (SAD 14). A tenant
-// without a key stays unprocessed and is claimed again once its claim is stale, with no bound or
-// alarm, as with the ML-DSA NULL case of ADR-0082 (ADR-0084 D1).
 
 use atago_core::actor_record::ActorRecord;
 use atago_core::admit_stages_decide::ParentEvidence;
+use atago_core::capability_check::{check_certificate, required_action};
+use atago_core::constants::{APPROVE_ACTION, ED25519_PUBKEY_LEN};
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::payload_shape::decode_payload;
 use atago_core::reversal_check::extract_reversal_parent;
@@ -18,10 +17,10 @@ use atago_core::reversal_check::extract_reversal_parent;
 use crate::error::WorkerError;
 use crate::inbox::InboxRow;
 use crate::lookup_actor::read_actor;
-use crate::lookup_cert::{read_latest_cert, CertMaterial};
+use crate::lookup_cert::{read_all_certs, CertMaterial};
 use crate::lookup_device::{read_device, DeviceLookup};
 use crate::lookup_parent::read_parent_evidence;
-use crate::owner_keys::TrustedOwnerKeys;
+use crate::owner_keys::{resolve_trusted_owner_pubs_in_tx, TrustedOwnerKeys};
 use crate::session::VerifiedTx;
 
 /// What the worker needs from the payload before `admit()` runs, to know what to look up.
@@ -46,6 +45,54 @@ pub fn payload_hints(payload: &[u8]) -> Option<PayloadHints> {
     })
 }
 
+fn payload_hints_with_action(payload: &[u8]) -> Option<(PayloadHints, String)> {
+    let (root, view) = decode_payload(payload).ok()?;
+    let reversal_parent = extract_reversal_parent(&root).ok().flatten();
+    Some((
+        PayloadHints {
+            actor_id: view.actor_id,
+            reversal_parent,
+        },
+        required_action(view.event_type).to_owned(),
+    ))
+}
+
+/// Pure deterministic certificate selector for `ADR-0082` + `ADR-0099`.
+///
+/// Scans `owner_pubs` (`ACTIVE` then `GRACE`) and `certs` (newest first from `read_all_certs`)
+/// using `atago_core::capability_check::check_certificate`. When none matches, returns the
+/// primary owner key with the newest certificate so `admit()` remains sole arbiter of #11/#12.
+pub fn select_cert_for_action(
+    certs: &[CertMaterial],
+    owner_pubs: &[[u8; ED25519_PUBKEY_LEN]],
+    tenant_id: &[u8; 16],
+    actor_id: &[u8; 16],
+    action: &str,
+    occurred_at_us: i64,
+) -> Option<([u8; ED25519_PUBKEY_LEN], CertMaterial)> {
+    let primary_owner = owner_pubs.first().copied()?;
+    let newest_cert = certs.first()?.clone();
+
+    for owner_pub in owner_pubs {
+        for cert in certs {
+            if check_certificate(
+                cert.as_input(),
+                owner_pub,
+                tenant_id,
+                actor_id,
+                action,
+                occurred_at_us,
+            )
+            .is_ok()
+            {
+                return Some((*owner_pub, cert.clone()));
+            }
+        }
+    }
+
+    Some((primary_owner, newest_cert))
+}
+
 /// The lookups for one event, owned so `admit()` can borrow them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmitMaterial {
@@ -62,30 +109,36 @@ pub struct AdmitMaterial {
     pub parent: Option<ParentEvidence>,
 }
 
-/// Actor record and, only when the record exists, its latest certificate. Without a record,
-/// check #6 fails before the certificate could matter.
-fn read_actor_and_cert(
+/// Actor record and, only when the record exists, all of its certificates ordered newest first.
+/// Without a record, check #6 fails before any certificate could matter.
+fn read_actor_and_certs(
     tx: &mut VerifiedTx<'_>,
     actor_id: &ActorId,
-) -> Result<(Option<ActorRecord>, Option<CertMaterial>), WorkerError> {
+) -> Result<(Option<ActorRecord>, Vec<CertMaterial>), WorkerError> {
     let Some(actor) = read_actor(tx, actor_id)? else {
-        return Ok((None, None));
+        return Ok((None, Vec::new()));
     };
-    let cert = read_latest_cert(tx, actor_id)?;
-    Ok((Some(actor), cert))
+    let certs = read_all_certs(tx, actor_id)?;
+    Ok((Some(actor), certs))
 }
 
 /// The approver named by the envelope, when it is complete. A missing record or certificate
 /// gives `None`, which check #12 turns into STEP_UP_REQUIRED for a step-up type.
-fn read_approver(
+fn read_approver_candidates(
     tx: &mut VerifiedTx<'_>,
     approver_actor_id: Option<[u8; 16]>,
-) -> Result<Option<(ActorRecord, CertMaterial)>, WorkerError> {
+) -> Result<Option<(ActorRecord, Vec<CertMaterial>)>, WorkerError> {
     let Some(raw_id) = approver_actor_id else {
         return Ok(None);
     };
-    let (record, cert) = read_actor_and_cert(tx, &ActorId::from_bytes(raw_id))?;
-    Ok(record.zip(cert))
+    let (record, certs) = read_actor_and_certs(tx, &ActorId::from_bytes(raw_id))?;
+    let Some(actor_record) = record else {
+        return Ok(None);
+    };
+    if certs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((actor_record, certs)))
 }
 
 /// Reads everything `admit()` needs for `inbox`. Read-only.
@@ -95,23 +148,80 @@ pub fn gather_material(
     owner_keys: &dyn TrustedOwnerKeys,
 ) -> Result<AdmitMaterial, WorkerError> {
     let tenant_id = tx.tenant_id();
-    let owner_pub = owner_keys
-        .owner_pub(&tenant_id)?
-        .ok_or(WorkerError::OwnerKeyUnavailable)?;
-    let device = read_device(tx, &DeviceId::from_bytes(inbox.device_id))?;
-    let hints = payload_hints(&inbox.payload);
-    let (actor, actor_cert) = match hints.as_ref() {
-        Some(found) => read_actor_and_cert(tx, &found.actor_id)?,
-        None => (None, None),
+    let owner_pubs = resolve_trusted_owner_pubs_in_tx(tx, owner_keys)?;
+    let Some(primary_owner_pub) = owner_pubs.first().copied() else {
+        return Err(WorkerError::OwnerKeyUnavailable);
     };
-    let approver = read_approver(tx, inbox.approver_actor_id)?;
-    let parent = match hints.and_then(|found| found.reversal_parent) {
+
+    let device = read_device(tx, &DeviceId::from_bytes(inbox.device_id))?;
+    let hints_with_action = payload_hints_with_action(&inbox.payload);
+    let (actor, actor_certs) = match hints_with_action.as_ref() {
+        Some((found, _)) => read_actor_and_certs(tx, &found.actor_id)?,
+        None => (None, Vec::new()),
+    };
+
+    let mut chosen_owner_pub = primary_owner_pub;
+    let mut actor_cert = None;
+    let mut actor_matched_valid_cert = false;
+    if let Some((found, action)) = hints_with_action.as_ref() {
+        if let Some((selected_pub, selected_cert)) = select_cert_for_action(
+            &actor_certs,
+            &owner_pubs,
+            &tenant_id,
+            found.actor_id.as_bytes(),
+            action,
+            inbox.occurred_at_us,
+        ) {
+            actor_matched_valid_cert = check_certificate(
+                selected_cert.as_input(),
+                &selected_pub,
+                &tenant_id,
+                found.actor_id.as_bytes(),
+                action,
+                inbox.occurred_at_us,
+            )
+            .is_ok();
+            chosen_owner_pub = selected_pub;
+            actor_cert = Some(selected_cert);
+        }
+    }
+
+    let approver_candidates = read_approver_candidates(tx, inbox.approver_actor_id)?;
+    let approver = match approver_candidates {
+        None => None,
+        Some((approver_record, approver_certs)) => {
+            let approver_id = approver_record.actor_id.as_bytes();
+            let scoped_owner_pubs = if actor_matched_valid_cert {
+                vec![chosen_owner_pub]
+            } else {
+                owner_pubs.clone()
+            };
+            match select_cert_for_action(
+                &approver_certs,
+                &scoped_owner_pubs,
+                &tenant_id,
+                approver_id,
+                APPROVE_ACTION,
+                inbox.occurred_at_us,
+            ) {
+                Some((selected_pub, selected_cert)) => {
+                    if !actor_matched_valid_cert {
+                        chosen_owner_pub = selected_pub;
+                    }
+                    Some((approver_record, selected_cert))
+                }
+                None => None,
+            }
+        }
+    };
+
+    let parent = match hints_with_action.and_then(|(found, _)| found.reversal_parent) {
         Some(parent_id) => Some(read_parent_evidence(tx, &parent_id)?),
         None => None,
     };
     Ok(AdmitMaterial {
         tenant_id,
-        owner_pub,
+        owner_pub: chosen_owner_pub,
         device,
         actor,
         actor_cert,

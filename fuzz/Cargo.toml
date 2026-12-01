@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 atago-core = { path = "../crates/atago-core" }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 
 [workspace]
 
@@ -23,6 +24,27 @@ bench = false
 [[bin]]
 name = "shape"
 path = "fuzz_targets/shape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admit_authorize_decide"
+path = "fuzz_targets/admit_authorize_decide.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admit_full_pipeline"
+path = "fuzz_targets/admit_full_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capability_cert_and_release"
+path = "fuzz_targets/capability_cert_and_release.rs"
 test = false
 doc = false
 bench = false

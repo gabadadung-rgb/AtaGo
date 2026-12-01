@@ -12,7 +12,10 @@ use zeroize::Zeroizing;
 use crate::error::WorkerError;
 use crate::http_response::{parse_http_ok_body, read_bounded_response};
 use crate::signer::SealSigner;
-use crate::tls_config::{build_openbao_https_connector, TlsConfigError};
+use crate::tls_config::{
+    build_openbao_https_connector, build_strict_tls13_client_connector, ClientIdentityParams,
+    TlsConfigError,
+};
 pub use crate::transit_response::parse_transit_signature_response;
 use crate::transit_response::SIGNATURE_BYTE_LEN;
 
@@ -177,6 +180,21 @@ impl TlsTransitTransport {
             connector: build_openbao_https_connector(ca_cert)?,
         })
     }
+
+    /// Loads CA, optional CRL, and optional mTLS client identity for OpenBao `https://`.
+    pub fn new_with_mtls(
+        ca_cert: &Path,
+        crl_path: Option<&Path>,
+        client_identity: Option<&ClientIdentityParams>,
+    ) -> Result<Self, TlsConfigError> {
+        Ok(Self {
+            connector: build_strict_tls13_client_connector(
+                Some(ca_cert),
+                crl_path,
+                client_identity,
+            )?,
+        })
+    }
 }
 
 impl TransitHttpTransport for TlsTransitTransport {
@@ -250,7 +268,7 @@ fn exchange<S: Read + Write>(
 }
 
 /// Connects and sets read and write timeouts before any bytes (or TLS handshake) are exchanged.
-fn connect_tcp(target: &str) -> Result<TcpStream, TransitTransportError> {
+pub(crate) fn connect_tcp(target: &str) -> Result<TcpStream, TransitTransportError> {
     let addrs = target
         .to_socket_addrs()
         .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
@@ -283,12 +301,24 @@ impl OpenBaoSealSigner<SelectedTransport> {
         token_path: &Path,
         ca_cert: Option<&Path>,
     ) -> Result<Self, OpenBaoInitError> {
+        Self::from_paths_with_mtls(base_url, mount, key_id, token_path, ca_cert, None, None)
+    }
+
+    pub fn from_paths_with_mtls(
+        base_url: &str,
+        mount: Option<&str>,
+        key_id: &str,
+        token_path: &Path,
+        ca_cert: Option<&Path>,
+        crl_path: Option<&Path>,
+        client_identity: Option<&ClientIdentityParams>,
+    ) -> Result<Self, OpenBaoInitError> {
         let cfg = load_openbao_config(base_url, mount, key_id, token_path, ca_cert)?;
-        // The CA rule was checked above: a CA file is present exactly for `https://`.
         let transport = match ca_cert {
-            Some(ca) => {
-                SelectedTransport::Tls(TlsTransitTransport::new(ca).map_err(OpenBaoInitError::Tls)?)
-            }
+            Some(ca) => SelectedTransport::Tls(
+                TlsTransitTransport::new_with_mtls(ca, crl_path, client_identity)
+                    .map_err(OpenBaoInitError::Tls)?,
+            ),
             None => SelectedTransport::Tcp(TcpTransitTransport),
         };
         Ok(Self::with_transport(cfg, transport))
@@ -364,7 +394,7 @@ pub fn load_openbao_config(
 }
 
 /// Non-empty and only ASCII letters, digits, `-` and `_` (used for key id and mount name).
-fn is_valid_identifier(value: &str) -> bool {
+pub(crate) fn is_valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -372,7 +402,7 @@ fn is_valid_identifier(value: &str) -> bool {
 }
 
 /// Reads the single-line token file. The whole file buffer is zeroized when dropped.
-fn read_token_line(token_path: &Path) -> Result<Zeroizing<String>, OpenBaoInitError> {
+pub(crate) fn read_token_line(token_path: &Path) -> Result<Zeroizing<String>, OpenBaoInitError> {
     let raw_token =
         std::fs::read_to_string(token_path).map_err(|err| OpenBaoInitError::TokenReadFailed {
             io_kind: err.kind(),
@@ -497,7 +527,7 @@ fn parse_explicit_port(raw: &str) -> Result<u16, OpenBaoInitError> {
     Ok(port)
 }
 
-fn encode_base64_standard(input: &[u8]) -> String {
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, remainder) = input.as_chunks::<3>();
     for &[b0, b1, b2] in chunks {
@@ -529,5 +559,121 @@ fn encode_base64_standard(input: &[u8]) -> String {
 fn push_b64_char(out: &mut String, idx: usize) {
     if let Some(&ch) = B64_ALPHABET.get(idx) {
         out.push(char::from(ch));
+    }
+}
+
+/// Maximum preimage bytes accepted by KMS seal signers (SAD 4.4 max is 147 bytes).
+pub(crate) const MAX_SEAL_PREIMAGE_BYTES: usize = 256;
+
+/// Parsed HTTP/HTTPS endpoint for vendor-agnostic Remote KMS and Cloud KMS adapters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsEndpoint {
+    pub scheme: EndpointScheme,
+    pub connect_target: String,
+    pub host_header: String,
+    pub tls_server_name: String,
+    pub base_path: String,
+}
+
+impl KmsEndpoint {
+    pub fn is_loopback(&self) -> bool {
+        LOOPBACK_HTTP_HOSTS.contains(&self.tls_server_name.as_str())
+    }
+}
+
+/// Parses `https://host[:port][/path]` (or `http://` loopback only) without query or fragment.
+pub fn parse_kms_endpoint_url(url: &str) -> Result<KmsEndpoint, OpenBaoInitError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(OpenBaoInitError::EmptyBaseUrl);
+    }
+    let (scheme, rest) = split_scheme(trimmed)?;
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((auth, p)) => (auth, format!("/{}", p.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || path_raw.contains('?')
+        || path_raw.contains('#')
+    {
+        return Err(OpenBaoInitError::InvalidEndpointUrl);
+    }
+    let (host, port) = split_host_port(authority, scheme.default_port())?;
+    if scheme == EndpointScheme::Http && !LOOPBACK_HTTP_HOSTS.contains(&host) {
+        return Err(OpenBaoInitError::InsecureRemoteOrHttpsNotYetEnabled);
+    }
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let addr = format!("{bracketed}:{port}");
+    let base_path = if path_raw == "/" {
+        String::new()
+    } else {
+        path_raw
+    };
+    Ok(KmsEndpoint {
+        scheme,
+        connect_target: addr.clone(),
+        host_header: addr,
+        tls_server_name: host.to_owned(),
+        base_path,
+    })
+}
+
+/// Sends a single HTTP/1.1 POST request over plaintext loopback TCP or strict TLS 1.3.
+pub(crate) fn send_kms_http_post(
+    endpoint: &KmsEndpoint,
+    connector: Option<&SslConnector>,
+    request_path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<String, TransitTransportError> {
+    let mut wire = format!(
+        "POST {request_path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        endpoint.host_header,
+        body.len(),
+    );
+    for (name, val) in headers {
+        wire.push_str(name);
+        wire.push_str(": ");
+        wire.push_str(val);
+        wire.push_str("\r\n");
+    }
+    wire.push_str("\r\n");
+    let mut req_bytes = wire.into_bytes();
+    req_bytes.extend_from_slice(body);
+
+    match (endpoint.scheme, connector) {
+        (EndpointScheme::Https, Some(conn)) => {
+            let tcp = connect_tcp(&endpoint.connect_target)?;
+            let mut stream = conn
+                .connect(&endpoint.tls_server_name, tcp)
+                .map_err(|_| TransitTransportError::TlsHandshakeFailed)?;
+            stream
+                .write_all(&req_bytes)
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+            stream
+                .flush()
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+            let raw = read_bounded_response(&mut stream)?;
+            parse_http_ok_body(&raw)
+        }
+        (EndpointScheme::Http, None) if endpoint.is_loopback() => {
+            let mut stream = connect_tcp(&endpoint.connect_target)?;
+            stream
+                .write_all(&req_bytes)
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+            stream
+                .flush()
+                .map_err(|_| TransitTransportError::NetworkOrTimeout)?;
+            let raw = read_bounded_response(&mut stream)?;
+            parse_http_ok_body(&raw)
+        }
+        _ => Err(TransitTransportError::TlsHandshakeFailed),
     }
 }

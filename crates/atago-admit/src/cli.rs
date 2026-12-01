@@ -8,23 +8,26 @@ use std::time::Duration;
 use postgres::config::SslMode;
 use postgres::{Client, NoTls};
 
+use crate::aws_kms_seal_signer::{AwsCredentialPaths, AwsKmsSealSigner, AwsTlsPaths};
 use crate::batch_ports::SystemClock;
 use crate::constants::POLL_INTERVAL_MS;
 use crate::error::WorkerError;
 use crate::file_owner_keys::FileOwnerKeys;
+use crate::gcp_kms_seal_signer::GcpKmsSealSigner;
 use crate::openbao_seal_signer::OpenBaoSealSigner;
 use crate::pending_alarm::PendingAlarmTracker;
 use crate::process_batch::{process_batch, BatchDeps, BatchReport};
 use crate::quarantine_release::{process_quarantine_release_queue, QueueReleaseReport};
 use crate::reject_log::WriterRejectLog;
+use crate::remote_kms_seal_signer::RemoteKmsSealSigner;
 use crate::round_log::RoundLogger;
 use crate::signer::SealSigner;
 use crate::stuck_alarm::StuckAlarmTracker;
 use crate::tenant_loop::{build_type_registry, LoopStopError, TenantLoopRunner};
 use crate::test_seal_signer::open_configured_seal_signer;
 use crate::tls_config::{
-    build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
-    DbSslMode, DbTlsCliParams, TlsConfigError,
+    build_postgres_verify_full_connector_with_mtls, check_db_host_for_mode, validate_db_tls_params,
+    validate_mtls_crl_params, DbSslMode, DbTlsCliParams, MtlsCrlParams, TlsConfigError,
 };
 use crate::worker_config::{parse_worker_config, WorkerConfig};
 
@@ -50,6 +53,31 @@ const FLAG_OPENBAO_URL: &str = "--openbao-url";
 const FLAG_OPENBAO_TOKEN_FILE: &str = "--openbao-token-file";
 const FLAG_OPENBAO_MOUNT: &str = "--openbao-mount";
 const FLAG_OPENBAO_CA_CERT: &str = "--openbao-ca-cert";
+const FLAG_OPENBAO_CLIENT_CERT: &str = "--openbao-client-cert";
+const FLAG_OPENBAO_CLIENT_KEY: &str = "--openbao-client-key";
+const FLAG_OPENBAO_CRL: &str = "--openbao-crl";
+const FLAG_REMOTE_KMS_URL: &str = "--remote-kms-url";
+const FLAG_REMOTE_KMS_TOKEN_FILE: &str = "--remote-kms-token-file";
+const FLAG_REMOTE_KMS_CA_CERT: &str = "--remote-kms-ca-cert";
+const FLAG_REMOTE_KMS_CRL: &str = "--remote-kms-crl";
+const FLAG_REMOTE_KMS_CLIENT_CERT: &str = "--remote-kms-client-cert";
+const FLAG_REMOTE_KMS_CLIENT_KEY: &str = "--remote-kms-client-key";
+const FLAG_AWS_KMS_URL: &str = "--aws-kms-url";
+const FLAG_AWS_KMS_REGION: &str = "--aws-kms-region";
+const FLAG_AWS_KMS_ACCESS_KEY_FILE: &str = "--aws-kms-access-key-file";
+const FLAG_AWS_KMS_SECRET_KEY_FILE: &str = "--aws-kms-secret-key-file";
+const FLAG_AWS_KMS_SESSION_TOKEN_FILE: &str = "--aws-kms-session-token-file";
+const FLAG_AWS_KMS_CA_CERT: &str = "--aws-kms-ca-cert";
+const FLAG_AWS_KMS_CRL: &str = "--aws-kms-crl";
+const FLAG_AWS_KMS_CLIENT_CERT: &str = "--aws-kms-client-cert";
+const FLAG_AWS_KMS_CLIENT_KEY: &str = "--aws-kms-client-key";
+const FLAG_GCP_KMS_URL: &str = "--gcp-kms-url";
+const FLAG_GCP_KMS_RESOURCE: &str = "--gcp-kms-resource-name";
+const FLAG_GCP_KMS_TOKEN_FILE: &str = "--gcp-kms-token-file";
+const FLAG_GCP_KMS_CA_CERT: &str = "--gcp-kms-ca-cert";
+const FLAG_GCP_KMS_CRL: &str = "--gcp-kms-crl";
+const FLAG_GCP_KMS_CLIENT_CERT: &str = "--gcp-kms-client-cert";
+const FLAG_GCP_KMS_CLIENT_KEY: &str = "--gcp-kms-client-key";
 const FLAG_TEST_SEAL_KEY: &str = "--test-seal-key-file";
 const FLAG_DB_HOST: &str = "--db-host";
 const FLAG_DB_PORT: &str = "--db-port";
@@ -58,6 +86,9 @@ const FLAG_DB_USER: &str = "--db-user";
 const FLAG_DB_PASSWORD_FILE: &str = "--db-password-file";
 const FLAG_DB_SSL_MODE: &str = "--db-ssl-mode";
 const FLAG_DB_SSL_ROOT_CERT: &str = "--db-ssl-root-cert";
+const FLAG_DB_SSL_CERT: &str = "--db-ssl-cert";
+const FLAG_DB_SSL_KEY: &str = "--db-ssl-key";
+const FLAG_DB_SSL_CRL: &str = "--db-ssl-crl";
 
 const USAGE_TEXT: &str = "\
 Pemakaian: atago-admit --config <PATH> --owner-keys <PATH> --db-host <HOST> --db-name <DBNAME> --db-user <USER> [OPSI]\n\
@@ -107,6 +138,38 @@ pub struct OpenBaoCliParams {
     pub token_file: PathBuf,
     pub mount: Option<String>,
     pub ca_cert: Option<PathBuf>,
+    pub mtls_crl: MtlsCrlParams,
+}
+
+/// Vendor-agnostic Remote KMS (`ATAGO_KMS_SIGN_V1`) parameters (ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteKmsCliParams {
+    pub url: String,
+    pub token_file: Option<PathBuf>,
+    pub ca_cert: Option<PathBuf>,
+    pub mtls_crl: MtlsCrlParams,
+}
+
+/// Optional AWS KMS parameters (ADR-0098, ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwsKmsCliParams {
+    pub url: String,
+    pub region: String,
+    pub access_key_file: PathBuf,
+    pub secret_key_file: PathBuf,
+    pub session_token_file: Option<PathBuf>,
+    pub ca_cert: Option<PathBuf>,
+    pub mtls_crl: MtlsCrlParams,
+}
+
+/// Optional GCP Cloud KMS parameters (ADR-0098, ADR-0131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcpKmsCliParams {
+    pub url: String,
+    pub resource_name: String,
+    pub token_file: PathBuf,
+    pub ca_cert: Option<PathBuf>,
+    pub mtls_crl: MtlsCrlParams,
 }
 
 /// Validated command-line arguments for the worker binary.
@@ -115,6 +178,9 @@ pub struct WorkerCliArgs {
     pub config_path: PathBuf,
     pub owner_keys_path: PathBuf,
     pub openbao: Option<Box<OpenBaoCliParams>>,
+    pub remote_kms: Option<Box<RemoteKmsCliParams>>,
+    pub aws_kms: Option<Box<AwsKmsCliParams>>,
+    pub gcp_kms: Option<Box<GcpKmsCliParams>>,
     pub test_seal_key_file: Option<PathBuf>,
     pub db: DbCliParams,
     pub mode: RunMode,
@@ -137,6 +203,9 @@ fn resolve_db_tls(
     host: &str,
     mode_raw: Option<&str>,
     root_cert: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    client_key: Option<PathBuf>,
+    crl_path: Option<PathBuf>,
 ) -> Result<DbTlsCliParams, CliParseError> {
     let mode = match mode_raw {
         Some(raw) => DbSslMode::parse(raw),
@@ -145,7 +214,18 @@ fn resolve_db_tls(
     .map_err(CliParseError::InvalidTls)?;
     validate_db_tls_params(mode, root_cert.as_deref()).map_err(CliParseError::InvalidTls)?;
     check_db_host_for_mode(host, mode).map_err(CliParseError::InvalidTls)?;
-    Ok(DbTlsCliParams { mode, root_cert })
+    let mtls_crl = validate_mtls_crl_params(
+        mode == DbSslMode::VerifyFull,
+        client_cert,
+        client_key,
+        crl_path,
+    )
+    .map_err(CliParseError::InvalidTls)?;
+    Ok(DbTlsCliParams {
+        mode,
+        root_cert,
+        mtls_crl,
+    })
 }
 
 #[derive(Default)]
@@ -156,6 +236,31 @@ struct CliBuilder {
     openbao_token_file: Option<PathBuf>,
     openbao_mount: Option<String>,
     openbao_ca_cert: Option<PathBuf>,
+    openbao_client_cert: Option<PathBuf>,
+    openbao_client_key: Option<PathBuf>,
+    openbao_crl: Option<PathBuf>,
+    remote_kms_url: Option<String>,
+    remote_kms_token_file: Option<PathBuf>,
+    remote_kms_ca_cert: Option<PathBuf>,
+    remote_kms_crl: Option<PathBuf>,
+    remote_kms_client_cert: Option<PathBuf>,
+    remote_kms_client_key: Option<PathBuf>,
+    aws_kms_url: Option<String>,
+    aws_kms_region: Option<String>,
+    aws_kms_access_key_file: Option<PathBuf>,
+    aws_kms_secret_key_file: Option<PathBuf>,
+    aws_kms_session_token_file: Option<PathBuf>,
+    aws_kms_ca_cert: Option<PathBuf>,
+    aws_kms_crl: Option<PathBuf>,
+    aws_kms_client_cert: Option<PathBuf>,
+    aws_kms_client_key: Option<PathBuf>,
+    gcp_kms_url: Option<String>,
+    gcp_kms_resource_name: Option<String>,
+    gcp_kms_token_file: Option<PathBuf>,
+    gcp_kms_ca_cert: Option<PathBuf>,
+    gcp_kms_crl: Option<PathBuf>,
+    gcp_kms_client_cert: Option<PathBuf>,
+    gcp_kms_client_key: Option<PathBuf>,
     test_seal_key_file: Option<PathBuf>,
     db_host: Option<String>,
     db_port: Option<u16>,
@@ -164,6 +269,9 @@ struct CliBuilder {
     db_password_file: Option<PathBuf>,
     db_ssl_mode: Option<String>,
     db_ssl_root_cert: Option<PathBuf>,
+    db_ssl_cert: Option<PathBuf>,
+    db_ssl_key: Option<PathBuf>,
+    db_ssl_crl: Option<PathBuf>,
     once: bool,
 }
 
@@ -179,21 +287,31 @@ fn resolve_openbao(
     token_file: Option<PathBuf>,
     mount: Option<String>,
     ca_cert: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    client_key: Option<PathBuf>,
+    crl: Option<PathBuf>,
 ) -> Result<Option<Box<OpenBaoCliParams>>, CliParseError> {
+    let any_mtls = client_cert.is_some() || client_key.is_some() || crl.is_some();
     match (url, token_file) {
-        (Some(url), Some(token_file)) => Ok(Some(Box::new(OpenBaoCliParams {
-            url,
-            token_file,
-            mount,
-            ca_cert,
-        }))),
+        (Some(url), Some(token_file)) => {
+            let tls_enabled = url.trim().starts_with("https://");
+            let mtls_crl = validate_mtls_crl_params(tls_enabled, client_cert, client_key, crl)
+                .map_err(CliParseError::InvalidTls)?;
+            Ok(Some(Box::new(OpenBaoCliParams {
+                url,
+                token_file,
+                mount,
+                ca_cert,
+                mtls_crl,
+            })))
+        }
         (Some(_), None) => Err(CliParseError::MissingRequiredFlag {
             flag: FLAG_OPENBAO_TOKEN_FILE,
         }),
         (None, Some(_)) => Err(CliParseError::MissingRequiredFlag {
             flag: FLAG_OPENBAO_URL,
         }),
-        (None, None) if mount.is_some() || ca_cert.is_some() => {
+        (None, None) if mount.is_some() || ca_cert.is_some() || any_mtls => {
             Err(CliParseError::MissingRequiredFlag {
                 flag: FLAG_OPENBAO_URL,
             })
@@ -202,24 +320,175 @@ fn resolve_openbao(
     }
 }
 
+fn resolve_remote_kms(
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    client_key: Option<PathBuf>,
+    crl: Option<PathBuf>,
+) -> Result<Option<Box<RemoteKmsCliParams>>, CliParseError> {
+    let any_extra = token_file.is_some()
+        || ca_cert.is_some()
+        || client_cert.is_some()
+        || client_key.is_some()
+        || crl.is_some();
+    let Some(url) = url else {
+        if any_extra {
+            return Err(CliParseError::MissingRequiredFlag {
+                flag: FLAG_REMOTE_KMS_URL,
+            });
+        }
+        return Ok(None);
+    };
+    let tls_enabled = url.trim().starts_with("https://");
+    let mtls_crl = validate_mtls_crl_params(tls_enabled, client_cert, client_key, crl)
+        .map_err(CliParseError::InvalidTls)?;
+    Ok(Some(Box::new(RemoteKmsCliParams {
+        url,
+        token_file,
+        ca_cert,
+        mtls_crl,
+    })))
+}
+
+struct AwsDraft {
+    url: Option<String>,
+    region: Option<String>,
+    access_key_file: Option<PathBuf>,
+    secret_key_file: Option<PathBuf>,
+    session_token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    client_key: Option<PathBuf>,
+}
+
+fn resolve_aws_kms(draft: AwsDraft) -> Result<Option<Box<AwsKmsCliParams>>, CliParseError> {
+    let any = draft.url.is_some()
+        || draft.region.is_some()
+        || draft.access_key_file.is_some()
+        || draft.secret_key_file.is_some()
+        || draft.session_token_file.is_some()
+        || draft.ca_cert.is_some()
+        || draft.crl.is_some()
+        || draft.client_cert.is_some()
+        || draft.client_key.is_some();
+    if !any {
+        return Ok(None);
+    }
+    let url = require(draft.url, FLAG_AWS_KMS_URL)?;
+    let region = require(draft.region, FLAG_AWS_KMS_REGION)?;
+    let access_key_file = require(draft.access_key_file, FLAG_AWS_KMS_ACCESS_KEY_FILE)?;
+    let secret_key_file = require(draft.secret_key_file, FLAG_AWS_KMS_SECRET_KEY_FILE)?;
+    let tls_enabled = url.trim().starts_with("https://");
+    let mtls_crl =
+        validate_mtls_crl_params(tls_enabled, draft.client_cert, draft.client_key, draft.crl)
+            .map_err(CliParseError::InvalidTls)?;
+    Ok(Some(Box::new(AwsKmsCliParams {
+        url,
+        region,
+        access_key_file,
+        secret_key_file,
+        session_token_file: draft.session_token_file,
+        ca_cert: draft.ca_cert,
+        mtls_crl,
+    })))
+}
+
+struct GcpDraft {
+    url: Option<String>,
+    resource_name: Option<String>,
+    token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    client_key: Option<PathBuf>,
+}
+
+fn resolve_gcp_kms(draft: GcpDraft) -> Result<Option<Box<GcpKmsCliParams>>, CliParseError> {
+    let any = draft.url.is_some()
+        || draft.resource_name.is_some()
+        || draft.token_file.is_some()
+        || draft.ca_cert.is_some()
+        || draft.crl.is_some()
+        || draft.client_cert.is_some()
+        || draft.client_key.is_some();
+    if !any {
+        return Ok(None);
+    }
+    let url = require(draft.url, FLAG_GCP_KMS_URL)?;
+    let resource_name = require(draft.resource_name, FLAG_GCP_KMS_RESOURCE)?;
+    let token_file = require(draft.token_file, FLAG_GCP_KMS_TOKEN_FILE)?;
+    let tls_enabled = url.trim().starts_with("https://");
+    let mtls_crl =
+        validate_mtls_crl_params(tls_enabled, draft.client_cert, draft.client_key, draft.crl)
+            .map_err(CliParseError::InvalidTls)?;
+    Ok(Some(Box::new(GcpKmsCliParams {
+        url,
+        resource_name,
+        token_file,
+        ca_cert: draft.ca_cert,
+        mtls_crl,
+    })))
+}
+
 impl CliBuilder {
     fn has_any_openbao(&self) -> bool {
         self.openbao_url.is_some()
             || self.openbao_token_file.is_some()
             || self.openbao_mount.is_some()
             || self.openbao_ca_cert.is_some()
+            || self.openbao_client_cert.is_some()
+            || self.openbao_client_key.is_some()
+            || self.openbao_crl.is_some()
+    }
+
+    fn has_any_remote_kms(&self) -> bool {
+        self.remote_kms_url.is_some()
+            || self.remote_kms_token_file.is_some()
+            || self.remote_kms_ca_cert.is_some()
+            || self.remote_kms_crl.is_some()
+            || self.remote_kms_client_cert.is_some()
+            || self.remote_kms_client_key.is_some()
+    }
+
+    fn has_any_aws_kms(&self) -> bool {
+        self.aws_kms_url.is_some()
+            || self.aws_kms_region.is_some()
+            || self.aws_kms_access_key_file.is_some()
+            || self.aws_kms_secret_key_file.is_some()
+            || self.aws_kms_session_token_file.is_some()
+            || self.aws_kms_ca_cert.is_some()
+            || self.aws_kms_crl.is_some()
+            || self.aws_kms_client_cert.is_some()
+            || self.aws_kms_client_key.is_some()
+    }
+
+    fn has_any_gcp_kms(&self) -> bool {
+        self.gcp_kms_url.is_some()
+            || self.gcp_kms_resource_name.is_some()
+            || self.gcp_kms_token_file.is_some()
+            || self.gcp_kms_ca_cert.is_some()
+            || self.gcp_kms_crl.is_some()
+            || self.gcp_kms_client_cert.is_some()
+            || self.gcp_kms_client_key.is_some()
     }
 
     /// Error priority (locked by `cli_priority_pure`): required flags in order, signer
-    /// conflict, incomplete OpenBao, then TLS.
+    /// conflict, incomplete signer config, then TLS.
     fn finish(self) -> Result<WorkerCliArgs, CliParseError> {
-        let has_any_openbao = self.has_any_openbao();
+        let signer_families = usize::from(self.test_seal_key_file.is_some())
+            + usize::from(self.has_any_openbao())
+            + usize::from(self.has_any_remote_kms())
+            + usize::from(self.has_any_aws_kms())
+            + usize::from(self.has_any_gcp_kms());
         let config_path = require(self.config_path, FLAG_CONFIG)?;
         let owner_keys_path = require(self.owner_keys_path, FLAG_OWNER_KEYS)?;
         let host = require(self.db_host, FLAG_DB_HOST)?;
         let dbname = require(self.db_name, FLAG_DB_NAME)?;
         let user = require(self.db_user, FLAG_DB_USER)?;
-        if self.test_seal_key_file.is_some() && has_any_openbao {
+        if signer_families > 1 {
             return Err(CliParseError::ConflictingSealSigners);
         }
         let openbao = resolve_openbao(
@@ -227,8 +496,46 @@ impl CliBuilder {
             self.openbao_token_file,
             self.openbao_mount,
             self.openbao_ca_cert,
+            self.openbao_client_cert,
+            self.openbao_client_key,
+            self.openbao_crl,
         )?;
-        let tls = resolve_db_tls(&host, self.db_ssl_mode.as_deref(), self.db_ssl_root_cert)?;
+        let remote_kms = resolve_remote_kms(
+            self.remote_kms_url,
+            self.remote_kms_token_file,
+            self.remote_kms_ca_cert,
+            self.remote_kms_client_cert,
+            self.remote_kms_client_key,
+            self.remote_kms_crl,
+        )?;
+        let aws_kms = resolve_aws_kms(AwsDraft {
+            url: self.aws_kms_url,
+            region: self.aws_kms_region,
+            access_key_file: self.aws_kms_access_key_file,
+            secret_key_file: self.aws_kms_secret_key_file,
+            session_token_file: self.aws_kms_session_token_file,
+            ca_cert: self.aws_kms_ca_cert,
+            crl: self.aws_kms_crl,
+            client_cert: self.aws_kms_client_cert,
+            client_key: self.aws_kms_client_key,
+        })?;
+        let gcp_kms = resolve_gcp_kms(GcpDraft {
+            url: self.gcp_kms_url,
+            resource_name: self.gcp_kms_resource_name,
+            token_file: self.gcp_kms_token_file,
+            ca_cert: self.gcp_kms_ca_cert,
+            crl: self.gcp_kms_crl,
+            client_cert: self.gcp_kms_client_cert,
+            client_key: self.gcp_kms_client_key,
+        })?;
+        let tls = resolve_db_tls(
+            &host,
+            self.db_ssl_mode.as_deref(),
+            self.db_ssl_root_cert,
+            self.db_ssl_cert,
+            self.db_ssl_key,
+            self.db_ssl_crl,
+        )?;
         let mode = if self.once {
             RunMode::Once
         } else {
@@ -246,6 +553,9 @@ impl CliBuilder {
             config_path,
             owner_keys_path,
             openbao,
+            remote_kms,
+            aws_kms,
+            gcp_kms,
             test_seal_key_file: self.test_seal_key_file,
             db,
             mode,
@@ -300,11 +610,99 @@ where
         ),
         FLAG_OPENBAO_MOUNT => set_string(&mut builder.openbao_mount, FLAG_OPENBAO_MOUNT, iter),
         FLAG_OPENBAO_CA_CERT => set_path(&mut builder.openbao_ca_cert, FLAG_OPENBAO_CA_CERT, iter),
+        FLAG_OPENBAO_CLIENT_CERT => set_path(
+            &mut builder.openbao_client_cert,
+            FLAG_OPENBAO_CLIENT_CERT,
+            iter,
+        ),
+        FLAG_OPENBAO_CLIENT_KEY => set_path(
+            &mut builder.openbao_client_key,
+            FLAG_OPENBAO_CLIENT_KEY,
+            iter,
+        ),
+        FLAG_OPENBAO_CRL => set_path(&mut builder.openbao_crl, FLAG_OPENBAO_CRL, iter),
+        FLAG_REMOTE_KMS_URL => set_string(&mut builder.remote_kms_url, FLAG_REMOTE_KMS_URL, iter),
+        FLAG_REMOTE_KMS_TOKEN_FILE => set_path(
+            &mut builder.remote_kms_token_file,
+            FLAG_REMOTE_KMS_TOKEN_FILE,
+            iter,
+        ),
+        FLAG_REMOTE_KMS_CA_CERT => set_path(
+            &mut builder.remote_kms_ca_cert,
+            FLAG_REMOTE_KMS_CA_CERT,
+            iter,
+        ),
+        FLAG_REMOTE_KMS_CRL => set_path(&mut builder.remote_kms_crl, FLAG_REMOTE_KMS_CRL, iter),
+        FLAG_REMOTE_KMS_CLIENT_CERT => set_path(
+            &mut builder.remote_kms_client_cert,
+            FLAG_REMOTE_KMS_CLIENT_CERT,
+            iter,
+        ),
+        FLAG_REMOTE_KMS_CLIENT_KEY => set_path(
+            &mut builder.remote_kms_client_key,
+            FLAG_REMOTE_KMS_CLIENT_KEY,
+            iter,
+        ),
+        FLAG_AWS_KMS_URL => set_string(&mut builder.aws_kms_url, FLAG_AWS_KMS_URL, iter),
+        FLAG_AWS_KMS_REGION => set_string(&mut builder.aws_kms_region, FLAG_AWS_KMS_REGION, iter),
+        FLAG_AWS_KMS_ACCESS_KEY_FILE => set_path(
+            &mut builder.aws_kms_access_key_file,
+            FLAG_AWS_KMS_ACCESS_KEY_FILE,
+            iter,
+        ),
+        FLAG_AWS_KMS_SECRET_KEY_FILE => set_path(
+            &mut builder.aws_kms_secret_key_file,
+            FLAG_AWS_KMS_SECRET_KEY_FILE,
+            iter,
+        ),
+        FLAG_AWS_KMS_SESSION_TOKEN_FILE => set_path(
+            &mut builder.aws_kms_session_token_file,
+            FLAG_AWS_KMS_SESSION_TOKEN_FILE,
+            iter,
+        ),
+        FLAG_AWS_KMS_CA_CERT => set_path(&mut builder.aws_kms_ca_cert, FLAG_AWS_KMS_CA_CERT, iter),
+        FLAG_AWS_KMS_CRL => set_path(&mut builder.aws_kms_crl, FLAG_AWS_KMS_CRL, iter),
+        FLAG_AWS_KMS_CLIENT_CERT => set_path(
+            &mut builder.aws_kms_client_cert,
+            FLAG_AWS_KMS_CLIENT_CERT,
+            iter,
+        ),
+        FLAG_AWS_KMS_CLIENT_KEY => set_path(
+            &mut builder.aws_kms_client_key,
+            FLAG_AWS_KMS_CLIENT_KEY,
+            iter,
+        ),
+        FLAG_GCP_KMS_URL => set_string(&mut builder.gcp_kms_url, FLAG_GCP_KMS_URL, iter),
+        FLAG_GCP_KMS_RESOURCE => set_string(
+            &mut builder.gcp_kms_resource_name,
+            FLAG_GCP_KMS_RESOURCE,
+            iter,
+        ),
+        FLAG_GCP_KMS_TOKEN_FILE => set_path(
+            &mut builder.gcp_kms_token_file,
+            FLAG_GCP_KMS_TOKEN_FILE,
+            iter,
+        ),
+        FLAG_GCP_KMS_CA_CERT => set_path(&mut builder.gcp_kms_ca_cert, FLAG_GCP_KMS_CA_CERT, iter),
+        FLAG_GCP_KMS_CRL => set_path(&mut builder.gcp_kms_crl, FLAG_GCP_KMS_CRL, iter),
+        FLAG_GCP_KMS_CLIENT_CERT => set_path(
+            &mut builder.gcp_kms_client_cert,
+            FLAG_GCP_KMS_CLIENT_CERT,
+            iter,
+        ),
+        FLAG_GCP_KMS_CLIENT_KEY => set_path(
+            &mut builder.gcp_kms_client_key,
+            FLAG_GCP_KMS_CLIENT_KEY,
+            iter,
+        ),
         FLAG_TEST_SEAL_KEY => set_path(&mut builder.test_seal_key_file, FLAG_TEST_SEAL_KEY, iter),
         FLAG_DB_SSL_MODE => set_string(&mut builder.db_ssl_mode, FLAG_DB_SSL_MODE, iter),
         FLAG_DB_SSL_ROOT_CERT => {
             set_path(&mut builder.db_ssl_root_cert, FLAG_DB_SSL_ROOT_CERT, iter)
         }
+        FLAG_DB_SSL_CERT => set_path(&mut builder.db_ssl_cert, FLAG_DB_SSL_CERT, iter),
+        FLAG_DB_SSL_KEY => set_path(&mut builder.db_ssl_key, FLAG_DB_SSL_KEY, iter),
+        FLAG_DB_SSL_CRL => set_path(&mut builder.db_ssl_crl, FLAG_DB_SSL_CRL, iter),
         FLAG_DB_HOST => set_string(&mut builder.db_host, FLAG_DB_HOST, iter),
         FLAG_DB_PORT => set_port(&mut builder.db_port, iter),
         FLAG_DB_NAME => set_string(&mut builder.db_name, FLAG_DB_NAME, iter),
@@ -411,14 +809,60 @@ fn resolve_seal_signer(
     args: &WorkerCliArgs,
 ) -> Result<Box<dyn SealSigner>, BinaryError> {
     if let Some(bao) = &args.openbao {
-        let signer = OpenBaoSealSigner::from_paths(
+        let signer = OpenBaoSealSigner::from_paths_with_mtls(
             &bao.url,
             bao.mount.as_deref(),
             key_id,
             &bao.token_file,
             bao.ca_cert.as_deref(),
+            bao.mtls_crl.crl_path.as_deref(),
+            bao.mtls_crl.client_identity.as_ref(),
         )
         .map_err(BinaryError::OpenBaoInit)?;
+        return Ok(Box::new(signer));
+    }
+    if let Some(remote) = &args.remote_kms {
+        let signer = RemoteKmsSealSigner::from_paths(
+            &remote.url,
+            key_id,
+            remote.token_file.as_deref(),
+            remote.ca_cert.as_deref(),
+            remote.mtls_crl.crl_path.as_deref(),
+            remote.mtls_crl.client_identity.as_ref(),
+        )
+        .map_err(BinaryError::RemoteKmsInit)?;
+        return Ok(Box::new(signer));
+    }
+    if let Some(aws) = &args.aws_kms {
+        let signer = AwsKmsSealSigner::from_params(
+            &aws.url,
+            &aws.region,
+            key_id,
+            AwsCredentialPaths {
+                access_key_file: &aws.access_key_file,
+                secret_key_file: &aws.secret_key_file,
+                session_token_file: aws.session_token_file.as_deref(),
+            },
+            AwsTlsPaths {
+                ca_cert: aws.ca_cert.as_deref(),
+                crl_path: aws.mtls_crl.crl_path.as_deref(),
+                client_identity: aws.mtls_crl.client_identity.as_ref(),
+            },
+        )
+        .map_err(BinaryError::AwsKmsInit)?;
+        return Ok(Box::new(signer));
+    }
+    if let Some(gcp) = &args.gcp_kms {
+        let signer = GcpKmsSealSigner::from_paths(
+            &gcp.url,
+            &gcp.resource_name,
+            key_id,
+            &gcp.token_file,
+            gcp.ca_cert.as_deref(),
+            gcp.mtls_crl.crl_path.as_deref(),
+            gcp.mtls_crl.client_identity.as_ref(),
+        )
+        .map_err(BinaryError::GcpKmsInit)?;
         return Ok(Box::new(signer));
     }
     open_configured_seal_signer(key_id, args.test_seal_key_file.as_deref())
@@ -432,8 +876,12 @@ fn connect_postgres(db: &DbCliParams) -> Result<Client, BinaryError> {
     let connected = match (db.tls.mode, db.tls.root_cert.as_deref()) {
         (DbSslMode::Disable, _) => pg_cfg.connect(NoTls),
         (DbSslMode::VerifyFull, Some(root_cert)) => {
-            let connector =
-                build_postgres_verify_full_connector(root_cert).map_err(BinaryError::Tls)?;
+            let connector = build_postgres_verify_full_connector_with_mtls(
+                root_cert,
+                db.tls.mtls_crl.crl_path.as_deref(),
+                db.tls.mtls_crl.client_identity.as_ref(),
+            )
+            .map_err(BinaryError::Tls)?;
             pg_cfg.ssl_mode(SslMode::Require);
             pg_cfg.connect(connector)
         }
@@ -457,7 +905,7 @@ pub fn execute_worker<W: Write, L: Write>(
         }
     })?;
     let config = parse_worker_config(&config_text).map_err(BinaryError::ConfigInvalid)?;
-    let owner_keys = FileOwnerKeys::load_from_path(&args.owner_keys_path, &config.tenants)
+    let owner_keys = FileOwnerKeys::load_strict_from_path(&args.owner_keys_path, &config.tenants)
         .map_err(BinaryError::OwnerKeys)?;
     let signer = resolve_seal_signer(&config.seal_key_id, args)?;
     let registry = build_type_registry(&config).map_err(BinaryError::ConfigInvalid)?;

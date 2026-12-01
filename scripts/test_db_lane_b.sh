@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Uji integrasi DB Jalur B Fase 9A-1 & 9A-2 (migrasi 0021-0022, RLS, RBAC, sesi, tantangan, lockout, & ML-DSA non-degenerate).
+# Uji integrasi DB Jalur B Fase 9A-1..9A-3 (migrasi 0021-0023, RLS, RBAC, sesi, tantangan, lockout, ML-DSA, & antrean rilis karantina).
 set -euo pipefail
 export LC_ALL=C
 
@@ -329,7 +329,52 @@ SQL
   exit 1
 }
 
-# 9. Uji E2E Rust (atago-server lane_b_enrollment & lane_b_sessions) terhadap PostgreSQL sementara
-ATAGO_DB_TESTS="lane_b_enrollment lane_b_sessions" bash "$ROOT_DIR/scripts/test_db_worker.sh"
+# 9. Verifikasi DB migrasi 0023 (RLS/RBAC antrean rilis karantina & release_quarantined_to_ledger 12 arg)
+for tbl in lane_b_quarantine_release_requests lane_b_quarantine_release_items; do
+  TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+done
 
-echo "OK test_db_lane_b (0021-0022 ML-DSA non-degenerate, current_lane_b_session, RBAC, RLS, tantangan/lockout/sesi OWNER, & E2E lane_b_enrollment + lane_b_sessions lulus)"
+for fn in lane_b_read_actor_release_material lane_b_enqueue_quarantine_release worker_claim_quarantine_releases worker_record_quarantine_release_outcome release_quarantined_to_ledger; do
+  FN_META=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT pg_get_userbyid(p.proowner) || '|' || p.prosecdef::text || '|' || coalesce(array_to_string(p.proconfig, ','), '')
+     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'atago' AND p.proname = '${fn}';")
+  [[ "$FN_META" == "atago_migrator|true|search_path=pg_catalog, atago" ]] || {
+    echo "GAGAL: metadata ${fn} tidak sesuai ($FN_META)" >&2
+    exit 1
+  }
+done
+
+for role in atago_auth_user atago_api_user; do
+  run_expect_fail "${role} ditolak SELECT langsung lane_b_quarantine_release_requests" "42501" "permission denied for table lane_b_quarantine_release_requests" \
+    "SET ROLE ${role}; SELECT count(*) FROM atago.lane_b_quarantine_release_requests;"
+  run_expect_fail "${role} ditolak SELECT langsung lane_b_quarantine_release_items" "42501" "permission denied for table lane_b_quarantine_release_items" \
+    "SET ROLE ${role}; SELECT count(*) FROM atago.lane_b_quarantine_release_items;"
+done
+
+for role in atago_auth_user atago_api_user; do
+  run_expect_fail "${role} ditolak worker_claim_quarantine_releases" "42501" "permission denied for function worker_claim_quarantine_releases" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.worker_claim_quarantine_releases('019a2101-0000-7000-8000-000000000001', 'w1'); COMMIT;"
+  run_expect_fail "${role} ditolak worker_record_quarantine_release_outcome" "42501" "permission denied for function worker_record_quarantine_release_outcome" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT atago.worker_record_quarantine_release_outcome('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-000000000901', 'w1', NULL, NULL); COMMIT;"
+done
+
+for role in atago_admit atago_api_user; do
+  run_expect_fail "${role} ditolak lane_b_read_actor_release_material" "42501" "permission denied for function lane_b_read_actor_release_material" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_read_actor_release_material('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-0000000000a1'); COMMIT;"
+  run_expect_fail "${role} ditolak lane_b_enqueue_quarantine_release" "42501" "permission denied for function lane_b_enqueue_quarantine_release" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_enqueue_quarantine_release('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-000000000901', '019a2101-0000-7000-8000-0000000000a1', 100, ARRAY['019a2101-0000-7000-8000-000000000e01'::uuid], decode(repeat('11', 64), 'hex')); COMMIT;"
+done
+
+run_expect_fail "sesi API ditolak lane_b_enqueue_quarantine_release" "42501" "active Jalur B OWNER session required" \
+  "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000102'; SELECT * FROM atago.lane_b_enqueue_quarantine_release('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-000000000901', '019a2101-0000-7000-8000-0000000000a1', 100, ARRAY['019a2101-0000-7000-8000-000000000e01'::uuid], decode(repeat('11', 64), 'hex')); COMMIT;"
+
+run_expect_fail "actor mismatch ditolak lane_b_enqueue_quarantine_release" "P0001" "actor_id does not match active Jalur B OWNER session" \
+  "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000101'; SELECT * FROM atago.lane_b_enqueue_quarantine_release('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-000000000901', '019a2101-0000-7000-8000-0000000000a6', 100, ARRAY['019a2101-0000-7000-8000-000000000e01'::uuid], decode(repeat('11', 64), 'hex')); COMMIT;"
+
+# 10. Uji E2E Rust (atago-server lane_b_enrollment, lane_b_sessions, lane_b_quarantine_release) terhadap PostgreSQL sementara
+ATAGO_DB_TESTS="lane_b_enrollment lane_b_sessions lane_b_quarantine_release" bash "$ROOT_DIR/scripts/test_db_worker.sh"
+
+echo "OK test_db_lane_b (0021-0023 ML-DSA non-degenerate, current_lane_b_session, RBAC, RLS, tantangan/lockout/sesi OWNER, antrean rilis karantina & E2E lulus)"

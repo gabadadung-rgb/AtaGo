@@ -39,6 +39,7 @@ pub enum ServerError {
     Conflict,
     ResourceNotFound,
     DomainRuleRejected,
+    InvalidQuarantineRelease,
     InternalServerError,
 }
 
@@ -76,6 +77,7 @@ impl ServerError {
             Self::Conflict => "CONFLICT",
             Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
             Self::DomainRuleRejected => "DOMAIN_RULE_REJECTED",
+            Self::InvalidQuarantineRelease => "INVALID_QUARANTINE_RELEASE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -106,7 +108,8 @@ impl ServerError {
             | Self::UnsupportedLaneBContentEncoding => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::InvalidEnrollmentPublicKey
             | Self::InvalidCapabilityCertificate
-            | Self::DomainRuleRejected => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::DomainRuleRejected
+            | Self::InvalidQuarantineRelease => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DatabaseUnavailable | Self::LaneBAuthConnectorUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -206,7 +209,8 @@ impl fmt::Display for ServerError {
             | Self::InvalidCapabilityCertificate
             | Self::Conflict
             | Self::ResourceNotFound
-            | Self::DomainRuleRejected => fmt_lane_b_error(self, f),
+            | Self::DomainRuleRejected
+            | Self::InvalidQuarantineRelease => fmt_lane_b_error(self, f),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."
@@ -303,6 +307,10 @@ fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Resul
         ServerError::DomainRuleRejected => write!(
             f,
             "Permintaan ditolak karena melanggar aturan validitas atau status domain Jalur B."
+        ),
+        ServerError::InvalidQuarantineRelease => write!(
+            f,
+            "Perintah rilis karantina, waktu terbit, sertifikat kapabilitas, atau tanda tangan tidak sah."
         ),
         _ => write!(f, "Terjadi kesalahan layanan Jalur B."),
     }

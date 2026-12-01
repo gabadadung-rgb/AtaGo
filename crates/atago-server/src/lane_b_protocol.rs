@@ -1,11 +1,20 @@
 //! Typed Jalur B enrollment, revocation, and certificate issuance structures and validators (ADR-0125).
 
-use atago_core::capability_check::validate_capability_cert_for_issuance;
+use std::collections::BTreeSet;
+
+use atago_core::admit_stages_authorize::CertificateInput;
+use atago_core::capability_check::{check_certificate, validate_capability_cert_for_issuance};
+use atago_core::clock_drift_check::check_clock_drift;
 use atago_core::constants::{
-    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_CAPABILITY_CERT_BYTES, MLDSA65_PUBKEY_LEN, UUID_LEN,
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_CAPABILITY_CERT_BYTES, MLDSA65_PUBKEY_LEN,
+    RELEASE_QUARANTINE_ACTION, UUID_LEN,
 };
 use atago_core::error::DomainError;
+use atago_core::ids::{ActorId, EventId};
 use atago_core::mldsa_signature::validate_mldsa65_enrollment_key;
+use atago_core::quarantine_release::{
+    verify_quarantine_release_signature, QuarantineReleaseCommand,
+};
 use atago_core::signature::{validate_ed25519_enrollment_key, verify_ed25519};
 use openssl::rand::rand_bytes;
 
@@ -351,4 +360,134 @@ pub fn verify_lane_b_login_signatures(
     verify_ed25519(actor_pub, &preimage, &req.sig_actor_ed25519)
         .map_err(|_| ServerError::LaneBAuthFailed)?;
     Ok(())
+}
+
+/// Maximum number of event IDs allowed in a single `POST /v1/b/quarantine/release` command (ADR-0127).
+pub const MAX_QUARANTINE_RELEASE_EVENT_IDS: usize = 64;
+
+/// Validated `POST /v1/b/quarantine/release` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineReleaseRequest {
+    pub release_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub issued_at_us: i64,
+    pub event_ids: Vec<[u8; UUID_LEN]>,
+    pub owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+}
+
+/// Per-item status inside `QuarantineReleaseReply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineReleaseItemReply {
+    pub ord: i32,
+    pub event_id: [u8; UUID_LEN],
+    pub status: String,
+    pub reject_code: Option<String>,
+}
+
+/// Reply for `POST /v1/b/quarantine/release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineReleaseReply {
+    pub tenant_id: [u8; UUID_LEN],
+    pub release_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub status: String,
+    pub auth_error: Option<String>,
+    pub enqueued_at_us: i64,
+    pub items: Vec<QuarantineReleaseItemReply>,
+    pub server_now_micros: i64,
+}
+
+/// Validates wire field lengths, uniqueness, and bounds on `POST /v1/b/quarantine/release`.
+pub fn build_quarantine_release_request(
+    release_id: &[u8],
+    actor_id: &[u8],
+    issued_at_us: i64,
+    event_ids_packed: &[u8],
+    owner_sig_ed25519: &[u8],
+) -> Result<QuarantineReleaseRequest, ServerError> {
+    let release_fixed =
+        <[u8; UUID_LEN]>::try_from(release_id).map_err(|_| ServerError::InvalidFieldLength {
+            field: "release_id",
+        })?;
+    let actor_fixed = <[u8; UUID_LEN]>::try_from(actor_id)
+        .map_err(|_| ServerError::InvalidFieldLength { field: "actor_id" })?;
+    let sig_fixed = <[u8; ED25519_SIG_LEN]>::try_from(owner_sig_ed25519).map_err(|_| {
+        ServerError::InvalidFieldLength {
+            field: "owner_sig_ed25519",
+        }
+    })?;
+    if issued_at_us < 0 {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let (chunks, rem) = event_ids_packed.as_chunks::<UUID_LEN>();
+    if !rem.is_empty() {
+        return Err(ServerError::InvalidFieldLength { field: "event_ids" });
+    }
+    if chunks.is_empty() || chunks.len() > MAX_QUARANTINE_RELEASE_EVENT_IDS {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let mut seen = BTreeSet::new();
+    let mut event_ids = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        if !seen.insert(*chunk) {
+            return Err(ServerError::InvalidQuarantineRelease);
+        }
+        event_ids.push(*chunk);
+    }
+    Ok(QuarantineReleaseRequest {
+        release_id: release_fixed,
+        actor_id: actor_fixed,
+        issued_at_us,
+        event_ids,
+        owner_sig_ed25519: sig_fixed,
+    })
+}
+
+/// Verifies clock drift, capability certificate (`release_quarantine`), and strict Ed25519 signature
+/// over `ATAGO_QUARANTINE_RELEASE_V1:` before enqueuing a quarantine release command (ADR-0127).
+pub fn verify_quarantine_release_request(
+    req: &QuarantineReleaseRequest,
+    tenant_id: &[u8; UUID_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    actor_pub: &[u8; ED25519_PUBKEY_LEN],
+    certs: &[(&[u8], &[u8; ED25519_SIG_LEN])],
+    clock_now_micros: i64,
+) -> Result<(), ServerError> {
+    if check_clock_drift(req.issued_at_us, clock_now_micros).is_err() {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let has_cert = certs.iter().any(|&(cert_cbor, owner_sig)| {
+        check_certificate(
+            CertificateInput {
+                bytes: cert_cbor,
+                owner_sig,
+                revoked: false,
+            },
+            owner_pub,
+            tenant_id,
+            &req.actor_id,
+            RELEASE_QUARANTINE_ACTION,
+            req.issued_at_us,
+        )
+        .is_ok()
+    });
+    if !has_cert {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let actor_id = ActorId::from_bytes(req.actor_id);
+    let event_ids: Vec<EventId> = req
+        .event_ids
+        .iter()
+        .copied()
+        .map(EventId::from_bytes)
+        .collect();
+    let cmd = QuarantineReleaseCommand {
+        tenant_id,
+        release_id: &req.release_id,
+        actor_id: &actor_id,
+        issued_at_micros: req.issued_at_us,
+        event_ids: &event_ids,
+    };
+    verify_quarantine_release_signature(&cmd, actor_pub, &req.owner_sig_ed25519)
+        .map_err(|_| ServerError::InvalidQuarantineRelease)
 }

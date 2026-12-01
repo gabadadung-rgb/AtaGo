@@ -3,15 +3,19 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use postgres::config::SslMode;
 use postgres::{Client, NoTls};
 
 use crate::batch_ports::SystemClock;
+use crate::constants::POLL_INTERVAL_MS;
+use crate::error::WorkerError;
 use crate::file_owner_keys::FileOwnerKeys;
 use crate::openbao_seal_signer::OpenBaoSealSigner;
 use crate::pending_alarm::PendingAlarmTracker;
-use crate::process_batch::{process_batch, BatchDeps};
+use crate::process_batch::{process_batch, BatchDeps, BatchReport};
+use crate::quarantine_release::{process_quarantine_release_queue, QueueReleaseReport};
 use crate::reject_log::WriterRejectLog;
 use crate::round_log::RoundLogger;
 use crate::signer::SealSigner;
@@ -490,6 +494,26 @@ pub fn execute_worker<W: Write, L: Write>(
     .map_err(BinaryError::LoopStopped)
 }
 
+fn run_tenant_round(
+    client: &mut Client,
+    session: &crate::session::WorkerSession,
+    worker_id: &str,
+    deps: &BatchDeps<'_>,
+    config: &WorkerConfig,
+    qrelease_logs: &mut Vec<([u8; 16], QueueReleaseReport)>,
+) -> Result<BatchReport, WorkerError> {
+    let tenant_deps = BatchDeps {
+        offline_policy: config.offline_policy_for(&session.tenant_id),
+        ..*deps
+    };
+    let batch = process_batch(client, session, worker_id, &tenant_deps)?;
+    let qrelease = process_quarantine_release_queue(client, session, worker_id, &tenant_deps)?;
+    if qrelease.claimed > 0 || !qrelease.outcomes.is_empty() {
+        qrelease_logs.push((session.tenant_id, qrelease));
+    }
+    Ok(batch)
+}
+
 fn run_mode<W: Write>(
     runner: &mut TenantLoopRunner,
     client: &mut Client,
@@ -498,18 +522,34 @@ fn run_mode<W: Write>(
     mode: &RunMode,
     round_logger: &mut RoundLogger<W>,
 ) -> Result<(), LoopStopError> {
-    let mut run_one = |session: &crate::session::WorkerSession, worker_id: &str| {
-        let tenant_deps = BatchDeps {
-            offline_policy: config.offline_policy_for(&session.tenant_id),
-            ..*deps
-        };
-        process_batch(client, session, worker_id, &tenant_deps)
-    };
     match mode {
-        RunMode::Once => round_logger.log_once_outcome(runner.run_once(&mut run_one)),
-        RunMode::Polling => {
-            Err(runner.run_polling_loop(&mut run_one, |round| round_logger.log_round(round)))
+        RunMode::Once => {
+            let mut qrelease_logs = Vec::new();
+            let outcome = runner.run_once(|session, worker_id| {
+                run_tenant_round(client, session, worker_id, deps, config, &mut qrelease_logs)
+            });
+            let log_res = round_logger.log_once_outcome(outcome);
+            if !matches!(log_res, Err(LoopStopError::RoundLogFailed { .. })) {
+                for (tenant_id, report) in qrelease_logs {
+                    round_logger.log_quarantine_releases(&tenant_id, &report)?;
+                }
+            }
+            log_res
         }
+        RunMode::Polling => loop {
+            let mut qrelease_logs = Vec::new();
+            let round = runner.run_round(|session, worker_id| {
+                run_tenant_round(client, session, worker_id, deps, config, &mut qrelease_logs)
+            })?;
+            round_logger.log_round(&round)?;
+            for (tenant_id, report) in qrelease_logs {
+                round_logger.log_quarantine_releases(&tenant_id, &report)?;
+            }
+            if runner.active_tenants().is_empty() {
+                return Err(LoopStopError::AllTenantsEvicted { last_round: round });
+            }
+            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        },
     }
 }
 

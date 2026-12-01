@@ -1180,3 +1180,381 @@ fn adr0117_revoked_cert_blocks_release_command_and_suspended_cashier_fails_reval
     assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xED)?, 0);
     Ok(())
 }
+
+mod adr0127_queue_and_forbidden_tests {
+    use super::*;
+    use atago_admit::quarantine_release::{
+        process_quarantine_release_queue, QueueReleaseOutcomeReport, QueueRequestStatus,
+    };
+    use atago_core::type_registry::{JournalPolicy, TimePolicy};
+
+    const EVENT_FORBIDDEN_QR: &str = "catalog_item_qr";
+
+    fn hex_str(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    fn qr_registry() -> Result<TypeRegistry, Box<dyn std::error::Error>> {
+        let mut reg = TypeRegistry::new();
+        reg.register_with_all_policies(
+            EVENT_SALE,
+            &[1],
+            StepUpPolicy::NotRequired,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
+        reg.register_with_all_policies(
+            EVENT_FORBIDDEN_QR,
+            &[1],
+            StepUpPolicy::NotRequired,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Forbidden,
+        )?;
+        Ok(reg)
+    }
+
+    fn deps_for<'a>(
+        keys: &'a dyn TrustedOwnerKeys,
+        reg: &'a TypeRegistry,
+        clock: &'a FixedClock,
+        signer: &'a TestSigner,
+    ) -> BatchDeps<'a> {
+        BatchDeps {
+            owner_keys: keys,
+            signer,
+            registry: reg,
+            clock,
+            log: &DiscardLog,
+            offline_policy: OfflinePolicy::default(),
+            max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+            stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+                max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+            },
+        }
+    }
+
+    fn insert_forbidden_quarantine(
+        admin: &mut Client,
+        f: &TenantFixture,
+        dev: &DeviceKeys,
+        ev_id: [u8; 16],
+        prev: &Hash32,
+        occurred_at_us: i64,
+    ) -> Result<Hash32, Box<dyn std::error::Error>> {
+        let body = encode(&CborValue::Map(vec![(
+            KEY_ACTOR_ID,
+            CborValue::Bytes(&f.actor_id),
+        )]))?;
+        let payload = encode_validated_payload(
+            MIN_SCHEMA_VERSION,
+            EVENT_FORBIDDEN_QR,
+            &body,
+            &ActorId::from_bytes(f.actor_id),
+        )?;
+        let pre = device_preimage(
+            &DeviceId::from_bytes(dev.id),
+            &EventId::from_bytes(ev_id),
+            prev,
+            occurred_at_us,
+            &payload,
+        );
+        let mut ent = FixedEntropy([0x33; MLDSA65_RND_LEN]);
+        let sig_mldsa = dev.mldsa.sign_device_preimage_mldsa65(&pre, &mut ent)?;
+        let inbox = InboxRow {
+            tenant_id: f.tenant_id,
+            event_id: ev_id,
+            device_id: dev.id,
+            prev_hash: *prev.as_bytes(),
+            occurred_at_us,
+            payload,
+            sig_ed25519: dev.ed_key.sign(&pre).to_bytes(),
+            sig_mldsa65: sig_mldsa.to_vec(),
+            sig_actor_ed25519: f.actor_key.sign(&pre).to_bytes(),
+            approver_actor_id: None,
+            sig_approver_ed25519: None,
+        };
+        insert_inbox(admin, &inbox, T0_US + 1)?;
+        Ok(next_device_head(&pre)?)
+    }
+
+    fn enqueue_db_release(
+        admin: &mut Client,
+        f: &TenantFixture,
+        release_id: [u8; 16],
+        issued_at_us: i64,
+        event_ids: &[[u8; 16]],
+    ) -> TestResult {
+        let eids: Vec<EventId> = event_ids.iter().copied().map(EventId::from_bytes).collect();
+        let aid = ActorId::from_bytes(f.actor_id);
+        let cmd = QuarantineReleaseCommand {
+            tenant_id: &f.tenant_id,
+            release_id: &release_id,
+            actor_id: &aid,
+            issued_at_micros: issued_at_us,
+            event_ids: &eids,
+        };
+        let sig = f
+            .actor_key
+            .sign(&quarantine_release_preimage(&cmd)?)
+            .to_bytes();
+        let (tb, rb, ab, sb): (&[u8], &[u8], &[u8], &[u8]) =
+            (&f.tenant_id, &release_id, &f.actor_id, &sig);
+        let hex_ids: Vec<String> = event_ids.iter().map(|e| hex_str(e)).collect();
+        admin.execute(
+            "INSERT INTO atago.lane_b_quarantine_release_requests (
+                tenant_id, release_id, actor_id, issued_at_us, event_ids, owner_sig_ed25519, status
+             ) VALUES (
+                encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+                encode($3::bytea, 'hex')::uuid, $4, $5::text[]::uuid[], $6, 'PENDING')",
+            &[&tb, &rb, &ab, &issued_at_us, &hex_ids, &sb],
+        )?;
+        admin.execute(
+            "INSERT INTO atago.lane_b_quarantine_release_items (
+                tenant_id, release_id, ord, event_id, status
+             )
+             SELECT encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+                    (u.pos - 1)::integer, u.ev, 'PENDING'
+             FROM unnest($3::text[]::uuid[]) WITH ORDINALITY AS u(ev, pos)",
+            &[&tb, &rb, &hex_ids],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+    fn quarantine_release_allows_forbidden_journal_policy_with_zero_rows() -> TestResult {
+        let mut admin = connect_superuser()?;
+        let f = setup_tenant(&mut admin, 0xF1)?;
+        let cap_cert = CborValue::Map(vec![
+            ("schema", CborValue::Uint(1)),
+            ("tenant_id", CborValue::Bytes(&f.tenant_id)),
+            ("actor_id", CborValue::Bytes(&f.actor_id)),
+            (
+                "actions",
+                CborValue::TextList(vec![EVENT_FORBIDDEN_QR, RELEASE_QUARANTINE_ACTION]),
+            ),
+            (
+                "not_before",
+                CborValue::Uint(u64::try_from(T0_US - 100 * HOUR_US)?),
+            ),
+            (
+                "not_after",
+                CborValue::Uint(u64::try_from(T0_US + 500 * HOUR_US)?),
+            ),
+        ]);
+        let cert_cbor = encode(&cap_cert)?;
+        let owner_sk = SigningKey::from_bytes(&[0x10_u8.wrapping_add(0xF1); 32]);
+        let mut pre = Vec::with_capacity(CAP_CERT_PREFIX.len() + cert_cbor.len());
+        pre.extend_from_slice(CAP_CERT_PREFIX);
+        pre.extend_from_slice(&cert_cbor);
+        let cert_sig = owner_sk.sign(&pre).to_bytes();
+        let cert2 = id(0xCC, 0xF1, 0, 2);
+        let tb: &[u8] = &f.tenant_id;
+        let cb: &[u8] = &cert2;
+        let ab: &[u8] = &f.actor_id;
+        let ccb: &[u8] = &cert_cbor;
+        let csb: &[u8] = &cert_sig;
+        admin.execute(
+            "INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519, issued_at)
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, $4, $5, now())",
+            &[&tb, &cb, &ab, &ccb, &csb],
+        )?;
+
+        let dev = DeviceKeys::new(0xF1, 1)?;
+        register_device(&mut admin, &f.tenant_id, &dev)?;
+        let ev_forb = id(0xEF, 0xF1, 0, 1);
+        let _ = insert_forbidden_quarantine(
+            &mut admin,
+            &f,
+            &dev,
+            ev_forb,
+            &Hash32::ZERO,
+            T0_US - 48 * HOUR_US,
+        )?;
+
+        let reg = qr_registry()?;
+        let keys = owner_keys_for(&f);
+        let clock = FixedClock(Cell::new(T0_US));
+        let signer = TestSigner::new();
+        let deps = deps_for(&keys, &reg, &clock, &signer);
+        let mut worker = connect_worker()?;
+
+        let b = process_batch(&mut worker, &f.session, "w-forb", &deps)?;
+        assert_eq!(b.claimed, 1);
+        assert!(matches!(
+            b.events.first().map(|e| &e.result),
+            Some(EventResult::Done {
+                completion: Completion::Quarantined,
+                ..
+            })
+        ));
+
+        let req = sign_release(&f, 1, T0_US + 1, vec![ev_forb])?;
+        let rep = process_quarantine_release(&mut worker, &f.session, &deps, &req)?
+            .map_err(|e| format!("unexpected auth err: {e:?}"))?;
+        assert!(matches!(
+            rep.results.first().map(|r| &r.outcome),
+            Some(EventReleaseOutcome::Released { .. })
+        ));
+
+        let jp: String = admin
+            .query_one(
+                "SELECT journal_policy FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+                &[&tb, &ev_forb.as_slice()],
+            )?
+            .get(0);
+        assert_eq!(jp, "FORBIDDEN");
+        assert_eq!(count_rows(&mut admin, "ledger_entries", 0xF1)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+    fn queue_worker_splits_20_item_release_across_two_rounds_16_plus_4() -> TestResult {
+        let mut admin = connect_superuser()?;
+        let f = setup_tenant(&mut admin, 0xF2)?;
+        let dev = DeviceKeys::new(0xF2, 1)?;
+        register_device(&mut admin, &f.tenant_id, &dev)?;
+
+        let mut prev = [0u8; 32];
+        let mut ev_ids = Vec::with_capacity(20);
+        for i in 1u8..=20 {
+            let (row, head) =
+                signed_sale(&f, &dev, i, prev, T0_US - 48 * HOUR_US + i64::from(i), None)?;
+            insert_inbox(&mut admin, &row, T0_US + i64::from(i))?;
+            prev = *head.as_bytes();
+            ev_ids.push(row.event_id);
+        }
+
+        let reg = qr_registry()?;
+        let keys = owner_keys_for(&f);
+        let clock = FixedClock(Cell::new(T0_US));
+        let signer = TestSigner::new();
+        let deps = deps_for(&keys, &reg, &clock, &signer);
+        let mut worker = connect_worker()?;
+
+        let b = process_batch(&mut worker, &f.session, "w-q20", &deps)?;
+        assert_eq!(b.claimed, 20);
+        assert_eq!(count_rows(&mut admin, "quarantined_deltas", 0xF2)?, 20);
+
+        let rel_id = id(0x99, 0xF2, 0, 1);
+        enqueue_db_release(&mut admin, &f, rel_id, T0_US + 100, &ev_ids)?;
+
+        // Round 1: releases 16, defers 4 -> request stays PENDING
+        let r1 = process_quarantine_release_queue(&mut worker, &f.session, "w-q20", &deps)?;
+        assert_eq!(r1.claimed, 1);
+        match r1.outcomes.first() {
+            Some(QueueReleaseOutcomeReport::Processed {
+                final_status: QueueRequestStatus::Pending,
+                results,
+                ..
+            }) => {
+                assert_eq!(results.len(), 20);
+                let released_cnt = results
+                    .iter()
+                    .filter(|r| matches!(r.outcome, EventReleaseOutcome::Released { .. }))
+                    .count();
+                let deferred_cnt = results
+                    .iter()
+                    .filter(|r| matches!(r.outcome, EventReleaseOutcome::DeferredLimitExceeded))
+                    .count();
+                assert_eq!(released_cnt, 16);
+                assert_eq!(deferred_cnt, 4);
+            }
+            other => return Err(format!("unexpected r1 outcome: {other:?}").into()),
+        }
+        assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xF2)?, 16);
+
+        // Round 2: processes remaining 4 pending items -> request becomes COMPLETED
+        let r2 = process_quarantine_release_queue(&mut worker, &f.session, "w-q20", &deps)?;
+        assert_eq!(r2.claimed, 1);
+        match r2.outcomes.first() {
+            Some(QueueReleaseOutcomeReport::Processed {
+                final_status: QueueRequestStatus::Completed,
+                results,
+                ..
+            }) => {
+                assert_eq!(results.len(), 4);
+                assert!(results
+                    .iter()
+                    .all(|r| matches!(r.outcome, EventReleaseOutcome::Released { .. })));
+            }
+            other => return Err(format!("unexpected r2 outcome: {other:?}").into()),
+        }
+        assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xF2)?, 20);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+    fn queue_worker_skips_frozen_tenant_and_releases_claim_on_missing_owner_key() -> TestResult {
+        let mut admin = connect_superuser()?;
+        let f = setup_tenant(&mut admin, 0xF3)?;
+        let dev = DeviceKeys::new(0xF3, 1)?;
+        register_device(&mut admin, &f.tenant_id, &dev)?;
+
+        let (row, _) = signed_sale(&f, &dev, 1, [0; 32], T0_US - 48 * HOUR_US, None)?;
+        insert_inbox(&mut admin, &row, T0_US + 1)?;
+
+        let reg = qr_registry()?;
+        let keys = owner_keys_for(&f);
+        let clock = FixedClock(Cell::new(T0_US));
+        let signer = TestSigner::new();
+        let deps = deps_for(&keys, &reg, &clock, &signer);
+        let mut worker = connect_worker()?;
+
+        let b = process_batch(&mut worker, &f.session, "w-qf", &deps)?;
+        assert_eq!(b.claimed, 1);
+        assert!(matches!(
+            b.events.first().map(|e| &e.result),
+            Some(EventResult::Done {
+                completion: Completion::Quarantined,
+                ..
+            })
+        ));
+
+        let rel_id = id(0x99, 0xF3, 0, 1);
+        enqueue_db_release(&mut admin, &f, rel_id, T0_US + 100, &[row.event_id])?;
+
+        // 1. Frozen tenant -> 0 claimed
+        let tb: &[u8] = &f.tenant_id;
+        admin.execute(
+            "UPDATE atago.tenants SET lane_b_frozen_at = now() WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tb],
+        )?;
+        let r_frz = process_quarantine_release_queue(&mut worker, &f.session, "w-qf", &deps)?;
+        assert_eq!(r_frz.claimed, 0);
+
+        // 2. Unfreeze, but OwnerKeyUnavailable -> claim released back to PENDING
+        admin.execute(
+            "UPDATE atago.tenants SET lane_b_frozen_at = NULL WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tb],
+        )?;
+        let empty_keys = MapOwnerKeys(BTreeMap::new());
+        let deps_nokey = deps_for(&empty_keys, &reg, &clock, &signer);
+        let r_nokey =
+            process_quarantine_release_queue(&mut worker, &f.session, "w-qf", &deps_nokey)?;
+        assert_eq!(r_nokey.claimed, 1);
+        assert!(matches!(
+            r_nokey.outcomes.first(),
+            Some(QueueReleaseOutcomeReport::ClaimReleasedTransient { .. })
+        ));
+
+        // 3. Real owner key available -> claim succeeds and completes!
+        let r_ok = process_quarantine_release_queue(&mut worker, &f.session, "w-qf", &deps)?;
+        assert_eq!(r_ok.claimed, 1);
+        assert!(matches!(
+            r_ok.outcomes.first(),
+            Some(QueueReleaseOutcomeReport::Processed {
+                final_status: QueueRequestStatus::Completed,
+                ..
+            })
+        ));
+        Ok(())
+    }
+}

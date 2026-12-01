@@ -14,19 +14,20 @@ use crate::http_transport::{
     MEDIA_TYPE_CBOR,
 };
 use crate::lane_b_ops::{
-    enroll_actor, enroll_device, issue_capability_cert, issue_lane_b_challenge,
-    login_lane_b_session, revoke_actor, revoke_capability_cert, revoke_device,
-    revoke_lane_b_session,
+    enqueue_quarantine_release, enroll_actor, enroll_device, issue_capability_cert,
+    issue_lane_b_challenge, login_lane_b_session, revoke_actor, revoke_capability_cert,
+    revoke_device, revoke_lane_b_session,
 };
 use crate::lane_b_protocol::verify_cert_issuance;
 use crate::lane_b_session::{AuthDbConnector, LaneBSession, VerifiedLaneBTx};
 use crate::lane_b_wire::{
     decode_enroll_actor_request, decode_enroll_device_request, decode_issue_cert_request,
     decode_lane_b_challenge_request, decode_lane_b_login_request,
-    decode_lane_b_revoke_session_request, decode_revoke_actor_request, decode_revoke_cert_request,
-    decode_revoke_device_request, encode_enroll_actor_reply, encode_enroll_device_reply,
-    encode_issue_cert_reply, encode_lane_b_challenge_reply, encode_lane_b_login_reply,
-    encode_lane_b_revoke_session_reply, encode_revoke_actor_reply, encode_revoke_cert_reply,
+    decode_lane_b_revoke_session_request, decode_quarantine_release_request,
+    decode_revoke_actor_request, decode_revoke_cert_request, decode_revoke_device_request,
+    encode_enroll_actor_reply, encode_enroll_device_reply, encode_issue_cert_reply,
+    encode_lane_b_challenge_reply, encode_lane_b_login_reply, encode_lane_b_revoke_session_reply,
+    encode_quarantine_release_reply, encode_revoke_actor_reply, encode_revoke_cert_reply,
     encode_revoke_device_reply,
 };
 
@@ -312,6 +313,30 @@ pub(crate) async fn handle_lane_b_cert_revoke<C: ApiDbConnector>(
     run_lane_b_blocking(auth, session, move |tx| {
         let reply = revoke_capability_cert(tx, &req)?;
         encode_revoke_cert_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_quarantine_release<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_quarantine_release_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    let owner_keys = Arc::clone(&state.owner_keys);
+    run_lane_b_blocking(auth, session, move |tx| {
+        let owner_pub = owner_keys
+            .owner_pub(&tx.tenant_id())?
+            .ok_or(ServerError::OwnerKeyUnavailable)?;
+        let reply = enqueue_quarantine_release(tx, &owner_pub, &req)?;
+        encode_quarantine_release_reply(&reply)
     })
     .await
 }

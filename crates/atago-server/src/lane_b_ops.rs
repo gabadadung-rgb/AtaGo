@@ -2,15 +2,16 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use atago_core::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
+use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, UUID_LEN};
 use postgres::{Row, Transaction};
 
 use crate::api_error::{map_lane_b_pg_error, ServerError};
 use crate::lane_b_protocol::{
     generate_challenge_bytes, generate_csprng_uuid_v4, verify_lane_b_login_signatures,
-    EnrollActorReply, EnrollActorRequest, EnrollDeviceReply, EnrollDeviceRequest,
-    IssueCapCertReply, IssueCapCertRequest, LaneBChallengeReply, LaneBChallengeRequest,
-    LaneBLoginReply, LaneBLoginRequest, LaneBRevokeSessionReply, RevokeActorReply,
+    verify_quarantine_release_request, EnrollActorReply, EnrollActorRequest, EnrollDeviceReply,
+    EnrollDeviceRequest, IssueCapCertReply, IssueCapCertRequest, LaneBChallengeReply,
+    LaneBChallengeRequest, LaneBLoginReply, LaneBLoginRequest, LaneBRevokeSessionReply,
+    QuarantineReleaseItemReply, QuarantineReleaseReply, QuarantineReleaseRequest, RevokeActorReply,
     RevokeActorRequest, RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply,
     RevokeDeviceRequest, LANE_B_CHALLENGE_LEN, LANE_B_CHALLENGE_TTL_SECS, LANE_B_LOCKOUT_SECS,
     LANE_B_MAX_LOGIN_ATTEMPTS, LANE_B_SESSION_TTL_SECS,
@@ -447,6 +448,141 @@ pub fn revoke_lane_b_session(
         device_id: uuid_col(&row, 2)?,
         actor_id: uuid_col(&row, 3)?,
         revoked_at_us: micros_col(&row, 4)?,
+        server_now_micros: read_server_now_micros(tx)?,
+    })
+}
+
+const ACTIVE_ACTOR_STATUS: &str = "ACTIVE";
+
+fn hex_uuid16(bytes: &[u8; UUID_LEN]) -> String {
+    let mut out = String::with_capacity(UUID_LEN * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Verifies `req` against active actor material and non-revoked capability certificates,
+/// then idempotently enqueues the quarantine release request into PostgreSQL (ADR-0127).
+pub fn enqueue_quarantine_release(
+    tx: &mut VerifiedLaneBTx<'_>,
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    req: &QuarantineReleaseRequest,
+) -> Result<QuarantineReleaseReply, ServerError> {
+    let tenant_id = tx.tenant_id();
+    if req.actor_id != tx.actor_id() {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let clock_now_micros = read_server_now_micros(tx)?;
+
+    let tenant_bytes: &[u8] = &tenant_id;
+    let actor_bytes: &[u8] = &req.actor_id;
+    let material_rows = tx
+        .transaction()
+        .query(
+            "SELECT actor_status, actor_ed25519_pub, cert_cbor, owner_sig_ed25519              FROM atago.lane_b_read_actor_release_material(                 encode($1::bytea, 'hex')::uuid,                  encode($2::bytea, 'hex')::uuid)",
+            &[&tenant_bytes, &actor_bytes],
+        )
+        .map_err(|e| map_lane_b_pg_error(&e))?;
+
+    let first_material = material_rows
+        .first()
+        .ok_or(ServerError::InvalidQuarantineRelease)?;
+    let actor_status = text_col(first_material, 0)?;
+    if actor_status != ACTIVE_ACTOR_STATUS {
+        return Err(ServerError::InvalidQuarantineRelease);
+    }
+    let actor_pub_raw: Vec<u8> = first_material
+        .try_get(1)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+    let actor_pub = <[u8; ED25519_PUBKEY_LEN]>::try_from(actor_pub_raw)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+
+    let mut cert_pairs: Vec<(Vec<u8>, [u8; ED25519_SIG_LEN])> =
+        Vec::with_capacity(material_rows.len());
+    for row in &material_rows {
+        let cert_cbor_opt: Option<Vec<u8>> = row
+            .try_get(2)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        let cert_sig_opt: Option<Vec<u8>> = row
+            .try_get(3)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        match (cert_cbor_opt, cert_sig_opt) {
+            (Some(cbor), Some(sig_raw)) => {
+                let sig = <[u8; ED25519_SIG_LEN]>::try_from(sig_raw)
+                    .map_err(|_| ServerError::InvalidDatabaseValue)?;
+                cert_pairs.push((cbor, sig));
+            }
+            (None, None) => {}
+            _ => return Err(ServerError::InvalidDatabaseValue),
+        }
+    }
+    let cert_refs: Vec<(&[u8], &[u8; ED25519_SIG_LEN])> = cert_pairs
+        .iter()
+        .map(|(cbor, sig)| (cbor.as_slice(), sig))
+        .collect();
+
+    verify_quarantine_release_request(
+        req,
+        &tenant_id,
+        owner_pub,
+        &actor_pub,
+        &cert_refs,
+        clock_now_micros,
+    )?;
+
+    let release_bytes: &[u8] = &req.release_id;
+    let sig_bytes: &[u8] = &req.owner_sig_ed25519;
+    let event_hexes: Vec<String> = req.event_ids.iter().map(hex_uuid16).collect();
+    let rows = tx
+        .transaction()
+        .query(
+            "SELECT request_status, auth_error, enqueued_at, item_ord,                     uuid_send(item_event_id), item_status, item_reject_code              FROM atago.lane_b_enqueue_quarantine_release(                 encode($1::bytea, 'hex')::uuid,                  encode($2::bytea, 'hex')::uuid,                  encode($3::bytea, 'hex')::uuid,                  $4::bigint,                  $5::text[]::uuid[],                  $6::bytea)",
+            &[
+                &tenant_bytes,
+                &release_bytes,
+                &actor_bytes,
+                &req.issued_at_us,
+                &event_hexes,
+                &sig_bytes,
+            ],
+        )
+        .map_err(|e| map_lane_b_pg_error(&e))?;
+
+    let head = rows.first().ok_or(ServerError::InvalidDatabaseValue)?;
+    let status = text_col(head, 0)?;
+    let auth_error: Option<String> = head
+        .try_get(1)
+        .map_err(|_| ServerError::InvalidDatabaseValue)?;
+    let enqueued_at_us = micros_col(head, 2)?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let ord: i32 = row
+            .try_get(3)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        let event_id = uuid_col(row, 4)?;
+        let item_status = text_col(row, 5)?;
+        let reject_code: Option<String> = row
+            .try_get(6)
+            .map_err(|_| ServerError::InvalidDatabaseValue)?;
+        items.push(QuarantineReleaseItemReply {
+            ord,
+            event_id,
+            status: item_status,
+            reject_code,
+        });
+    }
+
+    Ok(QuarantineReleaseReply {
+        tenant_id,
+        release_id: req.release_id,
+        actor_id: req.actor_id,
+        status,
+        auth_error,
+        enqueued_at_us,
+        items,
         server_now_micros: read_server_now_micros(tx)?,
     })
 }

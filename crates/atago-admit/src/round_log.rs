@@ -8,6 +8,10 @@ use crate::error::WorkerError;
 use crate::pending_alarm::{AlarmState, AlarmTransition, PendingAlarmTracker};
 use crate::process_batch::{BatchReport, EventReport};
 use crate::process_event::{EventResult, PendingEventReport, PendingResult, StuckReason};
+use crate::quarantine_release::{
+    EventReleaseOutcome, QueueReleaseOutcomeReport, QueueReleaseReport, QueueRequestStatus,
+    ReleaseAuthError,
+};
 use crate::reject_log::hex16;
 use crate::stuck_alarm::{StuckAlarmState, StuckAlarmTracker, StuckAlarmTransition};
 use crate::tenant_loop::{LoopStopError, RoundReport, TenantEviction};
@@ -21,6 +25,11 @@ const KEY_PENDING_ALARM: &str = "PENDING_ALARM";
 const KEY_PENDING_ALARM_ERROR: &str = "PENDING_ALARM_ERROR";
 const KEY_STUCK_ALARM: &str = "STUCK_ALARM";
 const KEY_STUCK_ALARM_ERROR: &str = "STUCK_ALARM_ERROR";
+const KEY_QRELEASE: &str = "QRELEASE";
+const KEY_QRELEASE_ITEM: &str = "QRELEASE_ITEM";
+const KEY_QRELEASE_AUTH_REJECTED: &str = "QRELEASE_AUTH_REJECTED";
+const KEY_QRELEASE_DEFERRED: &str = "QRELEASE_DEFERRED";
+const KEY_QRELEASE_ERROR: &str = "QRELEASE_ERROR";
 const STATE_ALARM: &str = "alarm";
 const STATE_NORMAL: &str = "normal";
 const SOURCE_EVENT: &str = "event";
@@ -146,6 +155,29 @@ impl<W: Write> RoundLogger<W> {
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// Writes `QRELEASE` lines for one tenant's quarantine release queue pass, flushing per line.
+    /// Quiet queue passes (0 claimed) emit no lines.
+    pub fn log_quarantine_releases(
+        &mut self,
+        tenant_id: &[u8; 16],
+        report: &QueueReleaseReport,
+    ) -> Result<(), RoundLogError> {
+        for line in format_quarantine_release_lines(tenant_id, report) {
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a non-empty error line when draining a tenant's quarantine release queue fails.
+    pub fn log_quarantine_release_error(
+        &mut self,
+        tenant_id: &[u8; 16],
+        error: &WorkerError,
+    ) -> Result<(), RoundLogError> {
+        let line = format_quarantine_release_error_line(tenant_id, error);
+        write_line_flushed(&mut self.out, &line)
     }
 }
 
@@ -379,4 +411,164 @@ fn database_other_code(sqlstate: &str) -> String {
 
 fn is_sqlstate_byte(byte: u8) -> bool {
     byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+/// Formats `QRELEASE` log lines for one tenant's quarantine release queue pass.
+/// Empty when nothing was claimed or processed. IDs and stable reason names only.
+pub fn format_quarantine_release_lines(
+    tenant_id: &[u8; 16],
+    report: &QueueReleaseReport,
+) -> Vec<String> {
+    if report.claimed == 0 && report.outcomes.is_empty() {
+        return Vec::new();
+    }
+    let tenant = hex16(tenant_id);
+    let mut out = vec![format!(
+        "{KEY_QRELEASE} tenant={tenant} claimed={} outcomes={}",
+        report.claimed,
+        report.outcomes.len()
+    )];
+    for outcome in &report.outcomes {
+        match outcome {
+            QueueReleaseOutcomeReport::Processed {
+                release_id,
+                final_status,
+                results,
+            } => {
+                let mut released = 0usize;
+                let mut already_applied = 0usize;
+                let mut deferred = 0usize;
+                let mut rejected = 0usize;
+                for r in results {
+                    match r.outcome {
+                        EventReleaseOutcome::Released { .. } => released += 1,
+                        EventReleaseOutcome::AlreadyApplied => already_applied += 1,
+                        EventReleaseOutcome::DeferredLimitExceeded => deferred += 1,
+                        _ => rejected += 1,
+                    }
+                }
+                out.push(format!(
+                    "{KEY_QRELEASE_ITEM} tenant={tenant} release={} status={} items={} released={released} already_applied={already_applied} deferred={deferred} rejected={rejected}",
+                    hex16(release_id),
+                    queue_request_status_label(*final_status),
+                    results.len()
+                ));
+                for r in results {
+                    if let EventReleaseOutcome::Released {
+                        replayed_pending,
+                        reprocess_error,
+                    } = &r.outcome
+                    {
+                        for pending in replayed_pending {
+                            push_pending_lines(&mut out, &tenant, pending);
+                        }
+                        if let Some(err) = reprocess_error {
+                            out.push(reprocess_error_line(
+                                &tenant,
+                                &r.event_id,
+                                &worker_error_code(err),
+                            ));
+                        }
+                    }
+                }
+            }
+            QueueReleaseOutcomeReport::AuthRejected {
+                release_id,
+                error,
+                final_status,
+            } => {
+                out.push(format!(
+                    "{KEY_QRELEASE_AUTH_REJECTED} tenant={tenant} release={} status={} reason={}",
+                    hex16(release_id),
+                    queue_request_status_label(*final_status),
+                    release_auth_error_log_code(error)
+                ));
+            }
+            QueueReleaseOutcomeReport::ClaimReleasedTransient { release_id, error } => {
+                out.push(format!(
+                    "{KEY_QRELEASE_DEFERRED} tenant={tenant} release={} reason={}",
+                    hex16(release_id),
+                    release_auth_error_log_code(error)
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Formats one line for a quarantine release queue failure (IDs and stable reason code only).
+pub fn format_quarantine_release_error_line(tenant_id: &[u8; 16], error: &WorkerError) -> String {
+    format!(
+        "{KEY_QRELEASE_ERROR} tenant={} reason={}",
+        hex16(tenant_id),
+        worker_error_code(error)
+    )
+}
+
+fn queue_request_status_label(status: QueueRequestStatus) -> &'static str {
+    match status {
+        QueueRequestStatus::Pending => "pending",
+        QueueRequestStatus::Completed => "completed",
+        QueueRequestStatus::Rejected => "rejected",
+    }
+}
+
+fn release_auth_error_log_code(error: &ReleaseAuthError) -> String {
+    match error {
+        ReleaseAuthError::EmptyEventList => "empty_event_list".to_owned(),
+        ReleaseAuthError::InvalidTimestamp => "invalid_timestamp".to_owned(),
+        ReleaseAuthError::FutureIssuedAt => "future_issued_at".to_owned(),
+        ReleaseAuthError::OwnerKeyUnavailable => "owner_key_unavailable".to_owned(),
+        ReleaseAuthError::MissingActorOrCert => "missing_actor_or_cert".to_owned(),
+        ReleaseAuthError::ForbiddenOrBadSignature => "forbidden_or_bad_signature".to_owned(),
+        ReleaseAuthError::Worker(w) => worker_error_code(w),
+    }
+}
+
+#[cfg(test)]
+mod qrelease_tests {
+    use super::*;
+    use crate::quarantine_release::EventReleaseReport;
+
+    #[test]
+    fn quiet_queue_release_report_emits_no_lines() {
+        let lines = format_quarantine_release_lines(&[0x11; 16], &QueueReleaseReport::default());
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn active_queue_release_report_emits_ids_and_codes() {
+        let report = QueueReleaseReport {
+            claimed: 2,
+            outcomes: vec![
+                QueueReleaseOutcomeReport::Processed {
+                    release_id: [0x22; 16],
+                    final_status: QueueRequestStatus::Pending,
+                    results: vec![EventReleaseReport {
+                        event_id: [0x33; 16],
+                        outcome: EventReleaseOutcome::DeferredLimitExceeded,
+                    }],
+                },
+                QueueReleaseOutcomeReport::AuthRejected {
+                    release_id: [0x44; 16],
+                    error: ReleaseAuthError::ForbiddenOrBadSignature,
+                    final_status: QueueRequestStatus::Rejected,
+                },
+            ],
+        };
+        let lines = format_quarantine_release_lines(&[0x11; 16], &report);
+        assert_eq!(lines.len(), 3);
+        let expected_head = format!(
+            "QRELEASE tenant={} claimed=2 outcomes=2",
+            hex16(&[0x11; 16])
+        );
+        assert_eq!(lines.first(), Some(&expected_head));
+        assert!(lines.get(1).is_some_and(|l| l.contains("QRELEASE_ITEM")
+            && l.contains("status=pending")
+            && l.contains("deferred=1")));
+        assert!(lines
+            .get(2)
+            .is_some_and(|l| l.contains("QRELEASE_AUTH_REJECTED")
+                && l.contains("reason=forbidden_or_bad_signature")));
+    }
 }

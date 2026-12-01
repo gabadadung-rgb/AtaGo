@@ -21,7 +21,8 @@ use crate::api_error::ServerError;
 use crate::lane_b_http::{
     handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
     handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
-    handle_lane_b_session_challenge, handle_lane_b_session_login, handle_lane_b_session_revoke,
+    handle_lane_b_quarantine_release, handle_lane_b_session_challenge, handle_lane_b_session_login,
+    handle_lane_b_session_revoke,
 };
 use crate::lane_b_session::AuthDbConnector;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
@@ -61,6 +62,8 @@ pub const ROUTE_LANE_B_SESSION_LOGIN: &str = "/v1/b/session/login";
 pub const ROUTE_LANE_B_SESSION_REVOKE: &str = "/v1/b/session/revoke";
 /// HTTP route for Jalur B capability certificate revocation.
 pub const ROUTE_LANE_B_CERT_REVOKE: &str = "/v1/b/certs/revoke";
+/// HTTP route for Jalur B quarantine release command queuing.
+pub const ROUTE_LANE_B_QUARANTINE_RELEASE: &str = "/v1/b/quarantine/release";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -185,6 +188,10 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(
             ROUTE_LANE_B_SESSION_REVOKE,
             post(handle_lane_b_session_revoke::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_QUARANTINE_RELEASE,
+            post(handle_lane_b_quarantine_release::<C>),
         )
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(

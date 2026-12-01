@@ -18,6 +18,7 @@ use atago_core::quarantine_release::{
     verify_quarantine_release_signature, QuarantineReleaseCommand,
 };
 use atago_core::seal::seal_preimage;
+use atago_core::type_registry::{JournalPolicy, TypeRegistry};
 use postgres::Client;
 
 use crate::admit_input::{build_admit_input_with_mode, AdmitContext};
@@ -26,10 +27,11 @@ use crate::apply::{
     ledger_event_hash, QUARANTINE_REASON_CLOCK_ROLLBACK, QUARANTINE_REASON_OFFLINE_WINDOW,
 };
 use crate::chain_head::read_chain_head;
-use crate::constants::MAX_QUARANTINE_RELEASES_PER_ROUND;
-use crate::entries_json::entries_to_json;
+use crate::constants::{CLAIM_STALE_SECS, MAX_QUARANTINE_RELEASES_PER_ROUND};
+use crate::entries_json::{entries_to_json, uuid_text};
 use crate::error::WorkerError;
 use crate::inbox::{read_inbox_by_event_id, InboxRow};
+use crate::journal_plan::journal_policy_label;
 use crate::lookup_actor::read_actor;
 use crate::lookup_cert::{read_all_certs, CertMaterial};
 use crate::pending_reprocess::reprocess_pendings_for;
@@ -43,6 +45,10 @@ use crate::unique::UniqueViolationKind;
 
 const OUTCOME_RELEASED: &str = "RELEASED";
 const OUTCOME_ALREADY_APPLIED: &str = "ALREADY_APPLIED";
+const QUEUE_STATUS_PENDING: &str = "PENDING";
+const QUEUE_STATUS_COMPLETED: &str = "COMPLETED";
+const QUEUE_STATUS_REJECTED: &str = "REJECTED";
+const QUEUE_CLAIM_LIMIT: i32 = 16;
 
 /// Owner-signed command requesting release of one or more quarantined events (ADR-0111 A4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +222,47 @@ pub fn process_batch_with_releases(
     Ok(RoundWithReleasesReport { batch, releases })
 }
 
+/// Queued owner quarantine release request claimed from PostgreSQL (ADR-0127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedQuarantineRelease {
+    pub request: SignedQuarantineRelease,
+    pub pending_event_ids: Vec<[u8; 16]>,
+}
+
+/// Terminal or intermediate queue request state returned by SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueRequestStatus {
+    Pending,
+    Completed,
+    Rejected,
+}
+
+/// Outcome of processing one claimed queue request during a worker round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueReleaseOutcomeReport {
+    Processed {
+        release_id: [u8; 16],
+        final_status: QueueRequestStatus,
+        results: Vec<EventReleaseReport>,
+    },
+    AuthRejected {
+        release_id: [u8; 16],
+        error: ReleaseAuthError,
+        final_status: QueueRequestStatus,
+    },
+    ClaimReleasedTransient {
+        release_id: [u8; 16],
+        error: ReleaseAuthError,
+    },
+}
+
+/// Summary of draining the Jalur B quarantine release queue for one tenant in a round.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueueReleaseReport {
+    pub claimed: usize,
+    pub outcomes: Vec<QueueReleaseOutcomeReport>,
+}
+
 /// Processes one release command while decrementing `remaining_budget` for each active release attempt.
 pub fn process_quarantine_release_with_budget(
     client: &mut Client,
@@ -235,8 +282,114 @@ pub fn process_quarantine_release_with_budget(
     }
     let now_us = deps.clock.now_micros()?;
     expire_stale_devices(client, session, now_us)?;
-    let mut results = Vec::with_capacity(request.event_ids.len());
-    for event_id in &request.event_ids {
+    let results = process_event_list_with_budget(
+        client,
+        session,
+        deps,
+        request,
+        &request.event_ids,
+        remaining_budget,
+    )?;
+    Ok(Ok(QuarantineReleaseReport {
+        release_id: request.release_id,
+        results,
+    }))
+}
+
+/// Claims and processes queued Jalur B quarantine release commands under a bounded round budget
+/// (`MAX_QUARANTINE_RELEASES_PER_ROUND` = 16) (ADR-0127).
+pub fn process_quarantine_release_queue(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    deps: &BatchDeps<'_>,
+) -> Result<QueueReleaseReport, WorkerError> {
+    let claimed = claim_quarantine_step(client, session, worker_id)?;
+    if claimed.is_empty() {
+        return Ok(QueueReleaseReport::default());
+    }
+    let now_us = deps.clock.now_micros()?;
+    expire_stale_devices(client, session, now_us)?;
+
+    let mut remaining_budget = MAX_QUARANTINE_RELEASES_PER_ROUND;
+    let mut outcomes = Vec::with_capacity(claimed.len());
+    for queued in &claimed {
+        if let Err(auth_err) = verify_command_with_db(client, session, deps, &queued.request)? {
+            if let ReleaseAuthError::Worker(ref werr) = auth_err {
+                if is_batch_fatal(werr) {
+                    return Err(werr.clone());
+                }
+            }
+            if let Some(code) = release_auth_error_code(&auth_err) {
+                let final_status = record_queue_outcome(
+                    client,
+                    session,
+                    worker_id,
+                    &queued.request.release_id,
+                    Some(code),
+                    None,
+                )?;
+                outcomes.push(QueueReleaseOutcomeReport::AuthRejected {
+                    release_id: queued.request.release_id,
+                    error: auth_err,
+                    final_status,
+                });
+            } else {
+                let _ = record_queue_outcome(
+                    client,
+                    session,
+                    worker_id,
+                    &queued.request.release_id,
+                    None,
+                    None,
+                )?;
+                outcomes.push(QueueReleaseOutcomeReport::ClaimReleasedTransient {
+                    release_id: queued.request.release_id,
+                    error: auth_err,
+                });
+            }
+            continue;
+        }
+        let results = process_event_list_with_budget(
+            client,
+            session,
+            deps,
+            &queued.request,
+            &queued.pending_event_ids,
+            &mut remaining_budget,
+        )?;
+        let json = item_outcomes_to_json(&results);
+        let final_status = record_queue_outcome(
+            client,
+            session,
+            worker_id,
+            &queued.request.release_id,
+            None,
+            Some(&json),
+        )?;
+        outcomes.push(QueueReleaseOutcomeReport::Processed {
+            release_id: queued.request.release_id,
+            final_status,
+            results,
+        });
+    }
+
+    Ok(QueueReleaseReport {
+        claimed: claimed.len(),
+        outcomes,
+    })
+}
+
+fn process_event_list_with_budget(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    request: &SignedQuarantineRelease,
+    target_event_ids: &[[u8; 16]],
+    remaining_budget: &mut usize,
+) -> Result<Vec<EventReleaseReport>, WorkerError> {
+    let mut results = Vec::with_capacity(target_event_ids.len());
+    for event_id in target_event_ids {
         let outcome = if *remaining_budget == 0 {
             EventReleaseOutcome::DeferredLimitExceeded
         } else {
@@ -254,10 +407,211 @@ pub fn process_quarantine_release_with_budget(
             outcome,
         });
     }
-    Ok(Ok(QuarantineReleaseReport {
-        release_id: request.release_id,
-        results,
-    }))
+    Ok(results)
+}
+
+fn claim_quarantine_step(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+) -> Result<Vec<QueuedQuarantineRelease>, WorkerError> {
+    if worker_id.trim().is_empty() {
+        return Err(WorkerError::InvalidWorkerId);
+    }
+    let stale_secs =
+        i32::try_from(CLAIM_STALE_SECS).map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let rows = match tx.transaction().query(
+        "SELECT uuid_send(q.release_id), \
+                uuid_send(q.actor_id), \
+                q.issued_at_us, \
+                ARRAY(SELECT uuid_send(x) FROM unnest(q.event_ids) WITH ORDINALITY AS u(x, p) ORDER BY u.p), \
+                q.owner_sig_ed25519, \
+                ARRAY(SELECT uuid_send(x) FROM unnest(q.pending_event_ids) WITH ORDINALITY AS u(x, p) ORDER BY u.p) \
+         FROM atago.worker_claim_quarantine_releases(\
+             encode($1::bytea, 'hex')::uuid, $2::text, $3::integer, $4::integer) AS q",
+        &[&tenant_bytes, &worker_id, &QUEUE_CLAIM_LIMIT, &stale_secs],
+    ) {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback();
+            return Err(map_pg_error(&err));
+        }
+    };
+    let mut claimed = Vec::with_capacity(rows.len());
+    for row in &rows {
+        match decode_queued_release(row) {
+            Ok(item) => claimed.push(item),
+            Err(err) => {
+                let _ = tx.rollback();
+                return Err(err);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(claimed)
+}
+
+fn decode_queued_release(row: &postgres::Row) -> Result<QueuedQuarantineRelease, WorkerError> {
+    let release_id = decode_uuid16(row, 0)?;
+    let actor_id = decode_uuid16(row, 1)?;
+    let issued_at_micros: i64 = row
+        .try_get(2)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_event_ids: Vec<Vec<u8>> = row
+        .try_get(3)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_sig: Vec<u8> = row
+        .try_get(4)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_pending_ids: Vec<Vec<u8>> = row
+        .try_get(5)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+
+    if raw_event_ids.is_empty() {
+        return Err(WorkerError::InvalidDatabaseValue);
+    }
+    let mut event_ids = Vec::with_capacity(raw_event_ids.len());
+    for raw in raw_event_ids {
+        let fixed = <[u8; 16]>::try_from(raw).map_err(|_| WorkerError::InvalidDatabaseValue)?;
+        event_ids.push(fixed);
+    }
+    let owner_sig_ed25519 = <[u8; ED25519_SIG_LEN]>::try_from(raw_sig)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let mut pending_event_ids = Vec::with_capacity(raw_pending_ids.len());
+    for raw in raw_pending_ids {
+        let fixed = <[u8; 16]>::try_from(raw).map_err(|_| WorkerError::InvalidDatabaseValue)?;
+        pending_event_ids.push(fixed);
+    }
+    Ok(QueuedQuarantineRelease {
+        request: SignedQuarantineRelease {
+            release_id,
+            actor_id,
+            issued_at_micros,
+            event_ids,
+            owner_sig_ed25519,
+        },
+        pending_event_ids,
+    })
+}
+
+fn decode_uuid16(row: &postgres::Row, idx: usize) -> Result<[u8; 16], WorkerError> {
+    let raw: Vec<u8> = row
+        .try_get(idx)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    <[u8; 16]>::try_from(raw).map_err(|_| WorkerError::InvalidDatabaseValue)
+}
+
+fn record_queue_outcome(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    release_id: &[u8; 16],
+    auth_error: Option<&str>,
+    item_outcomes_json: Option<&str>,
+) -> Result<QueueRequestStatus, WorkerError> {
+    if worker_id.trim().is_empty() {
+        return Err(WorkerError::InvalidWorkerId);
+    }
+    let mut tx = begin_worker_tx(client, session)?;
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let release_bytes: &[u8] = release_id;
+    let row = match tx.transaction().query_one(
+        "SELECT atago.worker_record_quarantine_release_outcome(\
+             encode($1::bytea, 'hex')::uuid, \
+             encode($2::bytea, 'hex')::uuid, \
+             $3::text, \
+             $4::text, \
+             $5::text::jsonb)",
+        &[
+            &tenant_bytes,
+            &release_bytes,
+            &worker_id,
+            &auth_error,
+            &item_outcomes_json,
+        ],
+    ) {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback();
+            return Err(map_pg_error(&err));
+        }
+    };
+    tx.commit()?;
+    let status: String = row
+        .try_get(0)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    parse_queue_request_status(&status).ok_or(WorkerError::InvalidDatabaseValue)
+}
+
+/// Parses a request status text returned by `atago.worker_record_quarantine_release_outcome`.
+pub fn parse_queue_request_status(raw: &str) -> Option<QueueRequestStatus> {
+    match raw {
+        QUEUE_STATUS_PENDING => Some(QueueRequestStatus::Pending),
+        QUEUE_STATUS_COMPLETED => Some(QueueRequestStatus::Completed),
+        QUEUE_STATUS_REJECTED => Some(QueueRequestStatus::Rejected),
+        _ => None,
+    }
+}
+
+/// Maps permanent command-level authentication errors to stable SQL error codes; returns `None`
+/// for transient errors whose claim must be released back to `PENDING`.
+pub fn release_auth_error_code(err: &ReleaseAuthError) -> Option<&'static str> {
+    match err {
+        ReleaseAuthError::EmptyEventList => Some("EMPTY_EVENT_LIST"),
+        ReleaseAuthError::InvalidTimestamp => Some("INVALID_TIMESTAMP"),
+        ReleaseAuthError::FutureIssuedAt => Some("FUTURE_ISSUED_AT"),
+        ReleaseAuthError::MissingActorOrCert => Some("MISSING_ACTOR_OR_CERT"),
+        ReleaseAuthError::ForbiddenOrBadSignature => Some("FORBIDDEN_OR_BAD_SIGNATURE"),
+        ReleaseAuthError::OwnerKeyUnavailable | ReleaseAuthError::Worker(_) => None,
+    }
+}
+
+/// Serializes per-item quarantine release outcomes as JSON for
+/// `atago.worker_record_quarantine_release_outcome(p_item_outcomes)`.
+pub fn item_outcomes_to_json(results: &[EventReleaseReport]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in results.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let (status, reject_code) = outcome_json_fields(&item.outcome);
+        out.push_str("{\"event_id\":\"");
+        out.push_str(&uuid_text(&item.event_id));
+        out.push_str("\",\"status\":\"");
+        out.push_str(status);
+        out.push('"');
+        if let Some(code) = reject_code {
+            out.push_str(",\"reject_code\":\"");
+            out.push_str(code);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+fn outcome_json_fields(outcome: &EventReleaseOutcome) -> (&'static str, Option<&'static str>) {
+    match outcome {
+        EventReleaseOutcome::Released { .. } => ("RELEASED", None),
+        EventReleaseOutcome::AlreadyApplied => ("ALREADY_APPLIED", None),
+        EventReleaseOutcome::DeferredLimitExceeded => ("DEFERRED_LIMIT_EXCEEDED", None),
+        EventReleaseOutcome::NotFound => ("NOT_FOUND", None),
+        EventReleaseOutcome::NonReleasableReason => ("NON_RELEASABLE_REASON", None),
+        EventReleaseOutcome::DeviceNotActive => ("DEVICE_NOT_ACTIVE", None),
+        EventReleaseOutcome::PendingParentMissing => ("PENDING_PARENT_MISSING", None),
+        EventReleaseOutcome::RevalidationRejected(code) => {
+            ("REVALIDATION_REJECTED", Some(code.name()))
+        }
+        EventReleaseOutcome::DuplicateReversalConflict => ("DUPLICATE_REVERSAL_CONFLICT", None),
+        EventReleaseOutcome::EntryIdCollision => ("ENTRY_ID_COLLISION", None),
+        EventReleaseOutcome::RetriesExhausted => ("RETRIES_EXHAUSTED", None),
+        EventReleaseOutcome::InvalidDatabaseState => ("INVALID_DATABASE_STATE", None),
+    }
 }
 
 fn verify_command_with_db(
@@ -444,14 +798,27 @@ fn read_event_inbox(
     Ok(row)
 }
 
-fn extract_rows_for_release(inbox: &InboxRow) -> Result<Vec<JournalRow>, WorkerError> {
-    let (root, _) =
+fn extract_rows_for_release(
+    inbox: &InboxRow,
+    registry: &TypeRegistry,
+) -> Result<(Vec<JournalRow>, JournalPolicy), WorkerError> {
+    let (root, view) =
         decode_payload(&inbox.payload).map_err(|_| WorkerError::AdmissionInconsistent)?;
+    let policy = registry.journal_policy(view.event_type);
     let rows = extract_journal_rows(&root).map_err(|_| WorkerError::AdmissionInconsistent)?;
-    if rows.is_empty() {
-        return Err(WorkerError::AdmissionInconsistent);
+    match policy {
+        JournalPolicy::Required => {
+            if rows.is_empty() {
+                return Err(WorkerError::AdmissionInconsistent);
+            }
+        }
+        JournalPolicy::Forbidden => {
+            if !rows.is_empty() {
+                return Err(WorkerError::AdmissionInconsistent);
+            }
+        }
     }
-    Ok(rows)
+    Ok((rows, policy))
 }
 
 fn execute_sql_release(
@@ -461,12 +828,21 @@ fn execute_sql_release(
     request: &SignedQuarantineRelease,
     inbox: &InboxRow,
 ) -> Result<EventReleaseOutcome, WorkerError> {
-    let Ok(rows) = extract_rows_for_release(inbox) else {
+    let Ok((rows, policy)) = extract_rows_for_release(inbox, deps.registry) else {
         return Ok(EventReleaseOutcome::InvalidDatabaseState);
     };
     let entries_json = entries_to_json(&rows);
+    let policy_label = journal_policy_label(policy);
     let outcome = apply_with_retry(|_| {
-        attempt_sql_release(client, session, deps, request, inbox, &entries_json)
+        attempt_sql_release(
+            client,
+            session,
+            deps,
+            request,
+            inbox,
+            &entries_json,
+            policy_label,
+        )
     });
     map_release_outcome(client, session, deps, &inbox.event_id, outcome)
 }
@@ -517,6 +893,17 @@ fn cascade_pending(
     })
 }
 
+struct SqlReleaseParams<'a> {
+    key_id: &'a str,
+    request: &'a SignedQuarantineRelease,
+    inbox: &'a InboxRow,
+    prev: &'a atago_core::ids::Hash32,
+    hash: &'a atago_core::ids::Hash32,
+    seal_sig: &'a [u8],
+    entries_json: &'a str,
+    journal_policy: &'a str,
+}
+
 fn attempt_sql_release(
     client: &mut Client,
     session: &WorkerSession,
@@ -524,9 +911,10 @@ fn attempt_sql_release(
     request: &SignedQuarantineRelease,
     inbox: &InboxRow,
     entries_json: &str,
+    journal_policy: &str,
 ) -> Result<SqlReleaseAttempt, crate::outcome::ApplyFailure> {
     let mut tx = begin_worker_tx(client, session).map_err(crate::outcome::ApplyFailure::Worker)?;
-    let res = call_sql_release(&mut tx, deps, request, inbox, entries_json);
+    let res = call_sql_release(&mut tx, deps, request, inbox, entries_json, journal_policy);
     match res {
         Ok(SqlReleaseAttempt::ChainFork) => {
             tx.rollback()
@@ -561,6 +949,7 @@ fn call_sql_release(
     request: &SignedQuarantineRelease,
     inbox: &InboxRow,
     entries_json: &str,
+    journal_policy: &str,
 ) -> Result<SqlReleaseAttempt, WorkerError> {
     let prev = read_chain_head(tx)?;
     let hash = ledger_event_hash(&prev, inbox);
@@ -575,58 +964,53 @@ fn call_sql_release(
     .ok_or(WorkerError::AdmissionInconsistent)?;
     let seal_sig = deps.signer.sign_seal(&preimage)?;
 
-    let res = query_release_sql(
-        tx,
-        deps,
+    let params = SqlReleaseParams {
+        key_id: deps.signer.key_id(),
         request,
         inbox,
-        &prev,
-        &hash,
-        &seal_sig,
+        prev: &prev,
+        hash: &hash,
+        seal_sig: &seal_sig,
         entries_json,
-    );
+        journal_policy,
+    };
+    let res = query_release_sql(tx, &params);
     match res {
         Ok(row) => parse_sql_release_status(&row),
         Err(pg_err) => Ok(classify_pg_release_err(&pg_err)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn query_release_sql(
     tx: &mut VerifiedTx<'_>,
-    deps: &BatchDeps<'_>,
-    request: &SignedQuarantineRelease,
-    inbox: &InboxRow,
-    prev: &atago_core::ids::Hash32,
-    hash: &atago_core::ids::Hash32,
-    seal_sig: &[u8],
-    entries_json: &str,
+    params: &SqlReleaseParams<'_>,
 ) -> Result<postgres::Row, postgres::Error> {
-    let tenant_b: &[u8] = &inbox.tenant_id;
-    let event_b: &[u8] = &inbox.event_id;
-    let release_b: &[u8] = &request.release_id;
-    let actor_b: &[u8] = &request.actor_id;
-    let owner_sig_b: &[u8] = &request.owner_sig_ed25519;
-    let prev_b: &[u8] = prev.as_bytes();
-    let hash_b: &[u8] = hash.as_bytes();
-    let key_id = deps.signer.key_id();
+    let tenant_b: &[u8] = &params.inbox.tenant_id;
+    let event_b: &[u8] = &params.inbox.event_id;
+    let release_b: &[u8] = &params.request.release_id;
+    let actor_b: &[u8] = &params.request.actor_id;
+    let owner_sig_b: &[u8] = &params.request.owner_sig_ed25519;
+    let prev_b: &[u8] = params.prev.as_bytes();
+    let hash_b: &[u8] = params.hash.as_bytes();
     tx.transaction().query_one(
         "SELECT atago.release_quarantined_to_ledger(
             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
             encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid,
-            $5::bigint, $6::bytea, $7::bytea, $8::bytea, $9::text::jsonb, $10::text, $11::bytea)",
+            $5::bigint, $6::bytea, $7::bytea, $8::bytea, $9::text::jsonb,
+            $10::text, $11::bytea, $12::text)",
         &[
             &tenant_b,
             &event_b,
             &release_b,
             &actor_b,
-            &request.issued_at_micros,
+            &params.request.issued_at_micros,
             &owner_sig_b,
             &prev_b,
             &hash_b,
-            &entries_json,
-            &key_id,
-            &seal_sig,
+            &params.entries_json,
+            &params.key_id,
+            &params.seal_sig,
+            &params.journal_policy,
         ],
     )
 }
@@ -658,5 +1042,160 @@ fn classify_pg_release_err(pg_err: &postgres::Error) -> SqlReleaseAttempt {
         PgErrorClass::PermissionDenied | PgErrorClass::Unavailable | PgErrorClass::Other(_) => {
             SqlReleaseAttempt::Worker(map_pg_error(pg_err))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atago_core::cbor::{encode, CborValue};
+    use atago_core::constants::{
+        DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACCOUNT_CODE, KEY_ACTOR_ID, KEY_AMOUNT_MINOR,
+        KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, MIN_SCHEMA_VERSION,
+    };
+    use atago_core::payload::encode_validated_payload;
+    use atago_core::type_registry::{StepUpPolicy, TimePolicy};
+
+    fn dummy_inbox(payload: Vec<u8>) -> InboxRow {
+        InboxRow {
+            tenant_id: [0x11; 16],
+            event_id: [0x22; 16],
+            device_id: [0x33; 16],
+            prev_hash: [0x00; 32],
+            occurred_at_us: 1_750_000_000_000_000,
+            payload,
+            sig_ed25519: [0x44; 64],
+            sig_mldsa65: vec![0x55; 3309],
+            sig_actor_ed25519: [0x66; 64],
+            approver_actor_id: None,
+            sig_approver_ed25519: None,
+        }
+    }
+
+    #[test]
+    fn item_outcomes_to_json_covers_all_statuses_and_reject_code() {
+        let ev1 = [0x01; 16];
+        let ev2 = [0x02; 16];
+        let ev3 = [0x03; 16];
+        let reports = vec![
+            EventReleaseReport {
+                event_id: ev1,
+                outcome: EventReleaseOutcome::Released {
+                    replayed_pending: Vec::new(),
+                    reprocess_error: None,
+                },
+            },
+            EventReleaseReport {
+                event_id: ev2,
+                outcome: EventReleaseOutcome::DeferredLimitExceeded,
+            },
+            EventReleaseReport {
+                event_id: ev3,
+                outcome: EventReleaseOutcome::RevalidationRejected(RejectCode::ForbiddenCapability),
+            },
+        ];
+        let json = item_outcomes_to_json(&reports);
+        assert!(json.contains("\"event_id\":\"01010101-0101-0101-0101-010101010101\""));
+        assert!(json.contains("\"status\":\"RELEASED\""));
+        assert!(json.contains("\"status\":\"DEFERRED_LIMIT_EXCEEDED\""));
+        assert!(json.contains(
+            "\"status\":\"REVALIDATION_REJECTED\",\"reject_code\":\"FORBIDDEN_CAPABILITY\""
+        ));
+        assert!(!json.contains("\"status\":\"RELEASED\",\"reject_code\""));
+    }
+
+    #[test]
+    fn release_auth_error_code_splits_permanent_and_transient() {
+        assert_eq!(
+            release_auth_error_code(&ReleaseAuthError::ForbiddenOrBadSignature),
+            Some("FORBIDDEN_OR_BAD_SIGNATURE")
+        );
+        assert_eq!(
+            release_auth_error_code(&ReleaseAuthError::FutureIssuedAt),
+            Some("FUTURE_ISSUED_AT")
+        );
+        assert_eq!(
+            release_auth_error_code(&ReleaseAuthError::OwnerKeyUnavailable),
+            None
+        );
+        assert_eq!(
+            release_auth_error_code(&ReleaseAuthError::Worker(WorkerError::InvalidDatabaseValue)),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_rows_for_release_enforces_required_vs_forbidden(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut reg = TypeRegistry::new();
+        reg.register_with_all_policies(
+            "sale",
+            &[1],
+            StepUpPolicy::NotRequired,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
+        reg.register_with_all_policies(
+            "catalog_item",
+            &[1],
+            StepUpPolicy::NotRequired,
+            TimePolicy::StrictLww,
+            JournalPolicy::Forbidden,
+        )?;
+
+        let actor = [0xAA; 16];
+        let entries = CborValue::MapList(vec![
+            vec![
+                (KEY_ENTRY_ID, CborValue::Bytes(&[0x01; 16])),
+                (KEY_ACCOUNT_CODE, CborValue::Text("CASH")),
+                (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+                (KEY_AMOUNT_MINOR, CborValue::Uint(100)),
+            ],
+            vec![
+                (KEY_ENTRY_ID, CborValue::Bytes(&[0x02; 16])),
+                (KEY_ACCOUNT_CODE, CborValue::Text("REV")),
+                (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
+                (KEY_AMOUNT_MINOR, CborValue::Uint(100)),
+            ],
+        ]);
+        let body_req = encode(&CborValue::Map(vec![
+            (KEY_ACTOR_ID, CborValue::Bytes(&actor)),
+            (KEY_ENTRIES, entries),
+        ]))?;
+        let payload_req = encode_validated_payload(
+            MIN_SCHEMA_VERSION,
+            "sale",
+            &body_req,
+            &ActorId::from_bytes(actor),
+        )?;
+        let (rows_req, pol_req) = extract_rows_for_release(&dummy_inbox(payload_req), &reg)?;
+        assert_eq!(rows_req.len(), 2);
+        assert_eq!(pol_req, JournalPolicy::Required);
+
+        let body_forb = encode(&CborValue::Map(vec![(
+            KEY_ACTOR_ID,
+            CborValue::Bytes(&actor),
+        )]))?;
+        let payload_forb = encode_validated_payload(
+            MIN_SCHEMA_VERSION,
+            "catalog_item",
+            &body_forb,
+            &ActorId::from_bytes(actor),
+        )?;
+        let (rows_forb, pol_forb) = extract_rows_for_release(&dummy_inbox(payload_forb), &reg)?;
+        assert!(rows_forb.is_empty());
+        assert_eq!(pol_forb, JournalPolicy::Forbidden);
+
+        let payload_bad_forb = encode_validated_payload(
+            MIN_SCHEMA_VERSION,
+            "catalog_item",
+            &body_req,
+            &ActorId::from_bytes(actor),
+        )?;
+        assert_eq!(
+            extract_rows_for_release(&dummy_inbox(payload_bad_forb), &reg),
+            Err(WorkerError::AdmissionInconsistent)
+        );
+        Ok(())
     }
 }

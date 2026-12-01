@@ -14,6 +14,10 @@ use crate::tls_server::{
     PostgresApiConnector, PostgresAuthConnector, ServerDbConfig, ServerTlsMode, StartupConfigError,
     DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
 };
+use crate::vt_signer::{
+    load_openbao_vt_config, validate_webauthn_origin, OpenBaoVirtualTerminalSigner,
+    VirtualTerminalSigner,
+};
 
 /// Exit code when `--help` is printed or server shuts down cleanly.
 pub const EXIT_OK: u8 = 0;
@@ -41,6 +45,14 @@ const FLAG_DB_SSL_ROOT_CERT: &str = "--db-ssl-root-cert";
 const FLAG_AUTH_DB_USER: &str = "--auth-db-user";
 const FLAG_AUTH_DB_PASSWORD_FILE: &str = "--auth-db-password-file";
 const FLAG_OWNER_KEYS: &str = "--owner-keys";
+const FLAG_VT_KMS_URL: &str = "--vt-kms-url";
+const FLAG_VT_KMS_TOKEN_FILE: &str = "--vt-kms-token-file";
+const FLAG_VT_KMS_CA_CERT: &str = "--vt-kms-ca-cert";
+const FLAG_VT_KMS_MOUNT: &str = "--vt-kms-mount";
+const FLAG_VT_KMS_DEV_ED_PREFIX: &str = "--vt-kms-device-ed25519-prefix";
+const FLAG_VT_KMS_DEV_MLDSA_PREFIX: &str = "--vt-kms-device-mldsa65-prefix";
+const FLAG_VT_KMS_ACTOR_ED_PREFIX: &str = "--vt-kms-actor-ed25519-prefix";
+const FLAG_VT_WEBAUTHN_ORIGIN: &str = "--vt-webauthn-origin";
 
 const USAGE_TEXT: &str =
     "Pemakaian: atago-server --db-host <HOST> --db-name <DBNAME> --db-user <USER> [OPSI]
@@ -67,10 +79,30 @@ Opsi Jalur B (opsional, wajib TLS 1.3):
   --auth-db-user <USER>              Peran database Jalur B (misal atago_auth_user)
   --auth-db-password-file <PATH>     Berkas satu baris kata sandi peran auth
   --owner-keys <PATH>                Berkas peta kunci publik Ed25519 pemilik tenant
+  --vt-kms-url <URL>                 Alamat OpenBao Transit KMS untuk WEB_VIRTUAL_TERMINAL
+  --vt-kms-token-file <PATH>         Berkas satu baris token KMS VT
+  --vt-kms-ca-cert <PATH>            Berkas CA root untuk --vt-kms-url https://
+  --vt-kms-mount <NAME>              Nama mount Transit KMS VT (bawaan: transit)
+  --vt-kms-device-ed25519-prefix <P> Awalan key ID Ed25519 perangkat VT
+  --vt-kms-device-mldsa65-prefix <P> Awalan key ID ML-DSA-65 perangkat VT
+  --vt-kms-actor-ed25519-prefix <P>  Awalan key ID Ed25519 aktor VT
+  --vt-webauthn-origin <ORIGIN>      Origin WebAuthn sah untuk assertion FIDO2 VT
   -h, --help                         Tampilkan bantuan ini
 ";
 
 /// Parsed and validated CLI arguments for `atago-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtKmsCliConfig {
+    pub url: String,
+    pub token_file: PathBuf,
+    pub ca_cert: Option<PathBuf>,
+    pub mount: Option<String>,
+    pub device_ed25519_prefix: Option<String>,
+    pub device_mldsa65_prefix: Option<String>,
+    pub actor_ed25519_prefix: Option<String>,
+    pub webauthn_origin: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCliArgs {
     pub bind_addr: SocketAddr,
@@ -78,6 +110,7 @@ pub struct ServerCliArgs {
     pub db: ServerDbConfig,
     pub auth_db: Option<ServerDbConfig>,
     pub owner_keys_path: Option<PathBuf>,
+    pub vt_kms: Option<VtKmsCliConfig>,
 }
 
 /// Outcome of CLI argument parsing.
@@ -163,6 +196,14 @@ struct RawServerCliBuilder {
     auth_db_user: Option<String>,
     auth_db_password_file: Option<PathBuf>,
     owner_keys: Option<PathBuf>,
+    vt_kms_url: Option<String>,
+    vt_kms_token_file: Option<PathBuf>,
+    vt_kms_ca_cert: Option<PathBuf>,
+    vt_kms_mount: Option<String>,
+    vt_kms_dev_ed_prefix: Option<String>,
+    vt_kms_dev_mldsa_prefix: Option<String>,
+    vt_kms_actor_ed_prefix: Option<String>,
+    vt_webauthn_origin: Option<String>,
 }
 
 fn set_unique_string(
@@ -306,6 +347,50 @@ where
                 let v = next_arg_value(&mut iter, FLAG_OWNER_KEYS)?;
                 set_unique_path(&mut builder.owner_keys, FLAG_OWNER_KEYS, v)?;
             }
+            FLAG_VT_KMS_URL => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_URL)?;
+                set_unique_string(&mut builder.vt_kms_url, FLAG_VT_KMS_URL, v)?;
+            }
+            FLAG_VT_KMS_TOKEN_FILE => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_TOKEN_FILE)?;
+                set_unique_path(&mut builder.vt_kms_token_file, FLAG_VT_KMS_TOKEN_FILE, v)?;
+            }
+            FLAG_VT_KMS_CA_CERT => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_CA_CERT)?;
+                set_unique_path(&mut builder.vt_kms_ca_cert, FLAG_VT_KMS_CA_CERT, v)?;
+            }
+            FLAG_VT_KMS_MOUNT => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_MOUNT)?;
+                set_unique_string(&mut builder.vt_kms_mount, FLAG_VT_KMS_MOUNT, v)?;
+            }
+            FLAG_VT_KMS_DEV_ED_PREFIX => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_DEV_ED_PREFIX)?;
+                set_unique_string(
+                    &mut builder.vt_kms_dev_ed_prefix,
+                    FLAG_VT_KMS_DEV_ED_PREFIX,
+                    v,
+                )?;
+            }
+            FLAG_VT_KMS_DEV_MLDSA_PREFIX => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_DEV_MLDSA_PREFIX)?;
+                set_unique_string(
+                    &mut builder.vt_kms_dev_mldsa_prefix,
+                    FLAG_VT_KMS_DEV_MLDSA_PREFIX,
+                    v,
+                )?;
+            }
+            FLAG_VT_KMS_ACTOR_ED_PREFIX => {
+                let v = next_arg_value(&mut iter, FLAG_VT_KMS_ACTOR_ED_PREFIX)?;
+                set_unique_string(
+                    &mut builder.vt_kms_actor_ed_prefix,
+                    FLAG_VT_KMS_ACTOR_ED_PREFIX,
+                    v,
+                )?;
+            }
+            FLAG_VT_WEBAUTHN_ORIGIN => {
+                let v = next_arg_value(&mut iter, FLAG_VT_WEBAUTHN_ORIGIN)?;
+                set_unique_string(&mut builder.vt_webauthn_origin, FLAG_VT_WEBAUTHN_ORIGIN, v)?;
+            }
             other if other.starts_with('-') => {
                 return Err(ServerCliParseError::UnknownFlag {
                     flag: other.to_owned(),
@@ -351,8 +436,16 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         ssl_root_cert: b.db_ssl_root_cert,
     };
     crate::tls_server::validate_server_db_config(&db).map_err(ServerCliParseError::Startup)?;
+    let any_vt_flag = b.vt_kms_url.is_some()
+        || b.vt_kms_token_file.is_some()
+        || b.vt_kms_ca_cert.is_some()
+        || b.vt_kms_mount.is_some()
+        || b.vt_kms_dev_ed_prefix.is_some()
+        || b.vt_kms_dev_mldsa_prefix.is_some()
+        || b.vt_kms_actor_ed_prefix.is_some()
+        || b.vt_webauthn_origin.is_some();
     if matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp)
-        && (b.auth_db_user.is_some() || b.owner_keys.is_some())
+        && (b.auth_db_user.is_some() || b.owner_keys.is_some() || any_vt_flag)
     {
         return Err(ServerCliParseError::Startup(
             StartupConfigError::TlsRequiredForLaneB,
@@ -380,12 +473,61 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         }
         None => None,
     };
+    let vt_kms = if any_vt_flag {
+        let url = b
+            .vt_kms_url
+            .ok_or(ServerCliParseError::MissingRequiredFlag {
+                flag: FLAG_VT_KMS_URL,
+            })?;
+        let token_file = b
+            .vt_kms_token_file
+            .ok_or(ServerCliParseError::MissingRequiredFlag {
+                flag: FLAG_VT_KMS_TOKEN_FILE,
+            })?;
+        let origin_raw = b
+            .vt_webauthn_origin
+            .ok_or(ServerCliParseError::MissingRequiredFlag {
+                flag: FLAG_VT_WEBAUTHN_ORIGIN,
+            })?;
+        let webauthn_origin = validate_webauthn_origin(&origin_raw).map_err(|e| {
+            ServerCliParseError::Startup(StartupConfigError::VtKmsConfigInvalid {
+                message: e.to_string(),
+            })
+        })?;
+        let _ = load_openbao_vt_config(
+            &url,
+            b.vt_kms_mount.as_deref(),
+            b.vt_kms_dev_ed_prefix.as_deref(),
+            b.vt_kms_dev_mldsa_prefix.as_deref(),
+            b.vt_kms_actor_ed_prefix.as_deref(),
+            &token_file,
+            b.vt_kms_ca_cert.as_deref(),
+        )
+        .map_err(|e| {
+            ServerCliParseError::Startup(StartupConfigError::VtKmsConfigInvalid {
+                message: e.to_string(),
+            })
+        })?;
+        Some(VtKmsCliConfig {
+            url,
+            token_file,
+            ca_cert: b.vt_kms_ca_cert,
+            mount: b.vt_kms_mount,
+            device_ed25519_prefix: b.vt_kms_dev_ed_prefix,
+            device_mldsa65_prefix: b.vt_kms_dev_mldsa_prefix,
+            actor_ed25519_prefix: b.vt_kms_actor_ed_prefix,
+            webauthn_origin,
+        })
+    } else {
+        None
+    };
     Ok(ServerCliOutcome::Run(Box::new(ServerCliArgs {
         bind_addr,
         tls_mode,
         db,
         auth_db,
         owner_keys_path: b.owner_keys,
+        vt_kms,
     })))
 }
 
@@ -465,5 +607,23 @@ fn build_app_state_from_args(
         }
         None => Arc::new(EmptyOwnerPubResolver),
     };
-    Ok(state.with_owner_keys(owner_keys))
+    let state = state.with_owner_keys(owner_keys);
+    if let Some(vt_cfg) = parsed.vt_kms.as_ref() {
+        let signer: Arc<dyn VirtualTerminalSigner> = Arc::new(
+            OpenBaoVirtualTerminalSigner::from_paths(
+                &vt_cfg.url,
+                vt_cfg.mount.as_deref(),
+                vt_cfg.device_ed25519_prefix.as_deref(),
+                vt_cfg.device_mldsa65_prefix.as_deref(),
+                vt_cfg.actor_ed25519_prefix.as_deref(),
+                &vt_cfg.token_file,
+                vt_cfg.ca_cert.as_deref(),
+            )
+            .map_err(|e| StartupConfigError::VtKmsConfigInvalid {
+                message: e.to_string(),
+            })?,
+        );
+        return Ok(state.with_vt_signer(signer, vt_cfg.webauthn_origin.clone()));
+    }
+    Ok(state)
 }

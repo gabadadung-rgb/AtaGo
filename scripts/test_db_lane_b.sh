@@ -374,7 +374,230 @@ run_expect_fail "sesi API ditolak lane_b_enqueue_quarantine_release" "42501" "ac
 run_expect_fail "actor mismatch ditolak lane_b_enqueue_quarantine_release" "P0001" "actor_id does not match active Jalur B OWNER session" \
   "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000101'; SELECT * FROM atago.lane_b_enqueue_quarantine_release('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-000000000901', '019a2101-0000-7000-8000-0000000000a6', 100, ARRAY['019a2101-0000-7000-8000-000000000e01'::uuid], decode(repeat('11', 64), 'hex')); COMMIT;"
 
+# 9b. Verifikasi DB migrasi 0024 (device_kind, tenant VT policy, WebAuthn credentials, append-only FIDO2 witnesses, & VT challenge)
+for tbl in actor_webauthn_credentials webauthn_assertion_witnesses; do
+  TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+done
+
+for fn in lane_b_set_tenant_vt_policy lane_b_enroll_virtual_terminal lane_b_register_webauthn_credential lane_b_revoke_webauthn_credential; do
+  FN_META=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT pg_get_userbyid(p.proowner) || '|' || p.prosecdef::text || '|' || coalesce(array_to_string(p.proconfig, ','), '')
+     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'atago' AND p.proname = '${fn}';")
+  [[ "$FN_META" == "atago_migrator|true|search_path=pg_catalog, atago" ]] || {
+    echo "GAGAL: metadata ${fn} tidak sesuai ($FN_META)" >&2
+    exit 1
+  }
+done
+
+VT_CH_META=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT pg_get_userbyid(p.proowner) || '|' || p.prosecdef::text || '|' || coalesce(array_to_string(p.proconfig, ','), '')
+   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+   WHERE n.nspname = 'atago' AND p.proname = 'lane_b_issue_vt_fido2_challenge';")
+[[ "$VT_CH_META" == "atago_rls_resolver|true|search_path=pg_catalog, atago" ]] || {
+  echo "GAGAL: metadata lane_b_issue_vt_fido2_challenge tidak sesuai ($VT_CH_META)" >&2
+  exit 1
+}
+
+DEFAULTS_0024=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT t.vault_tier_policy || '|' || t.web_virtual_terminal_enabled::text || '|' || td.device_kind
+   FROM atago.tenants t JOIN atago.tenant_devices td ON td.tenant_id = t.tenant_id
+   WHERE td.device_id = '019a2101-0000-7000-8000-0000000000d1';")
+[[ "$DEFAULTS_0024" == "STANDARD|false|OFFLINE_VAULT" ]] || {
+  echo "GAGAL: nilai bawaan 0024 tidak sesuai ($DEFAULTS_0024)" >&2
+  exit 1
+}
+
+run_expect_fail "HIGH_VALUE dengan web_virtual_terminal_enabled=true ditolak CHECK" "23514" "chk_tenants_high_value_vt_disabled" \
+  "INSERT INTO atago.tenants (tenant_id, name, vault_tier_policy, web_virtual_terminal_enabled) VALUES ('019a2101-0000-7000-8000-000000000003', 'Toko HV Invalid', 'HIGH_VALUE', true);"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<'SQL'
+INSERT INTO atago.tenants (tenant_id, name, vault_tier_policy) VALUES
+  ('019a2101-0000-7000-8000-000000000003', 'Toko High Value', 'HIGH_VALUE');
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, mldsa65_pub, status, lease_expires_at) VALUES
+  ('019a2101-0000-7000-8000-000000000003', '019a2101-0000-7000-8000-0000000000df', decode(repeat('71', 32), 'hex'), decode(repeat('71', 32) || repeat('01', 1920), 'hex'), 'ACTIVE', now() + interval '30 days');
+INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status, role_name) VALUES
+  ('019a2101-0000-7000-8000-000000000003', '019a2101-0000-7000-8000-0000000000af', decode(repeat('72', 32), 'hex'), 'ACTIVE', 'OWNER');
+INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES
+  ('019a2101-0000-7000-8000-000000000301', '019a2101-0000-7000-8000-000000000003', '019a2101-0000-7000-8000-0000000000df', '019a2101-0000-7000-8000-0000000000af', 'OWNER', now() + interval '15 minutes');
+SQL
+
+AUD_GRANTS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT has_table_privilege('atago_auditor', 'atago.actor_webauthn_credentials', 'SELECT')::text || '|' ||
+          has_table_privilege('atago_auditor', 'atago.webauthn_assertion_witnesses', 'SELECT')::text || '|' ||
+          has_table_privilege('atago_owner_reader', 'atago.actor_webauthn_credentials', 'SELECT')::text || '|' ||
+          has_table_privilege('atago_owner_reader', 'atago.webauthn_assertion_witnesses', 'SELECT')::text;")
+[[ "$AUD_GRANTS" == "true|true|true|true" ]] || {
+  echo "GAGAL: privilege SELECT auditor/owner_reader pada tabel 0024 tidak sesuai ($AUD_GRANTS)" >&2
+  exit 1
+}
+
+for role in atago_auth_user atago_api_user atago_admit; do
+  run_expect_fail "${role} ditolak SELECT actor_webauthn_credentials" "42501" "permission denied for table actor_webauthn_credentials" \
+    "SET ROLE ${role}; SELECT count(*) FROM atago.actor_webauthn_credentials;"
+  run_expect_fail "${role} ditolak SELECT webauthn_assertion_witnesses" "42501" "permission denied for table webauthn_assertion_witnesses" \
+    "SET ROLE ${role}; SELECT count(*) FROM atago.webauthn_assertion_witnesses;"
+done
+
+for role in atago_api_user atago_admit; do
+  run_expect_fail "${role} ditolak lane_b_set_tenant_vt_policy" "42501" "permission denied for function lane_b_set_tenant_vt_policy" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_set_tenant_vt_policy('019a2101-0000-7000-8000-000000000001', true); COMMIT;"
+  run_expect_fail "${role} ditolak lane_b_issue_vt_fido2_challenge" "42501" "permission denied for function lane_b_issue_vt_fido2_challenge" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_issue_vt_fido2_challenge('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-0000000000d1', '019a2101-0000-7000-8000-0000000000a1', '019a2101-0000-7000-8000-00000000cf91', decode(repeat('ab', 32), 'hex'), 60); COMMIT;"
+done
+
+run_expect_fail "sesi API ditolak lane_b_set_tenant_vt_policy" "42501" "active Jalur B OWNER session required" \
+  "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000102'; SELECT * FROM atago.lane_b_set_tenant_vt_policy('019a2101-0000-7000-8000-000000000001', true); COMMIT;"
+
+run_expect_fail "tenant HIGH_VALUE ditolak mengaktifkan WEB_VIRTUAL_TERMINAL" "P0001" "cannot be enabled for HIGH_VALUE tenant" \
+  "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000301'; SELECT * FROM atago.lane_b_set_tenant_vt_policy('019a2101-0000-7000-8000-000000000003', true); COMMIT;"
+
+run_expect_fail "enroll VT ditolak sebelum web_virtual_terminal_enabled=true" "P0001" "WEB_VIRTUAL_TERMINAL is disabled" \
+  "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000101'; SELECT * FROM atago.lane_b_enroll_virtual_terminal('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-0000000000d5', decode(repeat('81', 32), 'hex'), decode(repeat('81', 32) || repeat('01', 1920), 'hex'), now() + interval '30 days'); COMMIT;"
+
+VT_FLOW=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<'SQL'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000101';
+SELECT vault_tier_policy || '|' || web_virtual_terminal_enabled::text
+FROM atago.lane_b_set_tenant_vt_policy('019a2101-0000-7000-8000-000000000001', true);
+SELECT device_kind || '|' || status
+FROM atago.lane_b_enroll_virtual_terminal(
+  '019a2101-0000-7000-8000-000000000001',
+  '019a2101-0000-7000-8000-0000000000d5',
+  decode(repeat('81', 32), 'hex'),
+  decode(repeat('81', 32) || repeat('01', 1920), 'hex'),
+  now() + interval '30 days'
+);
+SELECT cose_alg::text || '|' || rp_id
+FROM atago.lane_b_register_webauthn_credential(
+  '019a2101-0000-7000-8000-000000000001',
+  '019a2101-0000-7000-8000-0000000000a6',
+  decode(repeat('91', 24), 'hex'),
+  'pos.atago.example',
+  decode(repeat('92', 42), 'hex'),
+  -8
+);
+COMMIT;
+SQL
+)
+[[ "$VT_FLOW" == *"STANDARD|true"* && "$VT_FLOW" == *"WEB_VIRTUAL_TERMINAL|ACTIVE"* && "$VT_FLOW" == *"-8|pos.atago.example"* ]] || {
+  echo "GAGAL: alur VT policy/enroll/webauthn register tidak sesuai ($VT_FLOW)" >&2
+  exit 1
+}
+
+VT_OFFLINE_CH=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<'SQL'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT stored::text FROM atago.lane_b_issue_vt_fido2_challenge(
+  '019a2101-0000-7000-8000-000000000001',
+  '019a2101-0000-7000-8000-0000000000d1',
+  '019a2101-0000-7000-8000-0000000000a6',
+  '019a2101-0000-7000-8000-00000000cf92',
+  decode(repeat('e1', 32), 'hex'),
+  60
+);
+COMMIT;
+SQL
+)
+[[ "$VT_OFFLINE_CH" == *"false"* ]] || {
+  echo "GAGAL: OFFLINE_VAULT harus mengembalikan stored=false pada VT challenge ($VT_OFFLINE_CH)" >&2
+  exit 1
+}
+
+VT_CAP=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<'SQL'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT count(*) FILTER (WHERE stored) || '|' || count(*) FILTER (WHERE NOT stored)
+FROM generate_series(1, 17) AS i,
+LATERAL atago.lane_b_issue_vt_fido2_challenge(
+  '019a2101-0000-7000-8000-000000000001'::uuid,
+  '019a2101-0000-7000-8000-0000000000d5'::uuid,
+  '019a2101-0000-7000-8000-0000000000a6'::uuid,
+  ('019a2101-0000-7000-8000-00000000cf' || lpad(to_hex(i), 2, '0'))::uuid,
+  decode(repeat(lpad(to_hex(i), 2, '0'), 32), 'hex'),
+  60
+);
+COMMIT;
+SQL
+)
+[[ "$VT_CAP" == *"16|1"* ]] || {
+  echo "GAGAL: flood cap 16 VT challenge tidak sesuai ($VT_CAP)" >&2
+  exit 1
+}
+
+VT_REVOKE_CH=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<'SQL'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '019a2101-0000-7000-8000-000000000101';
+SELECT (revoked_at IS NOT NULL)::text
+FROM atago.lane_b_revoke_webauthn_credential(
+  '019a2101-0000-7000-8000-000000000001',
+  decode(repeat('91', 24), 'hex')
+);
+COMMIT;
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT stored::text FROM atago.lane_b_issue_vt_fido2_challenge(
+  '019a2101-0000-7000-8000-000000000001',
+  '019a2101-0000-7000-8000-0000000000d5',
+  '019a2101-0000-7000-8000-0000000000a6',
+  '019a2101-0000-7000-8000-00000000cf93',
+  decode(repeat('e2', 32), 'hex'),
+  60
+);
+COMMIT;
+SQL
+)
+[[ "$VT_REVOKE_CH" == *"true"* && "$VT_REVOKE_CH" == *"false"* ]] || {
+  echo "GAGAL: pencabutan WebAuthn tidak menghentikan VT challenge ($VT_REVOKE_CH)" >&2
+  exit 1
+}
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<'SQL'
+INSERT INTO atago.webauthn_assertion_witnesses (
+  tenant_id, witness_id, event_id, device_id, actor_id, witness_role,
+  credential_id, rp_id, challenge_id, challenge_bytes,
+  authenticator_data, client_data_json, signature, sign_count_after, user_verified
+) VALUES (
+  '019a2101-0000-7000-8000-000000000001',
+  '019a2101-0000-7000-8000-00000000f001'::uuid,
+  '019a2101-0000-7000-8000-00000000e001'::uuid,
+  '019a2101-0000-7000-8000-0000000000d5',
+  '019a2101-0000-7000-8000-0000000000a6',
+  'ACTOR',
+  decode(repeat('91', 24), 'hex'),
+  'pos.atago.example',
+  '019a2101-0000-7000-8000-00000000cf01',
+  decode(repeat('01', 32), 'hex'),
+  decode(repeat('02', 37), 'hex'),
+  '{"type":"webauthn.get"}'::bytea,
+  decode(repeat('03', 64), 'hex'),
+  1,
+  true
+);
+SQL
+
+run_expect_fail "UPDATE webauthn_assertion_witnesses ditolak trigger append-only" "42501" "webauthn_assertion_witnesses is append-only" \
+  "UPDATE atago.webauthn_assertion_witnesses SET sign_count_after = 9 WHERE witness_id = '019a2101-0000-7000-8000-00000000f001'::uuid;"
+
+run_expect_fail "DELETE webauthn_assertion_witnesses ditolak trigger append-only" "42501" "webauthn_assertion_witnesses is append-only" \
+  "DELETE FROM atago.webauthn_assertion_witnesses WHERE witness_id = '019a2101-0000-7000-8000-00000000f001'::uuid;"
+
 # 10. Uji E2E Rust (atago-server lane_b_enrollment, lane_b_sessions, lane_b_quarantine_release) terhadap PostgreSQL sementara
-ATAGO_DB_TESTS="lane_b_enrollment lane_b_sessions lane_b_quarantine_release" bash "$ROOT_DIR/scripts/test_db_worker.sh"
+# 9B-2: verifikasi migrasi 0025 (vt_queued_head_hash CHECK & RBAC lane_b_consume/commit_vt_event)
+run_expect_fail "vt_queued_head_hash non-32-byte ditolak CHECK" "23514" "chk_tenant_devices_vt_queued_head_hash" \
+  "UPDATE atago.tenant_devices SET vt_queued_head_hash = E'\\\\x0102' WHERE tenant_id = '019a2101-0000-7000-8000-000000000001' AND device_id = '019a2101-0000-7000-8000-0000000000d5';"
+
+for role in atago_api_user atago_admit; do
+  run_expect_fail "${role} ditolak lane_b_consume_vt_fido2_assertions" "42501" "permission denied for function lane_b_consume_vt_fido2_assertions" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_consume_vt_fido2_assertions('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-0000000000d5', '019a2101-0000-7000-8000-00000000e002', '019a2101-0000-7000-8000-0000000000a6', '019a2101-0000-7000-8000-00000000cf99', E'\\\\x01'); COMMIT;"
+  run_expect_fail "${role} ditolak lane_b_commit_vt_event" "42501" "permission denied for function lane_b_commit_vt_event" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT atago.lane_b_commit_vt_event('019a2101-0000-7000-8000-000000000001', '019a2101-0000-7000-8000-0000000000d5', '019a2101-0000-7000-8000-00000000e002', decode(repeat('00', 32), 'hex'), decode(repeat('01', 32), 'hex'), 1000, E'\\\\x01', decode(repeat('02', 64), 'hex'), decode(repeat('03', 3309), 'hex'), decode(repeat('04', 64), 'hex'), '019a2101-0000-7000-8000-0000000000a6', '019a2101-0000-7000-8000-00000000f002', E'\\\\x01', 'pos.atago.example', '019a2101-0000-7000-8000-00000000cf99', decode(repeat('05', 32), 'hex'), decode(repeat('06', 37), 'hex'), E'\\\\x7b7d', decode(repeat('07', 64), 'hex'), 1); COMMIT;"
+done
+
+ATAGO_DB_TESTS="lane_b_enrollment lane_b_sessions lane_b_quarantine_release lane_b_vt_policy lane_b_vt_events" bash "$ROOT_DIR/scripts/test_db_worker.sh"
 
 echo "OK test_db_lane_b (0021-0023 ML-DSA non-degenerate, current_lane_b_session, RBAC, RLS, tantangan/lockout/sesi OWNER, antrean rilis karantina & E2E lulus)"

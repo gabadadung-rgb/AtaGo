@@ -130,6 +130,9 @@ pub enum StartupConfigError {
         path: String,
         io_kind: ErrorKind,
     },
+    VtKmsConfigInvalid {
+        message: String,
+    },
 }
 
 impl fmt::Display for StartupConfigError {
@@ -203,6 +206,7 @@ impl fmt::Display for StartupConfigError {
                 f,
                 "Berkas kunci publik pemilik '{path}' gagal dimuat atau tidak valid ({io_kind:?}). Proses belum dimulai."
             ),
+            Self::VtKmsConfigInvalid { message } => write!(f, "{message}"),
         }
     }
 }

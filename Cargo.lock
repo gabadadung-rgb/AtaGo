@@ -55,6 +55,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-auditor"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+ "ed25519-dalek",
+ "openssl",
+ "postgres",
+ "postgres-openssl",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-core"
 version = "0.1.0"
 dependencies = [

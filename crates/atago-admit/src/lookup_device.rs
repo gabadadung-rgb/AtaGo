@@ -5,7 +5,7 @@
 //! means "looked up and not found". Any `Err` means the caller must not call `admit()`.
 
 use atago_core::constants::{ED25519_PUBKEY_LEN, MLDSA65_PUBKEY_LEN};
-use atago_core::device_record::{DeviceRecord, DeviceStatus};
+use atago_core::device_record::{DeviceKind, DeviceRecord, DeviceStatus};
 use atago_core::ids::{DeviceId, Hash32};
 
 use crate::error::WorkerError;
@@ -37,6 +37,11 @@ pub fn parse_device_status(text: &str) -> Result<DeviceStatus, WorkerError> {
         DEVICE_STATUS_REVOKED => Ok(DeviceStatus::Revoked),
         _ => Err(WorkerError::InvalidDatabaseValue),
     }
+}
+
+/// Maps the stored `device_kind` text. Any unexpected value indicates corrupt DB state.
+pub fn parse_device_kind(text: &str) -> Result<DeviceKind, WorkerError> {
+    DeviceKind::parse(text).ok_or(WorkerError::InvalidDatabaseValue)
 }
 
 /// Builds a lookup from raw column values. Pure. Every length and timestamp sign is checked.
@@ -82,7 +87,10 @@ pub fn read_device(
     let row = tx
         .transaction()
         .query_opt(
-            "SELECT status, ed25519_pub, mldsa65_pub, device_head_hash, last_accepted_occurred_at              FROM atago.tenant_devices              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND device_id = encode($2::bytea, 'hex')::uuid",
+            "SELECT status, ed25519_pub, mldsa65_pub, device_head_hash, last_accepted_occurred_at, device_kind \
+             FROM atago.tenant_devices \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND device_id = encode($2::bytea, 'hex')::uuid",
             &[&tenant_bytes, &device_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
@@ -106,6 +114,10 @@ pub fn read_device(
     let last_accepted_occurred_at: Option<i64> = row
         .try_get(4)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let device_kind: String = row
+        .try_get(5)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let _ = parse_device_kind(&device_kind)?;
 
     device_from_columns(
         *device_id,

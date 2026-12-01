@@ -1,0 +1,16 @@
+[package]
+name = "atago-auditor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO independent read-only ledger auditor and WORM S3 anchor (SAD 7.5, 8.3, ADR-0130)"
+
+[dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }
+openssl = "0.10.82"
+postgres = "=0.19.14"
+postgres-openssl = "0.5.3"
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"

@@ -40,6 +40,10 @@ pub enum ServerError {
     ResourceNotFound,
     DomainRuleRejected,
     InvalidQuarantineRelease,
+    InvalidWebAuthnCredential,
+    InvalidFido2Assertion,
+    WebVirtualTerminalDisabled,
+    VtKmsSignerUnavailable,
     InternalServerError,
 }
 
@@ -78,6 +82,10 @@ impl ServerError {
             Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
             Self::DomainRuleRejected => "DOMAIN_RULE_REJECTED",
             Self::InvalidQuarantineRelease => "INVALID_QUARANTINE_RELEASE",
+            Self::InvalidWebAuthnCredential => "INVALID_WEBAUTHN_CREDENTIAL",
+            Self::InvalidFido2Assertion => "INVALID_FIDO2_ASSERTION",
+            Self::WebVirtualTerminalDisabled => "WEB_VIRTUAL_TERMINAL_DISABLED",
+            Self::VtKmsSignerUnavailable => "VT_KMS_SIGNER_UNAVAILABLE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -97,7 +105,8 @@ impl ServerError {
             | Self::SessionTenantMismatch
             | Self::DatabasePermissionDenied
             | Self::TlsRequiredForLaneB
-            | Self::OwnerKeyUnavailable => StatusCode::FORBIDDEN,
+            | Self::OwnerKeyUnavailable
+            | Self::WebVirtualTerminalDisabled => StatusCode::FORBIDDEN,
             Self::ResourceNotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::CompressedPayloadTooLarge { .. }
@@ -109,10 +118,12 @@ impl ServerError {
             Self::InvalidEnrollmentPublicKey
             | Self::InvalidCapabilityCertificate
             | Self::DomainRuleRejected
-            | Self::InvalidQuarantineRelease => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::DatabaseUnavailable | Self::LaneBAuthConnectorUnavailable => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            | Self::InvalidQuarantineRelease
+            | Self::InvalidWebAuthnCredential
+            | Self::InvalidFido2Assertion => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::DatabaseUnavailable
+            | Self::LaneBAuthConnectorUnavailable
+            | Self::VtKmsSignerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -210,7 +221,11 @@ impl fmt::Display for ServerError {
             | Self::Conflict
             | Self::ResourceNotFound
             | Self::DomainRuleRejected
-            | Self::InvalidQuarantineRelease => fmt_lane_b_error(self, f),
+            | Self::InvalidQuarantineRelease
+            | Self::InvalidWebAuthnCredential
+            | Self::InvalidFido2Assertion
+            | Self::WebVirtualTerminalDisabled
+            | Self::VtKmsSignerUnavailable => fmt_lane_b_error(self, f),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."
@@ -312,6 +327,22 @@ fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Resul
             f,
             "Perintah rilis karantina, waktu terbit, sertifikat kapabilitas, atau tanda tangan tidak sah."
         ),
+        ServerError::InvalidWebAuthnCredential => write!(
+            f,
+            "Kredensial WebAuthn atau kunci COSE tidak valid atau algoritma tidak didukung."
+        ),
+        ServerError::InvalidFido2Assertion => write!(
+            f,
+            "Bukti otentikasi FIDO2 tidak valid atau verifikasi pengguna (userVerification) tidak terpenuhi."
+        ),
+        ServerError::WebVirtualTerminalDisabled => write!(
+            f,
+            "Mode terminal web virtual tidak diaktifkan untuk tenant ini."
+        ),
+        ServerError::VtKmsSignerUnavailable => write!(
+            f,
+            "Layanan penandatanganan KMS terminal virtual belum tersedia atau gagal memproses permintaan."
+        ),
         _ => write!(f, "Terjadi kesalahan layanan Jalur B."),
     }
 }
@@ -323,7 +354,13 @@ pub(crate) fn map_lane_b_pg_error(error: &postgres::Error) -> ServerError {
             "23505" => ServerError::Conflict,
             "23514" => ServerError::InvalidEnrollmentPublicKey,
             "P0002" => ServerError::ResourceNotFound,
-            "P0001" => ServerError::DomainRuleRejected,
+            "P0001" => {
+                if db_err.message().contains("WEB_VIRTUAL_TERMINAL") {
+                    ServerError::WebVirtualTerminalDisabled
+                } else {
+                    ServerError::DomainRuleRejected
+                }
+            }
             "42501" => ServerError::DatabasePermissionDenied,
             "57P01" => ServerError::DatabaseUnavailable,
             _ if code.starts_with("08") => ServerError::DatabaseUnavailable,

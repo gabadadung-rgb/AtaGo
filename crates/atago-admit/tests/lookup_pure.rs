@@ -4,11 +4,11 @@
 use atago_admit::error::WorkerError;
 use atago_admit::lookup_actor::{actor_from_columns, parse_actor_status};
 use atago_admit::lookup_cert::cert_from_columns;
-use atago_admit::lookup_device::{device_from_columns, parse_device_status};
+use atago_admit::lookup_device::{device_from_columns, parse_device_kind, parse_device_status};
 use atago_admit::lookup_parent::lookup_from_exists;
 use atago_core::actor_record::ActorStatus;
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
-use atago_core::device_record::DeviceStatus;
+use atago_core::device_record::{DeviceKind, DeviceStatus};
 use atago_core::ids::{ActorId, DeviceId, Hash32};
 use atago_core::reversal_check::ParentLookup;
 
@@ -229,6 +229,43 @@ fn unknown_actor_status_is_a_corrupt_value() {
         assert_eq!(
             actor_from_columns(ActorId::from_bytes(ACTOR), &[0x44; 32], raw),
             Err(WorkerError::InvalidDatabaseValue)
+        );
+    }
+}
+
+// ---------- device kind ----------
+
+#[test]
+fn each_device_kind_text_maps_to_its_own_variant() {
+    assert_eq!(DeviceKind::default(), DeviceKind::OfflineVault);
+    assert_eq!(DeviceKind::OfflineVault.as_str(), "OFFLINE_VAULT");
+    assert_eq!(
+        DeviceKind::WebVirtualTerminal.as_str(),
+        "WEB_VIRTUAL_TERMINAL"
+    );
+    assert_eq!(
+        parse_device_kind("OFFLINE_VAULT"),
+        Ok(DeviceKind::OfflineVault)
+    );
+    assert_eq!(
+        parse_device_kind("WEB_VIRTUAL_TERMINAL"),
+        Ok(DeviceKind::WebVirtualTerminal)
+    );
+}
+
+#[test]
+fn unknown_or_differently_cased_device_kind_is_a_corrupt_value() {
+    for text in [
+        "",
+        "offline_vault",
+        "web_virtual_terminal",
+        "OFFLINE_VAULT ",
+        "VIRTUAL_TERMINAL",
+    ] {
+        assert_eq!(
+            parse_device_kind(text),
+            Err(WorkerError::InvalidDatabaseValue),
+            "device_kind text {text:?}"
         );
     }
 }

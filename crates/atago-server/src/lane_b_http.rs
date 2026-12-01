@@ -20,6 +20,15 @@ use crate::lane_b_ops::{
 };
 use crate::lane_b_protocol::verify_cert_issuance;
 use crate::lane_b_session::{AuthDbConnector, LaneBSession, VerifiedLaneBTx};
+use crate::lane_b_vt_events::{decode_vt_event_request, encode_vt_event_reply, execute_vt_event};
+use crate::lane_b_vt_policy::{
+    decode_enroll_vt_device_request, decode_register_webauthn_request,
+    decode_revoke_webauthn_request, decode_set_vt_policy_request, decode_vt_challenge_request,
+    encode_enroll_vt_device_reply, encode_register_webauthn_reply, encode_revoke_webauthn_reply,
+    encode_set_vt_policy_reply, encode_vt_challenge_reply, enroll_virtual_terminal,
+    issue_vt_fido2_challenge, register_webauthn_credential, revoke_webauthn_credential,
+    set_tenant_vt_policy,
+};
 use crate::lane_b_wire::{
     decode_enroll_actor_request, decode_enroll_device_request, decode_issue_cert_request,
     decode_lane_b_challenge_request, decode_lane_b_login_request,
@@ -337,6 +346,146 @@ pub(crate) async fn handle_lane_b_quarantine_release<C: ApiDbConnector>(
             .ok_or(ServerError::OwnerKeyUnavailable)?;
         let reply = enqueue_quarantine_release(tx, &owner_pub, &req)?;
         encode_quarantine_release_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_vt_policy<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_set_vt_policy_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_blocking(auth, session, move |tx| {
+        let reply = set_tenant_vt_policy(tx, &req)?;
+        encode_set_vt_policy_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_vt_device_enroll<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_enroll_vt_device_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_blocking(auth, session, move |tx| {
+        let reply = enroll_virtual_terminal(tx, &req)?;
+        encode_enroll_vt_device_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_webauthn_register<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_register_webauthn_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_blocking(auth, session, move |tx| {
+        let reply = register_webauthn_credential(tx, &req)?;
+        encode_register_webauthn_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_webauthn_revoke<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_revoke_webauthn_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_blocking(auth, session, move |tx| {
+        let reply = revoke_webauthn_credential(tx, &req)?;
+        encode_revoke_webauthn_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_vt_challenge<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let auth = match prepare_lane_b_preauth_call(&state, &headers, &body) {
+        Ok(a) => a,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_vt_challenge_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_preauth_blocking(auth, move |conn| {
+        let reply = issue_vt_fido2_challenge(conn, &req)?;
+        encode_vt_challenge_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_vt_events<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.tls_enabled {
+        return error_response(&ServerError::TlsRequiredForLaneB);
+    }
+    if let Err(err) = validate_lane_b_headers(&headers) {
+        return error_response(&err);
+    }
+    if body.len() > state.max_vt_event_body_bytes {
+        return error_response(&ServerError::LaneBPayloadTooLarge {
+            actual: body.len(),
+            max: state.max_vt_event_body_bytes,
+        });
+    }
+    let auth = match state.auth_connector.as_ref() {
+        Some(a) => Arc::clone(a),
+        None => return error_response(&ServerError::LaneBAuthConnectorUnavailable),
+    };
+    let signer = match state.vt_signer.as_ref() {
+        Some(s) => Arc::clone(s),
+        None => return error_response(&ServerError::VtKmsSignerUnavailable),
+    };
+    let origin = match state.vt_webauthn_origin.clone() {
+        Some(o) => o,
+        None => return error_response(&ServerError::VtKmsSignerUnavailable),
+    };
+    let req = match decode_vt_event_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_lane_b_preauth_blocking(auth, move |conn| {
+        let reply = execute_vt_event(conn, signer.as_ref(), &origin, &req)?;
+        encode_vt_event_reply(&reply)
     })
     .await
 }

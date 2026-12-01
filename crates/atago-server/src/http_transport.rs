@@ -22,14 +22,18 @@ use crate::lane_b_http::{
     handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
     handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
     handle_lane_b_quarantine_release, handle_lane_b_session_challenge, handle_lane_b_session_login,
-    handle_lane_b_session_revoke,
+    handle_lane_b_session_revoke, handle_lane_b_vt_challenge, handle_lane_b_vt_device_enroll,
+    handle_lane_b_vt_events, handle_lane_b_vt_policy, handle_lane_b_webauthn_register,
+    handle_lane_b_webauthn_revoke,
 };
 use crate::lane_b_session::AuthDbConnector;
+use crate::lane_b_vt_events::MAX_VT_EVENT_BODY_BYTES;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
 use crate::session::{ApiSession, VerifiedApiTx};
 use crate::sync_ingest::ingest_sync_batch;
 use crate::sync_status::query_sync_recovery_reply;
+use crate::vt_signer::VirtualTerminalSigner;
 use crate::wire_cbor::{
     decode_ingest_request, decode_status_request, encode_error_response, encode_ingest_response,
     encode_status_response,
@@ -64,6 +68,18 @@ pub const ROUTE_LANE_B_SESSION_REVOKE: &str = "/v1/b/session/revoke";
 pub const ROUTE_LANE_B_CERT_REVOKE: &str = "/v1/b/certs/revoke";
 /// HTTP route for Jalur B quarantine release command queuing.
 pub const ROUTE_LANE_B_QUARANTINE_RELEASE: &str = "/v1/b/quarantine/release";
+/// HTTP route for Jalur B tenant virtual terminal policy configuration.
+pub const ROUTE_LANE_B_VT_POLICY: &str = "/v1/b/vt/policy";
+/// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL enrollment.
+pub const ROUTE_LANE_B_VT_DEVICE_ENROLL: &str = "/v1/b/vt/devices/enroll";
+/// HTTP route for Jalur B actor WebAuthn credential registration.
+pub const ROUTE_LANE_B_WEBAUTHN_REGISTER: &str = "/v1/b/webauthn/register";
+/// HTTP route for Jalur B actor WebAuthn credential revocation.
+pub const ROUTE_LANE_B_WEBAUTHN_REVOKE: &str = "/v1/b/webauthn/revoke";
+/// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL FIDO2 challenge issuance.
+pub const ROUTE_LANE_B_VT_CHALLENGE: &str = "/v1/b/vt/challenge";
+/// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL FIDO2 + KMS event submission.
+pub const ROUTE_LANE_B_VT_EVENTS: &str = "/v1/b/vt/events";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -96,10 +112,13 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub connector: Arc<C>,
     pub auth_connector: Option<Arc<dyn AuthDbConnector>>,
     pub owner_keys: Arc<dyn OwnerPubResolver>,
+    pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
+    pub vt_webauthn_origin: Option<String>,
     pub tls_enabled: bool,
     pub max_compressed_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub max_lane_b_body_bytes: usize,
+    pub max_vt_event_body_bytes: usize,
 }
 
 impl<C: ApiDbConnector> Clone for ServerAppState<C> {
@@ -108,10 +127,13 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             connector: Arc::clone(&self.connector),
             auth_connector: self.auth_connector.as_ref().map(Arc::clone),
             owner_keys: Arc::clone(&self.owner_keys),
+            vt_signer: self.vt_signer.as_ref().map(Arc::clone),
+            vt_webauthn_origin: self.vt_webauthn_origin.clone(),
             tls_enabled: self.tls_enabled,
             max_compressed_bytes: self.max_compressed_bytes,
             max_decompressed_bytes: self.max_decompressed_bytes,
             max_lane_b_body_bytes: self.max_lane_b_body_bytes,
+            max_vt_event_body_bytes: self.max_vt_event_body_bytes,
         }
     }
 }
@@ -123,10 +145,13 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             connector,
             auth_connector: None,
             owner_keys: Arc::new(EmptyOwnerPubResolver),
+            vt_signer: None,
+            vt_webauthn_origin: None,
             tls_enabled: false,
             max_compressed_bytes: MAX_ZSTD_COMPRESSED_BYTES,
             max_decompressed_bytes: MAX_ZSTD_DECOMPRESSED_BYTES,
             max_lane_b_body_bytes: MAX_LANE_B_BODY_BYTES,
+            max_vt_event_body_bytes: MAX_VT_EVENT_BODY_BYTES,
         }
     }
 
@@ -145,6 +170,17 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     /// Attaches the trusted tenant owner Ed25519 public key resolver.
     pub fn with_owner_keys(mut self, owner_keys: Arc<dyn OwnerPubResolver>) -> Self {
         self.owner_keys = owner_keys;
+        self
+    }
+
+    /// Attaches the KMS-backed `WEB_VIRTUAL_TERMINAL` signer and strict WebAuthn origin.
+    pub fn with_vt_signer(
+        mut self,
+        signer: Arc<dyn VirtualTerminalSigner>,
+        webauthn_origin: impl Into<String>,
+    ) -> Self {
+        self.vt_signer = Some(signer);
+        self.vt_webauthn_origin = Some(webauthn_origin.into());
         self
     }
 }
@@ -193,6 +229,24 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
             ROUTE_LANE_B_QUARANTINE_RELEASE,
             post(handle_lane_b_quarantine_release::<C>),
         )
+        .route(ROUTE_LANE_B_VT_POLICY, post(handle_lane_b_vt_policy::<C>))
+        .route(
+            ROUTE_LANE_B_VT_DEVICE_ENROLL,
+            post(handle_lane_b_vt_device_enroll::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_WEBAUTHN_REGISTER,
+            post(handle_lane_b_webauthn_register::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_WEBAUTHN_REVOKE,
+            post(handle_lane_b_webauthn_revoke::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_VT_CHALLENGE,
+            post(handle_lane_b_vt_challenge::<C>),
+        )
+        .route(ROUTE_LANE_B_VT_EVENTS, post(handle_lane_b_vt_events::<C>))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(
             state.clone(),

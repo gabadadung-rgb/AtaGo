@@ -15,6 +15,31 @@ pub enum DeviceStatus {
     Revoked,
 }
 
+/// Terminal operational class (SAD 6.2, 8.1; ADR-0122, ADR-0128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceKind {
+    #[default]
+    OfflineVault,
+    WebVirtualTerminal,
+}
+
+impl DeviceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OfflineVault => "OFFLINE_VAULT",
+            Self::WebVirtualTerminal => "WEB_VIRTUAL_TERMINAL",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "OFFLINE_VAULT" => Some(Self::OfflineVault),
+            "WEB_VIRTUAL_TERMINAL" => Some(Self::WebVirtualTerminal),
+            _ => None,
+        }
+    }
+}
+
 /// A device registered in the tenant, looked up by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRecord {

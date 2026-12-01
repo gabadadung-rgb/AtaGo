@@ -1,0 +1,343 @@
+//! PostgreSQL `atago_auditor` snapshot loader (read-only + FORCE RLS; SAD 7.5, ADR-0130).
+
+use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, UUID_LEN};
+use postgres::{Client, Config, NoTls, Row};
+
+use crate::error::AuditorError;
+use crate::session::{begin_auditor_readonly_tx, AuditorSession};
+use crate::tls_config::{
+    build_postgres_verify_full_connector, check_db_host_for_mode, validate_db_tls_params,
+    DbSslMode, DbTlsCliParams,
+};
+use crate::verifier::{
+    AuditActor, AuditChainHead, AuditDevice, AuditInboxRow, AuditInput, AuditJournalEntry,
+    AuditLedgerRow, AuditParkedEvent, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind,
+    JournalPolicyKind, WitnessRole,
+};
+
+#[derive(Debug, Clone)]
+pub struct DbConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub db_name: String,
+    pub user: String,
+    pub password: Option<String>,
+    pub tls: DbTlsCliParams,
+}
+
+/// Connects to PostgreSQL enforcing `--db-ssl-mode` + host rules (`ADR-0103`).
+pub fn connect_auditor_postgres(params: &DbConnectParams) -> Result<Client, AuditorError> {
+    validate_db_tls_params(params.tls.mode, params.tls.root_cert.as_deref())
+        .map_err(AuditorError::TlsConfig)?;
+    check_db_host_for_mode(&params.host, params.tls.mode).map_err(AuditorError::TlsConfig)?;
+
+    let mut cfg = Config::new();
+    cfg.host(&params.host);
+    cfg.port(params.port);
+    cfg.dbname(&params.db_name);
+    cfg.user(&params.user);
+    if let Some(ref pw) = params.password {
+        cfg.password(pw);
+    }
+
+    match params.tls.mode {
+        DbSslMode::Disable => cfg.connect(NoTls).map_err(|e| AuditorError::DatabaseError {
+            detail: e.to_string(),
+        }),
+        DbSslMode::VerifyFull => {
+            let root_cert = params
+                .tls
+                .root_cert
+                .as_deref()
+                .ok_or(AuditorError::TlsConfig(
+                    crate::tls_config::TlsConfigError::MissingDbSslRootCert,
+                ))?;
+            let connector =
+                build_postgres_verify_full_connector(root_cert).map_err(AuditorError::TlsConfig)?;
+            cfg.connect(connector)
+                .map_err(|e| AuditorError::DatabaseError {
+                    detail: e.to_string(),
+                })
+        }
+    }
+}
+
+/// Loads an entire tenant audit snapshot under a `READ ONLY`, `FORCE RLS` transaction.
+pub fn load_tenant_audit_snapshot(
+    client: &mut Client,
+    session: &AuditorSession,
+) -> Result<AuditInput, AuditorError> {
+    let mut verified_tx = begin_auditor_readonly_tx(client, session)?;
+    let tenant_id = *verified_tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let tx = verified_tx.transaction();
+
+    let chain_head = tx
+        .query_opt(
+            "SELECT uuid_send(head_event_id), head_event_hash \
+             FROM atago.tenant_chain_heads \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?
+        .map(|row| -> Result<AuditChainHead, AuditorError> {
+            Ok(AuditChainHead {
+                head_event_id: row_fixed::<UUID_LEN>(&row, 0)?,
+                head_event_hash: row_fixed::<HASH_LEN>(&row, 1)?,
+            })
+        })
+        .transpose()?;
+
+    let ledger_rows = tx
+        .query(
+            "SELECT seq, uuid_send(event_id), uuid_send(device_id), prev_event_hash, \
+                    event_hash, occurred_at_us, payload, uuid_send(reversal_of), \
+                    seal_key_id, seal_sig, journal_policy \
+             FROM atago.append_only_ledger \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+             ORDER BY seq ASC",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut ledger = Vec::with_capacity(ledger_rows.len());
+    for row in &ledger_rows {
+        let policy_str: String = row.try_get(10).map_err(db_err)?;
+        ledger.push(AuditLedgerRow {
+            seq: row.try_get(0).map_err(db_err)?,
+            event_id: row_fixed::<UUID_LEN>(row, 1)?,
+            device_id: row_fixed::<UUID_LEN>(row, 2)?,
+            prev_event_hash: row_fixed::<HASH_LEN>(row, 3)?,
+            event_hash: row_fixed::<HASH_LEN>(row, 4)?,
+            occurred_at_us: row.try_get(5).map_err(db_err)?,
+            payload: row.try_get(6).map_err(db_err)?,
+            reversal_of: row_opt_fixed::<UUID_LEN>(row, 7)?,
+            seal_key_id: row.try_get(8).map_err(db_err)?,
+            seal_sig: row_fixed::<ED25519_SIG_LEN>(row, 9)?,
+            journal_policy: JournalPolicyKind::parse(&policy_str)?,
+        });
+    }
+
+    let inbox_db = tx
+        .query(
+            "SELECT uuid_send(event_id), uuid_send(device_id), device_prev_hash, \
+                    occurred_at_us, payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519, \
+                    uuid_send(approver_actor_id), sig_approver_ed25519 \
+             FROM atago.sync_inbox \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut inbox_rows = Vec::with_capacity(inbox_db.len());
+    for row in &inbox_db {
+        inbox_rows.push(AuditInboxRow {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            device_id: row_fixed::<UUID_LEN>(row, 1)?,
+            device_prev_hash: row_fixed::<HASH_LEN>(row, 2)?,
+            occurred_at_us: row.try_get(3).map_err(db_err)?,
+            payload: row.try_get(4).map_err(db_err)?,
+            sig_ed25519: row_fixed::<ED25519_SIG_LEN>(row, 5)?,
+            sig_mldsa65: row.try_get(6).map_err(db_err)?,
+            sig_actor_ed25519: row_fixed::<ED25519_SIG_LEN>(row, 7)?,
+            approver_actor_id: row_opt_fixed::<UUID_LEN>(row, 8)?,
+            sig_approver_ed25519: row_opt_fixed::<ED25519_SIG_LEN>(row, 9)?,
+        });
+    }
+
+    let entry_db = tx
+        .query(
+            "SELECT uuid_send(event_id), uuid_send(entry_id), line_no, account_code, side, amount_minor \
+             FROM atago.ledger_entries \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+             ORDER BY event_id ASC, line_no ASC",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut journal_entries = Vec::with_capacity(entry_db.len());
+    for row in &entry_db {
+        journal_entries.push(AuditJournalEntry {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            entry_id: row_fixed::<UUID_LEN>(row, 1)?,
+            line_no: row.try_get(2).map_err(db_err)?,
+            account_code: row.try_get(3).map_err(db_err)?,
+            side: row.try_get(4).map_err(db_err)?,
+            amount_minor: row.try_get(5).map_err(db_err)?,
+        });
+    }
+
+    let seal_db = tx
+        .query(
+            "SELECT key_id, ed25519_pub, is_active FROM atago.server_seal_keys",
+            &[],
+        )
+        .map_err(db_err)?;
+    let mut seal_keys = Vec::with_capacity(seal_db.len());
+    for row in &seal_db {
+        seal_keys.push(AuditSealKey {
+            key_id: row.try_get(0).map_err(db_err)?,
+            ed25519_pub: row_fixed::<ED25519_PUBKEY_LEN>(row, 1)?,
+            is_active: row.try_get(2).map_err(db_err)?,
+        });
+    }
+
+    let dev_db = tx
+        .query(
+            "SELECT uuid_send(device_id), ed25519_pub, mldsa65_pub, device_head_hash, device_kind \
+             FROM atago.tenant_devices \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut devices = Vec::with_capacity(dev_db.len());
+    for row in &dev_db {
+        let kind_str: String = row.try_get(4).map_err(db_err)?;
+        devices.push(AuditDevice {
+            device_id: row_fixed::<UUID_LEN>(row, 0)?,
+            ed25519_pub: row_fixed::<ED25519_PUBKEY_LEN>(row, 1)?,
+            mldsa65_pub: row.try_get(2).map_err(db_err)?,
+            device_head_hash: row_fixed::<HASH_LEN>(row, 3)?,
+            device_kind: DeviceKind::parse(&kind_str)?,
+        });
+    }
+
+    let actor_db = tx
+        .query(
+            "SELECT uuid_send(actor_id), ed25519_pub \
+             FROM atago.actors \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut actors = Vec::with_capacity(actor_db.len());
+    for row in &actor_db {
+        actors.push(AuditActor {
+            actor_id: row_fixed::<UUID_LEN>(row, 0)?,
+            ed25519_pub: row_fixed::<ED25519_PUBKEY_LEN>(row, 1)?,
+        });
+    }
+
+    let cred_db = tx
+        .query(
+            "SELECT credential_id, uuid_send(actor_id), rp_id, cose_pubkey, cose_alg, sign_count \
+             FROM atago.actor_webauthn_credentials \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut webauthn_creds = Vec::with_capacity(cred_db.len());
+    for row in &cred_db {
+        let sc_i64: i64 = row.try_get(5).map_err(db_err)?;
+        let sign_count = u32::try_from(sc_i64).map_err(|_| AuditorError::DatabaseError {
+            detail: "sign_count kredensial di luar jangkauan u32".to_owned(),
+        })?;
+        webauthn_creds.push(AuditWebAuthnCred {
+            credential_id: row.try_get(0).map_err(db_err)?,
+            actor_id: row_fixed::<UUID_LEN>(row, 1)?,
+            rp_id: row.try_get(2).map_err(db_err)?,
+            cose_pubkey: row.try_get(3).map_err(db_err)?,
+            cose_alg: row.try_get(4).map_err(db_err)?,
+            sign_count,
+        });
+    }
+
+    let wit_db = tx
+        .query(
+            "SELECT uuid_send(witness_id), uuid_send(event_id), uuid_send(device_id), \
+                    uuid_send(actor_id), witness_role, credential_id, rp_id, \
+                    uuid_send(challenge_id), challenge_bytes, authenticator_data, \
+                    client_data_json, signature, sign_count_after, user_verified \
+             FROM atago.webauthn_assertion_witnesses \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut witnesses = Vec::with_capacity(wit_db.len());
+    for row in &wit_db {
+        let role_str: String = row.try_get(4).map_err(db_err)?;
+        let sc_i64: i64 = row.try_get(12).map_err(db_err)?;
+        let sign_count_after = u32::try_from(sc_i64).map_err(|_| AuditorError::DatabaseError {
+            detail: "sign_count_after witness di luar jangkauan u32".to_owned(),
+        })?;
+        witnesses.push(AuditWitness {
+            witness_id: row_fixed::<UUID_LEN>(row, 0)?,
+            event_id: row_fixed::<UUID_LEN>(row, 1)?,
+            device_id: row_fixed::<UUID_LEN>(row, 2)?,
+            actor_id: row_fixed::<UUID_LEN>(row, 3)?,
+            witness_role: WitnessRole::parse(&role_str)?,
+            credential_id: row.try_get(5).map_err(db_err)?,
+            rp_id: row.try_get(6).map_err(db_err)?,
+            challenge_id: row_fixed::<UUID_LEN>(row, 7)?,
+            challenge_bytes: row_fixed::<HASH_LEN>(row, 8)?,
+            authenticator_data: row.try_get(9).map_err(db_err)?,
+            client_data_json: row.try_get(10).map_err(db_err)?,
+            signature: row.try_get(11).map_err(db_err)?,
+            sign_count_after,
+            user_verified: row.try_get(13).map_err(db_err)?,
+        });
+    }
+
+    let pending_db = tx
+        .query(
+            "SELECT uuid_send(event_id), uuid_send(device_id), occurred_at_us, payload \
+             FROM atago.pending_causal_events \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let quar_db = tx
+        .query(
+            "SELECT uuid_send(event_id), uuid_send(device_id), occurred_at_us, payload \
+             FROM atago.quarantined_deltas \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+
+    let mut parked_events = Vec::with_capacity(pending_db.len().saturating_add(quar_db.len()));
+    for row in pending_db.iter().chain(quar_db.iter()) {
+        parked_events.push(AuditParkedEvent {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            device_id: row_fixed::<UUID_LEN>(row, 1)?,
+            occurred_at_us: row.try_get(2).map_err(db_err)?,
+            payload: row.try_get(3).map_err(db_err)?,
+        });
+    }
+
+    verified_tx.commit()?;
+
+    Ok(AuditInput {
+        tenant_id,
+        chain_head,
+        ledger,
+        inbox_rows,
+        journal_entries,
+        seal_keys,
+        devices,
+        actors,
+        webauthn_creds,
+        witnesses,
+        parked_events,
+    })
+}
+
+fn db_err(err: postgres::Error) -> AuditorError {
+    AuditorError::DatabaseError {
+        detail: err.to_string(),
+    }
+}
+
+fn row_fixed<const N: usize>(row: &Row, idx: usize) -> Result<[u8; N], AuditorError> {
+    let raw: Vec<u8> = row.try_get(idx).map_err(db_err)?;
+    <[u8; N]>::try_from(raw).map_err(|_| AuditorError::DatabaseError {
+        detail: format!("panjang bytea kolom {idx} bukan {N} byte"),
+    })
+}
+
+fn row_opt_fixed<const N: usize>(row: &Row, idx: usize) -> Result<Option<[u8; N]>, AuditorError> {
+    let opt: Option<Vec<u8>> = row.try_get(idx).map_err(db_err)?;
+    opt.map(|raw| {
+        <[u8; N]>::try_from(raw).map_err(|_| AuditorError::DatabaseError {
+            detail: format!("panjang bytea opsional kolom {idx} bukan {N} byte"),
+        })
+    })
+    .transpose()
+}

@@ -224,3 +224,76 @@ impl CatalogStockReducer {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_pncounter_lattice_and_reversal_invariant() {
+        let a = StockPnCounter {
+            positive_scaled: kani::any(),
+            negative_scaled: kani::any(),
+        };
+        let b = StockPnCounter {
+            positive_scaled: kani::any(),
+            negative_scaled: kani::any(),
+        };
+        let c = StockPnCounter {
+            positive_scaled: kani::any(),
+            negative_scaled: kani::any(),
+        };
+
+        kani::assert(a.merge(&b) == b.merge(&a), "merge commutative");
+        kani::assert(a.merge(&a) == a, "merge idempotent");
+        kani::assert(
+            a.merge(&b).merge(&c) == a.merge(&b.merge(&c)),
+            "merge associative",
+        );
+
+        if let Ok(net) = a.net_scaled() {
+            kani::assert(
+                a.oversell_flag() == (net < 0),
+                "oversell matches negative net",
+            );
+        }
+
+        let qty: u64 = kani::any();
+        kani::assume(a.positive_scaled <= u128::MAX - u128::from(qty));
+        kani::assume(a.negative_scaled <= u128::MAX - u128::from(qty));
+        let orig_net = a.net_scaled();
+        let orig_oversell = a.oversell_flag();
+        let mut roundtrip = a;
+        roundtrip.apply_sale(qty);
+        roundtrip.apply_reversal(qty);
+        kani::assert(
+            roundtrip.oversell_flag() == orig_oversell,
+            "oversell restored",
+        );
+        if let Ok(expected) = orig_net {
+            kani::assert(
+                roundtrip.net_scaled() == Ok(expected),
+                "sale+reversal net invariant",
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn kani_pncounter_format_numeric_no_panic() {
+        let signed: i64 = kani::any();
+        let counter = if signed >= 0 {
+            StockPnCounter {
+                positive_scaled: signed.unsigned_abs() as u128,
+                negative_scaled: 0,
+            }
+        } else {
+            StockPnCounter {
+                positive_scaled: 0,
+                negative_scaled: signed.unsigned_abs() as u128,
+            }
+        };
+        let formatted = counter.format_numeric_18_4();
+        kani::assert(formatted.is_ok(), "i64 scaled value formats cleanly");
+    }
+}

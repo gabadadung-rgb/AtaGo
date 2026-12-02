@@ -548,3 +548,85 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::cbor::encode;
+
+    #[kani::proof]
+    fn kani_capability_cert_limits_and_validity_window() {
+        let not_before: i64 = kani::any();
+        let not_after: i64 = kani::any();
+        let occurred_at: i64 = kani::any();
+        let win = CertValidityWindow::new(not_before, not_after);
+        if not_before > not_after {
+            kani::assert(win.is_err(), "inverted window rejected");
+        } else {
+            kani::assert(win.is_ok(), "ordered window accepted");
+            let cert = Cert {
+                tenant_id: [0x11; UUID_LEN],
+                actor_id: [0x22; UUID_LEN],
+                actions: Vec::new(),
+                not_before,
+                not_after,
+            };
+            let valid = check_validity(&cert, occurred_at).is_ok();
+            kani::assert(
+                valid == (occurred_at >= not_before && occurred_at <= not_after),
+                "inclusive occurred_at validity window",
+            );
+        }
+
+        let oversize = [0u8; MAX_CAPABILITY_CERT_BYTES + 1];
+        let sig = [1u8; ED25519_SIG_LEN];
+        let owner_pub = [0x11u8; ED25519_PUBKEY_LEN];
+        let input = CertificateInput {
+            bytes: &oversize,
+            owner_sig: &sig,
+            revoked: false,
+        };
+        kani::assert(
+            check_certificate(
+                input,
+                &owner_pub,
+                &[0x11; UUID_LEN],
+                &[0x22; UUID_LEN],
+                "sale",
+                100,
+            ) == Err(FORBIDDEN),
+            "cert > 4096 bytes rejected before signature",
+        );
+
+        if let Ok(long_action_bytes) = encode(&CborValue::Map(vec![
+            (KEY_SCHEMA, CborValue::Uint(CAP_CERT_SCHEMA_VERSION)),
+            (KEY_TENANT_ID, CborValue::Bytes(&[0x11; UUID_LEN])),
+            (KEY_ACTOR_ID, CborValue::Bytes(&[0x22; UUID_LEN])),
+            (
+                KEY_ACTIONS,
+                CborValue::TextList(vec![
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ] /* 65B > 64 */),
+            ),
+            (KEY_NOT_BEFORE, CborValue::Uint(1)),
+            (KEY_NOT_AFTER, CborValue::Uint(1_000)),
+        ])) {
+            let input_long = CertificateInput {
+                bytes: &long_action_bytes,
+                owner_sig: &sig,
+                revoked: false,
+            };
+            kani::assert(
+                check_certificate(
+                    input_long,
+                    &owner_pub,
+                    &[0x11; UUID_LEN],
+                    &[0x22; UUID_LEN],
+                    "sale",
+                    100,
+                ) == Err(FORBIDDEN),
+                "action name > 64 bytes rejected",
+            );
+        }
+    }
+}

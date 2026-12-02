@@ -216,3 +216,26 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn kani_payload_decode_bounded_no_panic() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let _ = decode_payload(buf.get(..len).unwrap_or(&[]));
+    }
+
+    #[kani::proof]
+    fn kani_payload_oversize_rejected_before_decode() {
+        let oversize = [0u8; MAX_EVENT_PAYLOAD_BYTES + 1];
+        kani::assert(
+            decode_payload(&oversize) == Err(RejectCode::Malformed),
+            "payload > 65536 rejected immediately",
+        );
+    }
+}

@@ -75,3 +75,51 @@ impl PinGuard {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_pin_guard_bounds_and_latch() {
+        let initial: u8 = kani::any();
+        let mut guard = PinGuard::from_persisted(initial);
+        kani::assert(guard.consecutive_failures() <= MAX_PIN_ATTEMPTS, "clamped");
+        kani::assert(
+            guard.count_after_next_failure() <= MAX_PIN_ATTEMPTS,
+            "next capped",
+        );
+
+        for _ in 0..3 {
+            let was_wipe = guard.is_wipe_required();
+            if kani::any::<bool>() {
+                let outcome = guard.record_failure();
+                kani::assert(
+                    guard.consecutive_failures() <= MAX_PIN_ATTEMPTS,
+                    "bounded after fail",
+                );
+                match outcome {
+                    PinOutcome::Rejected { remaining } => {
+                        kani::assert(
+                            remaining > 0 && remaining < MAX_PIN_ATTEMPTS,
+                            "valid remaining",
+                        );
+                        kani::assert(!guard.is_wipe_required(), "not wiped yet");
+                    }
+                    PinOutcome::WipeRequired => {
+                        kani::assert(guard.is_wipe_required(), "wipe state matches");
+                    }
+                }
+            } else {
+                let res = guard.record_success();
+                if was_wipe {
+                    kani::assert(res == Err(DomainError::PinWipeRequired), "wipe is final");
+                    kani::assert(guard.is_wipe_required(), "wipe stays latched");
+                } else {
+                    kani::assert(res.is_ok(), "success resets");
+                    kani::assert(guard.consecutive_failures() == 0, "counter reset");
+                }
+            }
+        }
+    }
+}

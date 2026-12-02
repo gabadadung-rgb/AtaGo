@@ -190,3 +190,122 @@ impl<S: PinAttemptStore> VaultGate<S> {
         self.idle.take_key_wipe_request()
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    struct KaniPinStore {
+        state: Result<StoredPinState, DomainError>,
+        persist_fails: bool,
+    }
+
+    impl PinAttemptStore for KaniPinStore {
+        fn load(&self) -> Result<StoredPinState, DomainError> {
+            self.state.clone()
+        }
+
+        fn persist(&mut self, failures: u8) -> Result<(), DomainError> {
+            if self.persist_fails {
+                return Err(DomainError::PinStoreUnavailable);
+            }
+            self.state = Ok(StoredPinState::Provisioned { failures });
+            Ok(())
+        }
+    }
+
+    #[kani::proof]
+    fn kani_vault_gate_write_ahead_and_adr0065() {
+        let initial_mode: u8 = kani::any();
+        kani::assume(initial_mode < 4);
+        let initial_failures: u8 = kani::any();
+        let init_state = match initial_mode {
+            0 => Ok(StoredPinState::NotProvisioned),
+            1 => Ok(StoredPinState::Provisioned {
+                failures: initial_failures,
+            }),
+            2 => Ok(StoredPinState::Unreadable),
+            _ => Err(DomainError::PinStoreUnavailable),
+        };
+        let store = KaniPinStore {
+            state: init_state,
+            persist_fails: kani::any(),
+        };
+        let opened = VaultGate::open(store, 60);
+        if initial_mode == 3 {
+            kani::assert(opened.is_err(), "load failure fails open");
+            return;
+        }
+        let Ok(mut gate) = opened else {
+            kani::assert(false, "valid store opens");
+            return;
+        };
+        if initial_mode == 2 {
+            kani::assert(gate.is_wipe_required(), "unreadable fails closed");
+        }
+
+        let was_wipe = gate.is_wipe_required();
+        let mut verifier_called = false;
+        let verify_kind: u8 = kani::any();
+        kani::assume(verify_kind < 3);
+        let now = MonotonicMicros(kani::any());
+        let outcome = gate.submit_pin(
+            || {
+                verifier_called = true;
+                match verify_kind {
+                    0 => Ok(PinAttempt::Correct),
+                    1 => Ok(PinAttempt::Wrong),
+                    _ => Err(DomainError::DeviceSecretUnavailable),
+                }
+            },
+            now,
+        );
+
+        if was_wipe {
+            kani::assert(!verifier_called, "wipe state skips verifier");
+            kani::assert(outcome == Err(DomainError::PinWipeRequired), "wipe error");
+            return;
+        }
+        if gate.store.persist_fails {
+            kani::assert(!verifier_called, "write-ahead failure skips verifier");
+            kani::assert(outcome.is_err(), "persist failure refuses attempt");
+            return;
+        }
+
+        kani::assert(verifier_called, "verifier runs after durable write-ahead");
+        match verify_kind {
+            0 => {
+                kani::assert(
+                    outcome == Ok(SubmitPinOutcome::Unlocked),
+                    "correct pin unlocks",
+                );
+                kani::assert(!gate.is_wipe_required(), "reset on success");
+                kani::assert(gate.state(now) == LockState::Unlocked, "gate unlocked");
+            }
+            1 => {
+                kani::assert(
+                    matches!(
+                        outcome,
+                        Ok(SubmitPinOutcome::Rejected { .. } | SubmitPinOutcome::WipeRequired)
+                    ),
+                    "wrong pin rejected or wiped",
+                );
+                kani::assert(
+                    gate.state(now) == LockState::Locked,
+                    "wrong pin never unlocks",
+                );
+            }
+            _ => {
+                // ADR-0065: keystore failure returns Err, never Rejected, and syncs count to store.
+                kani::assert(
+                    outcome == Err(DomainError::DeviceSecretUnavailable),
+                    "keystore error surfaced",
+                );
+                kani::assert(
+                    gate.state(now) == LockState::Locked,
+                    "stays locked on error",
+                );
+            }
+        }
+    }
+}

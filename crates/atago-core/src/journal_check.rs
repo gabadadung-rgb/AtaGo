@@ -226,3 +226,81 @@ mod tests {
         assert_eq!(check_journal(&extra_row_root), Err(RejectCode::Unbalanced));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_journal_account_code_and_balance_bounds() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(text) = core::str::from_utf8(raw.get(..len).unwrap_or(&[])) {
+            let valid = is_valid_account_code(text);
+            if len == 0 {
+                kani::assert(!valid, "empty account code rejected");
+            }
+        }
+
+        let a1: u64 = kani::any();
+        let a2: u64 = kani::any();
+        kani::assume(a1 > 0 && a1 <= MAX_AMOUNT_MINOR);
+        kani::assume(a2 > 0 && a2 <= MAX_AMOUNT_MINOR);
+        let id1 = [0x01u8; UUID_LEN];
+        let id2 = [0x02u8; UUID_LEN];
+        let root = CborValue::Map(vec![
+            ("schema", CborValue::Uint(1)),
+            ("type", CborValue::Text("sale")),
+            (
+                KEY_BODY,
+                CborValue::Map(vec![
+                    ("actor_id", CborValue::Bytes(&[0xaau8; UUID_LEN])),
+                    (
+                        KEY_ENTRIES,
+                        CborValue::MapList(vec![
+                            vec![
+                                (KEY_ENTRY_ID, CborValue::Bytes(&id1)),
+                                (KEY_ACCOUNT_CODE, CborValue::Text("CASH")),
+                                (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+                                (KEY_AMOUNT_MINOR, CborValue::Uint(a1)),
+                            ],
+                            vec![
+                                (KEY_ENTRY_ID, CborValue::Bytes(&id2)),
+                                (KEY_ACCOUNT_CODE, CborValue::Text("SALES")),
+                                (KEY_DIRECTION, CborValue::Text(DIRECTION_CREDIT)),
+                                (KEY_AMOUNT_MINOR, CborValue::Uint(a2)),
+                            ],
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let res = check_journal(&root);
+        if a1 == a2 {
+            kani::assert(res == Ok(()), "balanced journal accepted");
+        } else {
+            kani::assert(
+                res == Err(RejectCode::Unbalanced),
+                "unbalanced journal rejected",
+            );
+        }
+
+        let single_row = vec![vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(&id1)),
+            (KEY_ACCOUNT_CODE, CborValue::Text("CASH")),
+            (KEY_DIRECTION, CborValue::Text(DIRECTION_DEBIT)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(a1)),
+        ]];
+        kani::assert(
+            check_balance(&single_row) == Err(RejectCode::Unbalanced),
+            "fewer than 2 entries rejected",
+        );
+
+        let too_many_rows = vec![Vec::new(); MAX_JOURNAL_ENTRIES + 1];
+        kani::assert(
+            check_balance(&too_many_rows) == Err(RejectCode::Unbalanced),
+            "more than 128 entries rejected before allocation",
+        );
+    }
+}

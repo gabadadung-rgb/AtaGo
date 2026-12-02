@@ -103,3 +103,56 @@ impl IdleLock {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_idle_lock_timeout_and_backwards_clock() {
+        let timeout_secs: u64 = kani::any();
+        let created = IdleLock::new(timeout_secs);
+        if timeout_secs == 0 || timeout_secs > IDLE_LOCK_TIMEOUT_SECS {
+            kani::assert(
+                created == Err(DomainError::InvalidIdleTimeout),
+                "invalid timeout rejected",
+            );
+            return;
+        }
+        let Ok(mut lock) = created else {
+            kani::assert(false, "valid timeout must construct");
+            return;
+        };
+        let t0: u64 = kani::any();
+        let t1: u64 = kani::any();
+        let t2: u64 = kani::any();
+        kani::assert(
+            lock.state(MonotonicMicros(t0)) == LockState::Locked,
+            "starts locked",
+        );
+        kani::assert(!lock.take_key_wipe_request(), "no initial wipe request");
+
+        lock.unlock(MonotonicMicros(t0));
+        let timeout_us = timeout_secs.saturating_mul(MICROS_PER_SEC);
+        let expired_or_backwards = t1 < t0 || (t1 - t0) >= timeout_us;
+        let s1 = lock.state(MonotonicMicros(t1));
+        if expired_or_backwards {
+            kani::assert(
+                s1 == LockState::Locked,
+                "latches locked on expiry or backwards clock",
+            );
+            kani::assert(lock.take_key_wipe_request(), "single wipe request raised");
+            kani::assert(
+                !lock.take_key_wipe_request(),
+                "wipe request cleared after take",
+            );
+            kani::assert(
+                lock.state(MonotonicMicros(t2)) == LockState::Locked,
+                "stays locked even if clock advances again",
+            );
+        } else {
+            kani::assert(s1 == LockState::Unlocked, "remains unlocked within timeout");
+            kani::assert(!lock.take_key_wipe_request(), "no wipe while unlocked");
+        }
+    }
+}

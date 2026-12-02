@@ -4,8 +4,11 @@
 
 use crate::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
 use crate::error::DomainError;
-use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(not(kani))]
+use ed25519_dalek::Signature;
+use ed25519_dalek::VerifyingKey;
 
+#[cfg(not(kani))]
 pub fn verify_ed25519(
     public_key: &[u8; ED25519_PUBKEY_LEN],
     message: &[u8],
@@ -15,6 +18,23 @@ pub fn verify_ed25519(
     let parsed = Signature::from_bytes(signature);
     key.verify_strict(message, &parsed)
         .map_err(|_| DomainError::BadSignature)
+}
+
+/// Deterministic pure stub for Kani model checking (ADR-0134); real Ed25519 is covered by
+/// Golden Vectors 001..004 and unit/property tests under `#[cfg(not(kani))]`.
+#[cfg(kani)]
+pub fn verify_ed25519(
+    public_key: &[u8; ED25519_PUBKEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIG_LEN],
+) -> Result<(), DomainError> {
+    if *public_key == [0u8; ED25519_PUBKEY_LEN] {
+        return Err(DomainError::InvalidPublicKey);
+    }
+    if message.is_empty() || signature.first().copied() != Some(1) {
+        return Err(DomainError::BadSignature);
+    }
+    Ok(())
 }
 
 /// Validates a 32-byte Ed25519 public key at enrollment time, rejecting wrong lengths,

@@ -501,3 +501,83 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_cbor_collection_limit_and_forged_headers() {
+        let count: u64 = kani::any();
+        let res = Reader::check_collection_len(count);
+        if count <= MAX_CBOR_COLLECTION_ELEMENTS as u64 {
+            kani::assert(res.is_ok(), "up to 256 elements allowed");
+        } else {
+            kani::assert(
+                res == Err(DomainError::MalformedCbor),
+                "over 256 elements rejected",
+            );
+        }
+
+        let huge_array = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let huge_map = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        kani::assert(
+            decode_deterministic(&huge_array) == Err(DomainError::MalformedCbor),
+            "forged huge array rejected",
+        );
+        kani::assert(
+            decode_deterministic(&huge_map) == Err(DomainError::MalformedCbor),
+            "forged huge map rejected",
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_cbor_decode_bounded_no_panic() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = buf.get(..len).unwrap_or(&[]);
+        let _ = decode_deterministic(slice);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn kani_cbor_nesting_depth_16_ok_17_rejected() {
+        // Build clean valid 16-level nesting using 1-entry maps of key "" (0x60) -> leaf 0x00.
+        let mut ok_bytes = [0u8; 33];
+        let mut i = 0usize;
+        while i < 16 {
+            if let Some(s) = ok_bytes.get_mut(i * 2) {
+                *s = 0xa1;
+            }
+            if let Some(s) = ok_bytes.get_mut(i * 2 + 1) {
+                *s = 0x60;
+            }
+            i += 1;
+        }
+        if let Some(last) = ok_bytes.get_mut(32) {
+            *last = 0x00;
+        }
+        kani::assert(decode_deterministic(&ok_bytes).is_ok(), "depth 16 accepted");
+
+        let mut bad_bytes = [0u8; 35];
+        let mut j = 0usize;
+        while j < 17 {
+            if let Some(s) = bad_bytes.get_mut(j * 2) {
+                *s = 0xa1;
+            }
+            if let Some(s) = bad_bytes.get_mut(j * 2 + 1) {
+                *s = 0x60;
+            }
+            j += 1;
+        }
+        if let Some(last) = bad_bytes.get_mut(34) {
+            *last = 0x00;
+        }
+        kani::assert(
+            decode_deterministic(&bad_bytes) == Err(DomainError::MalformedCbor),
+            "depth 17 rejected",
+        );
+    }
+}

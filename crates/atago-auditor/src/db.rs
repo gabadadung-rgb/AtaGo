@@ -9,9 +9,17 @@ use crate::tls_config::{
     build_postgres_verify_full_connector_with_mtls, check_db_host_for_mode, validate_db_tls_params,
     DbSslMode, DbTlsCliParams, MtlsCrlParams, TlsConfigError,
 };
+use std::str::FromStr;
+
+use atago_core::epoch_checkpoint::{
+    EpochCheckpointItem, EpochCheckpointSale, EpochCheckpointSaleState,
+};
+use atago_core::ids::{EventId, ItemId};
+
 use crate::verifier::{
-    AuditActor, AuditChainHead, AuditDevice, AuditInboxRow, AuditInput, AuditJournalEntry,
-    AuditLedgerRow, AuditParkedEvent, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind,
+    AuditActor, AuditChainHead, AuditDevice, AuditEpochCheckpoint, AuditExpirationRecord,
+    AuditInboxRow, AuditInput, AuditJournalEntry, AuditLedgerRow, AuditParkedEvent,
+    AuditParkedTimestamp, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind,
     JournalPolicyKind, WitnessRole,
 };
 
@@ -307,13 +315,156 @@ pub fn load_tenant_audit_snapshot(
         )
         .map_err(db_err)?;
 
-    let mut parked_events = Vec::with_capacity(pending_db.len().saturating_add(quar_db.len()));
-    for row in pending_db.iter().chain(quar_db.iter()) {
+    let pending_exp_db = tx
+        .query(
+            "SELECT uuid_send(event_id), uuid_send(device_id), occurred_at_us, payload, expired_at_us              FROM atago.pending_causal_expirations              WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+
+    let mut parked_events = Vec::with_capacity(
+        pending_db
+            .len()
+            .saturating_add(quar_db.len())
+            .saturating_add(pending_exp_db.len()),
+    );
+    for row in pending_db
+        .iter()
+        .chain(quar_db.iter())
+        .chain(pending_exp_db.iter())
+    {
         parked_events.push(AuditParkedEvent {
             event_id: row_fixed::<UUID_LEN>(row, 0)?,
             device_id: row_fixed::<UUID_LEN>(row, 1)?,
             occurred_at_us: row.try_get(2).map_err(db_err)?,
             payload: row.try_get(3).map_err(db_err)?,
+        });
+    }
+
+    let mut active_pending_timestamps = Vec::with_capacity(pending_db.len());
+    for row in &pending_db {
+        active_pending_timestamps.push(AuditParkedTimestamp {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            occurred_at_us: row.try_get(2).map_err(db_err)?,
+        });
+    }
+
+    let mut pending_expirations = Vec::with_capacity(pending_exp_db.len());
+    for row in &pending_exp_db {
+        pending_expirations.push(AuditExpirationRecord {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            occurred_at_us: row.try_get(2).map_err(db_err)?,
+            expired_at_us: row.try_get(4).map_err(db_err)?,
+        });
+    }
+
+    let active_quar_rel_db = tx
+        .query(
+            "SELECT uuid_send(q.event_id), q.occurred_at_us              FROM atago.quarantined_deltas q              WHERE q.tenant_id = encode($1::bytea, 'hex')::uuid                AND q.quarantine_reason IN ('CLOCK_ROLLBACK_SUSPECTED', 'OFFLINE_WINDOW_EXCEEDED')                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_resolutions r                    WHERE r.tenant_id = q.tenant_id AND r.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_expirations e                    WHERE e.tenant_id = q.tenant_id AND e.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.append_only_ledger l                    WHERE l.tenant_id = q.tenant_id AND l.event_id = q.event_id                )",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut active_releasable_quarantine_timestamps = Vec::with_capacity(active_quar_rel_db.len());
+    for row in &active_quar_rel_db {
+        active_releasable_quarantine_timestamps.push(AuditParkedTimestamp {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            occurred_at_us: row.try_get(1).map_err(db_err)?,
+        });
+    }
+
+    let quar_exp_db = tx
+        .query(
+            "SELECT uuid_send(e.event_id), q.occurred_at_us, e.expired_at_us              FROM atago.quarantine_expirations e              JOIN atago.quarantined_deltas q                ON q.tenant_id = e.tenant_id AND q.event_id = e.event_id              WHERE e.tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+    let mut quarantine_expirations = Vec::with_capacity(quar_exp_db.len());
+    for row in &quar_exp_db {
+        quarantine_expirations.push(AuditExpirationRecord {
+            event_id: row_fixed::<UUID_LEN>(row, 0)?,
+            occurred_at_us: row.try_get(1).map_err(db_err)?,
+            expired_at_us: row.try_get(2).map_err(db_err)?,
+        });
+    }
+
+    let cp_db = tx
+        .query(
+            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us,                     last_server_seq, snapshot_hash, sealed_at_us              FROM atago.projection_epoch_checkpoints              WHERE tenant_id = encode($1::bytea, 'hex')::uuid              ORDER BY projector_name ASC, epoch_seq ASC",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+
+    let mut epoch_checkpoints = Vec::with_capacity(cp_db.len());
+    for cp_row in &cp_db {
+        let projector_name: String = cp_row.try_get(0).map_err(db_err)?;
+        let epoch_seq_i64: i64 = cp_row.try_get(1).map_err(db_err)?;
+        let epoch_seq = u64::try_from(epoch_seq_i64).map_err(|_| AuditorError::DatabaseError {
+            detail: "epoch_seq di luar jangkauan u64".to_owned(),
+        })?;
+        let frontier_us: i64 = cp_row.try_get(2).map_err(db_err)?;
+        let offline_window_us: i64 = cp_row.try_get(3).map_err(db_err)?;
+        let last_server_seq: i64 = cp_row.try_get(4).map_err(db_err)?;
+        let snapshot_hash = row_fixed::<HASH_LEN>(cp_row, 5)?;
+        let sealed_at_us: i64 = cp_row.try_get(6).map_err(db_err)?;
+
+        let item_rows = tx
+            .query(
+                "SELECT uuid_send(item_id), positive_scaled::text, negative_scaled::text,                         net_stock_scaled, oversell_flag                  FROM atago.projection_epoch_checkpoint_items                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND projector_name = $2                    AND epoch_seq = $3                  ORDER BY item_id ASC",
+                &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+            )
+            .map_err(db_err)?;
+        let mut items = Vec::with_capacity(item_rows.len());
+        for ir in &item_rows {
+            let pos_s: String = ir.try_get(1).map_err(db_err)?;
+            let neg_s: String = ir.try_get(2).map_err(db_err)?;
+            let positive_scaled =
+                u128::from_str(&pos_s).map_err(|_| AuditorError::DatabaseError {
+                    detail: "positive_scaled checkpoint tidak valid".to_owned(),
+                })?;
+            let negative_scaled =
+                u128::from_str(&neg_s).map_err(|_| AuditorError::DatabaseError {
+                    detail: "negative_scaled checkpoint tidak valid".to_owned(),
+                })?;
+            items.push(EpochCheckpointItem {
+                item_id: ItemId::from_bytes(row_fixed::<UUID_LEN>(ir, 0)?),
+                positive_scaled,
+                negative_scaled,
+                net_stock_scaled: ir.try_get(3).map_err(db_err)?,
+                oversell_flag: ir.try_get(4).map_err(db_err)?,
+            });
+        }
+
+        let sale_rows = tx
+            .query(
+                "SELECT uuid_send(sale_event_id), sale_state, sale_payload                  FROM atago.projection_epoch_checkpoint_sales                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND projector_name = $2                    AND epoch_seq = $3                  ORDER BY sale_event_id ASC",
+                &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+            )
+            .map_err(db_err)?;
+        let mut sales = Vec::with_capacity(sale_rows.len());
+        for sr in &sale_rows {
+            let state_s: String = sr.try_get(1).map_err(db_err)?;
+            let state = EpochCheckpointSaleState::parse(&state_s).ok_or_else(|| {
+                AuditorError::DatabaseError {
+                    detail: format!("sale_state checkpoint tidak valid: {state_s}"),
+                }
+            })?;
+            sales.push(EpochCheckpointSale {
+                sale_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(sr, 0)?),
+                state,
+                sale_payload: sr.try_get(2).map_err(db_err)?,
+            });
+        }
+
+        epoch_checkpoints.push(AuditEpochCheckpoint {
+            projector_name,
+            epoch_seq,
+            frontier_us,
+            offline_window_us,
+            last_server_seq,
+            snapshot_hash,
+            sealed_at_us,
+            items,
+            sales,
         });
     }
 
@@ -331,6 +482,11 @@ pub fn load_tenant_audit_snapshot(
         webauthn_creds,
         witnesses,
         parked_events,
+        epoch_checkpoints,
+        quarantine_expirations,
+        pending_expirations,
+        active_pending_timestamps,
+        active_releasable_quarantine_timestamps,
     })
 }
 

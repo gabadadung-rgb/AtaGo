@@ -245,3 +245,10 @@ pub const MIN_VAULT_PIN_LEN: usize = 6;
 pub const MIN_SOFTWARE_VAULT_RAM_MIB: u64 = 1_536;
 pub const MIN_SOFTWARE_VAULT_AVAIL_RAM_MIB: u64 = 256;
 pub const CASUAL_PROTECTION_LABEL_ID: &str = "perlindungan kasual";
+
+/// Absolute quarantine and pending causal TTL horizon (ADR-0134: 90 days in microseconds).
+pub const QUARANTINE_TTL_DAYS: u64 = 90;
+pub const QUARANTINE_TTL_MICROS: i64 =
+    (QUARANTINE_TTL_DAYS * HOURS_PER_DAY * MINS_PER_HOUR * SECS_PER_MINUTE * MICROS_PER_SEC) as i64;
+/// Domain-separation prefix for sealed epoch checkpoint snapshot digests (ADR-0134).
+pub const EPOCH_CHECKPOINT_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V1:";

@@ -11,10 +11,18 @@ use atago_core::constants::{
 };
 use atago_core::decision::Decision;
 use atago_core::device_head::next_device_head;
+use atago_core::epoch_checkpoint::{
+    compute_checkpoint_snapshot_hash, effective_compaction_window_us, is_beyond_quarantine_ttl,
+    EpochCheckpointItem, EpochCheckpointSale, EpochCheckpointSaleState, EpochSnapshotHeader,
+};
 use atago_core::ids::{DeviceId, EventId, Hash32};
 use atago_core::journal_rows::{extract_journal_rows, JournalSide};
 use atago_core::mldsa_signature::verify_mldsa65;
 use atago_core::payload_shape::decode_payload;
+use atago_core::pos_m1::{
+    parse_sale_payload, parse_sale_reversal_payload, verify_reversal_journal_entries,
+    verify_reversal_matches_parent_sale, DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
+};
 use atago_core::preimage::{approve_preimage, chain_preimage, device_preimage};
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
@@ -183,6 +191,32 @@ pub struct AuditParkedEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEpochCheckpoint {
+    pub projector_name: String,
+    pub epoch_seq: u64,
+    pub frontier_us: i64,
+    pub offline_window_us: i64,
+    pub last_server_seq: i64,
+    pub snapshot_hash: [u8; HASH_LEN],
+    pub sealed_at_us: i64,
+    pub items: Vec<EpochCheckpointItem>,
+    pub sales: Vec<EpochCheckpointSale>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditExpirationRecord {
+    pub event_id: [u8; UUID_LEN],
+    pub occurred_at_us: i64,
+    pub expired_at_us: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditParkedTimestamp {
+    pub event_id: [u8; UUID_LEN],
+    pub occurred_at_us: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditInput {
     pub tenant_id: [u8; UUID_LEN],
     pub chain_head: Option<AuditChainHead>,
@@ -195,6 +229,11 @@ pub struct AuditInput {
     pub webauthn_creds: Vec<AuditWebAuthnCred>,
     pub witnesses: Vec<AuditWitness>,
     pub parked_events: Vec<AuditParkedEvent>,
+    pub epoch_checkpoints: Vec<AuditEpochCheckpoint>,
+    pub quarantine_expirations: Vec<AuditExpirationRecord>,
+    pub pending_expirations: Vec<AuditExpirationRecord>,
+    pub active_pending_timestamps: Vec<AuditParkedTimestamp>,
+    pub active_releasable_quarantine_timestamps: Vec<AuditParkedTimestamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +584,8 @@ pub fn verify_audit_snapshot(
             .unwrap_or(&[]);
         verify_unbranched_device_chain(&dev.device_id, &dev.device_head_hash, edges)?;
     }
+
+    verify_expirations_and_epoch_checkpoints(input, &seen_ledger_events, &entries_by_event)?;
 
     let (last_seq, head_event_id, head_event_hash) = match input.ledger.last() {
         Some(last) => (last.seq, Some(last.event_id), last.event_hash),
@@ -1152,4 +1193,395 @@ fn index_witnesses(rows: &[AuditWitness]) -> Result<WitnessByEvent<'_>, AuditorE
         }
     }
     Ok(map)
+}
+
+fn verify_expirations_and_epoch_checkpoints(
+    input: &AuditInput,
+    seen_ledger_events: &BTreeSet<[u8; UUID_LEN]>,
+    journal_by_event: &BTreeMap<[u8; UUID_LEN], Vec<&AuditJournalEntry>>,
+) -> Result<(), AuditorError> {
+    for q_exp in &input.quarantine_expirations {
+        if !is_beyond_quarantine_ttl(q_exp.occurred_at_us, q_exp.expired_at_us) {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "quarantine_expirations {} kedaluwarsa sebelum TTL 90 hari dari occurred_at_us",
+                    hex_lower(&q_exp.event_id)
+                ),
+            });
+        }
+        if seen_ledger_events.contains(&q_exp.event_id) {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "event {} berada sekaligus di ledger dan quarantine_expirations",
+                    hex_lower(&q_exp.event_id)
+                ),
+            });
+        }
+    }
+
+    for p_exp in &input.pending_expirations {
+        if !is_beyond_quarantine_ttl(p_exp.occurred_at_us, p_exp.expired_at_us) {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "pending_causal_expirations {} kedaluwarsa sebelum TTL 90 hari dari occurred_at_us",
+                    hex_lower(&p_exp.event_id)
+                ),
+            });
+        }
+        if seen_ledger_events.contains(&p_exp.event_id) {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "event {} berada sekaligus di ledger dan pending_causal_expirations",
+                    hex_lower(&p_exp.event_id)
+                ),
+            });
+        }
+    }
+
+    if input.epoch_checkpoints.is_empty() {
+        return Ok(());
+    }
+
+    let max_ledger_seq = input.ledger.last().map_or(0, |r| r.seq);
+    let mut by_projector: BTreeMap<&str, Vec<&AuditEpochCheckpoint>> = BTreeMap::new();
+    for cp in &input.epoch_checkpoints {
+        by_projector
+            .entry(cp.projector_name.as_str())
+            .or_default()
+            .push(cp);
+    }
+
+    for (projector_name, mut cps) in by_projector {
+        cps.sort_by_key(|c| c.epoch_seq);
+        let mut prev_epoch = 0u64;
+        let mut prev_frontier = 0i64;
+        let mut prev_seq = 0i64;
+
+        let mut ledger_cursor = 0usize;
+        let mut counters: BTreeMap<[u8; UUID_LEN], (u128, u128)> = BTreeMap::new();
+        let mut active_sales: BTreeMap<[u8; UUID_LEN], (&[u8], DecodedSale)> = BTreeMap::new();
+        let mut reversed_sales: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+
+        for (idx, cp) in cps.iter().enumerate() {
+            let expected_epoch = prev_epoch.saturating_add(1);
+            if cp.epoch_seq != expected_epoch {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: format!(
+                        "epoch_seq {projector_name} melompat: diharapkan {expected_epoch}, didapat {}",
+                        cp.epoch_seq
+                    ),
+                });
+            }
+            if cp.frontier_us < 0
+                || cp.offline_window_us < 0
+                || cp.last_server_seq < 0
+                || cp.sealed_at_us < 0
+            {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: "koordinat epoch checkpoint bernilai negatif".to_owned(),
+                });
+            }
+            if idx > 0 {
+                if cp.frontier_us < prev_frontier || cp.last_server_seq < prev_seq {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: format!(
+                            "koordinat checkpoint {projector_name} epoch {} mundur",
+                            cp.epoch_seq
+                        ),
+                    });
+                }
+                if cp.frontier_us == prev_frontier && cp.last_server_seq == prev_seq {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: format!(
+                            "checkpoint {projector_name} epoch {} tidak memajukan frontier maupun seq",
+                            cp.epoch_seq
+                        ),
+                    });
+                }
+            }
+            if cp.last_server_seq > max_ledger_seq {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: format!(
+                        "last_server_seq ({}) melampaui head ledger ({max_ledger_seq})",
+                        cp.last_server_seq
+                    ),
+                });
+            }
+            let eff_win = effective_compaction_window_us(cp.offline_window_us);
+            let base_bound = if cp.sealed_at_us >= eff_win {
+                cp.sealed_at_us - eff_win
+            } else {
+                0
+            };
+            if cp.frontier_us > base_bound {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: format!(
+                        "frontier_us ({}) melampaui batas aman ({base_bound})",
+                        cp.frontier_us
+                    ),
+                });
+            }
+
+            for pending in &input.active_pending_timestamps {
+                if pending.occurred_at_us < cp.frontier_us {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: format!(
+                            "DualCoordinateConsistency gagal: pending {} ({}) < frontier ({})",
+                            hex_lower(&pending.event_id),
+                            pending.occurred_at_us,
+                            cp.frontier_us
+                        ),
+                    });
+                }
+            }
+            for quar in &input.active_releasable_quarantine_timestamps {
+                if quar.occurred_at_us < cp.frontier_us {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: format!(
+                            "DualCoordinateConsistency gagal: karantina releasable {} ({}) < frontier ({})",
+                            hex_lower(&quar.event_id),
+                            quar.occurred_at_us,
+                            cp.frontier_us
+                        ),
+                    });
+                }
+            }
+
+            let seq_u64 = u64::try_from(cp.last_server_seq).map_err(|_| {
+                AuditorError::EpochCheckpointViolation {
+                    detail: "last_server_seq negatif".to_owned(),
+                }
+            })?;
+            let expected_hash = compute_checkpoint_snapshot_hash(
+                &EpochSnapshotHeader {
+                    tenant_id: &input.tenant_id,
+                    projector_name: &cp.projector_name,
+                    epoch_seq: cp.epoch_seq,
+                    frontier_us: cp.frontier_us,
+                    offline_window_us: cp.offline_window_us,
+                    last_server_seq: seq_u64,
+                },
+                &cp.items,
+                &cp.sales,
+            )
+            .map_err(|_| AuditorError::EpochCheckpointViolation {
+                detail: "gagal menyusun hash kanonik checkpoint".to_owned(),
+            })?;
+            if expected_hash.as_bytes() != &cp.snapshot_hash {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: format!(
+                        "snapshot_hash {projector_name} epoch {} tidak cocok",
+                        cp.epoch_seq
+                    ),
+                });
+            }
+
+            if projector_name == "pos_m1_catalog" {
+                while let Some(row) = input.ledger.get(ledger_cursor) {
+                    if row.seq > cp.last_server_seq {
+                        break;
+                    }
+                    let (_, view) = decode_payload(&row.payload).map_err(|_| {
+                        AuditorError::MalformedPayload {
+                            event_id_hex: hex_lower(&row.event_id),
+                        }
+                    })?;
+                    match view.event_type {
+                        EVENT_TYPE_SALE => {
+                            let sale = parse_sale_payload(&row.payload).map_err(|_| {
+                                AuditorError::MalformedPayload {
+                                    event_id_hex: hex_lower(&row.event_id),
+                                }
+                            })?;
+                            for line in &sale.items {
+                                let entry = counters.entry(*line.item_id.as_bytes()).or_default();
+                                entry.1 = entry.1.saturating_add(u128::from(line.qty_scaled));
+                            }
+                            active_sales.insert(row.event_id, (row.payload.as_slice(), sale));
+                        }
+                        EVENT_TYPE_SALE_REVERSAL => {
+                            let rev = parse_sale_reversal_payload(&row.payload).map_err(|_| {
+                                AuditorError::MalformedPayload {
+                                    event_id_hex: hex_lower(&row.event_id),
+                                }
+                            })?;
+                            let parent_bytes = *rev.reversal_of.as_bytes();
+                            let (_, parent_sale) = active_sales
+                                .remove(&parent_bytes)
+                                .ok_or_else(|| AuditorError::EpochCheckpointViolation {
+                                    detail: format!(
+                                        "reversal {} di epoch {} merujuk parent hilang/sudah dibatalkan",
+                                        hex_lower(&row.event_id),
+                                        cp.epoch_seq
+                                    ),
+                                })?;
+                            verify_reversal_matches_parent_sale(&parent_sale, &rev).map_err(
+                                |_| AuditorError::ReversalIntegrityError {
+                                    event_id_hex: hex_lower(&row.event_id),
+                                    detail: "payload reversal tidak cocok saat verifikasi epoch"
+                                        .to_owned(),
+                                },
+                            )?;
+                            let empty_entries: &[&AuditJournalEntry] = &[];
+                            let actual_rev_rows = journal_by_event
+                                .get(&row.event_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(empty_entries);
+                            let rev_jrows = to_core_journal_rows(actual_rev_rows)?;
+                            verify_reversal_journal_entries(&parent_sale.entries, &rev_jrows)
+                                .map_err(|_| AuditorError::LedgerEntriesMismatch {
+                                    event_id_hex: hex_lower(&row.event_id),
+                                    detail: "jurnal reversal tidak cocok saat verifikasi epoch"
+                                        .to_owned(),
+                                })?;
+                            for line in &parent_sale.items {
+                                let entry = counters.entry(*line.item_id.as_bytes()).or_default();
+                                entry.0 = entry.0.saturating_add(u128::from(line.qty_scaled));
+                            }
+                            reversed_sales.insert(parent_bytes);
+                        }
+                        _ => {}
+                    }
+                    ledger_cursor = ledger_cursor.saturating_add(1);
+                }
+
+                verify_epoch_items_and_sales_match_replay(
+                    cp,
+                    &counters,
+                    &active_sales,
+                    &reversed_sales,
+                )?;
+            }
+
+            prev_epoch = cp.epoch_seq;
+            prev_frontier = cp.frontier_us;
+            prev_seq = cp.last_server_seq;
+        }
+    }
+
+    Ok(())
+}
+
+fn to_core_journal_rows(
+    entries: &[&AuditJournalEntry],
+) -> Result<Vec<atago_core::journal_rows::JournalRow>, AuditorError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let side = match e.side.as_str() {
+            DIRECTION_DEBIT => JournalSide::Debit,
+            DIRECTION_CREDIT => JournalSide::Credit,
+            _ => {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: format!("arah jurnal tidak valid: {}", e.side),
+                })
+            }
+        };
+        out.push(atago_core::journal_rows::JournalRow {
+            entry_id: e.entry_id,
+            account_code: e.account_code.clone(),
+            side,
+            amount_minor: e.amount_minor,
+        });
+    }
+    Ok(out)
+}
+
+fn verify_epoch_items_and_sales_match_replay(
+    cp: &AuditEpochCheckpoint,
+    counters: &BTreeMap<[u8; UUID_LEN], (u128, u128)>,
+    active_sales: &BTreeMap<[u8; UUID_LEN], (&[u8], DecodedSale)>,
+    reversed_sales: &BTreeSet<[u8; UUID_LEN]>,
+) -> Result<(), AuditorError> {
+    let mut expected_items: BTreeMap<[u8; UUID_LEN], (u128, u128, i64, bool)> = BTreeMap::new();
+    for (id, (pos, neg)) in counters {
+        let pos_i128 =
+            i128::try_from(*pos).map_err(|_| AuditorError::EpochCheckpointViolation {
+                detail: "positive_scaled melampaui i128".to_owned(),
+            })?;
+        let neg_i128 =
+            i128::try_from(*neg).map_err(|_| AuditorError::EpochCheckpointViolation {
+                detail: "negative_scaled melampaui i128".to_owned(),
+            })?;
+        let net_i128 = pos_i128.checked_sub(neg_i128).ok_or_else(|| {
+            AuditorError::EpochCheckpointViolation {
+                detail: "overflow net_stock_scaled".to_owned(),
+            }
+        })?;
+        let net_i64 =
+            i64::try_from(net_i128).map_err(|_| AuditorError::EpochCheckpointViolation {
+                detail: "net_stock_scaled melampaui i64".to_owned(),
+            })?;
+        expected_items.insert(*id, (*pos, *neg, net_i64, *pos < *neg));
+    }
+
+    let mut actual_items: BTreeMap<[u8; UUID_LEN], (u128, u128, i64, bool)> = BTreeMap::new();
+    for item in &cp.items {
+        if actual_items
+            .insert(
+                *item.item_id.as_bytes(),
+                (
+                    item.positive_scaled,
+                    item.negative_scaled,
+                    item.net_stock_scaled,
+                    item.oversell_flag,
+                ),
+            )
+            .is_some()
+        {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "duplikasi item_id pada checkpoint".to_owned(),
+            });
+        }
+    }
+    if expected_items != actual_items {
+        return Err(AuditorError::EpochCheckpointViolation {
+            detail: format!(
+                "hasil item checkpoint epoch {} tidak cocok dengan replay ledger prefix",
+                cp.epoch_seq
+            ),
+        });
+    }
+
+    let mut actual_active: BTreeMap<[u8; UUID_LEN], Vec<u8>> = BTreeMap::new();
+    let mut actual_reversed: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+    for s in &cp.sales {
+        match (s.state, s.sale_payload.as_ref()) {
+            (EpochCheckpointSaleState::Active, Some(payload)) => {
+                if actual_active
+                    .insert(*s.sale_event_id.as_bytes(), payload.clone())
+                    .is_some()
+                {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: "duplikasi sale ACTIVE pada checkpoint".to_owned(),
+                    });
+                }
+            }
+            (EpochCheckpointSaleState::Reversed, None) => {
+                if !actual_reversed.insert(*s.sale_event_id.as_bytes()) {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: "duplikasi sale REVERSED pada checkpoint".to_owned(),
+                    });
+                }
+            }
+            _ => {
+                return Err(AuditorError::EpochCheckpointViolation {
+                    detail: "status sale checkpoint tidak konsisten".to_owned(),
+                });
+            }
+        }
+    }
+    let expected_active: BTreeMap<[u8; UUID_LEN], Vec<u8>> = active_sales
+        .iter()
+        .map(|(k, (payload, _))| (*k, (*payload).to_vec()))
+        .collect();
+    if expected_active != actual_active || reversed_sales != &actual_reversed {
+        return Err(AuditorError::EpochCheckpointViolation {
+            detail: format!(
+                "set sale ACTIVE/REVERSED checkpoint epoch {} tidak cocok dengan replay ledger prefix",
+                cp.epoch_seq
+            ),
+        });
+    }
+
+    Ok(())
 }

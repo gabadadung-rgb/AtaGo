@@ -11,6 +11,7 @@ use atago_core::capability_check::check_certificate;
 use atago_core::clock_drift_check::{check_clock_drift, AdmissionMode};
 use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, RELEASE_QUARANTINE_ACTION};
 use atago_core::decision::{Decision, QuarantineReason as CoreQuarantineReason, RejectCode};
+use atago_core::epoch_checkpoint::is_beyond_quarantine_ttl;
 use atago_core::ids::{ActorId, DeviceId, EventId};
 use atago_core::journal_rows::{extract_journal_rows, JournalRow};
 use atago_core::payload_shape::decode_payload;
@@ -84,6 +85,7 @@ pub enum EventReleaseOutcome {
     DeferredLimitExceeded,
     NotFound,
     NonReleasableReason,
+    ExpiredBeyondTtl,
     DeviceNotActive,
     PendingParentMissing,
     RevalidationRejected(RejectCode),
@@ -120,6 +122,7 @@ enum EventQuarantineState {
     NotFound,
     Releasable,
     NonReleasable,
+    Expired,
     Inconsistent,
 }
 
@@ -603,6 +606,7 @@ fn outcome_json_fields(outcome: &EventReleaseOutcome) -> (&'static str, Option<&
         EventReleaseOutcome::DeferredLimitExceeded => ("DEFERRED_LIMIT_EXCEEDED", None),
         EventReleaseOutcome::NotFound => ("NOT_FOUND", None),
         EventReleaseOutcome::NonReleasableReason => ("NON_RELEASABLE_REASON", None),
+        EventReleaseOutcome::ExpiredBeyondTtl => ("QUARANTINE_EXPIRED", None),
         EventReleaseOutcome::DeviceNotActive => ("DEVICE_NOT_ACTIVE", None),
         EventReleaseOutcome::PendingParentMissing => ("PENDING_PARENT_MISSING", None),
         EventReleaseOutcome::RevalidationRejected(code) => {
@@ -741,10 +745,12 @@ fn release_one_event(
     request: &SignedQuarantineRelease,
     event_id: &[u8; 16],
 ) -> Result<EventReleaseOutcome, WorkerError> {
-    match check_quarantine_state(client, session, event_id)? {
+    let now_us = deps.clock.now_micros()?;
+    match check_quarantine_state(client, session, event_id, now_us)? {
         EventQuarantineState::AlreadyReleased => return Ok(EventReleaseOutcome::AlreadyApplied),
         EventQuarantineState::NotFound => return Ok(EventReleaseOutcome::NotFound),
         EventQuarantineState::NonReleasable => return Ok(EventReleaseOutcome::NonReleasableReason),
+        EventQuarantineState::Expired => return Ok(EventReleaseOutcome::ExpiredBeyondTtl),
         EventQuarantineState::Inconsistent => return Ok(EventReleaseOutcome::InvalidDatabaseState),
         EventQuarantineState::Releasable => {}
     }
@@ -784,9 +790,10 @@ fn check_quarantine_state(
     client: &mut Client,
     session: &WorkerSession,
     event_id: &[u8; 16],
+    now_micros: i64,
 ) -> Result<EventQuarantineState, WorkerError> {
     let mut tx = begin_worker_tx(client, session)?;
-    let state = read_quarantine_state(&mut tx, event_id)?;
+    let state = read_quarantine_state(&mut tx, event_id, now_micros)?;
     tx.commit()?;
     Ok(state)
 }
@@ -794,6 +801,7 @@ fn check_quarantine_state(
 fn read_quarantine_state(
     tx: &mut VerifiedTx<'_>,
     event_id: &[u8; 16],
+    now_micros: i64,
 ) -> Result<EventQuarantineState, WorkerError> {
     let tenant_id = tx.tenant_id();
     let tenant_bytes: &[u8] = &tenant_id;
@@ -801,26 +809,42 @@ fn read_quarantine_state(
     let row = tx
         .transaction()
         .query_one(
-            "SELECT                (SELECT quarantine_reason FROM atago.quarantined_deltas                 WHERE tenant_id = encode($1::bytea, 'hex')::uuid                   AND event_id = encode($2::bytea, 'hex')::uuid),                EXISTS (SELECT 1 FROM atago.quarantine_resolutions                 WHERE tenant_id = encode($1::bytea, 'hex')::uuid                   AND event_id = encode($2::bytea, 'hex')::uuid),                EXISTS (SELECT 1 FROM atago.append_only_ledger                 WHERE tenant_id = encode($1::bytea, 'hex')::uuid                   AND event_id = encode($2::bytea, 'hex')::uuid)",
+            "SELECT                 (SELECT quarantine_reason FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT occurred_at_us FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_resolutions                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.append_only_ledger                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_expirations                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid)",
             &[&tenant_bytes, &event_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
     let reason: Option<String> = row
         .try_get(0)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-    let in_resolutions: bool = row
+    let occurred_at_us: Option<i64> = row
         .try_get(1)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-    let in_ledger: bool = row
+    let in_resolutions: bool = row
         .try_get(2)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-    Ok(classify_state(reason.as_deref(), in_resolutions, in_ledger))
+    let in_ledger: bool = row
+        .try_get(3)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let in_expirations: bool = row
+        .try_get(4)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    Ok(classify_state(
+        reason.as_deref(),
+        occurred_at_us,
+        in_resolutions,
+        in_ledger,
+        in_expirations,
+        now_micros,
+    ))
 }
 
 fn classify_state(
     reason: Option<&str>,
+    occurred_at_us: Option<i64>,
     in_resolutions: bool,
     in_ledger: bool,
+    in_expirations: bool,
+    now_micros: i64,
 ) -> EventQuarantineState {
     if in_resolutions && in_ledger {
         return EventQuarantineState::AlreadyReleased;
@@ -828,10 +852,19 @@ fn classify_state(
     if in_resolutions != in_ledger {
         return EventQuarantineState::Inconsistent;
     }
+    if in_expirations {
+        return EventQuarantineState::Expired;
+    }
     match reason {
         None => EventQuarantineState::NotFound,
         Some(QUARANTINE_REASON_CLOCK_ROLLBACK) | Some(QUARANTINE_REASON_OFFLINE_WINDOW) => {
-            EventQuarantineState::Releasable
+            match occurred_at_us {
+                Some(occ) if is_beyond_quarantine_ttl(occ, now_micros) => {
+                    EventQuarantineState::Expired
+                }
+                Some(_) => EventQuarantineState::Releasable,
+                None => EventQuarantineState::Inconsistent,
+            }
         }
         Some(_) => EventQuarantineState::NonReleasable,
     }
@@ -1247,5 +1280,44 @@ mod tests {
             Err(WorkerError::AdmissionInconsistent)
         );
         Ok(())
+    }
+
+    #[test]
+    fn classify_state_blocks_release_at_exact_90d_ttl_from_occurred_at() {
+        let occ = 1_000_000_000_000_i64;
+        let ttl = atago_core::constants::QUARANTINE_TTL_MICROS;
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_OFFLINE_WINDOW),
+                Some(occ),
+                false,
+                false,
+                false,
+                occ + ttl - 1,
+            ),
+            EventQuarantineState::Releasable
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_OFFLINE_WINDOW),
+                Some(occ),
+                false,
+                false,
+                false,
+                occ + ttl,
+            ),
+            EventQuarantineState::Expired
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_CLOCK_ROLLBACK),
+                Some(occ),
+                false,
+                false,
+                true,
+                occ + 1,
+            ),
+            EventQuarantineState::Expired
+        );
     }
 }

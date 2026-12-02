@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use atago_auditor::error::AuditorError;
 use atago_auditor::verifier::{
     verify_audit_snapshot, verify_worm_anchors_against_report, AuditActor, AuditChainHead,
-    AuditDevice, AuditInboxRow, AuditInput, AuditJournalEntry, AuditLedgerRow, AuditOptions,
-    AuditParkedEvent, AuditReport, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind,
-    JournalPolicyKind, WitnessRole,
+    AuditDevice, AuditEpochCheckpoint, AuditExpirationRecord, AuditInboxRow, AuditInput,
+    AuditJournalEntry, AuditLedgerRow, AuditOptions, AuditParkedEvent, AuditParkedTimestamp,
+    AuditReport, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind, JournalPolicyKind,
+    WitnessRole,
 };
 use atago_auditor::webauthn_verify::{base64url_encode_nopad, COSE_ALG_EDDSA, COSE_ALG_ES256};
 use atago_auditor::worm_s3::{
@@ -14,6 +15,7 @@ use atago_auditor::worm_s3::{
 };
 use atago_core::cbor::{encode, CborValue};
 use atago_core::chain_hash::compute_event_hash;
+use atago_core::constants::QUARANTINE_TTL_MICROS;
 use atago_core::constants::{
     DIRECTION_CREDIT, DIRECTION_DEBIT, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
     KEY_ACCOUNT_CODE, KEY_ACTOR_ID, KEY_AMOUNT_MINOR, KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID,
@@ -21,6 +23,7 @@ use atago_core::constants::{
 };
 use atago_core::decision::Decision;
 use atago_core::device_head::next_device_head;
+use atago_core::epoch_checkpoint::{compute_checkpoint_snapshot_hash, EpochSnapshotHeader};
 use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::payload::encode_validated_payload;
@@ -661,6 +664,11 @@ fn build_mixed_valid_snapshot() -> TestResult<(AuditInput, AuditOptions)> {
         ],
         witnesses: vec![w4, w5_actor, w5_approver],
         parked_events: vec![parked_row],
+        epoch_checkpoints: Vec::new(),
+        quarantine_expirations: Vec::new(),
+        pending_expirations: Vec::new(),
+        active_pending_timestamps: Vec::new(),
+        active_releasable_quarantine_timestamps: Vec::new(),
     };
 
     let mut step_up_types = BTreeSet::new();
@@ -938,5 +946,97 @@ fn rejects_fido2_witness_anomalies_and_offline_vault_cross_contamination() -> Te
         err6,
         AuditorError::WebAuthnEvidenceViolation { .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn epoch_checkpoint_audit_passes_valid_and_rejects_ttl_or_dual_coordinate_violations() -> TestResult
+{
+    let (mut input, options) = build_mixed_valid_snapshot()?;
+    let frontier_us = 1_750_000_000_000_000_i64;
+    let sealed_at_us = frontier_us + QUARANTINE_TTL_MICROS;
+    // Gunakan last_server_seq: 0 untuk menguji invariant epoch terhadap fixture non-POS.
+    let hash = compute_checkpoint_snapshot_hash(
+        &EpochSnapshotHeader {
+            tenant_id: &input.tenant_id,
+            projector_name: "pos_m1_catalog",
+            epoch_seq: 1,
+            frontier_us,
+            offline_window_us: QUARANTINE_TTL_MICROS,
+            last_server_seq: 0,
+        },
+        &[],
+        &[],
+    )?;
+    let cp1 = AuditEpochCheckpoint {
+        projector_name: "pos_m1_catalog".to_owned(),
+        epoch_seq: 1,
+        frontier_us,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 0,
+        snapshot_hash: *hash.as_bytes(),
+        sealed_at_us,
+        items: Vec::new(),
+        sales: Vec::new(),
+    };
+    input.epoch_checkpoints.push(cp1.clone());
+    verify_audit_snapshot(&input, &options)?;
+
+    // Violation 1: DualCoordinateConsistency gagal (active pending di bawah frontier_us)
+    let mut bad_dc = input.clone();
+    bad_dc.active_pending_timestamps.push(AuditParkedTimestamp {
+        event_id: id_with(0xee),
+        occurred_at_us: frontier_us - 1,
+    });
+    assert!(matches!(
+        verify_audit_snapshot(&bad_dc, &options),
+        Err(AuditorError::EpochCheckpointViolation { .. })
+    ));
+
+    // Violation 2: quarantine_expirations prematur (kurang 1us dari TTL 90 hari sejak occurred_at_us)
+    let mut bad_ttl = input.clone();
+    bad_ttl.quarantine_expirations.push(AuditExpirationRecord {
+        event_id: id_with(0xef),
+        occurred_at_us: 1_000_000_000_000,
+        expired_at_us: 1_000_000_000_000 + QUARANTINE_TTL_MICROS - 1,
+    });
+    assert!(matches!(
+        verify_audit_snapshot(&bad_ttl, &options),
+        Err(AuditorError::EpochCheckpointViolation { .. })
+    ));
+
+    // Violation 3: snapshot_hash dipalsukan
+    let mut bad_hash = input.clone();
+    bad_hash.epoch_checkpoints[0].snapshot_hash[0] ^= 0xff;
+    assert!(matches!(
+        verify_audit_snapshot(&bad_hash, &options),
+        Err(AuditorError::EpochCheckpointViolation { .. })
+    ));
+
+    // Violation 4: frontier checkpoint kedua mundur terhadap epoch 1
+    let mut non_mono = input;
+    let h2 = compute_checkpoint_snapshot_hash(
+        &EpochSnapshotHeader {
+            tenant_id: &non_mono.tenant_id,
+            projector_name: "pos_m1_catalog",
+            epoch_seq: 2,
+            frontier_us: frontier_us - 1,
+            offline_window_us: QUARANTINE_TTL_MICROS,
+            last_server_seq: 0,
+        },
+        &[],
+        &[],
+    )?;
+    non_mono.epoch_checkpoints.push(AuditEpochCheckpoint {
+        epoch_seq: 2,
+        frontier_us: frontier_us - 1,
+        snapshot_hash: *h2.as_bytes(),
+        ..cp1
+    });
+    assert!(matches!(
+        verify_audit_snapshot(&non_mono, &options),
+        Err(AuditorError::EpochCheckpointViolation { .. })
+    ));
+
     Ok(())
 }

@@ -166,6 +166,36 @@ impl CatalogStockReducer {
         self.reversed_sales.contains(event_id)
     }
 
+    pub fn active_sales(&self) -> &BTreeMap<EventId, DecodedSale> {
+        &self.active_sales
+    }
+
+    pub fn reversed_sales(&self) -> &BTreeSet<EventId> {
+        &self.reversed_sales
+    }
+
+    /// Initializes a reducer directly from a verified epoch checkpoint snapshot.
+    pub fn from_epoch_state(
+        counters: BTreeMap<ItemId, StockPnCounter>,
+        active_sales: BTreeMap<EventId, DecodedSale>,
+        reversed_sales: BTreeSet<EventId>,
+    ) -> Result<Self, ProjectorError> {
+        for counter in counters.values() {
+            let _ = counter.net_scaled()?;
+        }
+        for active_id in active_sales.keys() {
+            if reversed_sales.contains(active_id) {
+                return Err(ProjectorError::InvalidReversalTarget);
+            }
+        }
+        Ok(Self {
+            counters,
+            applied_events: BTreeSet::new(),
+            active_sales,
+            reversed_sales,
+        })
+    }
+
     /// Applies one ledger event deterministically with deduplication and two-layer reversal check.
     pub fn apply_event(
         &mut self,

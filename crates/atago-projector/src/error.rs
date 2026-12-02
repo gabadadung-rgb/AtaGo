@@ -1,4 +1,4 @@
-//! Error types for `atago-projector` (ADR-0121).
+//! Error types for `atago-projector` (ADR-0121, ADR-0134).
 
 use std::fmt;
 
@@ -14,6 +14,7 @@ pub enum ProjectorError {
     DatabasePermissionDenied,
     DatabaseUnavailable,
     InvalidDatabaseValue,
+    CheckpointIntegrityViolation { detail: String },
     DatabaseOther { sqlstate: String },
 }
 
@@ -50,6 +51,12 @@ impl fmt::Display for ProjectorError {
                 write!(
                     f,
                     "Format data yang dibaca proyektor dari basis data tidak valid."
+                )
+            }
+            Self::CheckpointIntegrityViolation { detail } => {
+                write!(
+                    f,
+                    "Pelanggaran integritas epoch checkpoint proyektor: {detail}"
                 )
             }
             Self::DatabaseOther { sqlstate } => {

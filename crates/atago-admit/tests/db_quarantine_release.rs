@@ -19,13 +19,16 @@ use atago_admit::quarantine_release::{
     process_batch_with_releases, process_quarantine_release, EventReleaseOutcome, ReleaseAuthError,
     SignedQuarantineRelease,
 };
+use atago_admit::quarantine_ttl::{
+    expire_pending_causal_beyond_ttl, expire_quarantined_beyond_ttl,
+};
 use atago_admit::session::WorkerSession;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::constants::{
     DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACCOUNT_CODE, KEY_ACTOR_ID, KEY_AMOUNT_MINOR,
     KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF, MIN_SCHEMA_VERSION,
-    MLDSA65_PUBKEY_LEN, MLDSA65_RND_LEN, RELEASE_QUARANTINE_ACTION,
+    MLDSA65_PUBKEY_LEN, MLDSA65_RND_LEN, QUARANTINE_TTL_MICROS, RELEASE_QUARANTINE_ACTION,
 };
 use atago_core::decision::RejectCode;
 use atago_core::device_head::next_device_head;
@@ -1557,4 +1560,253 @@ mod adr0127_queue_and_forbidden_tests {
         ));
         Ok(())
     }
+}
+
+fn insert_extended_release_cert(
+    admin: &mut Client,
+    tag: u8,
+    f: &TenantFixture,
+    not_after_us: i64,
+) -> TestResult {
+    let owner_key = SigningKey::from_bytes(&[0x10_u8.wrapping_add(tag); 32]);
+    let cert_id = id(0xCC, tag, 0, 2);
+    let cert = CborValue::Map(vec![
+        ("schema", CborValue::Uint(1)),
+        ("tenant_id", CborValue::Bytes(&f.tenant_id)),
+        ("actor_id", CborValue::Bytes(&f.actor_id)),
+        (
+            "actions",
+            CborValue::TextList(vec![EVENT_SALE, RELEASE_QUARANTINE_ACTION]),
+        ),
+        (
+            "not_before",
+            CborValue::Uint(u64::try_from(T0_US - 100 * HOUR_US)?),
+        ),
+        ("not_after", CborValue::Uint(u64::try_from(not_after_us)?)),
+    ]);
+    let cert_cbor = encode(&cert)?;
+    let mut cap_in = Vec::with_capacity(CAP_CERT_PREFIX.len() + cert_cbor.len());
+    cap_in.extend_from_slice(CAP_CERT_PREFIX);
+    cap_in.extend_from_slice(&cert_cbor);
+    let cert_sig = owner_key.sign(&cap_in).to_bytes();
+    let tb: &[u8] = &f.tenant_id;
+    let cb: &[u8] = &cert_id;
+    let ab: &[u8] = &f.actor_id;
+    let ccb: &[u8] = &cert_cbor;
+    let csb: &[u8] = &cert_sig;
+    admin.execute(
+        "INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519, issued_at) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, $4, $5, now()) \
+         ON CONFLICT (tenant_id, cert_id) DO NOTHING",
+        &[&tb, &cb, &ab, &ccb, &csb],
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn adr0134_9d2_quarantine_ttl_boundary_and_release_blocking() -> TestResult {
+    let mut admin = connect_superuser()?;
+    let f = setup_tenant(&mut admin, 0xEE)?;
+    insert_extended_release_cert(&mut admin, 0xEE, &f, T0_US + 3_000 * HOUR_US)?;
+    let dev = DeviceKeys::new(0xEE, 1)?;
+    register_device(&mut admin, &f.tenant_id, &dev)?;
+
+    let keys = owner_keys_for(&f);
+    let reg = sale_registry()?;
+    let signer = TestSigner::new();
+    let clock = FixedClock(Cell::new(T0_US));
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
+    };
+    let mut worker = connect_worker()?;
+
+    let occurred_at = T0_US - 48 * HOUR_US;
+    let (row, _) = signed_sale(&f, &dev, 1, [0u8; 32], occurred_at, None)?;
+    insert_inbox(&mut admin, &row, T0_US)?;
+
+    let batch = process_batch(&mut worker, &f.session, "w-9d2-ttl", &deps)?;
+    assert_eq!(batch.claimed, 1);
+    assert_eq!(
+        q_reason(&mut admin, &f.tenant_id, &row.event_id)?,
+        "OFFLINE_WINDOW_EXCEEDED"
+    );
+
+    // 1 microsecond before 90d TTL (from occurred_at_us, regardless of recent quarantined_at)
+    let before_ttl = occurred_at + QUARANTINE_TTL_MICROS - 1;
+    assert_eq!(
+        expire_quarantined_beyond_ttl(&mut worker, &f.session, before_ttl)?,
+        0
+    );
+    assert_eq!(count_rows(&mut admin, "quarantine_expirations", 0xEE)?, 0);
+
+    // Exact 90d TTL boundary marks QUARANTINE_EXPIRED idempotently
+    let at_ttl = occurred_at + QUARANTINE_TTL_MICROS;
+    assert_eq!(
+        expire_quarantined_beyond_ttl(&mut worker, &f.session, at_ttl)?,
+        1
+    );
+    assert_eq!(
+        expire_quarantined_beyond_ttl(&mut worker, &f.session, at_ttl + 5_000)?,
+        0
+    );
+    assert_eq!(count_rows(&mut admin, "quarantine_expirations", 0xEE)?, 1);
+
+    // Owner release command at/after TTL must return ExpiredBeyondTtl and leave ledger untouched
+    clock.0.set(at_ttl);
+    let req = sign_release(&f, 1, at_ttl, vec![row.event_id])?;
+    let rep = process_quarantine_release(&mut worker, &f.session, &deps, &req)?
+        .map_err(|e| format!("unexpected auth err: {e:?}"))?;
+    assert_eq!(
+        rep.results[0].outcome,
+        EventReleaseOutcome::ExpiredBeyondTtl
+    );
+    assert_eq!(count_rows(&mut admin, "quarantine_resolutions", 0xEE)?, 0);
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xEE)?, 0);
+
+    // Direct SQL trigger hard-blocks on quarantine_resolutions & lane_b_quarantine_release_items (P0001)
+    let tb: &[u8] = &f.tenant_id;
+    let eb: &[u8] = &row.event_id;
+    let rb: &[u8] = &req.release_id;
+    let ab: &[u8] = &req.actor_id;
+    let sig_b: &[u8] = &req.owner_sig_ed25519;
+    let res_err = admin
+        .execute(
+            "INSERT INTO atago.quarantine_resolutions \
+             (tenant_id, event_id, resolution, release_id, actor_id, issued_at_us, owner_sig_ed25519) \
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, 'RELEASED', \
+                     encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, $5, $6)",
+            &[&tb, &eb, &rb, &ab, &req.issued_at_micros, &sig_b],
+        )
+        .err()
+        .ok_or("expected trigger P0001 on quarantine_resolutions")?;
+    assert_eq!(
+        res_err.as_db_error().map(|d| d.code().code()),
+        Some("P0001")
+    );
+
+    admin.execute(
+        "INSERT INTO atago.lane_b_quarantine_release_requests \
+         (tenant_id, release_id, actor_id, issued_at_us, event_ids, owner_sig_ed25519, status) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                 encode($3::bytea, 'hex')::uuid, $4, ARRAY[encode($5::bytea, 'hex')::uuid], $6, 'PENDING')",
+        &[&tb, &rb, &ab, &req.issued_at_micros, &eb, &sig_b],
+    )?;
+    let lb_err = admin
+        .execute(
+            "INSERT INTO atago.lane_b_quarantine_release_items \
+             (tenant_id, release_id, ord, event_id, status) \
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, 0, \
+                     encode($3::bytea, 'hex')::uuid, 'PENDING')",
+            &[&tb, &rb, &eb],
+        )
+        .err()
+        .ok_or("expected trigger P0001 on lane_b_quarantine_release_items")?;
+    assert_eq!(lb_err.as_db_error().map(|d| d.code().code()), Some("P0001"));
+
+    // NO_RAW_LEDGER_DELETE invariant
+    assert_eq!(count_rows(&mut admin, "quarantined_deltas", 0xEE)?, 1);
+    assert_eq!(count_rows(&mut admin, "sync_inbox", 0xEE)?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+fn adr0134_9d2_pending_causal_stale_horizon_and_api_status() -> TestResult {
+    let mut admin = connect_superuser()?;
+    let f = setup_tenant(&mut admin, 0xEF)?;
+    let dev = DeviceKeys::new(0xEF, 1)?;
+    register_device(&mut admin, &f.tenant_id, &dev)?;
+
+    let keys = owner_keys_for(&f);
+    let reg = sale_registry()?;
+    let signer = TestSigner::new();
+    let clock = FixedClock(Cell::new(T0_US));
+    let deps = BatchDeps {
+        owner_keys: &keys,
+        signer: &signer,
+        registry: &reg,
+        clock: &clock,
+        log: &DiscardLog,
+        offline_policy: OfflinePolicy::default(),
+        max_pending_per_tenant: atago_admit::constants::DEFAULT_MAX_PENDING_PER_TENANT,
+        stuck_alarm: atago_admit::worker_config::StuckAlarmThresholds {
+            max_age_secs: atago_admit::constants::DEFAULT_STUCK_ALARM_MAX_AGE_SECS,
+        },
+    };
+    let mut worker = connect_worker()?;
+
+    let missing_parent = id(0xEA, 0xEF, 0, 99);
+    let (rev_row, _) = signed_sale(&f, &dev, 1, [0u8; 32], T0_US, Some(missing_parent))?;
+    insert_inbox(&mut admin, &rev_row, T0_US)?;
+
+    let batch = process_batch(&mut worker, &f.session, "w-9d2-pend", &deps)?;
+    assert_eq!(batch.claimed, 1);
+    assert!(matches!(batch.events[0].result, EventResult::Done { .. }));
+    assert_eq!(count_rows(&mut admin, "append_only_ledger", 0xEF)?, 0);
+    assert_eq!(count_rows(&mut admin, "pending_causal_events", 0xEF)?, 1);
+
+    assert_eq!(
+        expire_pending_causal_beyond_ttl(
+            &mut worker,
+            &f.session,
+            T0_US + QUARANTINE_TTL_MICROS - 1
+        )?,
+        0
+    );
+    assert_eq!(count_rows(&mut admin, "pending_causal_events", 0xEF)?, 1);
+    assert_eq!(
+        expire_pending_causal_beyond_ttl(&mut worker, &f.session, T0_US + QUARANTINE_TTL_MICROS)?,
+        1
+    );
+    assert_eq!(count_rows(&mut admin, "pending_causal_events", 0xEF)?, 0);
+    assert_eq!(
+        count_rows(&mut admin, "pending_causal_expirations", 0xEF)?,
+        1
+    );
+    assert_eq!(count_rows(&mut admin, "sync_inbox", 0xEF)?, 1);
+
+    let api_sid = id(0x5E, 0xEF, 0, 99);
+    let api_sb: &[u8] = &api_sid;
+    let tb: &[u8] = &f.tenant_id;
+    let db: &[u8] = &dev.id;
+    let ab: &[u8] = &f.actor_id;
+    let eb: &[u8] = &rev_row.event_id;
+    admin.execute(
+        "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                 encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'API', now() + interval '1 hour')",
+        &[&api_sb, &tb, &db, &ab],
+    )?;
+
+    let mut tx = admin.transaction()?;
+    tx.batch_execute("SET LOCAL ROLE atago_api_user")?;
+    let _: String = tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&api_sb],
+        )?
+        .try_get(0)?;
+    let status_row = tx.query_one(
+        "SELECT status, reject_code FROM atago.read_device_event_statuses(\
+             encode($1::bytea, 'hex')::uuid, \
+             encode($2::bytea, 'hex')::uuid, \
+             ARRAY[encode($3::bytea, 'hex')::uuid])",
+        &[&tb, &db, &eb],
+    )?;
+    let status: String = status_row.try_get(0)?;
+    let reject_code: Option<String> = status_row.try_get(1)?;
+    tx.commit()?;
+    assert_eq!(status, "REJECTED");
+    assert_eq!(reject_code.as_deref(), Some("REJECTED_STALE_HORIZON"));
+    Ok(())
 }

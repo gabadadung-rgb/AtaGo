@@ -14,6 +14,7 @@
 )]
 
 use atago_core::cbor::{encode, CborValue};
+use atago_core::constants::QUARANTINE_TTL_MICROS;
 use atago_core::constants::{
     DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
 };
@@ -24,10 +25,16 @@ use atago_core::pos_m1::{
     parse_sale_reversal_payload, SaleItemLine, SaleJournalIds, SaleReversalSpec, SaleSpec,
     ACCOUNT_CASH, ACCOUNT_SALES, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL, POS_M1_SCHEMA_VERSION,
 };
+use atago_projector::checkpoint::{
+    fold_from_epoch_and_tail, reducers_match_bit_identical, EpochFoldEvent,
+};
 use atago_projector::cli::{run_projector_main, EXIT_OK, EXIT_RUNTIME_ERROR};
 use atago_projector::error::ProjectorError;
 use atago_projector::pncounter::PROJECTOR_NAME_POS_M1;
-use atago_projector::worker::{run_projection_batch, DEFAULT_PROJECTION_BATCH_SIZE};
+use atago_projector::worker::{
+    load_latest_epoch_checkpoint, replay_from_checkpoint_and_tail, run_projection_batch,
+    seal_projection_epoch_checkpoint, DEFAULT_PROJECTION_BATCH_SIZE,
+};
 use postgres::{Client, Config, NoTls};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -645,8 +652,361 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
     );
     assert_eq!(cli_fail, EXIT_RUNTIME_ERROR);
 
+    verify_adr0134_9d2_epoch_checkpoint_sealing_and_replay(&mut su, &mut proj)?;
+
     let _ = EventId::from_bytes(ev_sale1);
     let _ = EVENT_TYPE_SALE;
     let _ = EVENT_TYPE_SALE_REVERSAL;
+    Ok(())
+}
+
+fn verify_adr0134_9d2_epoch_checkpoint_sealing_and_replay(
+    su: &mut Client,
+    proj: &mut Client,
+) -> TestResult {
+    // atago_projector must not SELECT pending_causal_events or quarantined_deltas directly
+    assert!(proj
+        .execute("SELECT 1 FROM atago.pending_causal_events", &[])
+        .is_err());
+    assert!(proj
+        .execute("SELECT 1 FROM atago.quarantined_deltas", &[])
+        .is_err());
+
+    let t3 = id_n(0x00, 0x03);
+    let s_proj_t3 = id_n(0x01, 0x03);
+    let s_admit_t3 = id_n(0x01, 0x04);
+    let t3b: &[u8] = &t3;
+    let d1b: &[u8] = &D1;
+    let a1b: &[u8] = &A1;
+    let sp3: &[u8] = &s_proj_t3;
+    let sa3: &[u8] = &s_admit_t3;
+    let pub32 = vec![0x11u8; 32];
+    let zero_sig64 = vec![0u8; 64];
+
+    su.execute(
+        "INSERT INTO atago.tenants (tenant_id, name) VALUES (encode($1::bytea, 'hex')::uuid, 'Warung Epoch T3') ON CONFLICT DO NOTHING",
+        &[&t3b],
+    )?;
+    su.execute(
+        "INSERT INTO atago.server_seal_keys (key_id, ed25519_pub, is_active) VALUES ('seal-proj-test', $1, true) ON CONFLICT DO NOTHING",
+        &[&pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', now() + interval '30 days') ON CONFLICT DO NOTHING",
+        &[&t3b, &d1b, &pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE') ON CONFLICT DO NOTHING",
+        &[&t3b, &a1b, &pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES \
+         (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'WORKER', now() + interval '1 hour'), \
+         (encode($5::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'WORKER', now() + interval '1 hour') \
+         ON CONFLICT DO NOTHING",
+        &[&sp3, &t3b, &d1b, &a1b, &sa3],
+    )?;
+
+    let t0: i64 = 1_800_000_000_000_000;
+    let day_us: i64 = 86_400_000_000;
+    let mut full_events: Vec<EpochFoldEvent> = Vec::new();
+
+    let ev_s1 = id_n(0x31, 1);
+    let s1_d = id_n(0x32, 1);
+    let s1_c = id_n(0x32, 2);
+    let (p_s1, amt1) = make_sale_payload(&ITEM_KOPI, 10_000, 15_000, s1_d, s1_c)?;
+    insert_ledger_event(
+        su,
+        &LedgerEventSpec {
+            tenant: &t3,
+            event_id: &ev_s1,
+            prev_hash: &[0x00u8; 32],
+            ev_hash: &[0x31u8; 32],
+            occurred_us: t0 + 100_000,
+            payload: &p_s1,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (s1_d, ACCOUNT_CASH, DIRECTION_DEBIT, amt1),
+                (s1_c, ACCOUNT_SALES, DIRECTION_CREDIT, amt1),
+            ],
+        },
+    )?;
+    let seq1: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t3b, &ev_s1.as_slice()],
+        )?
+        .get(0);
+    full_events.push(EpochFoldEvent {
+        seq: seq1,
+        event_id: EventId::from_bytes(ev_s1),
+        payload: p_s1.clone(),
+        ledger_entries: parse_sale_payload(&p_s1).map_err(|_| "parse s1")?.entries,
+    });
+
+    let ev_s2 = id_n(0x31, 2);
+    let s2_d = id_n(0x32, 3);
+    let s2_c = id_n(0x32, 4);
+    let (p_s2, amt2) = make_sale_payload(&ITEM_KOPI, 20_000, 15_000, s2_d, s2_c)?;
+    insert_ledger_event(
+        su,
+        &LedgerEventSpec {
+            tenant: &t3,
+            event_id: &ev_s2,
+            prev_hash: &[0x31u8; 32],
+            ev_hash: &[0x32u8; 32],
+            occurred_us: t0 + 1_000_000,
+            payload: &p_s2,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (s2_d, ACCOUNT_CASH, DIRECTION_DEBIT, amt2),
+                (s2_c, ACCOUNT_SALES, DIRECTION_CREDIT, amt2),
+            ],
+        },
+    )?;
+    let seq2: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t3b, &ev_s2.as_slice()],
+        )?
+        .get(0);
+    full_events.push(EpochFoldEvent {
+        seq: seq2,
+        event_id: EventId::from_bytes(ev_s2),
+        payload: p_s2.clone(),
+        ledger_entries: parse_sale_payload(&p_s2).map_err(|_| "parse s2")?.entries,
+    });
+
+    // Seed pending_causal + releasable quarantined blockers
+    let ev_p1 = id_n(0x31, 90);
+    let ev_q1 = id_n(0x31, 91);
+    let missing_parent = id_n(0x31, 99);
+    let dummy_payload = [0xA1_u8, 0x01];
+    su.execute(
+        "INSERT INTO atago.pending_causal_events \
+         (tenant_id, event_id, device_id, reversal_of, occurred_at_us, payload, seal_key_id, seal_sig) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, \
+                 encode($4::bytea, 'hex')::uuid, $5, $6, 'seal-proj-test', $7)",
+        &[&t3b, &ev_p1.as_slice(), &d1b, &missing_parent.as_slice(), &(t0 + 500_000), &dummy_payload.as_slice(), &zero_sig64.as_slice()],
+    )?;
+    su.execute(
+        "INSERT INTO atago.quarantined_deltas \
+         (tenant_id, event_id, device_id, quarantine_reason, reversal_of, occurred_at_us, payload, seal_key_id, seal_sig) \
+         VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, \
+                 'OFFLINE_WINDOW_EXCEEDED', NULL, $4, $5, 'seal-proj-test', $6)",
+        &[&t3b, &ev_q1.as_slice(), &d1b, &(t0 + 200_000), &dummy_payload.as_slice(), &zero_sig64.as_slice()],
+    )?;
+
+    // Seal epoch 1: frontier clamps to min_releasable_quarantine (t0 + 200_000)
+    let now1 = t0 + QUARANTINE_TTL_MICROS + 2_000_000;
+    let cp1 = seal_projection_epoch_checkpoint(proj, &s_proj_t3, &t3, now1, day_us)?
+        .ok_or("cp1 seharusnya tersegel")?;
+    assert_eq!(cp1.epoch_seq, 1);
+    assert_eq!(cp1.frontier_us, t0 + 200_000);
+    assert_eq!(cp1.last_server_seq, seq2);
+
+    // Widening offline_window_us without advancing seq returns Ok(None) (monotonic hold)
+    assert!(seal_projection_epoch_checkpoint(proj, &s_proj_t3, &t3, now1, 100 * day_us)?.is_none());
+
+    // Direct SQL trigger enforcement (P0001)
+    let fake_hash = vec![0x99u8; 32];
+    for (bad_epoch, bad_frontier, bad_seq, bad_win, bad_sealed) in [
+        (2_i64, cp1.frontier_us - 1, seq2, day_us, now1),
+        (2_i64, t0 + 300_000, seq2, day_us, now1),
+        (2_i64, now1, seq2, day_us, now1),
+    ] {
+        let mut neg_tx = proj.transaction()?;
+        let _: String = neg_tx
+            .query_one(
+                "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+                &[&sp3],
+            )?
+            .try_get(0)?;
+        let sql_err = neg_tx
+            .execute(
+                "INSERT INTO atago.projection_epoch_checkpoints \
+                 (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us) \
+                 VALUES (encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &t3b,
+                    &PROJECTOR_NAME_POS_M1,
+                    &bad_epoch,
+                    &bad_frontier,
+                    &bad_win,
+                    &bad_seq,
+                    &fake_hash.as_slice(),
+                    &bad_sealed,
+                ],
+            )
+            .err()
+            .ok_or("invalid checkpoint insert should have been rejected by trigger")?;
+        neg_tx.rollback()?;
+        assert_eq!(
+            sql_err.as_db_error().map(|d| d.code().code()),
+            Some("P0001")
+        );
+    }
+
+    // Expire both blockers beyond 90d TTL as atago_admit
+    let now_exp = now1;
+    let mut admit_tx = su.transaction()?;
+    admit_tx.batch_execute("SET LOCAL ROLE atago_admit")?;
+    let _: String = admit_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&sa3],
+        )?
+        .try_get(0)?;
+    let exp_q: i32 = admit_tx
+        .query_one(
+            "SELECT atago.expire_quarantined_deltas_beyond_ttl(encode($1::bytea, 'hex')::uuid, $2)",
+            &[&t3b, &now_exp],
+        )?
+        .try_get(0)?;
+    let exp_p: i32 = admit_tx
+        .query_one(
+            "SELECT atago.expire_pending_causal_beyond_ttl(encode($1::bytea, 'hex')::uuid, $2)",
+            &[&t3b, &now_exp],
+        )?
+        .try_get(0)?;
+    admit_tx.commit()?;
+    assert_eq!(exp_q, 1);
+    assert_eq!(exp_p, 1);
+
+    // Append sale 3 and seal epoch 2 (frontier advances past expired blockers)
+    let ev_s3 = id_n(0x31, 3);
+    let s3_d = id_n(0x32, 5);
+    let s3_c = id_n(0x32, 6);
+    let (p_s3, amt3) = make_sale_payload(&ITEM_KOPI, 10_000, 15_000, s3_d, s3_c)?;
+    insert_ledger_event(
+        su,
+        &LedgerEventSpec {
+            tenant: &t3,
+            event_id: &ev_s3,
+            prev_hash: &[0x32u8; 32],
+            ev_hash: &[0x33u8; 32],
+            occurred_us: now_exp - 1_000_000,
+            payload: &p_s3,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (s3_d, ACCOUNT_CASH, DIRECTION_DEBIT, amt3),
+                (s3_c, ACCOUNT_SALES, DIRECTION_CREDIT, amt3),
+            ],
+        },
+    )?;
+    let seq3: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t3b, &ev_s3.as_slice()],
+        )?
+        .get(0);
+    full_events.push(EpochFoldEvent {
+        seq: seq3,
+        event_id: EventId::from_bytes(ev_s3),
+        payload: p_s3.clone(),
+        ledger_entries: parse_sale_payload(&p_s3).map_err(|_| "parse s3")?.entries,
+    });
+
+    let now2 = now1 + 2 * day_us;
+    let cp2 = seal_projection_epoch_checkpoint(proj, &s_proj_t3, &t3, now2, day_us)?
+        .ok_or("cp2 seharusnya tersegel")?;
+    assert_eq!(cp2.epoch_seq, 2);
+    assert!(cp2.frontier_us > cp1.frontier_us);
+    assert_eq!(
+        load_latest_epoch_checkpoint(proj, &s_proj_t3, &t3)?,
+        Some(cp2.clone())
+    );
+
+    // Late-arrival reversal of sale #1 (occurred_us <= cp2.frontier_us, seq > cp2.last_server_seq)
+    let ev_r1 = id_n(0x31, 4);
+    let r1_d = id_n(0x32, 7);
+    let r1_c = id_n(0x32, 8);
+    let p_r1 = make_reversal_payload(&ev_s1, &p_s1, r1_d, r1_c)?;
+    let rev_entries_vec = parse_sale_reversal_payload(&p_r1)
+        .map_err(|_| "parse r1")?
+        .entries;
+    let rev_entries_db: Vec<([u8; 16], &str, &str, i64)> = rev_entries_vec
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                r.amount_minor,
+            )
+        })
+        .collect();
+    insert_ledger_event(
+        su,
+        &LedgerEventSpec {
+            tenant: &t3,
+            event_id: &ev_r1,
+            prev_hash: &[0x33u8; 32],
+            ev_hash: &[0x34u8; 32],
+            occurred_us: t0 + 100_000,
+            payload: &p_r1,
+            reversal_of: Some(&ev_s1),
+            journal_policy: "REQUIRED",
+            entries: &rev_entries_db,
+        },
+    )?;
+    let seq4: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t3b, &ev_r1.as_slice()],
+        )?
+        .get(0);
+    assert!(seq4 > cp2.last_server_seq);
+    full_events.push(EpochFoldEvent {
+        seq: seq4,
+        event_id: EventId::from_bytes(ev_r1),
+        payload: p_r1,
+        ledger_entries: rev_entries_vec,
+    });
+
+    let replayed = replay_from_checkpoint_and_tail(proj, &s_proj_t3, &t3)?;
+    let full = fold_from_epoch_and_tail(None, &full_events)?;
+    assert!(reducers_match_bit_identical(&replayed, &full));
+
+    // NO_RAW_LEDGER_DELETE invariant
+    let ledger_cnt: i64 = su
+        .query_one(
+            "SELECT count(*) FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&t3b],
+        )?
+        .get(0);
+    let q_cnt: i64 = su
+        .query_one(
+            "SELECT count(*) FROM atago.quarantined_deltas WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&t3b],
+        )?
+        .get(0);
+    let qe_cnt: i64 = su
+        .query_one(
+            "SELECT count(*) FROM atago.quarantine_expirations WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&t3b],
+        )?
+        .get(0);
+    let pe_cnt: i64 = su
+        .query_one(
+            "SELECT count(*) FROM atago.pending_causal_expirations WHERE tenant_id = encode($1::bytea, 'hex')::uuid",
+            &[&t3b],
+        )?
+        .get(0);
+    assert_eq!(ledger_cnt, 4);
+    assert_eq!(q_cnt, 1);
+    assert_eq!(qe_cnt, 1);
+    assert_eq!(pe_cnt, 1);
     Ok(())
 }

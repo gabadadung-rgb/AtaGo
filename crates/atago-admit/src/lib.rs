@@ -48,6 +48,7 @@ pub mod process;
 pub mod process_batch;
 pub mod process_event;
 pub mod quarantine_release;
+pub mod quarantine_ttl;
 pub mod reject_log;
 pub mod remote_kms_seal_signer;
 pub mod retry;

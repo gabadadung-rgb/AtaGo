@@ -37,6 +37,7 @@ use atago_auditor::worm_s3::{
 };
 use atago_core::cbor::{encode, CborValue};
 use atago_core::chain_hash::compute_event_hash;
+use atago_core::constants::QUARANTINE_TTL_MICROS;
 use atago_core::constants::{
     DIRECTION_CREDIT, DIRECTION_DEBIT, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
     KEY_ACCOUNT_CODE, KEY_ACTOR_ID, KEY_AMOUNT_MINOR, KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID,
@@ -44,10 +45,20 @@ use atago_core::constants::{
 };
 use atago_core::decision::Decision;
 use atago_core::device_head::next_device_head;
+use atago_core::epoch_checkpoint::{
+    compute_checkpoint_snapshot_hash, EpochCheckpointItem, EpochCheckpointSale,
+    EpochCheckpointSaleState, EpochSnapshotHeader,
+};
 use atago_core::error::DomainError;
-use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32, ItemId};
+use atago_core::journal_rows::JournalSide;
 use atago_core::payload::encode_validated_payload;
 use atago_core::ports::EntropyPort;
+use atago_core::pos_m1::{
+    encode_sale_payload, encode_sale_reversal_payload, parse_sale_payload,
+    parse_sale_reversal_payload, SaleItemLine, SaleJournalIds, SaleReversalSpec, SaleSpec,
+    ACCOUNT_CASH, ACCOUNT_SALES,
+};
 use atago_core::preimage::{approve_preimage, chain_preimage, device_preimage};
 use atago_core::seal::seal_preimage;
 use atago_core::signer::{DeviceMldsaSignerPort, SoftwareMldsa65DeviceSigner};
@@ -1427,5 +1438,684 @@ fn e2e_auditor_db_verifies_mixed_ledger_rls_readonly_and_cli_worm() -> TestResul
         .output()?;
     assert!(!out_bad_cli.status.success());
 
+    verify_adr0134_9d2_epoch_checkpoints_and_expirations(&mut su)?;
+
+    Ok(())
+}
+
+struct RawInboxAndApplySpec<'a> {
+    tenant_id: [u8; UUID_LEN],
+    admit_session_id: [u8; UUID_LEN],
+    device_id: [u8; UUID_LEN],
+    device_ed: &'a SigningKey,
+    device_mldsa: &'a SoftwareMldsa65DeviceSigner,
+    device_prev_hash: [u8; HASH_LEN],
+    actor_ed: &'a SigningKey,
+    approver: Option<([u8; UUID_LEN], &'a SigningKey)>,
+    event_id: [u8; UUID_LEN],
+    occurred_at_us: i64,
+    payload: &'a [u8],
+    reversal_of: Option<[u8; UUID_LEN]>,
+    quarantine_reason: Option<&'a str>,
+    entries: &'a [([u8; UUID_LEN], &'a str, &'a str, u64)],
+    decision: Decision,
+    prev_ledger_hash: [u8; HASH_LEN],
+    seal_key_id: &'a str,
+    seal_key: &'a SigningKey,
+    journal_policy: &'a str,
+}
+
+fn insert_raw_and_apply(
+    su: &mut Client,
+    spec: &RawInboxAndApplySpec<'_>,
+) -> TestResult<([u8; HASH_LEN], [u8; HASH_LEN])> {
+    let dev_pre = device_preimage(
+        &DeviceId::from_bytes(spec.device_id),
+        &EventId::from_bytes(spec.event_id),
+        &Hash32::from_bytes(spec.device_prev_hash),
+        spec.occurred_at_us,
+        spec.payload,
+    );
+    let mut entropy = FixedEntropy([0x53; MLDSA65_RND_LEN]);
+    let sig_mldsa = spec
+        .device_mldsa
+        .sign_device_preimage_mldsa65(&dev_pre, &mut entropy)?;
+    let sig_ed25519 = spec.device_ed.sign(&dev_pre).to_bytes();
+    let sig_actor = spec.actor_ed.sign(&dev_pre).to_bytes();
+    let (appr_id_opt, appr_sig_opt) = match spec.approver {
+        Some((aid, akey)) => {
+            let ap = approve_preimage(&dev_pre);
+            (Some(aid), Some(akey.sign(&ap).to_bytes()))
+        }
+        None => (None, None),
+    };
+    let next_dev_head = *next_device_head(&dev_pre)?.as_bytes();
+
+    let (tb, eb, db, dpb) = (
+        spec.tenant_id.as_slice(),
+        spec.event_id.as_slice(),
+        spec.device_id.as_slice(),
+        spec.device_prev_hash.as_slice(),
+    );
+    let s_ed = sig_ed25519.as_slice();
+    let s_ml = sig_mldsa.as_slice();
+    let s_act = sig_actor.as_slice();
+    let appr_id_slice = appr_id_opt.as_ref().map(|v| v.as_slice());
+    let appr_sig_slice = appr_sig_opt.as_ref().map(|v| v.as_slice());
+
+    su.execute(
+        "INSERT INTO atago.sync_inbox (
+            tenant_id, event_id, device_id, device_prev_hash, occurred_at_us,
+            payload, sig_ed25519, sig_mldsa65, sig_actor_ed25519,
+            approver_actor_id, sig_approver_ed25519, received_at
+        ) VALUES (
+            encode($1::bytea, 'hex')::uuid,
+            encode($2::bytea, 'hex')::uuid,
+            encode($3::bytea, 'hex')::uuid,
+            $4, $5, $6, $7, $8, $9,
+            encode($10::bytea, 'hex')::uuid, $11,
+            timestamptz 'epoch' + $5::bigint * interval '1 microsecond'
+        )",
+        &[
+            &tb,
+            &eb,
+            &db,
+            &dpb,
+            &spec.occurred_at_us,
+            &spec.payload,
+            &s_ed,
+            &s_ml,
+            &s_act,
+            &appr_id_slice,
+            &appr_sig_slice,
+        ],
+    )?;
+
+    let (dec_str, p_prev_ev, p_ev_hash) = match spec.decision {
+        Decision::AdmitLedger => {
+            let pre = chain_preimage(
+                &Hash32::from_bytes(spec.prev_ledger_hash),
+                &Hash32::from_bytes(spec.device_prev_hash),
+                &EventId::from_bytes(spec.event_id),
+                spec.payload,
+                spec.occurred_at_us,
+            );
+            let ev_hash = *compute_event_hash(&pre).as_bytes();
+            ("ADMIT_LEDGER", spec.prev_ledger_hash, ev_hash)
+        }
+        Decision::PendingCausal => ("PENDING_CAUSAL", [0u8; HASH_LEN], [0u8; HASH_LEN]),
+        Decision::Quarantine => ("QUARANTINE", [0u8; HASH_LEN], [0u8; HASH_LEN]),
+        Decision::Reject(_) => return Err("unsupported test decision".into()),
+    };
+
+    let seal_bytes = seal_preimage(
+        spec.decision,
+        &spec.tenant_id,
+        &DeviceId::from_bytes(spec.device_id),
+        &EventId::from_bytes(spec.event_id),
+        &Hash32::from_bytes(p_prev_ev),
+        &Hash32::from_bytes(p_ev_hash),
+    )
+    .ok_or("seal_preimage failed")?;
+    let seal_sig: [u8; ED25519_SIG_LEN] = spec.seal_key.sign(&seal_bytes).to_bytes();
+    let entries_json = entries_to_json_text(spec.entries);
+
+    let mut tx = su.transaction()?;
+    tx.batch_execute("SET LOCAL ROLE atago_admit")?;
+    let sid_slice = spec.admit_session_id.as_slice();
+    let _: String = tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&sid_slice],
+        )?
+        .try_get(0)?;
+
+    let rev_slice = spec.reversal_of.as_ref().map(|r| r.as_slice());
+    let peh_slice = p_prev_ev.as_slice();
+    let eh_slice = p_ev_hash.as_slice();
+    let ndh_slice = next_dev_head.as_slice();
+    let ssig_slice = seal_sig.as_slice();
+
+    let outcome: String = tx
+        .query_one(
+            "SELECT atago.apply_admitted(
+                encode($1::bytea, 'hex')::uuid,
+                encode($2::bytea, 'hex')::uuid,
+                encode($3::bytea, 'hex')::uuid,
+                $4, $5, $6, $7, $8, $9,
+                encode($10::bytea, 'hex')::uuid,
+                $11, $12::text::jsonb, $13, $14, $15
+            )",
+            &[
+                &tb,
+                &db,
+                &eb,
+                &dec_str,
+                &peh_slice,
+                &eh_slice,
+                &ndh_slice,
+                &spec.occurred_at_us,
+                &spec.payload,
+                &rev_slice,
+                &spec.quarantine_reason,
+                &entries_json,
+                &spec.seal_key_id,
+                &ssig_slice,
+                &spec.journal_policy,
+            ],
+        )?
+        .try_get(0)?;
+    let expected_outcome = match spec.decision {
+        Decision::AdmitLedger => "APPLIED",
+        Decision::PendingCausal => "PENDING_RECORDED",
+        Decision::Quarantine | Decision::Reject(_) => "QUARANTINED",
+    };
+    if outcome != expected_outcome {
+        return Err(format!("expected {expected_outcome}, got {outcome}").into());
+    }
+    tx.commit()?;
+    Ok((p_ev_hash, next_dev_head))
+}
+
+fn verify_adr0134_9d2_epoch_checkpoints_and_expirations(su: &mut Client) -> TestResult {
+    let t3 = id_n(0x00, 0x03);
+    let t3b: &[u8] = &t3;
+    let seal_k1 = SigningKey::from_bytes(&[0x15u8; 32]);
+    let s1_pub = seal_k1.verifying_key().to_bytes();
+
+    su.execute(
+        "INSERT INTO atago.tenants (tenant_id, name, vault_tier_policy, web_virtual_terminal_enabled) \
+         VALUES (encode($1::bytea, 'hex')::uuid, 'Warung Audit 9D2', 'STANDARD', false) ON CONFLICT DO NOTHING",
+        &[&t3b],
+    )?;
+    su.execute(
+        "INSERT INTO atago.server_seal_keys (key_id, ed25519_pub, is_active) VALUES ('seal_9d2_v1', $1, true) ON CONFLICT (key_id) DO NOTHING",
+        &[&s1_pub.as_slice()],
+    )?;
+
+    let d3_main = id_n(0x3d, 0x01);
+    let d3_main_ed = SigningKey::from_bytes(&[0x61u8; 32]);
+    let d3_main_ml = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(d3_main),
+        Zeroizing::new([0x71u8; MLDSA65_SEED_LEN]),
+    )?;
+    let d3_quar = id_n(0x3d, 0x02);
+    let d3_quar_ed = SigningKey::from_bytes(&[0x62u8; 32]);
+    let d3_quar_ml = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(d3_quar),
+        Zeroizing::new([0x72u8; MLDSA65_SEED_LEN]),
+    )?;
+
+    for (did, ed_pub, ml_pub) in [
+        (
+            d3_main,
+            d3_main_ed.verifying_key().to_bytes(),
+            d3_main_ml.public_key_bytes(),
+        ),
+        (
+            d3_quar,
+            d3_quar_ed.verifying_key().to_bytes(),
+            d3_quar_ml.public_key_bytes(),
+        ),
+    ] {
+        su.execute(
+            "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, mldsa65_pub, status, lease_expires_at, device_kind) \
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, $4, 'ACTIVE', now() + interval '7 days', 'OFFLINE_VAULT')",
+            &[&t3b, &did.as_slice(), &ed_pub.as_slice(), &ml_pub.as_slice()],
+        )?;
+    }
+
+    let a3_cashier = id_n(0x3a, 0x01);
+    let a3_cashier_ed = SigningKey::from_bytes(&[0x81u8; 32]);
+    let a3_owner = id_n(0x3a, 0x02);
+    let a3_owner_ed = SigningKey::from_bytes(&[0x82u8; 32]);
+    for (aid, ed_pub, role) in [
+        (
+            a3_cashier,
+            a3_cashier_ed.verifying_key().to_bytes(),
+            "CASHIER",
+        ),
+        (a3_owner, a3_owner_ed.verifying_key().to_bytes(), "OWNER"),
+    ] {
+        su.execute(
+            "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status, role_name) \
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', $4)",
+            &[&t3b, &aid.as_slice(), &ed_pub.as_slice(), &role],
+        )?;
+    }
+
+    let s_admit_t3 = id_n(0x35, 0x01);
+    let s_aud_t3 = id_n(0x35, 0x02);
+    for (sid, role) in [(s_admit_t3, "WORKER"), (s_aud_t3, "AUDITOR")] {
+        su.execute(
+            "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) \
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                     encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, $5, now() + interval '1 hour')",
+            &[&sid.as_slice(), &t3b, &d3_main.as_slice(), &a3_owner.as_slice(), &role],
+        )?;
+    }
+
+    let t_old: i64 = 1_700_000_000_000_000;
+    let item_kopi = ItemId::from_bytes(id_n(0x3c, 0x01));
+    let actor_cashier_id = ActorId::from_bytes(a3_cashier);
+
+    // 1. Sale 1 -> Sale 2 -> Sale Reversal (of Sale 1)
+    let ev1 = id_n(0x3e, 0x01);
+    let p1 = encode_sale_payload(&SaleSpec {
+        actor_id: actor_cashier_id,
+        items: vec![SaleItemLine::from_qty_and_price(item_kopi, 10_000, 15_000)?],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: id_n(0x3f, 0x01),
+            credit_sales_entry_id: id_n(0x3f, 0x02),
+        },
+    })?;
+    let e1_rows: Vec<([u8; UUID_LEN], &str, &str, u64)> = parse_sale_payload(&p1)?
+        .entries
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                u64::try_from(r.amount_minor).unwrap_or(0),
+            )
+        })
+        .collect();
+    let (lh1, dh1) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t3,
+            admit_session_id: s_admit_t3,
+            device_id: d3_main,
+            device_ed: &d3_main_ed,
+            device_mldsa: &d3_main_ml,
+            device_prev_hash: GENESIS_DEVICE_HEAD,
+            actor_ed: &a3_cashier_ed,
+            approver: None,
+            event_id: ev1,
+            occurred_at_us: t_old + 1_000_000,
+            payload: &p1,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &e1_rows,
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: [0u8; HASH_LEN],
+            seal_key_id: "seal_9d2_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    let ev2 = id_n(0x3e, 0x02);
+    let p2 = encode_sale_payload(&SaleSpec {
+        actor_id: actor_cashier_id,
+        items: vec![SaleItemLine::from_qty_and_price(item_kopi, 20_000, 15_000)?],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: id_n(0x3f, 0x03),
+            credit_sales_entry_id: id_n(0x3f, 0x04),
+        },
+    })?;
+    let e2_rows: Vec<([u8; UUID_LEN], &str, &str, u64)> = parse_sale_payload(&p2)?
+        .entries
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                u64::try_from(r.amount_minor).unwrap_or(0),
+            )
+        })
+        .collect();
+    let (lh2, dh2) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t3,
+            admit_session_id: s_admit_t3,
+            device_id: d3_main,
+            device_ed: &d3_main_ed,
+            device_mldsa: &d3_main_ml,
+            device_prev_hash: dh1,
+            actor_ed: &a3_cashier_ed,
+            approver: None,
+            event_id: ev2,
+            occurred_at_us: t_old + 2_000_000,
+            payload: &p2,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &e2_rows,
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh1,
+            seal_key_id: "seal_9d2_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    let ev3 = id_n(0x3e, 0x03);
+    let p3 = encode_sale_reversal_payload(&SaleReversalSpec {
+        actor_id: actor_cashier_id,
+        parent_event_id: EventId::from_bytes(ev1),
+        parent_sale_payload: &p1,
+        replacement_entry_ids: vec![id_n(0x3f, 0x05), id_n(0x3f, 0x06)],
+    })?;
+    let e3_rows: Vec<([u8; UUID_LEN], &str, &str, u64)> = parse_sale_reversal_payload(&p3)?
+        .entries
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                u64::try_from(r.amount_minor).unwrap_or(0),
+            )
+        })
+        .collect();
+    let (_lh3, dh3) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t3,
+            admit_session_id: s_admit_t3,
+            device_id: d3_main,
+            device_ed: &d3_main_ed,
+            device_mldsa: &d3_main_ml,
+            device_prev_hash: dh2,
+            actor_ed: &a3_cashier_ed,
+            approver: Some((a3_owner, &a3_owner_ed)),
+            event_id: ev3,
+            occurred_at_us: t_old + 3_000_000,
+            payload: &p3,
+            reversal_of: Some(ev1),
+            quarantine_reason: None,
+            entries: &e3_rows,
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh2,
+            seal_key_id: "seal_9d2_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    // 2. PendingCausal event extending d3_main's device chain, plus Quarantined event on d3_quar
+    let ev_p = id_n(0x3e, 0x04);
+    let missing_parent = id_n(0x3e, 0x99);
+    let p_pend = encode_sale_reversal_payload(&SaleReversalSpec {
+        actor_id: actor_cashier_id,
+        parent_event_id: EventId::from_bytes(missing_parent),
+        parent_sale_payload: &p2,
+        replacement_entry_ids: vec![id_n(0x3f, 0x07), id_n(0x3f, 0x08)],
+    })?;
+    let ep_rows: Vec<([u8; UUID_LEN], &str, &str, u64)> = parse_sale_reversal_payload(&p_pend)?
+        .entries
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                u64::try_from(r.amount_minor).unwrap_or(0),
+            )
+        })
+        .collect();
+    let _ = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t3,
+            admit_session_id: s_admit_t3,
+            device_id: d3_main,
+            device_ed: &d3_main_ed,
+            device_mldsa: &d3_main_ml,
+            device_prev_hash: dh3,
+            actor_ed: &a3_cashier_ed,
+            approver: Some((a3_owner, &a3_owner_ed)),
+            event_id: ev_p,
+            occurred_at_us: t_old + 4_000_000,
+            payload: &p_pend,
+            reversal_of: Some(missing_parent),
+            quarantine_reason: None,
+            entries: &ep_rows,
+            decision: Decision::PendingCausal,
+            prev_ledger_hash: [0u8; HASH_LEN],
+            seal_key_id: "seal_9d2_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    let ev_q = id_n(0x3e, 0x05);
+    let p_quar = encode_sale_payload(&SaleSpec {
+        actor_id: actor_cashier_id,
+        items: vec![SaleItemLine::from_qty_and_price(item_kopi, 10_000, 15_000)?],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: id_n(0x3f, 0x09),
+            credit_sales_entry_id: id_n(0x3f, 0x0a),
+        },
+    })?;
+    let eq_rows: Vec<([u8; UUID_LEN], &str, &str, u64)> = parse_sale_payload(&p_quar)?
+        .entries
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                JournalSide::Debit => DIRECTION_DEBIT,
+                JournalSide::Credit => DIRECTION_CREDIT,
+            };
+            (
+                r.entry_id,
+                if r.account_code == ACCOUNT_CASH {
+                    ACCOUNT_CASH
+                } else {
+                    ACCOUNT_SALES
+                },
+                side,
+                u64::try_from(r.amount_minor).unwrap_or(0),
+            )
+        })
+        .collect();
+    let _ = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t3,
+            admit_session_id: s_admit_t3,
+            device_id: d3_quar,
+            device_ed: &d3_quar_ed,
+            device_mldsa: &d3_quar_ml,
+            device_prev_hash: GENESIS_DEVICE_HEAD,
+            actor_ed: &a3_cashier_ed,
+            approver: None,
+            event_id: ev_q,
+            occurred_at_us: t_old + 4_000_000,
+            payload: &p_quar,
+            reversal_of: None,
+            quarantine_reason: Some("OFFLINE_WINDOW_EXCEEDED"),
+            entries: &eq_rows,
+            decision: Decision::Quarantine,
+            prev_ledger_hash: [0u8; HASH_LEN],
+            seal_key_id: "seal_9d2_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    // 3. Expire both ev_p and ev_q beyond 90d TTL
+    let now_exp = t_old + 4_000_000 + QUARANTINE_TTL_MICROS;
+    let mut admit_tx = su.transaction()?;
+    admit_tx.batch_execute("SET LOCAL ROLE atago_admit")?;
+    let _: String = admit_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&s_admit_t3.as_slice()],
+        )?
+        .try_get(0)?;
+    let q_cnt: i32 = admit_tx
+        .query_one(
+            "SELECT atago.expire_quarantined_deltas_beyond_ttl(encode($1::bytea, 'hex')::uuid, $2)",
+            &[&t3b, &now_exp],
+        )?
+        .try_get(0)?;
+    let p_cnt: i32 = admit_tx
+        .query_one(
+            "SELECT atago.expire_pending_causal_beyond_ttl(encode($1::bytea, 'hex')::uuid, $2)",
+            &[&t3b, &now_exp],
+        )?
+        .try_get(0)?;
+    admit_tx.commit()?;
+    assert_eq!(q_cnt, 1);
+    assert_eq!(p_cnt, 1);
+
+    // 4. Seal valid epoch 1 checkpoint matching T3 ledger prefix (seq3)
+    let seq3: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t3b, &ev3.as_slice()],
+        )?
+        .get(0);
+    let frontier1 = t_old + 4_000_000;
+    let offline_win: i64 = 86_400_000_000;
+    let cp_items = vec![EpochCheckpointItem {
+        item_id: item_kopi,
+        positive_scaled: 10_000,
+        negative_scaled: 30_000,
+        net_stock_scaled: -20_000,
+        oversell_flag: true,
+    }];
+    let cp_sales = vec![
+        EpochCheckpointSale {
+            sale_event_id: EventId::from_bytes(ev2),
+            state: EpochCheckpointSaleState::Active,
+            sale_payload: Some(p2.clone()),
+        },
+        EpochCheckpointSale {
+            sale_event_id: EventId::from_bytes(ev1),
+            state: EpochCheckpointSaleState::Reversed,
+            sale_payload: None,
+        },
+    ];
+    let cp_hash = compute_checkpoint_snapshot_hash(
+        &EpochSnapshotHeader {
+            tenant_id: &t3,
+            projector_name: "pos_m1_catalog",
+            epoch_seq: 1,
+            frontier_us: frontier1,
+            offline_window_us: offline_win,
+            last_server_seq: u64::try_from(seq3)?,
+        },
+        &cp_items,
+        &cp_sales,
+    )?;
+
+    let mut cp_tx = su.transaction()?;
+    cp_tx.batch_execute("SET LOCAL ROLE atago_projector")?;
+    let _: String = cp_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&s_admit_t3.as_slice()],
+        )?
+        .try_get(0)?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoints \
+         (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us) \
+         VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, $2, $3, $4, $5, $6)",
+        &[&t3b, &frontier1, &offline_win, &seq3, &cp_hash.as_bytes().as_slice(), &now_exp],
+    )?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoint_items \
+         (tenant_id, projector_name, epoch_seq, item_id, positive_scaled, negative_scaled, net_stock_scaled, oversell_flag) \
+         VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($2::bytea, 'hex')::uuid, 10000, 30000, -20000, true)",
+        &[&t3b, &item_kopi.as_bytes().as_slice()],
+    )?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoint_sales \
+         (tenant_id, projector_name, epoch_seq, sale_event_id, sale_state, sale_payload) VALUES \
+         (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($2::bytea, 'hex')::uuid, 'ACTIVE', $3), \
+         (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($4::bytea, 'hex')::uuid, 'REVERSED', NULL)",
+        &[&t3b, &ev2.as_slice(), &p2.as_slice(), &ev1.as_slice()],
+    )?;
+    cp_tx.commit()?;
+
+    let mut auditor = connect_as("atago_auditor")?;
+    let snap = load_tenant_audit_snapshot(
+        &mut auditor,
+        &AuditorSession {
+            session_id: s_aud_t3,
+            tenant_id: t3,
+        },
+    )?;
+    assert_eq!(snap.quarantine_expirations.len(), 1);
+    assert_eq!(snap.pending_expirations.len(), 1);
+    assert_eq!(snap.epoch_checkpoints.len(), 1);
+    assert!(snap.active_pending_timestamps.is_empty());
+    assert!(snap.active_releasable_quarantine_timestamps.is_empty());
+
+    let opts = AuditOptions::default();
+    let report = verify_audit_snapshot(&snap, &opts)?;
+    assert_eq!(report.total_ledger_events, 3);
+
+    // 5. Negative test: tampered snapshot_hash on epoch 2 fails closed with EpochCheckpointViolation
+    let tampered_hash = [0xAA_u8; HASH_LEN];
+    let mut bad_cp_tx = su.transaction()?;
+    bad_cp_tx.batch_execute("SET LOCAL ROLE atago_projector")?;
+    let _: String = bad_cp_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&s_admit_t3.as_slice()],
+        )?
+        .try_get(0)?;
+    bad_cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoints \
+         (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us) \
+         VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 2, $2, $3, $4, $5, $6)",
+        &[
+            &t3b,
+            &(frontier1 + 1_000_000),
+            &offline_win,
+            &seq3,
+            &tampered_hash.as_slice(),
+            &(now_exp + 10_000_000_000),
+        ],
+    )?;
+    bad_cp_tx.commit()?;
+    let bad_snap = load_tenant_audit_snapshot(
+        &mut auditor,
+        &AuditorSession {
+            session_id: s_aud_t3,
+            tenant_id: t3,
+        },
+    )?;
+    let err = verify_audit_snapshot(&bad_snap, &opts)
+        .err()
+        .ok_or("expected EpochCheckpointViolation on tampered checkpoint")?;
+    assert!(matches!(err, AuditorError::EpochCheckpointViolation { .. }));
     Ok(())
 }

@@ -13,6 +13,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod checkpoint;
 pub mod cli;
 pub mod error;
 pub mod pncounter;

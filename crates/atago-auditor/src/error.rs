@@ -88,6 +88,9 @@ pub enum AuditorError {
     WormContinuityViolation {
         detail: String,
     },
+    EpochCheckpointViolation {
+        detail: String,
+    },
 }
 
 impl fmt::Display for AuditorError {
@@ -186,6 +189,12 @@ impl fmt::Display for AuditorError {
             Self::WormAnchorError { detail } => write!(f, "Galat jangkar WORM S3: {detail}"),
             Self::WormContinuityViolation { detail } => {
                 write!(f, "Pelanggaran kontinuitas jangkar WORM: {detail}")
+            }
+            Self::EpochCheckpointViolation { detail } => {
+                write!(
+                    f,
+                    "Pelanggaran integritas epoch checkpoint proyeksi: {detail}"
+                )
             }
         }
     }

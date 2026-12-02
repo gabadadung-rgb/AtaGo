@@ -6,8 +6,12 @@ mod common;
 use std::collections::BTreeSet;
 
 use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::constants::{GENESIS_DEVICE_HEAD, MICROS_PER_SEC, UUID_LEN};
+use atago_core::constants::{GENESIS_DEVICE_HEAD, MICROS_PER_SEC, QUARANTINE_TTL_MICROS, UUID_LEN};
 use atago_core::device_head::next_device_head;
+use atago_core::epoch_checkpoint::{
+    compute_checkpoint_snapshot_hash, EpochCheckpointItem, EpochCheckpointSale,
+    EpochCheckpointSaleState, EpochSnapshotHeader,
+};
 use atago_core::ids::{EventId, Hash32, ItemId};
 use atago_core::pos_m1::{
     encode_sale_body, encode_sale_payload, encode_sale_reversal_body, SaleItemLine, SaleJournalIds,
@@ -17,7 +21,9 @@ use atago_core::pos_m1::{
 use atago_core::preimage::device_preimage;
 use atago_core::signer::DeviceSignerPort;
 use atago_vault_sql::guarded::GuardedDb;
-use atago_vault_sql::projection::CatalogCacheSnapshotItem;
+use atago_vault_sql::projection::{
+    CatalogCacheEpochCheckpoint, CatalogCacheSnapshotItem, ServerTailEvent,
+};
 use atago_vault_sql::record::{SignedRecordInput, StepUpApproval};
 use atago_vault_sql::recovery::{DeviceHorizon, SyncEventStatus, SyncStatusEntry, SyncStatusReply};
 use common::{
@@ -248,4 +254,229 @@ fn reconcile_advances_local_hlc_with_server_now_micros_and_rebuilds_cache() {
         .unwrap();
     let after_rev = gdb.catalog_cache_item(&item_complete()).unwrap().unwrap();
     assert_eq!(after_rev.stock_qty_scaled, 80_000);
+}
+
+#[test]
+fn epoch_checkpoint_plus_tail_and_local_outbox_matches_full_fold() {
+    let fx = fixture().unwrap();
+    let mut session = fx.unlocked_session().unwrap();
+    let mut session_epoch = fx.unlocked_session().unwrap();
+    let dev = device_signer();
+    let mut entropy = TestEntropy(19);
+    let mut entropy_epoch = TestEntropy(29);
+    let cert_win = cert_window();
+
+    let tmp_full = TempDb::new("pos_m1_epoch_full");
+    let mut gdb_full = GuardedDb::open(
+        &tmp_full.0,
+        &mut session,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    let tmp_epoch = TempDb::new("pos_m1_epoch_comp");
+    let mut gdb_epoch = GuardedDb::open(
+        &tmp_epoch.0,
+        &mut session_epoch,
+        dev.device_id(),
+        actor_signer(),
+        mldsa_signer(),
+        t(0),
+    )
+    .unwrap();
+
+    // e1: sale 1.5000 (masuk checkpoint)
+    let e1 = EventId::from_bytes([0xf1; UUID_LEN]);
+    let spec1 = SaleSpec {
+        actor_id: test_actor_id(),
+        items: vec![SaleItemLine::from_qty_and_price(item_complete(), 15_000, 10_000).unwrap()],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: [0xa1; UUID_LEN],
+            credit_sales_entry_id: [0xa2; UUID_LEN],
+        },
+    };
+    let body1 = encode_sale_body(&spec1).unwrap();
+    let payload1 = encode_sale_payload(&spec1).unwrap();
+
+    // e2: sale 2.5000 (masuk server tail seq=2)
+    let e2 = EventId::from_bytes([0xf2; UUID_LEN]);
+    let spec2 = SaleSpec {
+        actor_id: test_actor_id(),
+        items: vec![SaleItemLine::from_qty_and_price(item_complete(), 25_000, 10_000).unwrap()],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: [0xa3; UUID_LEN],
+            credit_sales_entry_id: [0xa4; UUID_LEN],
+        },
+    };
+    let body2 = encode_sale_body(&spec2).unwrap();
+    let payload2 = encode_sale_payload(&spec2).unwrap();
+
+    // e3: local offline sale_reversal dari e1 (parent berada di dalam epoch checkpoint!)
+    let e3 = EventId::from_bytes([0xf3; UUID_LEN]);
+    let approver = approver_signer();
+    let rev3_body = encode_sale_reversal_body(&SaleReversalSpec {
+        actor_id: test_actor_id(),
+        parent_event_id: e1,
+        parent_sale_payload: &payload1,
+        replacement_entry_ids: vec![[0xa5; UUID_LEN], [0xa6; UUID_LEN]],
+    })
+    .unwrap();
+
+    // Full DB menyimpan e1, e2, e3 sebagai local events berurutan dari baseline kosong.
+    gdb_full
+        .record(
+            &mut session,
+            &dev,
+            &mut entropy,
+            t(1),
+            &SignedRecordInput {
+                event_id: e1,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE,
+                body_cbor: &body1,
+                occurred_at_micros: OCCURRED_AT_MICROS,
+                cert_validity: cert_win,
+                step_up: None,
+            },
+        )
+        .unwrap();
+    gdb_full
+        .record(
+            &mut session,
+            &dev,
+            &mut entropy,
+            t(2),
+            &SignedRecordInput {
+                event_id: e2,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE,
+                body_cbor: &body2,
+                occurred_at_micros: OCCURRED_AT_MICROS + 1_000,
+                cert_validity: cert_win,
+                step_up: None,
+            },
+        )
+        .unwrap();
+    gdb_full
+        .record(
+            &mut session,
+            &dev,
+            &mut entropy,
+            t(3),
+            &SignedRecordInput {
+                event_id: e3,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE_REVERSAL,
+                body_cbor: &rev3_body,
+                occurred_at_micros: OCCURRED_AT_MICROS + 2_000,
+                cert_validity: cert_win,
+                step_up: Some(StepUpApproval {
+                    approver_signer: &approver,
+                }),
+            },
+        )
+        .unwrap();
+
+    let baseline_meta = vec![CatalogCacheSnapshotItem {
+        item_id: item_complete(),
+        sku: Some("BRS-01".to_owned()),
+        item_name: Some("Beras 5kg".to_owned()),
+        selling_price_minor: Some(65_000),
+        stock_qty_scaled: 0,
+        is_active: true,
+    }];
+    gdb_full
+        .rebuild_projection_cache(&mut session, t(4), &baseline_meta, &BTreeSet::new())
+        .unwrap();
+
+    // Epoch DB hanya memiliki local outbox e3, sedangkan e1 dikompaksi di checkpoint & e2 di server tail.
+    gdb_epoch
+        .record(
+            &mut session_epoch,
+            &dev,
+            &mut entropy_epoch,
+            t(1),
+            &SignedRecordInput {
+                event_id: e3,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE_REVERSAL,
+                body_cbor: &rev3_body,
+                occurred_at_micros: OCCURRED_AT_MICROS + 2_000,
+                cert_validity: cert_win,
+                step_up: Some(StepUpApproval {
+                    approver_signer: &approver,
+                }),
+            },
+        )
+        .unwrap();
+
+    let tenant_id = [0x99; UUID_LEN];
+    let cp_items = vec![EpochCheckpointItem {
+        item_id: item_complete(),
+        positive_scaled: 0,
+        negative_scaled: 15_000,
+        net_stock_scaled: -15_000,
+        oversell_flag: true,
+    }];
+    let cp_sales = vec![EpochCheckpointSale {
+        sale_event_id: e1,
+        state: EpochCheckpointSaleState::Active,
+        sale_payload: Some(payload1),
+    }];
+    let hash = compute_checkpoint_snapshot_hash(
+        &EpochSnapshotHeader {
+            tenant_id: &tenant_id,
+            projector_name: "pos_m1_catalog",
+            epoch_seq: 1,
+            frontier_us: OCCURRED_AT_MICROS + 500,
+            offline_window_us: QUARANTINE_TTL_MICROS,
+            last_server_seq: 1,
+        },
+        &cp_items,
+        &cp_sales,
+    )
+    .unwrap();
+    let checkpoint = CatalogCacheEpochCheckpoint {
+        tenant_id,
+        projector_name: "pos_m1_catalog".to_owned(),
+        epoch_seq: 1,
+        frontier_us: OCCURRED_AT_MICROS + 500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 1,
+        snapshot_hash: *hash.as_bytes(),
+        metadata: baseline_meta,
+        checkpoint_items: cp_items,
+        checkpoint_sales: cp_sales,
+    };
+    let tail = vec![ServerTailEvent {
+        seq: 2,
+        event_id: e2,
+        payload: payload2,
+    }];
+
+    gdb_epoch
+        .rebuild_projection_cache_from_epoch(
+            &mut session_epoch,
+            t(2),
+            Some(&checkpoint),
+            &tail,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        gdb_full.catalog_cache_item(&item_complete()).unwrap(),
+        gdb_epoch.catalog_cache_item(&item_complete()).unwrap()
+    );
+    assert_eq!(
+        gdb_epoch
+            .catalog_cache_item(&item_complete())
+            .unwrap()
+            .unwrap()
+            .stock_qty_scaled,
+        -25_000
+    );
 }

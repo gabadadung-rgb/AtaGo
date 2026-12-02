@@ -38,6 +38,7 @@ pub mod device_record;
 pub mod device_sig_check;
 pub mod device_status_check;
 pub mod envelope;
+pub mod epoch_checkpoint;
 pub mod error;
 pub mod idle_lock;
 pub mod ids;

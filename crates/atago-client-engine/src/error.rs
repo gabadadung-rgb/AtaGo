@@ -1,0 +1,153 @@
+//! Neutral Indonesian error types without leaking secrets (`PIN`, `DEK`, keys, or Bearer tokens).
+
+use std::fmt;
+
+use atago_core::error::DomainError;
+
+use crate::types::SessionLockReason;
+
+/// Structured errors emitted by `atago-client-engine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientEngineError {
+    Domain(DomainError),
+    VaultAlreadyProvisioned,
+    VaultNotProvisioned,
+    VaultLocked,
+    SessionLocked(SessionLockReason),
+    InvalidPin {
+        remaining: u8,
+    },
+    PinWipeRequired,
+    EmptyCart,
+    CartTooLarge,
+    ItemNotFound,
+    ItemInactive,
+    ItemPriceMissing,
+    InvalidQuantity,
+    InsufficientStock,
+    InsufficientCashReceived,
+    InvalidConfig(String),
+    ParentSaleNotFound,
+    ParentSaleNotReversible,
+    SaleAlreadyReversed,
+    StepUpRequired,
+    ChainRecoveryBlocking,
+    RecoveryEventNotFound,
+    SyncNotConfigured,
+    PlaintextHttpForbidden,
+    InvalidEndpointUrl,
+    InsufficientSpkiPins,
+    DuplicateOrZeroSpkiPin,
+    TlsSetupFailed,
+    TlsHandshakeFailed,
+    TlsVersionRejected,
+    SpkiPinMismatch,
+    HttpTransportFailed,
+    PayloadTooLarge,
+    InvalidServerResponse,
+    ServerRejectedHttp {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    WorkerChannelClosed,
+}
+
+impl From<DomainError> for ClientEngineError {
+    fn from(value: DomainError) -> Self {
+        match value {
+            DomainError::PinWipeRequired => Self::PinWipeRequired,
+            DomainError::VaultLocked => Self::VaultLocked,
+            DomainError::VaultAlreadyProvisioned => Self::VaultAlreadyProvisioned,
+            DomainError::LocalChainRecoveryRequired => Self::ChainRecoveryBlocking,
+            other => Self::Domain(other),
+        }
+    }
+}
+
+impl fmt::Display for ClientEngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(err) => write!(f, "{err}"),
+            Self::VaultAlreadyProvisioned => {
+                write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
+            }
+            Self::VaultNotProvisioned => {
+                write!(f, "Vault perangkat belum diprovisi. Silakan selesaikan provisi awal.")
+            }
+            Self::VaultLocked => {
+                write!(f, "Sesi terkunci. Silakan masukkan PIN untuk membuka kunci.")
+            }
+            Self::SessionLocked(reason) => write!(
+                f,
+                "Sesi kasir dikunci otomatis ({reason:?}). Silakan masukkan PIN untuk melanjutkan."
+            ),
+            Self::InvalidPin { remaining } => write!(
+                f,
+                "PIN belum sesuai. Sisa percobaan sebelum kunci dihapus: {remaining}."
+            ),
+            Self::PinWipeRequired => write!(
+                f,
+                "Batas percobaan PIN tercapai sehingga kunci lokal dihapus dan sesi dikunci."
+            ),
+            Self::EmptyCart => write!(f, "Keranjang masih kosong. Tambahkan barang terlebih dahulu."),
+            Self::CartTooLarge => write!(f, "Jumlah baris barang di keranjang melampaui batas."),
+            Self::ItemNotFound => write!(f, "Barang tidak ditemukan di katalog kasir lokal."),
+            Self::ItemInactive => write!(f, "Barang sedang tidak aktif dan tidak dapat dijual."),
+            Self::ItemPriceMissing => write!(f, "Harga jual barang belum tersedia di katalog lokal."),
+            Self::InvalidQuantity => write!(f, "Kuantitas atau subtotal barang belum valid."),
+            Self::InsufficientStock => write!(f, "Stok barang tidak mencukupi untuk jumlah yang diminta."),
+            Self::InsufficientCashReceived => {
+                write!(f, "Nominal pembayaran tunai kurang dari total transaksi.")
+            }
+            Self::InvalidConfig(msg) => write!(f, "Konfigurasi mesin klien belum valid: {msg}"),
+            Self::ParentSaleNotFound => write!(f, "Transaksi penjualan asal tidak ditemukan."),
+            Self::ParentSaleNotReversible => {
+                write!(f, "Transaksi asal belum memenuhi syarat untuk dibatalkan (void).")
+            }
+            Self::SaleAlreadyReversed => write!(f, "Transaksi penjualan ini sudah pernah dibatalkan."),
+            Self::StepUpRequired => {
+                write!(f, "Operasi ini memerlukan persetujuan aktor kedua (step-up).")
+            }
+            Self::ChainRecoveryBlocking => write!(
+                f,
+                "Terdapat antrean NEEDS_RECOVERY setelah REJECT server. Selesaikan atau batalkan pemulihan dahulu."
+            ),
+            Self::RecoveryEventNotFound => write!(f, "Event pemulihan tidak ditemukan di outbox lokal."),
+            Self::SyncNotConfigured => write!(
+                f,
+                "Konfigurasi endpoint dan kredensial sinkronisasi belum tersedia."
+            ),
+            Self::PlaintextHttpForbidden => {
+                write!(f, "Protokol HTTP polos ditolak: klien Kelas A wajib HTTPS TLS 1.3.")
+            }
+            Self::InvalidEndpointUrl => write!(f, "URL endpoint Jalur A tidak valid."),
+            Self::InsufficientSpkiPins => write!(
+                f,
+                "Pinning SPKI wajib memuat 2 hingga 16 pin SHA-256 (utama + cadangan rotasi)."
+            ),
+            Self::DuplicateOrZeroSpkiPin => {
+                write!(f, "Pin SPKI mengandung nilai nol atau duplikat sehingga ditolak.")
+            }
+            Self::TlsSetupFailed => write!(f, "Inisialisasi konteks TLS 1.3 klien gagal."),
+            Self::TlsHandshakeFailed => write!(f, "Jabat tangan TLS ke server gagal atau terputus."),
+            Self::TlsVersionRejected => {
+                write!(f, "Versi atau cipher TLS server tidak memenuhi syarat TLS 1.3 sehingga sambungan diputus.")
+            }
+            Self::SpkiPinMismatch => {
+                write!(f, "Pin SPKI sertifikat server tidak cocok dengan pin yang tepercaya.")
+            }
+            Self::HttpTransportFailed => write!(f, "Pengiriman permintaan HTTPS Jalur A gagal."),
+            Self::PayloadTooLarge => write!(f, "Ukuran muatan terkompresi melampaui batas protokol Jalur A."),
+            Self::InvalidServerResponse => write!(f, "Respons server tidak sesuai kontrak CBOR Jalur A."),
+            Self::ServerRejectedHttp {
+                status,
+                code,
+                message,
+            } => write!(f, "Server menolak permintaan ({status} {code}): {message}"),
+            Self::WorkerChannelClosed => write!(f, "Utas pekerja mesin klien sudah berhenti."),
+        }
+    }
+}
+
+impl std::error::Error for ClientEngineError {}

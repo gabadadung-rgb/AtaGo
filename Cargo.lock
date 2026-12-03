@@ -67,6 +67,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-client-engine"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+ "atago-server",
+ "atago-vault-platform",
+ "atago-vault-sql",
+ "atago-vault-store",
+ "axum",
+ "bytes",
+ "ed25519-dalek",
+ "http",
+ "openssl",
+ "tokio",
+ "tokio-openssl",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "atago-core"
 version = "0.1.0"
 dependencies = [

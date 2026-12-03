@@ -1,0 +1,25 @@
+[package]
+name = "atago-client-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO Shared Rust Core client state engine, Jalur A TLS1.3+SPKI sync, and off-main-thread session guard (ADR-0122, ADR-0137)"
+
+[dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }
+atago-vault-platform = { path = "../atago-vault-platform", version = "0.1.0" }
+atago-vault-sql = { path = "../atago-vault-sql", version = "0.1.0" }
+atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }
+openssl = "0.10.82"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-openssl = "0.6.5"
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+zstd = { version = "0.13.6", default-features = false }
+
+[dev-dependencies]
+bytes = "1.12.2"
+http = "1.5.0"
+atago-server = { path = "../atago-server", version = "0.1.0" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+ed25519-dalek = "3.0.0"
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread"] }

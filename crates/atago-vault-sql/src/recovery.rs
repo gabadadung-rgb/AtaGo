@@ -95,6 +95,15 @@ pub struct SyncStatusReply {
     pub server_now_micros: i64,
 }
 
+/// Stored `local_events` envelope paired with its `sync_outbox` state and timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOutboxEnvelope {
+    pub event_id: EventId,
+    pub outbox: OutboxEntry,
+    pub occurred_at_micros: i64,
+    pub envelope_cbor: Vec<u8>,
+}
+
 /// Stored row in `sync_outbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
@@ -744,4 +753,206 @@ pub(crate) fn read_outbox_entry(
             superseded_by: raw_sup.as_deref().map(decode_uuid).transpose()?,
         })),
     }
+}
+
+fn decode_outbox_row_fields(
+    id_bytes: &[u8],
+    raw_status: i64,
+    retry_count: i64,
+    reject_raw: Option<String>,
+    superseded_raw: Option<Vec<u8>>,
+) -> Result<OutboxEntry, DomainError> {
+    let event_id = decode_uuid(id_bytes)?;
+    let status = OutboxStatus::from_i64(raw_status)?;
+    let reject_code = parse_reject_code_opt(reject_raw)?;
+    let superseded_by = match superseded_raw {
+        None => None,
+        Some(raw) => Some(decode_uuid(&raw)?),
+    };
+    Ok(OutboxEntry {
+        event_id,
+        status,
+        retry_count,
+        reject_code,
+        superseded_by,
+    })
+}
+
+pub(crate) fn list_outbox_entries(db: &LocalDb) -> Result<Vec<OutboxEntry>, DomainError> {
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT so.event_id, so.status, so.retry_count, so.reject_code, so.superseded_by
+             FROM sync_outbox so
+             LEFT JOIN local_events le ON le.event_id = so.event_id
+             ORDER BY COALESCE(le.rowid, so.rowid) ASC",
+        )
+        .map_err(map_statement_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+            ))
+        })
+        .map_err(map_statement_error)?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let (id_bytes, raw_status, retry_count, reject_raw, superseded_raw) =
+            item.map_err(map_statement_error)?;
+        out.push(decode_outbox_row_fields(
+            &id_bytes,
+            raw_status,
+            retry_count,
+            reject_raw,
+            superseded_raw,
+        )?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_pending_envelopes(
+    db: &LocalDb,
+    limit: usize,
+) -> Result<Vec<StoredOutboxEnvelope>, DomainError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT so.event_id, so.status, so.retry_count, so.reject_code, so.superseded_by, le.cbor
+             FROM sync_outbox so
+             INNER JOIN local_events le ON le.event_id = so.event_id
+             WHERE so.status = ?1
+             ORDER BY le.rowid ASC
+             LIMIT ?2",
+        )
+        .map_err(map_statement_error)?;
+    let rows = stmt
+        .query_map(params![OUTBOX_STATUS_PENDING, limit_i64], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+            ))
+        })
+        .map_err(map_statement_error)?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let (id_bytes, raw_status, retry_count, reject_raw, superseded_raw, cbor) =
+            item.map_err(map_statement_error)?;
+        let outbox = decode_outbox_row_fields(
+            &id_bytes,
+            raw_status,
+            retry_count,
+            reject_raw,
+            superseded_raw,
+        )?;
+        let parsed = parse_stored_envelope(&cbor, &outbox.event_id)?;
+        out.push(StoredOutboxEnvelope {
+            event_id: outbox.event_id,
+            outbox,
+            occurred_at_micros: parsed.occurred_at,
+            envelope_cbor: cbor,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_outbox_envelopes(
+    db: &LocalDb,
+    event_ids: &[EventId],
+) -> Result<Vec<StoredOutboxEnvelope>, DomainError> {
+    let mut out = Vec::with_capacity(event_ids.len());
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT so.event_id, so.status, so.retry_count, so.reject_code, so.superseded_by, le.cbor
+             FROM sync_outbox so
+             INNER JOIN local_events le ON le.event_id = so.event_id
+             WHERE so.event_id = ?1",
+        )
+        .map_err(map_statement_error)?;
+    for event_id in event_ids {
+        let row = stmt
+            .query_row(params![event_id.as_bytes().as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
+            })
+            .optional()
+            .map_err(map_statement_error)?;
+        if let Some((id_bytes, raw_status, retry_count, reject_raw, superseded_raw, cbor)) = row {
+            let outbox = decode_outbox_row_fields(
+                &id_bytes,
+                raw_status,
+                retry_count,
+                reject_raw,
+                superseded_raw,
+            )?;
+            let parsed = parse_stored_envelope(&cbor, &outbox.event_id)?;
+            out.push(StoredOutboxEnvelope {
+                event_id: outbox.event_id,
+                outbox,
+                occurred_at_micros: parsed.occurred_at,
+                envelope_cbor: cbor,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn mark_outbox_sent_and_advance_hwm(
+    db: &LocalDb,
+    device_id: &DeviceId,
+    sent_event_ids: &[EventId],
+    server_now_micros: i64,
+) -> Result<usize, DomainError> {
+    if server_now_micros < 0 {
+        return Err(DomainError::InvalidTimestamp);
+    }
+    let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    verify_tx_device_id(&tx, device_id)?;
+
+    let mut updated = 0usize;
+    for event_id in sent_event_ids {
+        let count = tx
+            .execute(
+                "UPDATE sync_outbox SET status = ?1 WHERE event_id = ?2 AND status = ?3",
+                params![
+                    OUTBOX_STATUS_SENT,
+                    event_id.as_bytes().as_slice(),
+                    OUTBOX_STATUS_PENDING,
+                ],
+            )
+            .map_err(map_statement_error)?;
+        updated = updated.saturating_add(count);
+    }
+
+    if server_now_micros > 0 {
+        let current_hwm = read_last_local_occurred_at(&tx)?.unwrap_or(0);
+        let next_hwm = current_hwm.max(server_now_micros);
+        if next_hwm > current_hwm {
+            upsert_meta(&tx, META_KEY_LAST_LOCAL_OCCURRED_AT, &next_hwm.to_string())?;
+        }
+    }
+
+    tx.commit().map_err(map_statement_error)?;
+    Ok(updated)
 }

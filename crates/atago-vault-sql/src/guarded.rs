@@ -29,12 +29,14 @@ use crate::projection::{
 };
 use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
-    load_or_provision_mldsa_signer, read_db_last_local_occurred_at, read_protection_report,
-    record_signed, SignedRecordInput, StoredProtectionReport,
+    load_or_provision_mldsa_signer, read_db_last_local_occurred_at, read_local_event_cbor,
+    read_protection_report, record_signed, SignedRecordInput, StoredProtectionReport,
 };
 use crate::recovery::{
-    abandon_recovery_event, read_outbox_entry, reconcile_sync_status, resign_after_reject,
-    OutboxEntry, ReconcileReport, ResignInput, SyncStatusReply,
+    abandon_recovery_event, list_outbox_entries, list_pending_envelopes,
+    mark_outbox_sent_and_advance_hwm, read_outbox_entry, read_outbox_envelopes,
+    reconcile_sync_status, resign_after_reject, OutboxEntry, ReconcileReport, ResignInput,
+    StoredOutboxEnvelope, SyncStatusReply,
 };
 use crate::LocalDb;
 
@@ -299,10 +301,78 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(())
     }
 
+    /// Returns the bound device identifier for this guarded database.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
     /// Reads one `sync_outbox` entry if present.
     pub fn outbox_entry(&self, event_id: &EventId) -> Result<Option<OutboxEntry>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         read_outbox_entry(db, event_id)
+    }
+
+    /// Reads the raw stored deterministic CBOR envelope for one `event_id` if present.
+    pub fn read_local_event_cbor(
+        &self,
+        event_id: &EventId,
+    ) -> Result<Option<Vec<u8>>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_local_event_cbor(db, event_id)
+    }
+
+    /// Lists all `sync_outbox` rows ordered by append sequence.
+    pub fn list_outbox_entries(&self) -> Result<Vec<OutboxEntry>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        list_outbox_entries(db)
+    }
+
+    /// Lists up to `limit` `PENDING` envelopes ordered by append sequence for Jalur A upload.
+    pub fn list_pending_envelopes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredOutboxEnvelope>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        list_pending_envelopes(db, limit)
+    }
+
+    /// Loads stored envelopes and outbox metadata for a specific slice of `event_ids`.
+    pub fn read_outbox_envelopes(
+        &self,
+        event_ids: &[EventId],
+    ) -> Result<Vec<StoredOutboxEnvelope>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_outbox_envelopes(db, event_ids)
+    }
+
+    /// Transitions accepted `PENDING` outbox entries to `SENT` and advances HLC high-water mark.
+    pub fn mark_outbox_sent_and_advance_hwm<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        sent_event_ids: &[EventId],
+        server_now_micros: i64,
+    ) -> Result<usize, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let updated = mark_outbox_sent_and_advance_hwm(
+            db,
+            &self.device_id,
+            sent_event_ids,
+            server_now_micros,
+        )?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(updated)
     }
 
     /// Rebuilds the local `catalog_projection_cache` via deterministic full-fold over a server

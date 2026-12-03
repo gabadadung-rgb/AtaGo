@@ -1,0 +1,502 @@
+//! Dedicated off-main-thread engine actor (`tokio::task::LocalSet` + background OS thread).
+//!
+//! Keeps `Argon2id`, `SQLCipher`, ML-DSA-65 signing, and Jalur A HTTPS sync completely off the
+//! UI main thread, while allowing idle lock & shift-change lock to preempt in-flight network I/O.
+
+use std::future::Future;
+use std::time::Duration;
+
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
+use atago_core::signer::DeviceSignerPort;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+use crate::engine_core::{ClientEngineCore, DispatchOutput};
+use crate::error::ClientEngineError;
+use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
+
+const EVENT_CHANNEL_CAPACITY: usize = 128;
+
+enum WorkerMessage {
+    Dispatch {
+        intent: Intent,
+        reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Non-blocking, `Clone + Send + Sync` handle used by thin UIs (`Kotlin`/`Swift`/`Desktop`/`Web`).
+#[derive(Clone)]
+pub struct ClientEngineHandle {
+    tx: mpsc::UnboundedSender<WorkerMessage>,
+    state_rx: watch::Receiver<AppViewState>,
+    event_tx: broadcast::Sender<EngineEvent>,
+}
+
+impl ClientEngineHandle {
+    /// Spawns a dedicated background OS thread hosting a `current_thread` Tokio `LocalSet`.
+    pub fn spawn<S, P, D, E, T>(
+        config: EngineRuntimeConfig,
+        secret_port: S,
+        security_port: P,
+        device_signer: D,
+        entropy: E,
+        time_source: T,
+    ) -> Result<Self, ClientEngineError>
+    where
+        S: DeviceSecretPort + Send + 'static,
+        P: DeviceSecurityPort + Send + 'static,
+        D: DeviceSignerPort + Send + 'static,
+        E: EntropyPort + Send + 'static,
+        T: TimeSource,
+    {
+        let tick_millis = config.worker_tick_millis.max(5);
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerMessage>();
+        let (event_tx, _) = broadcast::channel::<EngineEvent>(EVENT_CHANNEL_CAPACITY);
+        let event_tx_worker = event_tx.clone();
+        let (init_tx, init_rx) =
+            std::sync::mpsc::channel::<Result<watch::Receiver<AppViewState>, ClientEngineError>>();
+
+        std::thread::Builder::new()
+            .name("atago-client-engine".to_owned())
+            .spawn(move || {
+                let core = match ClientEngineCore::open(
+                    config,
+                    secret_port,
+                    security_port,
+                    device_signer,
+                    entropy,
+                    time_source,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let (state_tx, state_rx) = watch::channel(core.view_state());
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = init_tx.send(Err(ClientEngineError::WorkerChannelClosed));
+                    return;
+                };
+                if init_tx.send(Ok(state_rx)).is_err() {
+                    return;
+                }
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    run_worker_loop(core, &mut rx, event_tx_worker, state_tx, tick_millis).await;
+                });
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+
+        let state_rx = init_rx
+            .recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)??;
+        Ok(Self {
+            tx,
+            state_rx,
+            event_tx,
+        })
+    }
+
+    pub fn current_state(&self) -> AppViewState {
+        self.state_rx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Dispatches an [`Intent`] asynchronously off the caller/UI thread.
+    pub async fn dispatch(&self, intent: Intent) -> Result<AppViewState, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::Dispatch {
+                intent,
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Gracefully stops the worker thread and drops all held RAM secrets.
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerMessage::Shutdown { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+}
+
+async fn run_worker_loop<S, P, D, E, T>(
+    mut core: ClientEngineCore<S, P, D, E, T>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: broadcast::Sender<EngineEvent>,
+    state_tx: watch::Sender<AppViewState>,
+    tick_millis: u64,
+) where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let mut interval = tokio::time::interval(Duration::from_millis(tick_millis));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            msg_opt = rx.recv() => {
+                let Some(msg) = msg_opt else {
+                    break;
+                };
+                match msg {
+                    WorkerMessage::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        break;
+                    }
+                    WorkerMessage::Dispatch { intent, reply } => {
+                        let keep_running = handle_message(
+                            &mut core,
+                            intent,
+                            reply,
+                            rx,
+                            &event_tx,
+                            &state_tx,
+                            &mut interval,
+                        )
+                        .await;
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = interval.tick() => {
+                if let Some(lock_evt) = core.poll_lock_state() {
+                    let _ = state_tx.send(core.view_state());
+                    let _ = event_tx.send(lock_evt);
+                }
+            }
+        }
+    }
+}
+
+async fn handle_message<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    intent: Intent,
+    reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let cmd_name = intent_label(&intent);
+    if matches!(intent, Intent::SyncNow) {
+        return handle_sync_message(core, reply, rx, event_tx, state_tx, interval).await;
+    }
+    match core.dispatch_local(intent) {
+        Ok(output) => {
+            publish_output(&output, event_tx, state_tx);
+            let _ = reply.send(Ok(output.state));
+        }
+        Err((err, emitted)) => {
+            let _ = state_tx.send(core.view_state());
+            for evt in emitted {
+                let _ = event_tx.send(evt);
+            }
+            let _ = event_tx.send(EngineEvent::CommandFailed {
+                command_name: cmd_name,
+                message: err.to_string(),
+            });
+            let _ = reply.send(Err(err));
+        }
+    }
+    true
+}
+
+async fn handle_sync_message<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let (res, keep_running) = run_cancellable_sync(core, rx, event_tx, state_tx, interval).await;
+    match res {
+        Ok(output) => {
+            publish_output(&output, event_tx, state_tx);
+            let _ = reply.send(Ok(output.state));
+        }
+        Err(err) => {
+            let _ = state_tx.send(core.view_state());
+            let _ = event_tx.send(EngineEvent::CommandFailed {
+                command_name: "sync_now",
+                message: err.to_string(),
+            });
+            let _ = reply.send(Err(err));
+        }
+    }
+    keep_running
+}
+
+async fn run_cancellable_sync<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> (Result<DispatchOutput, ClientEngineError>, bool)
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let prep = match core.prepare_sync_step() {
+        Ok(p) => p,
+        Err(err) => return (Err(err), true),
+    };
+    let mut uploaded_count = 0usize;
+    let mut newly_inserted_count = 0usize;
+    if !prep.pending_batch.is_empty() {
+        let (ing_res, keep) = await_preemptible(
+            prep.client.post_ingest(&prep.pending_batch),
+            core,
+            rx,
+            event_tx,
+            state_tx,
+            interval,
+        )
+        .await;
+        if !keep {
+            return (Err(ClientEngineError::WorkerChannelClosed), false);
+        }
+        let outcome = match ing_res {
+            Ok(out) => out,
+            Err(err) => {
+                core.record_sync_error(&err);
+                return (Err(err), true);
+            }
+        };
+        uploaded_count = outcome.accepted_ids.len();
+        newly_inserted_count = outcome.newly_inserted_count;
+        if let Err(err) = core.apply_ingest_outcome(prep.epoch, &outcome) {
+            return (Err(err), true);
+        }
+    }
+
+    let (st_res, keep) = await_preemptible(
+        prep.client.post_status(&prep.poll_ids),
+        core,
+        rx,
+        event_tx,
+        state_tx,
+        interval,
+    )
+    .await;
+    if !keep {
+        return (Err(ClientEngineError::WorkerChannelClosed), false);
+    }
+    let mut status_reply = match st_res {
+        Ok(rep) => rep,
+        Err(err) => {
+            core.record_sync_error(&err);
+            return (Err(err), true);
+        }
+    };
+
+    let to_reupload = match core.collect_sent_missing_envelopes(prep.epoch, &status_reply) {
+        Ok(list) => list,
+        Err(err) => return (Err(err), true),
+    };
+    let mut reuploaded_missing_count = 0usize;
+    if !to_reupload.is_empty() {
+        let (re_res, keep_re) = await_preemptible(
+            prep.client.post_ingest(&to_reupload),
+            core,
+            rx,
+            event_tx,
+            state_tx,
+            interval,
+        )
+        .await;
+        if !keep_re {
+            return (Err(ClientEngineError::WorkerChannelClosed), false);
+        }
+        let re_out = match re_res {
+            Ok(out) => out,
+            Err(err) => {
+                core.record_sync_error(&err);
+                return (Err(err), true);
+            }
+        };
+        reuploaded_missing_count = re_out.accepted_ids.len();
+        let (poll2_res, keep2) = await_preemptible(
+            prep.client.post_status(&prep.poll_ids),
+            core,
+            rx,
+            event_tx,
+            state_tx,
+            interval,
+        )
+        .await;
+        if !keep2 {
+            return (Err(ClientEngineError::WorkerChannelClosed), false);
+        }
+        match poll2_res {
+            Ok(rep) => status_reply = rep,
+            Err(err) => {
+                core.record_sync_error(&err);
+                return (Err(err), true);
+            }
+        }
+    }
+
+    let out = core.apply_status_reconcile(
+        prep.epoch,
+        status_reply,
+        uploaded_count,
+        newly_inserted_count,
+        reuploaded_missing_count,
+    );
+    (out, true)
+}
+
+async fn await_preemptible<TOut, S, P, D, E, T>(
+    fut: impl Future<Output = Result<TOut, ClientEngineError>>,
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> (Result<TOut, ClientEngineError>, bool)
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return (res, true),
+            _ = interval.tick() => {
+                if let Some(lock_evt) = core.poll_lock_state() {
+                    let reason = match &lock_evt {
+                        EngineEvent::SessionLocked { reason, .. } => *reason,
+                        _ => crate::types::SessionLockReason::IdleTimeout,
+                    };
+                    let _ = state_tx.send(core.view_state());
+                    let _ = event_tx.send(lock_evt);
+                    return (Err(ClientEngineError::SessionLocked(reason)), true);
+                }
+            }
+            msg_opt = rx.recv() => {
+                let Some(msg) = msg_opt else {
+                    return (Err(ClientEngineError::WorkerChannelClosed), false);
+                };
+                match msg {
+                    WorkerMessage::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        return (Err(ClientEngineError::WorkerChannelClosed), false);
+                    }
+                    WorkerMessage::Dispatch {
+                        intent: Intent::LockShiftChange,
+                        reply,
+                    } => {
+                        let out = core.lock_shift_change();
+                        publish_output(&out, event_tx, state_tx);
+                        let _ = reply.send(Ok(out.state));
+                        return (
+                            Err(ClientEngineError::SessionLocked(
+                                crate::types::SessionLockReason::ShiftChange,
+                            )),
+                            true,
+                        );
+                    }
+                    WorkerMessage::Dispatch { intent, reply } => {
+                        let cmd = intent_label(&intent);
+                        match core.dispatch_local(intent) {
+                            Ok(out) => {
+                                publish_output(&out, event_tx, state_tx);
+                                let _ = reply.send(Ok(out.state));
+                            }
+                            Err((err, evts)) => {
+                                let _ = state_tx.send(core.view_state());
+                                for e in evts {
+                                    let _ = event_tx.send(e);
+                                }
+                                let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    command_name: cmd,
+                                    message: err.to_string(),
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn publish_output(
+    output: &DispatchOutput,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+) {
+    let _ = state_tx.send(output.state.clone());
+    for evt in &output.events {
+        let _ = event_tx.send(evt.clone());
+    }
+}
+
+const fn intent_label(intent: &Intent) -> &'static str {
+    match intent {
+        Intent::ProvisionVault(_) => "provision_vault",
+        Intent::UnlockVault(_) => "unlock_vault",
+        Intent::RecordActivity => "record_activity",
+        Intent::CheckIdleTimer => "check_idle_timer",
+        Intent::LockShiftChange => "lock_shift_change",
+        Intent::LoadCatalogSnapshot { .. } => "load_catalog_snapshot",
+        Intent::LoadCatalogEpochLww { .. } => "load_catalog_epoch_lww",
+        Intent::UpsertCatalogItem { .. } => "upsert_catalog_item",
+        Intent::UpdateCatalogPrice { .. } => "update_catalog_price",
+        Intent::AddCartItem { .. } => "add_cart_item",
+        Intent::SetCartItemQty { .. } => "set_cart_item_qty",
+        Intent::RemoveCartItem { .. } => "remove_cart_item",
+        Intent::ClearCart => "clear_cart",
+        Intent::CheckoutSale { .. } => "checkout_sale",
+        Intent::VoidSale { .. } => "void_sale",
+        Intent::SyncNow => "sync_now",
+        Intent::ResignRecoveryEvent { .. } => "resign_recovery_event",
+        Intent::AbandonRecoveryEvent { .. } => "abandon_recovery_event",
+    }
+}

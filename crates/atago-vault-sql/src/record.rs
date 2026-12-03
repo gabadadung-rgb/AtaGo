@@ -412,6 +412,20 @@ pub(crate) fn commit_records(
     insert_outbox(tx, event_id)
 }
 
+pub(crate) fn read_local_event_cbor(
+    db: &LocalDb,
+    event_id: &EventId,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    db.conn
+        .query_row(
+            "SELECT cbor FROM local_events WHERE event_id = ?1",
+            params![event_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_statement_error)
+}
+
 pub(crate) fn read_db_last_local_occurred_at(db: &LocalDb) -> Result<Option<i64>, DomainError> {
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
         .map_err(map_statement_error)?;

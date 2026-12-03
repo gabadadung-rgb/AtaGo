@@ -1,0 +1,417 @@
+//! Unidirectional intent, view-state, session-lock, and time abstractions (`ADR-0122`, `ADR-0137`).
+//!
+//! Secret-bearing inputs implement custom `Debug` redacting PIN bytes, actor signers, and tokens.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::decision::RejectCode;
+use atago_core::ids::{ActorId, DeviceId, EventId, ItemId};
+use atago_core::signer::SoftwareEd25519ActorSigner;
+use atago_core::vault_policy::{ProtectionLevel, VaultPolicyOptions};
+use atago_vault_sql::projection::{
+    LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent,
+};
+use atago_vault_sql::recovery::{OutboxStatus, ReconcileReport};
+use zeroize::Zeroizing;
+
+use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
+use crate::receipt::ReceiptViewState;
+use crate::spki_tls::SpkiPinSet;
+
+/// Injectable monotonic & wall clock port (`no hidden clock` in core logic/tests).
+pub trait TimeSource: Send + Sync + 'static {
+    fn now_monotonic_micros(&self) -> u64;
+    fn now_unix_micros(&self) -> i64;
+}
+
+/// Real OS monotonic (`Instant`) + Unix wall clock (`SystemTime`).
+#[derive(Debug, Clone)]
+pub struct SystemTimeSource {
+    epoch: Instant,
+}
+
+impl Default for SystemTimeSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemTimeSource {
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl TimeSource for SystemTimeSource {
+    fn now_monotonic_micros(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn now_unix_micros(&self) -> i64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(dur) => i64::try_from(dur.as_micros()).unwrap_or(i64::MAX),
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Jalur A HTTPS TLS 1.3 + SPKI-pinned sync configuration.
+#[derive(Clone)]
+pub struct JalurASyncConfig {
+    pub endpoint_url: String,
+    pub spki_pins: SpkiPinSet,
+    pub bearer_session_id: Zeroizing<String>,
+    pub ca_pem_path: Option<PathBuf>,
+    pub ca_pem_bytes: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for JalurASyncConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JalurASyncConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("spki_pins", &self.spki_pins)
+            .field("bearer_session_id", &"<redacted>")
+            .field("ca_pem_path", &self.ca_pem_path)
+            .field("has_ca_pem_bytes", &self.ca_pem_bytes.is_some())
+            .finish()
+    }
+}
+
+/// Runtime engine configuration.
+#[derive(Debug, Clone)]
+pub struct EngineRuntimeConfig {
+    pub store_name: String,
+    pub device_id: DeviceId,
+    pub tenant_id: [u8; 16],
+    pub pin_state_path: PathBuf,
+    pub dek_blob_path: PathBuf,
+    pub db_path: PathBuf,
+    pub idle_timeout_secs: u64,
+    pub worker_tick_millis: u64,
+    pub allow_oversell: bool,
+    pub policy_options: VaultPolicyOptions,
+    pub jalur_a: Option<JalurASyncConfig>,
+}
+
+impl EngineRuntimeConfig {
+    pub fn new(
+        store_name: impl Into<String>,
+        device_id: DeviceId,
+        tenant_id: [u8; 16],
+        pin_state_path: PathBuf,
+        dek_blob_path: PathBuf,
+        db_path: PathBuf,
+    ) -> Self {
+        Self {
+            store_name: store_name.into(),
+            device_id,
+            tenant_id,
+            pin_state_path,
+            dek_blob_path,
+            db_path,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            worker_tick_millis: DEFAULT_WORKER_TICK_MILLIS,
+            allow_oversell: true,
+            policy_options: VaultPolicyOptions::default(),
+            jalur_a: None,
+        }
+    }
+}
+
+/// Active cashier Ed25519 actor key & local capability certificate window (`ADR-0111`).
+pub struct ActorCredentials {
+    pub signer: SoftwareEd25519ActorSigner,
+    pub cert_validity: CertValidityWindow,
+}
+
+impl fmt::Debug for ActorCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorCredentials")
+            .field("actor_id", &"<redacted_actor>")
+            .field("cert_validity", &self.cert_validity)
+            .finish()
+    }
+}
+
+/// Second-actor approver credentials for step-up actions (`sale_reversal`, `catalog_price_update`).
+pub struct StepUpApproverCredentials {
+    pub signer: SoftwareEd25519ActorSigner,
+}
+
+impl fmt::Debug for StepUpApproverCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepUpApproverCredentials")
+            .field("approver_id", &"<redacted_approver>")
+            .finish()
+    }
+}
+
+/// Initial vault provisioning request carrying zeroized PIN buffer.
+pub struct ProvisionVaultRequest {
+    pub pin: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for ProvisionVaultRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvisionVaultRequest")
+            .field("pin", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Vault unlock request carrying zeroized PIN buffer and unlocked actor key.
+pub struct UnlockVaultRequest {
+    pub pin: Zeroizing<Vec<u8>>,
+    pub actor: ActorCredentials,
+}
+
+impl fmt::Debug for UnlockVaultRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockVaultRequest")
+            .field("pin", &"<redacted>")
+            .field("actor", &self.actor)
+            .finish()
+    }
+}
+
+/// Reason why the vault session transitioned to `SessionLocked` and zeroized RAM secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLockReason {
+    IdleTimeout,
+    ClockRollback,
+    ShiftChange,
+    PinWipe,
+}
+
+/// High-level vault lock/provision status displayed by thin UIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultUiStatus {
+    NotProvisioned,
+    Locked,
+    Unlocked,
+    WipedLocked,
+}
+
+/// Cashier-safe item view row (strictly omits `cost_price_minor`, `margin_minor`, and `payout_minor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogItemView {
+    pub item_id: ItemId,
+    pub sku: Option<String>,
+    pub item_name: Option<String>,
+    pub selling_price_minor: i64,
+    pub stock_qty_scaled: i64,
+    pub available_stock_scaled: i64,
+    pub oversell_flag: bool,
+    pub is_active: bool,
+}
+
+/// One computed cart line item (`i64` minor units & `QTY_SCALE = 10_000`, zero floats).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CartLineView {
+    pub item_id: ItemId,
+    pub sku: Option<String>,
+    pub item_name: String,
+    pub qty_scaled: u64,
+    pub unit_price_minor: i64,
+    pub subtotal_minor: i64,
+}
+
+/// Current cart state computed exclusively by Rust.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CartViewState {
+    pub lines: Vec<CartLineView>,
+    pub total_minor: i64,
+    pub total_lines: usize,
+}
+
+/// One outbox row requiring user recovery action (`NeedsRecovery` or `Rejected(DeviceChainGap)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverableEventView {
+    pub event_id: EventId,
+    pub status: OutboxStatus,
+    pub reject_code: Option<RejectCode>,
+    pub requires_step_up: bool,
+}
+
+/// Summary of the local SQLCipher `sync_outbox`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxSummaryView {
+    pub pending_count: usize,
+    pub sent_count: usize,
+    pub acked_count: usize,
+    pub rejected_count: usize,
+    pub superseded_count: usize,
+    pub needs_recovery_count: usize,
+    pub chain_blocked: bool,
+    pub recoverable_events: Vec<RecoverableEventView>,
+}
+
+/// Summary returned after one Jalur A sync cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncReport {
+    pub uploaded_count: usize,
+    pub newly_inserted_count: usize,
+    pub reuploaded_missing_count: usize,
+    pub reconcile: ReconcileReport,
+}
+
+/// Full deterministic view snapshot rendered by thin UIs (`Kotlin`, `Swift`, `Slint/Iced`, `TS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppViewState {
+    pub vault_status: VaultUiStatus,
+    pub lock_reason: Option<SessionLockReason>,
+    pub protection_level: Option<ProtectionLevel>,
+    pub protection_label: Option<String>,
+    pub active_actor_id: Option<ActorId>,
+    pub store_name: String,
+    pub device_id: DeviceId,
+    pub catalog: Vec<CatalogItemView>,
+    pub cart: CartViewState,
+    pub last_receipt: Option<ReceiptViewState>,
+    pub outbox: OutboxSummaryView,
+    pub last_sync_error: Option<String>,
+}
+
+/// All intents sent from thin UIs into `atago-client-engine`.
+pub enum Intent {
+    ProvisionVault(ProvisionVaultRequest),
+    UnlockVault(UnlockVaultRequest),
+    RecordActivity,
+    CheckIdleTimer,
+    LockShiftChange,
+    LoadCatalogSnapshot {
+        snapshot: Vec<LwwCatalogSnapshotItem>,
+        quarantined_ids: BTreeSet<EventId>,
+    },
+    LoadCatalogEpochLww {
+        checkpoint: Option<Box<LwwCatalogEpochCheckpoint>>,
+        server_tail: Vec<LwwServerTailEvent>,
+        quarantined_ids: BTreeSet<EventId>,
+    },
+    UpsertCatalogItem {
+        item_id: ItemId,
+        sku: Option<String>,
+        item_name: Option<String>,
+        selling_price_minor: Option<i64>,
+        is_active: Option<bool>,
+    },
+    UpdateCatalogPrice {
+        item_id: ItemId,
+        selling_price_minor: Option<i64>,
+        is_active: Option<bool>,
+        approver: StepUpApproverCredentials,
+    },
+    AddCartItem {
+        item_id: ItemId,
+        qty_scaled: u64,
+    },
+    SetCartItemQty {
+        item_id: ItemId,
+        qty_scaled: u64,
+    },
+    RemoveCartItem {
+        item_id: ItemId,
+    },
+    ClearCart,
+    CheckoutSale {
+        cash_received_minor: Option<i64>,
+    },
+    VoidSale {
+        parent_event_id: EventId,
+        approver: StepUpApproverCredentials,
+    },
+    SyncNow,
+    ResignRecoveryEvent {
+        original_event_id: EventId,
+        approver: Option<StepUpApproverCredentials>,
+    },
+    AbandonRecoveryEvent {
+        original_event_id: EventId,
+    },
+}
+
+impl fmt::Debug for Intent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProvisionVault(r) => f.debug_tuple("ProvisionVault").field(r).finish(),
+            Self::UnlockVault(r) => f.debug_tuple("UnlockVault").field(r).finish(),
+            Self::RecordActivity => write!(f, "RecordActivity"),
+            Self::CheckIdleTimer => write!(f, "CheckIdleTimer"),
+            Self::LockShiftChange => write!(f, "LockShiftChange"),
+            Self::LoadCatalogSnapshot { .. } => write!(f, "LoadCatalogSnapshot(..)"),
+            Self::LoadCatalogEpochLww { .. } => write!(f, "LoadCatalogEpochLww(..)"),
+            Self::UpsertCatalogItem { item_id, .. } => f
+                .debug_struct("UpsertCatalogItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::UpdateCatalogPrice { item_id, .. } => f
+                .debug_struct("UpdateCatalogPrice")
+                .field("item_id", item_id)
+                .finish(),
+            Self::AddCartItem {
+                item_id,
+                qty_scaled,
+            } => f
+                .debug_struct("AddCartItem")
+                .field("item_id", item_id)
+                .field("qty_scaled", qty_scaled)
+                .finish(),
+            Self::SetCartItemQty {
+                item_id,
+                qty_scaled,
+            } => f
+                .debug_struct("SetCartItemQty")
+                .field("item_id", item_id)
+                .field("qty_scaled", qty_scaled)
+                .finish(),
+            Self::RemoveCartItem { item_id } => f
+                .debug_struct("RemoveCartItem")
+                .field("item_id", item_id)
+                .finish(),
+            Self::ClearCart => write!(f, "ClearCart"),
+            Self::CheckoutSale { .. } => write!(f, "CheckoutSale(..)"),
+            Self::VoidSale {
+                parent_event_id, ..
+            } => f
+                .debug_struct("VoidSale")
+                .field("parent_event_id", parent_event_id)
+                .finish(),
+            Self::SyncNow => write!(f, "SyncNow"),
+            Self::ResignRecoveryEvent {
+                original_event_id, ..
+            } => f
+                .debug_struct("ResignRecoveryEvent")
+                .field("original_event_id", original_event_id)
+                .finish(),
+            Self::AbandonRecoveryEvent { original_event_id } => f
+                .debug_struct("AbandonRecoveryEvent")
+                .field("original_event_id", original_event_id)
+                .finish(),
+        }
+    }
+}
+
+/// Events emitted asynchronously from the worker engine toward the thin UI observer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    StateUpdated(AppViewState),
+    ReceiptIssued(ReceiptViewState),
+    SessionLocked {
+        reason: SessionLockReason,
+        state: AppViewState,
+    },
+    SyncCompleted {
+        report: SyncReport,
+        state: AppViewState,
+    },
+    CommandFailed {
+        command_name: &'static str,
+        message: String,
+    },
+}

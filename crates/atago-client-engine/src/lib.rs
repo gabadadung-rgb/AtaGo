@@ -1,0 +1,42 @@
+//! AtaGO Shared Rust Core Client Engine (`SAD §2.1, §5, §6, §6.2, §12, §13; ADR-0122, ADR-0137`).
+//!
+//! All cashier arithmetic (`i64` minor units & `QTY_SCALE = 10_000`), event assembly & signing
+//! (`"sale"`, `"sale_reversal"`, LWW `"catalog_*"`), `ReceiptViewState` rendering, `IdleLock`
+//! secret zeroization, and Jalur A TLS 1.3 + SPKI-pinned synchronization execute off the UI thread.
+
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::float_arithmetic,
+    clippy::fallible_impl_from
+)]
+
+pub mod constants;
+pub mod engine_core;
+pub mod error;
+pub mod receipt;
+pub mod spki_tls;
+pub mod types;
+pub mod wire_client;
+pub mod worker;
+
+pub use crate::constants::{
+    DEFAULT_ZSTD_LEVEL, MAX_HTTP_RESPONSE_BYTES, MAX_SPKI_PIN_COUNT, MAX_SYNC_BATCH_EVENTS,
+    MAX_ZSTD_COMPRESSED_BYTES, MIN_SPKI_PIN_COUNT, RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
+};
+pub use crate::engine_core::ClientEngineCore;
+pub use crate::error::ClientEngineError;
+pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
+pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
+pub use crate::types::{
+    ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView, EngineEvent,
+    EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView, ProvisionVaultRequest,
+    RecoverableEventView, SessionLockReason, StepUpApproverCredentials, SyncReport,
+    SystemTimeSource, TimeSource, UnlockVaultRequest, VaultUiStatus,
+};
+pub use crate::worker::ClientEngineHandle;

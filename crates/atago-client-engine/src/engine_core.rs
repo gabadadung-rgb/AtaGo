@@ -1,0 +1,1600 @@
+//! Single-source-of-truth unidirectional client state engine (`ADR-0122`, `ADR-0137`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use atago_core::catalog_lww::{
+    parse_catalog_item_upsert_payload, parse_catalog_price_update_payload,
+    EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE, KEY_IS_ACTIVE, KEY_ITEM_ID,
+    KEY_ITEM_NAME, KEY_SELLING_PRICE_MINOR, KEY_SKU, MAX_CATALOG_ITEM_NAME_BYTES,
+    MAX_CATALOG_SKU_BYTES,
+};
+use atago_core::cbor::{decode_deterministic, encode, CborValue};
+use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::constants::{
+    KEY_ACTOR_ID, KEY_APPROVER_ACTOR_ID, KEY_PAYLOAD, MAX_AMOUNT_MINOR, VAULT_DEK_LEN,
+};
+use atago_core::decision::RejectCode;
+use atago_core::error::DomainError;
+use atago_core::idle_lock::{LockState, MonotonicMicros};
+use atago_core::ids::{ActorId, EventId, ItemId};
+use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
+use atago_core::pos_m1::{
+    encode_sale_body, encode_sale_reversal_body, parse_sale_payload, DecodedSale, SaleItemLine,
+    SaleJournalIds, SaleReversalSpec, SaleSpec, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
+    POS_M1_SCHEMA_VERSION,
+};
+use atago_core::signer::{
+    ActorSignerPort, DeviceSignerPort, SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner,
+};
+use atago_core::vault_blob::VaultContext;
+use atago_core::vault_gate::SubmitPinOutcome;
+use atago_core::vault_policy::ProtectionLevel;
+use atago_vault_sql::guarded::GuardedDb;
+use atago_vault_sql::projection::{
+    LocalCatalogCacheRow, LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent,
+};
+use atago_vault_sql::record::{SignedRecordInput, StepUpApproval};
+use atago_vault_sql::recovery::{
+    OutboxEntry, OutboxStatus, ResignInput, StoredOutboxEnvelope, SyncEventStatus, SyncStatusReply,
+};
+use atago_vault_store::io::StdIo;
+use atago_vault_store::provision::provision_vault_with_options;
+use atago_vault_store::state_store::FilePinStateStore;
+use atago_vault_store::DiskVault;
+use zeroize::Zeroizing;
+
+use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS};
+use crate::error::ClientEngineError;
+use crate::receipt::{
+    build_receipt_view, BuildReceiptInput, ReceiptKind, ReceiptLineView, ReceiptViewState,
+};
+use crate::types::{
+    AppViewState, CartLineView, CartViewState, CatalogItemView, EngineEvent, EngineRuntimeConfig,
+    Intent, OutboxSummaryView, RecoverableEventView, SessionLockReason, SyncReport, TimeSource,
+    VaultUiStatus,
+};
+use crate::wire_client::{ClientIngestOutcome, JalurASyncClient};
+
+#[derive(Clone)]
+enum CatalogBase {
+    SnapshotLww(Vec<LwwCatalogSnapshotItem>),
+    EpochLww {
+        checkpoint: Option<Box<LwwCatalogEpochCheckpoint>>,
+        server_tail: Vec<LwwServerTailEvent>,
+    },
+}
+
+type CatalogLabelMap = BTreeMap<ItemId, (Option<String>, String)>;
+
+struct UnlockedMetadata {
+    actor_id: ActorId,
+    cert_validity: CertValidityWindow,
+    protection_level: ProtectionLevel,
+    protection_label: Option<String>,
+    last_seen_monotonic: u64,
+}
+
+/// Prepared non-borrowing sync snapshot allowing worker network I/O to yield on `SessionLocked`.
+pub(crate) struct PreparedSyncStep {
+    pub(crate) epoch: u64,
+    pub(crate) client: JalurASyncClient,
+    pub(crate) pending_batch: Vec<StoredOutboxEnvelope>,
+    pub(crate) poll_ids: Vec<EventId>,
+}
+
+/// Execution result of one intent processed by [`ClientEngineCore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchOutput {
+    pub state: AppViewState,
+    pub events: Vec<EngineEvent>,
+}
+
+/// Core client engine managing vault gate, SQLCipher, cart, signing, projection, and sync.
+pub struct ClientEngineCore<S, P, D, E, T>
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    config: EngineRuntimeConfig,
+    secret_port: S,
+    security_port: P,
+    device_signer: D,
+    entropy: E,
+    time_source: T,
+    store: FilePinStateStore<StdIo>,
+    vault: DiskVault<StdIo>,
+    guard: Option<GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>>,
+    session_meta: Option<UnlockedMetadata>,
+    last_lock_reason: Option<SessionLockReason>,
+    session_epoch: u64,
+    catalog_base: CatalogBase,
+    quarantined_ids: BTreeSet<EventId>,
+    cart: BTreeMap<ItemId, u64>,
+    last_receipt: Option<ReceiptViewState>,
+    last_sync_error: Option<String>,
+    sync_client: Option<JalurASyncClient>,
+}
+
+impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    pub fn open(
+        config: EngineRuntimeConfig,
+        secret_port: S,
+        security_port: P,
+        device_signer: D,
+        entropy: E,
+        time_source: T,
+    ) -> Result<Self, ClientEngineError> {
+        if device_signer.device_id() != config.device_id {
+            return Err(ClientEngineError::InvalidConfig(
+                "device_signer.device_id tidak cocok dengan config.device_id".to_owned(),
+            ));
+        }
+        let sync_client = match config.jalur_a.as_ref() {
+            Some(cfg) => Some(JalurASyncClient::from_config(
+                cfg,
+                &config.tenant_id,
+                &config.device_id,
+            )?),
+            None => None,
+        };
+        let store = FilePinStateStore::open(
+            config.pin_state_path.clone(),
+            config.dek_blob_path.clone(),
+            StdIo,
+        );
+        let vault = DiskVault::open(store.clone(), config.idle_timeout_secs)?;
+        let initial_reason = vault
+            .is_wipe_required()
+            .then_some(SessionLockReason::PinWipe);
+        Ok(Self {
+            config,
+            secret_port,
+            security_port,
+            device_signer,
+            entropy,
+            time_source,
+            store,
+            vault,
+            guard: None,
+            session_meta: None,
+            last_lock_reason: initial_reason,
+            session_epoch: 0,
+            catalog_base: CatalogBase::SnapshotLww(Vec::new()),
+            quarantined_ids: BTreeSet::new(),
+            cart: BTreeMap::new(),
+            last_receipt: None,
+            last_sync_error: None,
+            sync_client,
+        })
+    }
+
+    pub fn view_state(&self) -> AppViewState {
+        self.build_view_state()
+    }
+
+    /// Checks whether the vault transitioned from unlocked to locked (idle 5m / clock rollback).
+    pub fn poll_lock_state(&mut self) -> Option<EngineEvent> {
+        let now_u64 = self.time_source.now_monotonic_micros();
+        let now = MonotonicMicros(now_u64);
+        self.session_meta.as_ref()?;
+        let state = if let Some(guard) = self.guard.as_mut() {
+            guard.sync_lock(&mut self.vault, now)
+        } else {
+            self.vault.state(now)
+        };
+        if state == LockState::Locked {
+            let reason = self.detect_lock_reason(now_u64);
+            self.clear_ram_session(reason);
+            return Some(EngineEvent::SessionLocked {
+                reason,
+                state: self.build_view_state(),
+            });
+        }
+        if let Some(meta) = self.session_meta.as_mut() {
+            meta.last_seen_monotonic = now_u64;
+        }
+        None
+    }
+
+    /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.
+    pub fn lock_shift_change(&mut self) -> DispatchOutput {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.lock_on_shift_change(&mut self.vault);
+        } else {
+            self.vault.lock_on_shift_change();
+        }
+        self.clear_ram_session(SessionLockReason::ShiftChange);
+        let state = self.build_view_state();
+        let events = vec![
+            EngineEvent::SessionLocked {
+                reason: SessionLockReason::ShiftChange,
+                state: state.clone(),
+            },
+            EngineEvent::StateUpdated(state.clone()),
+        ];
+        DispatchOutput { state, events }
+    }
+
+    /// Dispatches one non-network UI intent synchronously against the local vault.
+    pub fn dispatch_local(
+        &mut self,
+        intent: Intent,
+    ) -> Result<DispatchOutput, (ClientEngineError, Vec<EngineEvent>)> {
+        let mut events = Vec::new();
+        if let Some(lock_evt) = self.poll_lock_state() {
+            let reason = match &lock_evt {
+                EngineEvent::SessionLocked { reason, .. } => *reason,
+                _ => SessionLockReason::IdleTimeout,
+            };
+            events.push(lock_evt);
+            if !matches!(
+                intent,
+                Intent::UnlockVault(_)
+                    | Intent::ProvisionVault(_)
+                    | Intent::CheckIdleTimer
+                    | Intent::LockShiftChange
+            ) {
+                return Err((ClientEngineError::SessionLocked(reason), events));
+            }
+        }
+
+        let res = self.execute_local_intent(intent, &mut events);
+        match res {
+            Ok(()) => {
+                let state = self.build_view_state();
+                events.push(EngineEvent::StateUpdated(state.clone()));
+                Ok(DispatchOutput { state, events })
+            }
+            Err(err) => {
+                if let Some(lock_evt) = self.poll_lock_state() {
+                    events.push(lock_evt);
+                }
+                Err((err, events))
+            }
+        }
+    }
+
+    fn execute_local_intent(
+        &mut self,
+        intent: Intent,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        match intent {
+            Intent::ProvisionVault(req) => self.handle_provision(req.pin),
+            Intent::UnlockVault(req) => self.handle_unlock(req.pin, req.actor, events),
+            Intent::RecordActivity => self.handle_record_activity(),
+            Intent::CheckIdleTimer => Ok(()),
+            Intent::LockShiftChange => {
+                let out = self.lock_shift_change();
+                if let Some(first) = out.events.into_iter().next() {
+                    events.push(first);
+                }
+                Ok(())
+            }
+            Intent::LoadCatalogSnapshot {
+                snapshot,
+                quarantined_ids,
+            } => self.handle_load_snapshot(snapshot, quarantined_ids),
+            Intent::LoadCatalogEpochLww {
+                checkpoint,
+                server_tail,
+                quarantined_ids,
+            } => self.handle_load_epoch_lww(checkpoint, server_tail, quarantined_ids),
+            Intent::UpsertCatalogItem {
+                item_id,
+                sku,
+                item_name,
+                selling_price_minor,
+                is_active,
+            } => self.handle_upsert_catalog_item(
+                item_id,
+                sku,
+                item_name,
+                selling_price_minor,
+                is_active,
+            ),
+            Intent::UpdateCatalogPrice {
+                item_id,
+                selling_price_minor,
+                is_active,
+                approver,
+            } => {
+                self.handle_update_catalog_price(item_id, selling_price_minor, is_active, approver)
+            }
+            Intent::AddCartItem {
+                item_id,
+                qty_scaled,
+            } => self.handle_add_cart_item(item_id, qty_scaled),
+            Intent::SetCartItemQty {
+                item_id,
+                qty_scaled,
+            } => self.handle_set_cart_qty(item_id, qty_scaled),
+            Intent::RemoveCartItem { item_id } => self.handle_remove_cart_item(item_id),
+            Intent::ClearCart => self.handle_clear_cart(),
+            Intent::CheckoutSale {
+                cash_received_minor,
+            } => self.handle_checkout_sale(cash_received_minor, events),
+            Intent::VoidSale {
+                parent_event_id,
+                approver,
+            } => self.handle_void_sale(parent_event_id, approver, events),
+            Intent::ResignRecoveryEvent {
+                original_event_id,
+                approver,
+            } => self.handle_resign_recovery(original_event_id, approver),
+            Intent::AbandonRecoveryEvent { original_event_id } => {
+                self.handle_abandon_recovery(original_event_id)
+            }
+            Intent::SyncNow => Err(ClientEngineError::InvalidConfig(
+                "SyncNow dijalankan lewat worker asinkron".to_owned(),
+            )),
+        }
+    }
+
+    /// Executes full intent including Jalur A sync (for single-owner direct tests).
+    pub async fn dispatch(
+        &mut self,
+        intent: Intent,
+    ) -> Result<DispatchOutput, (ClientEngineError, Vec<EngineEvent>)> {
+        if !matches!(intent, Intent::SyncNow) {
+            return self.dispatch_local(intent);
+        }
+        let mut events = Vec::new();
+        if let Some(lock_evt) = self.poll_lock_state() {
+            let reason = match &lock_evt {
+                EngineEvent::SessionLocked { reason, .. } => *reason,
+                _ => SessionLockReason::IdleTimeout,
+            };
+            events.push(lock_evt);
+            return Err((ClientEngineError::SessionLocked(reason), events));
+        }
+        match self.run_sync_sequence().await {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                if let Some(lock_evt) = self.poll_lock_state() {
+                    events.push(lock_evt);
+                }
+                Err((err, events))
+            }
+        }
+    }
+
+    async fn run_sync_sequence(&mut self) -> Result<DispatchOutput, ClientEngineError> {
+        let prep = self.prepare_sync_step()?;
+        let mut uploaded_count = 0usize;
+        let mut newly_inserted_count = 0usize;
+        if !prep.pending_batch.is_empty() {
+            let outcome = match prep.client.post_ingest(&prep.pending_batch).await {
+                Ok(out) => out,
+                Err(err) => {
+                    self.record_sync_error(&err);
+                    return Err(err);
+                }
+            };
+            uploaded_count = outcome.accepted_ids.len();
+            newly_inserted_count = outcome.newly_inserted_count;
+            self.apply_ingest_outcome(prep.epoch, &outcome)?;
+        }
+        let mut reply = match prep.client.post_status(&prep.poll_ids).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                self.record_sync_error(&err);
+                return Err(err);
+            }
+        };
+        let to_reupload = self.collect_sent_missing_envelopes(prep.epoch, &reply)?;
+        let mut reuploaded_missing_count = 0usize;
+        if !to_reupload.is_empty() {
+            let re_out = match prep.client.post_ingest(&to_reupload).await {
+                Ok(out) => out,
+                Err(err) => {
+                    self.record_sync_error(&err);
+                    return Err(err);
+                }
+            };
+            reuploaded_missing_count = re_out.accepted_ids.len();
+            reply = match prep.client.post_status(&prep.poll_ids).await {
+                Ok(rep) => rep,
+                Err(err) => {
+                    self.record_sync_error(&err);
+                    return Err(err);
+                }
+            };
+        }
+        self.apply_status_reconcile(
+            prep.epoch,
+            reply,
+            uploaded_count,
+            newly_inserted_count,
+            reuploaded_missing_count,
+        )
+    }
+
+    pub(crate) fn prepare_sync_step(&mut self) -> Result<PreparedSyncStep, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or(ClientEngineError::SyncNotConfigured)?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let pending_batch = guard.list_pending_envelopes(MAX_SYNC_BATCH_EVENTS)?;
+        let mut poll_ids = Vec::new();
+        for entry in guard.list_outbox_entries()? {
+            if matches!(
+                entry.status,
+                OutboxStatus::Pending | OutboxStatus::Sent | OutboxStatus::NeedsRecovery
+            ) {
+                poll_ids.push(entry.event_id);
+                if poll_ids.len() >= MAX_SYNC_BATCH_EVENTS {
+                    break;
+                }
+            }
+        }
+        for env in &pending_batch {
+            if !poll_ids.contains(&env.event_id) && poll_ids.len() < MAX_SYNC_BATCH_EVENTS {
+                poll_ids.push(env.event_id);
+            }
+        }
+        Ok(PreparedSyncStep {
+            epoch: self.session_epoch,
+            client,
+            pending_batch,
+            poll_ids,
+        })
+    }
+
+    pub(crate) fn apply_ingest_outcome(
+        &mut self,
+        expected_epoch: u64,
+        outcome: &ClientIngestOutcome,
+    ) -> Result<(), ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.mark_outbox_sent_and_advance_hwm(
+            &mut self.vault,
+            now,
+            &outcome.accepted_ids,
+            outcome.server_now_micros,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn collect_sent_missing_envelopes(
+        &mut self,
+        expected_epoch: u64,
+        reply: &SyncStatusReply,
+    ) -> Result<Vec<StoredOutboxEnvelope>, ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let mut missing_ids = Vec::new();
+        for st in &reply.statuses {
+            if st.status == SyncEventStatus::Missing {
+                if let Some(entry) = guard.outbox_entry(&st.event_id)? {
+                    if entry.status == OutboxStatus::Sent {
+                        missing_ids.push(st.event_id);
+                    }
+                }
+            }
+        }
+        if missing_ids.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(guard.read_outbox_envelopes(&missing_ids)?)
+        }
+    }
+
+    pub(crate) fn apply_status_reconcile(
+        &mut self,
+        expected_epoch: u64,
+        reply: SyncStatusReply,
+        uploaded_count: usize,
+        newly_inserted_count: usize,
+        reuploaded_missing_count: usize,
+    ) -> Result<DispatchOutput, ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let reconcile = guard.reconcile_sync_status(&mut self.vault, now, &reply)?;
+        self.rebuild_active_projection(now)?;
+        self.last_sync_error = None;
+        let report = SyncReport {
+            uploaded_count,
+            newly_inserted_count,
+            reuploaded_missing_count,
+            reconcile,
+        };
+        let state = self.build_view_state();
+        let events = vec![
+            EngineEvent::SyncCompleted {
+                report,
+                state: state.clone(),
+            },
+            EngineEvent::StateUpdated(state.clone()),
+        ];
+        Ok(DispatchOutput { state, events })
+    }
+
+    pub(crate) fn record_sync_error(&mut self, err: &ClientEngineError) {
+        self.last_sync_error = Some(err.to_string());
+    }
+
+    fn ensure_same_unlocked_epoch(&mut self, expected_epoch: u64) -> Result<(), ClientEngineError> {
+        if expected_epoch != self.session_epoch {
+            return Err(ClientEngineError::VaultLocked);
+        }
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)
+    }
+
+    fn handle_provision(&mut self, pin: Zeroizing<Vec<u8>>) -> Result<(), ClientEngineError> {
+        let ctx = VaultContext {
+            device_id: self.config.device_id.as_bytes(),
+            tenant_id: &self.config.tenant_id,
+        };
+        let mut dek = Zeroizing::new([0u8; VAULT_DEK_LEN]);
+        self.entropy.fill(dek.as_mut_slice())?;
+        provision_vault_with_options(
+            &mut self.store,
+            &dek,
+            &pin,
+            &ctx,
+            &self.secret_port,
+            &self.security_port,
+            self.config.policy_options,
+            &mut self.entropy,
+        )?;
+        self.vault = DiskVault::open(self.store.clone(), self.config.idle_timeout_secs)?;
+        self.last_lock_reason = None;
+        Ok(())
+    }
+
+    fn handle_unlock(
+        &mut self,
+        pin: Zeroizing<Vec<u8>>,
+        actor: crate::types::ActorCredentials,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        let now_u64 = self.time_source.now_monotonic_micros();
+        let now = MonotonicMicros(now_u64);
+        let ctx = VaultContext {
+            device_id: self.config.device_id.as_bytes(),
+            tenant_id: &self.config.tenant_id,
+        };
+        let outcome = self.vault.unlock_with_options(
+            &pin,
+            &ctx,
+            &self.secret_port,
+            &self.security_port,
+            self.config.policy_options,
+            now,
+        );
+        match outcome {
+            Ok((SubmitPinOutcome::Unlocked, assessment)) => {
+                let actor_id = actor.signer.actor_id();
+                let mut guard = GuardedDb::open_with_dek_mldsa_policy(
+                    &self.config.db_path,
+                    &mut self.vault,
+                    self.config.device_id,
+                    actor.signer,
+                    &assessment,
+                    &mut self.entropy,
+                    now,
+                )?;
+                self.rebuild_projection_with_guard(&mut guard, now)?;
+                let protection_label = (assessment.level == ProtectionLevel::Software)
+                    .then(|| "perlindungan kasual".to_owned());
+                self.session_epoch = self.session_epoch.saturating_add(1);
+                self.guard = Some(guard);
+                self.session_meta = Some(UnlockedMetadata {
+                    actor_id,
+                    cert_validity: actor.cert_validity,
+                    protection_level: assessment.level,
+                    protection_label,
+                    last_seen_monotonic: now_u64,
+                });
+                self.last_lock_reason = None;
+                self.last_sync_error = None;
+                Ok(())
+            }
+            Ok((SubmitPinOutcome::Rejected { remaining }, _)) => {
+                Err(ClientEngineError::InvalidPin { remaining })
+            }
+            Ok((SubmitPinOutcome::WipeRequired, _)) | Err(DomainError::PinWipeRequired) => {
+                self.clear_ram_session(SessionLockReason::PinWipe);
+                let state = self.build_view_state();
+                events.push(EngineEvent::SessionLocked {
+                    reason: SessionLockReason::PinWipe,
+                    state,
+                });
+                Err(ClientEngineError::PinWipeRequired)
+            }
+            Err(other) => Err(ClientEngineError::from(other)),
+        }
+    }
+
+    fn handle_record_activity(&mut self) -> Result<(), ClientEngineError> {
+        let now_u64 = self.time_source.now_monotonic_micros();
+        let now = MonotonicMicros(now_u64);
+        self.require_unlocked_guard(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_load_snapshot(
+        &mut self,
+        snapshot: Vec<LwwCatalogSnapshotItem>,
+        quarantined_ids: BTreeSet<EventId>,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.catalog_base = CatalogBase::SnapshotLww(snapshot);
+        self.quarantined_ids = quarantined_ids;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_load_epoch_lww(
+        &mut self,
+        checkpoint: Option<Box<LwwCatalogEpochCheckpoint>>,
+        server_tail: Vec<LwwServerTailEvent>,
+        quarantined_ids: BTreeSet<EventId>,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.catalog_base = CatalogBase::EpochLww {
+            checkpoint,
+            server_tail,
+        };
+        self.quarantined_ids = quarantined_ids;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_upsert_catalog_item(
+        &mut self,
+        item_id: ItemId,
+        sku: Option<String>,
+        item_name: Option<String>,
+        selling_price_minor: Option<i64>,
+        is_active: Option<bool>,
+    ) -> Result<(), ClientEngineError> {
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
+        let body_cbor = encode_catalog_upsert_body(
+            actor_id,
+            item_id,
+            sku.as_deref(),
+            item_name.as_deref(),
+            selling_price_minor,
+            is_active,
+        )?;
+        let event_id = self.fresh_event_id(occurred_at)?;
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.record(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &SignedRecordInput {
+                event_id,
+                schema: 1,
+                event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+                body_cbor: &body_cbor,
+                occurred_at_micros: occurred_at,
+                cert_validity,
+                step_up: None,
+            },
+        )?;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_update_catalog_price(
+        &mut self,
+        item_id: ItemId,
+        selling_price_minor: Option<i64>,
+        is_active: Option<bool>,
+        approver: crate::types::StepUpApproverCredentials,
+    ) -> Result<(), ClientEngineError> {
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
+        let body_cbor =
+            encode_catalog_price_body(actor_id, item_id, selling_price_minor, is_active)?;
+        let event_id = self.fresh_event_id(occurred_at)?;
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.record(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &SignedRecordInput {
+                event_id,
+                schema: 1,
+                event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
+                body_cbor: &body_cbor,
+                occurred_at_micros: occurred_at,
+                cert_validity,
+                step_up: Some(StepUpApproval {
+                    approver_signer: &approver.signer,
+                }),
+            },
+        )?;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_add_cart_item(
+        &mut self,
+        item_id: ItemId,
+        qty_scaled: u64,
+    ) -> Result<(), ClientEngineError> {
+        if qty_scaled == 0 {
+            return Err(ClientEngineError::InvalidQuantity);
+        }
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        let row = self.load_sellable_item(now, &item_id)?;
+        let current = self.cart.get(&item_id).copied().unwrap_or(0);
+        let next_qty = current
+            .checked_add(qty_scaled)
+            .ok_or(ClientEngineError::InvalidQuantity)?;
+        if !self.cart.contains_key(&item_id) && self.cart.len() >= MAX_CART_LINES {
+            return Err(ClientEngineError::CartTooLarge);
+        }
+        self.validate_cart_line(&row, next_qty)?;
+        self.cart.insert(item_id, next_qty);
+        self.touch_unlocked(now)
+    }
+
+    fn handle_set_cart_qty(
+        &mut self,
+        item_id: ItemId,
+        qty_scaled: u64,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        if qty_scaled == 0 {
+            self.cart.remove(&item_id);
+            return self.touch_unlocked(now);
+        }
+        let row = self.load_sellable_item(now, &item_id)?;
+        if !self.cart.contains_key(&item_id) && self.cart.len() >= MAX_CART_LINES {
+            return Err(ClientEngineError::CartTooLarge);
+        }
+        self.validate_cart_line(&row, qty_scaled)?;
+        self.cart.insert(item_id, qty_scaled);
+        self.touch_unlocked(now)
+    }
+
+    fn handle_remove_cart_item(&mut self, item_id: ItemId) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.cart.remove(&item_id);
+        self.touch_unlocked(now)
+    }
+
+    fn handle_clear_cart(&mut self) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.cart.clear();
+        self.touch_unlocked(now)
+    }
+
+    fn handle_checkout_sale(
+        &mut self,
+        cash_received_minor: Option<i64>,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        if self.cart.is_empty() {
+            return Err(ClientEngineError::EmptyCart);
+        }
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
+        let cart_view = self.build_cart_view()?;
+        if cart_view.lines.is_empty() || cart_view.total_minor <= 0 {
+            return Err(ClientEngineError::EmptyCart);
+        }
+        let change_minor = compute_cash_change(cart_view.total_minor, cash_received_minor)?;
+        let (sale_items, receipt_lines) = build_sale_and_receipt_lines(&cart_view.lines)?;
+
+        let sale_event_id = self.fresh_event_id(occurred_at)?;
+        let journal_ids = SaleJournalIds {
+            debit_cash_entry_id: self.fresh_uuid_bytes()?,
+            credit_sales_entry_id: self.fresh_uuid_bytes()?,
+        };
+        let body_cbor = encode_sale_body(&SaleSpec {
+            actor_id,
+            items: sale_items,
+            journal_ids,
+        })?;
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let committed_at = guard.record(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &SignedRecordInput {
+                event_id: sale_event_id,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE,
+                body_cbor: &body_cbor,
+                occurred_at_micros: occurred_at,
+                cert_validity,
+                step_up: None,
+            },
+        )?;
+        self.cart.clear();
+        self.rebuild_active_projection(now)?;
+        let receipt = build_receipt_view(BuildReceiptInput {
+            receipt_id: sale_event_id,
+            kind: ReceiptKind::Sale,
+            store_name: self.config.store_name.clone(),
+            occurred_at_micros: committed_at,
+            cashier_actor_id: actor_id,
+            approver_actor_id: None,
+            reversal_of: None,
+            lines: receipt_lines,
+            total_minor: cart_view.total_minor,
+            cash_received_minor,
+            change_minor,
+        });
+        self.last_receipt = Some(receipt.clone());
+        events.push(EngineEvent::ReceiptIssued(receipt));
+        self.touch_unlocked(now)
+    }
+
+    fn handle_void_sale(
+        &mut self,
+        parent_event_id: EventId,
+        approver: crate::types::StepUpApproverCredentials,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
+        let approver_id = approver.signer.actor_id();
+        let (parent_payload, item_names) = self.load_reversible_sale_data(&parent_event_id)?;
+        let decoded_parent = parse_sale_payload(&parent_payload)
+            .map_err(|_| ClientEngineError::ParentSaleNotReversible)?;
+
+        let mut replacement_entry_ids = Vec::with_capacity(decoded_parent.entries.len());
+        for _ in 0..decoded_parent.entries.len() {
+            replacement_entry_ids.push(self.fresh_uuid_bytes()?);
+        }
+        let body_cbor = encode_sale_reversal_body(&SaleReversalSpec {
+            actor_id,
+            parent_event_id,
+            parent_sale_payload: &parent_payload,
+            replacement_entry_ids,
+        })?;
+        let reversal_event_id = self.fresh_event_id(occurred_at)?;
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let committed_at = guard.record(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &SignedRecordInput {
+                event_id: reversal_event_id,
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE_REVERSAL,
+                body_cbor: &body_cbor,
+                occurred_at_micros: occurred_at,
+                cert_validity,
+                step_up: Some(StepUpApproval {
+                    approver_signer: &approver.signer,
+                }),
+            },
+        )?;
+        self.rebuild_active_projection(now)?;
+        let receipt = assemble_void_receipt(VoidReceiptInput {
+            reversal_event_id,
+            parent_event_id,
+            store_name: self.config.store_name.clone(),
+            occurred_at_micros: committed_at,
+            actor_id,
+            approver_id,
+            decoded_parent: &decoded_parent,
+            item_names: &item_names,
+        })?;
+        self.last_receipt = Some(receipt.clone());
+        events.push(EngineEvent::ReceiptIssued(receipt));
+        self.touch_unlocked(now)
+    }
+
+    fn load_reversible_sale_data(
+        &self,
+        parent_event_id: &EventId,
+    ) -> Result<(Vec<u8>, CatalogLabelMap), ClientEngineError> {
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let outbox = guard
+            .outbox_entry(parent_event_id)?
+            .ok_or(ClientEngineError::ParentSaleNotFound)?;
+        if matches!(
+            outbox.status,
+            OutboxStatus::Rejected | OutboxStatus::Superseded | OutboxStatus::NeedsRecovery
+        ) {
+            return Err(ClientEngineError::ParentSaleNotReversible);
+        }
+        if self.is_sale_already_reversed_locally(guard, parent_event_id)? {
+            return Err(ClientEngineError::SaleAlreadyReversed);
+        }
+        let envelope_cbor = guard
+            .read_local_event_cbor(parent_event_id)?
+            .ok_or(ClientEngineError::ParentSaleNotFound)?;
+        let parent_payload = extract_envelope_payload(&envelope_cbor)?;
+        let mut names = BTreeMap::new();
+        for row in guard.active_cashier_catalog_cache().unwrap_or_default() {
+            if let Some(name) = row.item_name {
+                names.insert(row.item_id, (row.sku, name));
+            }
+        }
+        Ok((parent_payload, names))
+    }
+
+    fn handle_resign_recovery(
+        &mut self,
+        original_event_id: EventId,
+        approver: Option<crate::types::StepUpApproverCredentials>,
+    ) -> Result<(), ClientEngineError> {
+        let (now, occurred_at, _actor_id, cert_validity) =
+            self.prepare_signed_write_ignoring_recovery_block()?;
+        let new_event_id = self.fresh_event_id(occurred_at)?;
+        let step_up = approver.as_ref().map(|a| StepUpApproval {
+            approver_signer: &a.signer,
+        });
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.resign_after_reject(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &ResignInput {
+                original_event_id,
+                new_event_id,
+                occurred_at_micros: occurred_at,
+                cert_validity,
+                step_up,
+            },
+        )?;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_abandon_recovery(
+        &mut self,
+        original_event_id: EventId,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        if guard.outbox_entry(&original_event_id)?.is_none() {
+            return Err(ClientEngineError::RecoveryEventNotFound);
+        }
+        guard.abandon_recovery_event(&mut self.vault, now, original_event_id)?;
+        self.rebuild_active_projection(now)?;
+        self.touch_unlocked(now)
+    }
+
+    fn require_unlocked_guard(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
+        if self.vault.is_wipe_required() {
+            self.clear_ram_session(SessionLockReason::PinWipe);
+            return Err(ClientEngineError::PinWipeRequired);
+        }
+        let Some(guard) = self.guard.as_mut() else {
+            return Err(ClientEngineError::VaultLocked);
+        };
+        if guard.sync_lock(&mut self.vault, now) == LockState::Locked {
+            let reason = self.detect_lock_reason(now.0);
+            self.clear_ram_session(reason);
+            return Err(ClientEngineError::SessionLocked(reason));
+        }
+        Ok(())
+    }
+
+    fn detect_lock_reason(&self, now_u64: u64) -> SessionLockReason {
+        let last_seen = self
+            .session_meta
+            .as_ref()
+            .map_or(0, |meta| meta.last_seen_monotonic);
+        if self.vault.is_wipe_required() {
+            SessionLockReason::PinWipe
+        } else if now_u64 < last_seen {
+            SessionLockReason::ClockRollback
+        } else {
+            SessionLockReason::IdleTimeout
+        }
+    }
+
+    fn touch_unlocked(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
+        self.vault.touch(now)?;
+        if let Some(meta) = self.session_meta.as_mut() {
+            meta.last_seen_monotonic = now.0;
+        }
+        Ok(())
+    }
+
+    fn prepare_signed_write(
+        &mut self,
+    ) -> Result<(MonotonicMicros, i64, ActorId, CertValidityWindow), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let outbox = {
+            let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+            guard.list_outbox_entries()?
+        };
+        if has_blocking_recovery(&outbox) {
+            return Err(ClientEngineError::ChainRecoveryBlocking);
+        }
+        let meta = self
+            .session_meta
+            .as_ref()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        Ok((
+            now,
+            self.time_source.now_unix_micros(),
+            meta.actor_id,
+            meta.cert_validity,
+        ))
+    }
+
+    fn prepare_signed_write_ignoring_recovery_block(
+        &mut self,
+    ) -> Result<(MonotonicMicros, i64, ActorId, CertValidityWindow), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let meta = self
+            .session_meta
+            .as_ref()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        Ok((
+            now,
+            self.time_source.now_unix_micros(),
+            meta.actor_id,
+            meta.cert_validity,
+        ))
+    }
+
+    fn rebuild_active_projection(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
+        let mut guard = self.guard.take().ok_or(ClientEngineError::VaultLocked)?;
+        let res = self.rebuild_projection_with_guard(&mut guard, now);
+        self.guard = Some(guard);
+        res
+    }
+
+    fn rebuild_projection_with_guard(
+        &mut self,
+        guard: &mut GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        now: MonotonicMicros,
+    ) -> Result<(), ClientEngineError> {
+        match &self.catalog_base {
+            CatalogBase::SnapshotLww(snap) => {
+                let _ = guard.rebuild_projection_cache_with_lww(
+                    &mut self.vault,
+                    now,
+                    snap,
+                    &self.quarantined_ids,
+                )?;
+            }
+            CatalogBase::EpochLww {
+                checkpoint,
+                server_tail,
+            } => {
+                let _ = guard.rebuild_projection_cache_from_epoch_lww(
+                    &mut self.vault,
+                    now,
+                    checkpoint.as_deref(),
+                    server_tail,
+                    &self.quarantined_ids,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_sellable_item(
+        &mut self,
+        now: MonotonicMicros,
+        item_id: &ItemId,
+    ) -> Result<LocalCatalogCacheRow, ClientEngineError> {
+        self.require_unlocked_guard(now)?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let row = guard
+            .catalog_cache_item(item_id)?
+            .ok_or(ClientEngineError::ItemNotFound)?;
+        if !row.is_active {
+            return Err(ClientEngineError::ItemInactive);
+        }
+        if row.selling_price_minor.is_none() {
+            return Err(ClientEngineError::ItemPriceMissing);
+        }
+        Ok(row)
+    }
+
+    fn validate_cart_line(
+        &self,
+        row: &LocalCatalogCacheRow,
+        qty_scaled: u64,
+    ) -> Result<(), ClientEngineError> {
+        if qty_scaled == 0 {
+            return Err(ClientEngineError::InvalidQuantity);
+        }
+        let price = row
+            .selling_price_minor
+            .ok_or(ClientEngineError::ItemPriceMissing)?;
+        let price_u64 = u64::try_from(price).map_err(|_| ClientEngineError::InvalidQuantity)?;
+        let _ = SaleItemLine::from_qty_and_price(row.item_id, qty_scaled, price_u64)?;
+        if !self.config.allow_oversell {
+            let qty_i64 =
+                i64::try_from(qty_scaled).map_err(|_| ClientEngineError::InvalidQuantity)?;
+            if row.stock_qty_scaled < qty_i64 {
+                return Err(ClientEngineError::InsufficientStock);
+            }
+        }
+        Ok(())
+    }
+
+    fn fresh_uuid_bytes(&mut self) -> Result<[u8; 16], ClientEngineError> {
+        let mut bytes = [0u8; 16];
+        self.entropy.fill(&mut bytes)?;
+        if let Some(b6) = bytes.get_mut(6) {
+            *b6 = (*b6 & 0x0f) | 0x40;
+        }
+        if let Some(b8) = bytes.get_mut(8) {
+            *b8 = (*b8 & 0x3f) | 0x80;
+        }
+        Ok(bytes)
+    }
+
+    fn fresh_event_id(&mut self, occurred_at_micros: i64) -> Result<EventId, ClientEngineError> {
+        let mut bytes = [0u8; 16];
+        self.entropy.fill(&mut bytes)?;
+        let ms = u64::try_from(occurred_at_micros.max(0)).unwrap_or(0) / 1_000;
+        let ts_bytes = ms.to_be_bytes();
+        if let (Some(dst), Some(src)) = (bytes.get_mut(..6), ts_bytes.get(2..8)) {
+            dst.copy_from_slice(src);
+        }
+        if let Some(b6) = bytes.get_mut(6) {
+            *b6 = (*b6 & 0x0f) | 0x70;
+        }
+        if let Some(b8) = bytes.get_mut(8) {
+            *b8 = (*b8 & 0x3f) | 0x80;
+        }
+        Ok(EventId::from_bytes(bytes))
+    }
+
+    fn is_sale_already_reversed_locally(
+        &self,
+        guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        parent_event_id: &EventId,
+    ) -> Result<bool, ClientEngineError> {
+        for entry in guard.list_outbox_entries()? {
+            if matches!(
+                entry.status,
+                OutboxStatus::Rejected | OutboxStatus::Superseded
+            ) {
+                continue;
+            }
+            let Some(cbor) = guard.read_local_event_cbor(&entry.event_id)? else {
+                continue;
+            };
+            let payload = extract_envelope_payload(&cbor)?;
+            let Ok((_, view)) = atago_core::payload_shape::decode_payload(&payload) else {
+                continue;
+            };
+            if view.event_type == EVENT_TYPE_SALE_REVERSAL
+                && &atago_core::pos_m1::parse_sale_reversal_payload(&payload)?.reversal_of
+                    == parent_event_id
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn clear_ram_session(&mut self, reason: SessionLockReason) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.guard = None;
+        self.session_meta = None;
+        self.cart.clear();
+        self.last_receipt = None;
+        self.last_lock_reason = Some(reason);
+    }
+
+    fn build_cart_view(&self) -> Result<CartViewState, ClientEngineError> {
+        let Some(guard) = self.guard.as_ref() else {
+            return Ok(CartViewState::default());
+        };
+        let mut by_id = BTreeMap::new();
+        for row in guard.active_cashier_catalog_cache().unwrap_or_default() {
+            by_id.insert(row.item_id, row);
+        }
+        let mut lines = Vec::new();
+        let mut total_minor: i64 = 0;
+        for (item_id, qty_scaled) in &self.cart {
+            let Some(row) = by_id.get(item_id) else {
+                continue;
+            };
+            let line = build_single_cart_line(*item_id, *qty_scaled, row)?;
+            total_minor = total_minor
+                .checked_add(line.subtotal_minor)
+                .ok_or(ClientEngineError::InvalidQuantity)?;
+            lines.push(line);
+        }
+        let total_lines = lines.len();
+        Ok(CartViewState {
+            lines,
+            total_minor,
+            total_lines,
+        })
+    }
+
+    fn build_view_state(&self) -> AppViewState {
+        let vault_status = self.current_vault_ui_status();
+        let (catalog, cart, outbox) = if vault_status == VaultUiStatus::Unlocked {
+            (
+                self.build_catalog_views(),
+                self.build_cart_view().unwrap_or_default(),
+                self.guard
+                    .as_ref()
+                    .and_then(|g| build_outbox_summary(g).ok())
+                    .unwrap_or_default(),
+            )
+        } else {
+            (
+                Vec::new(),
+                CartViewState::default(),
+                OutboxSummaryView::default(),
+            )
+        };
+        AppViewState {
+            vault_status,
+            lock_reason: self.last_lock_reason,
+            protection_level: self.session_meta.as_ref().map(|m| m.protection_level),
+            protection_label: self
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.protection_label.clone()),
+            active_actor_id: self.session_meta.as_ref().map(|m| m.actor_id),
+            store_name: self.config.store_name.clone(),
+            device_id: self.config.device_id,
+            catalog,
+            cart,
+            last_receipt: (vault_status == VaultUiStatus::Unlocked)
+                .then(|| self.last_receipt.clone())
+                .flatten(),
+            outbox,
+            last_sync_error: self.last_sync_error.clone(),
+        }
+    }
+
+    fn current_vault_ui_status(&self) -> VaultUiStatus {
+        if self.vault.is_wipe_required() {
+            VaultUiStatus::WipedLocked
+        } else if self.guard.is_some() && self.session_meta.is_some() {
+            VaultUiStatus::Unlocked
+        } else {
+            match self.store.load() {
+                Ok(StoredPinState::NotProvisioned) => VaultUiStatus::NotProvisioned,
+                _ => VaultUiStatus::Locked,
+            }
+        }
+    }
+
+    fn build_catalog_views(&self) -> Vec<CatalogItemView> {
+        let rows = self
+            .guard
+            .as_ref()
+            .and_then(|g| g.active_cashier_catalog_cache().ok())
+            .unwrap_or_default();
+        let mut catalog = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(price) = row.selling_price_minor else {
+                continue;
+            };
+            let reserved = i64::try_from(self.cart.get(&row.item_id).copied().unwrap_or(0))
+                .unwrap_or(i64::MAX);
+            catalog.push(CatalogItemView {
+                item_id: row.item_id,
+                sku: row.sku,
+                item_name: row.item_name,
+                selling_price_minor: price,
+                stock_qty_scaled: row.stock_qty_scaled,
+                available_stock_scaled: row.stock_qty_scaled.saturating_sub(reserved),
+                oversell_flag: row.oversell_flag,
+                is_active: row.is_active,
+            });
+        }
+        catalog
+    }
+}
+
+fn compute_cash_change(
+    total_minor: i64,
+    cash_received_minor: Option<i64>,
+) -> Result<Option<i64>, ClientEngineError> {
+    match cash_received_minor {
+        Some(cash) => {
+            if cash < total_minor {
+                return Err(ClientEngineError::InsufficientCashReceived);
+            }
+            let diff = cash
+                .checked_sub(total_minor)
+                .ok_or(ClientEngineError::InvalidQuantity)?;
+            Ok(Some(diff))
+        }
+        None => Ok(None),
+    }
+}
+
+fn build_sale_and_receipt_lines(
+    cart_lines: &[CartLineView],
+) -> Result<(Vec<SaleItemLine>, Vec<ReceiptLineView>), ClientEngineError> {
+    let mut sale_items = Vec::with_capacity(cart_lines.len());
+    let mut receipt_lines = Vec::with_capacity(cart_lines.len());
+    for line in cart_lines {
+        let unit_u64 =
+            u64::try_from(line.unit_price_minor).map_err(|_| ClientEngineError::InvalidQuantity)?;
+        sale_items.push(SaleItemLine::from_qty_and_price(
+            line.item_id,
+            line.qty_scaled,
+            unit_u64,
+        )?);
+        receipt_lines.push(ReceiptLineView {
+            item_id: line.item_id,
+            sku: line.sku.clone(),
+            item_name: line.item_name.clone(),
+            qty_scaled: line.qty_scaled,
+            unit_price_minor: line.unit_price_minor,
+            subtotal_minor: line.subtotal_minor,
+        });
+    }
+    Ok((sale_items, receipt_lines))
+}
+
+struct VoidReceiptInput<'a> {
+    reversal_event_id: EventId,
+    parent_event_id: EventId,
+    store_name: String,
+    occurred_at_micros: i64,
+    actor_id: ActorId,
+    approver_id: ActorId,
+    decoded_parent: &'a DecodedSale,
+    item_names: &'a CatalogLabelMap,
+}
+
+fn assemble_void_receipt(
+    input: VoidReceiptInput<'_>,
+) -> Result<ReceiptViewState, ClientEngineError> {
+    let mut receipt_lines = Vec::with_capacity(input.decoded_parent.items.len());
+    for line in &input.decoded_parent.items {
+        let (sku, item_name) = match input.item_names.get(&line.item_id) {
+            Some((s, n)) => (s.clone(), n.clone()),
+            None => (None, "Barang POS".to_owned()),
+        };
+        receipt_lines.push(ReceiptLineView {
+            item_id: line.item_id,
+            sku,
+            item_name,
+            qty_scaled: line.qty_scaled,
+            unit_price_minor: i64::try_from(line.unit_price_minor)
+                .map_err(|_| ClientEngineError::InvalidQuantity)?,
+            subtotal_minor: i64::try_from(line.subtotal_minor)
+                .map_err(|_| ClientEngineError::InvalidQuantity)?,
+        });
+    }
+    let total_minor = i64::try_from(input.decoded_parent.total_minor)
+        .map_err(|_| ClientEngineError::InvalidQuantity)?;
+    Ok(build_receipt_view(BuildReceiptInput {
+        receipt_id: input.reversal_event_id,
+        kind: ReceiptKind::SaleReversal,
+        store_name: input.store_name,
+        occurred_at_micros: input.occurred_at_micros,
+        cashier_actor_id: input.actor_id,
+        approver_actor_id: Some(input.approver_id),
+        reversal_of: Some(input.parent_event_id),
+        lines: receipt_lines,
+        total_minor,
+        cash_received_minor: None,
+        change_minor: None,
+    }))
+}
+
+fn build_single_cart_line(
+    item_id: ItemId,
+    qty_scaled: u64,
+    row: &LocalCatalogCacheRow,
+) -> Result<CartLineView, ClientEngineError> {
+    let price = row
+        .selling_price_minor
+        .ok_or(ClientEngineError::ItemPriceMissing)?;
+    let price_u64 = u64::try_from(price).map_err(|_| ClientEngineError::InvalidQuantity)?;
+    let line = SaleItemLine::from_qty_and_price(item_id, qty_scaled, price_u64)?;
+    let sub_i64 =
+        i64::try_from(line.subtotal_minor).map_err(|_| ClientEngineError::InvalidQuantity)?;
+    Ok(CartLineView {
+        item_id,
+        sku: row.sku.clone(),
+        item_name: row
+            .item_name
+            .clone()
+            .unwrap_or_else(|| "Barang POS".to_owned()),
+        qty_scaled,
+        unit_price_minor: price,
+        subtotal_minor: sub_i64,
+    })
+}
+
+fn has_blocking_recovery(entries: &[OutboxEntry]) -> bool {
+    entries.iter().any(|e| {
+        e.status == OutboxStatus::NeedsRecovery
+            || (e.status == OutboxStatus::Rejected
+                && e.reject_code == Some(RejectCode::DeviceChainGap))
+    })
+}
+
+fn build_outbox_summary(
+    guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+) -> Result<OutboxSummaryView, ClientEngineError> {
+    let entries = guard.list_outbox_entries()?;
+    let mut summary = OutboxSummaryView::default();
+    for e in entries {
+        match e.status {
+            OutboxStatus::Pending => {
+                summary.pending_count = summary.pending_count.saturating_add(1)
+            }
+            OutboxStatus::Sent => summary.sent_count = summary.sent_count.saturating_add(1),
+            OutboxStatus::Acked => summary.acked_count = summary.acked_count.saturating_add(1),
+            OutboxStatus::Rejected => {
+                summary.rejected_count = summary.rejected_count.saturating_add(1);
+                if e.reject_code == Some(RejectCode::DeviceChainGap) {
+                    summary.chain_blocked = true;
+                    summary.recoverable_events.push(RecoverableEventView {
+                        event_id: e.event_id,
+                        status: e.status,
+                        reject_code: e.reject_code,
+                        requires_step_up: event_requires_step_up(guard, &e.event_id),
+                    });
+                }
+            }
+            OutboxStatus::Superseded => {
+                summary.superseded_count = summary.superseded_count.saturating_add(1);
+            }
+            OutboxStatus::NeedsRecovery => {
+                summary.needs_recovery_count = summary.needs_recovery_count.saturating_add(1);
+                summary.chain_blocked = true;
+                summary.recoverable_events.push(RecoverableEventView {
+                    event_id: e.event_id,
+                    status: e.status,
+                    reject_code: e.reject_code,
+                    requires_step_up: event_requires_step_up(guard, &e.event_id),
+                });
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn event_requires_step_up(
+    guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+    event_id: &EventId,
+) -> bool {
+    let Ok(Some(raw)) = guard.read_local_event_cbor(event_id) else {
+        return false;
+    };
+    let Ok(CborValue::Map(entries)) = decode_deterministic(&raw) else {
+        return false;
+    };
+    entries.iter().any(|(k, _)| *k == KEY_APPROVER_ACTOR_ID)
+}
+
+fn extract_envelope_payload(raw_envelope: &[u8]) -> Result<Vec<u8>, ClientEngineError> {
+    let root = decode_deterministic(raw_envelope)?;
+    let CborValue::Map(entries) = root else {
+        return Err(ClientEngineError::Domain(DomainError::DatabaseCorrupt));
+    };
+    for (k, v) in entries {
+        if k == KEY_PAYLOAD {
+            if let CborValue::Bytes(bytes) = v {
+                return Ok(bytes.to_vec());
+            }
+        }
+    }
+    Err(ClientEngineError::Domain(DomainError::DatabaseCorrupt))
+}
+
+fn validate_opt_text(
+    raw: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<&str>, ClientEngineError> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() || text.len() > max_bytes || text.chars().any(char::is_control) {
+        return Err(ClientEngineError::Domain(DomainError::InvalidPosPayload));
+    }
+    Ok(Some(text))
+}
+
+fn validate_opt_price(val: Option<i64>) -> Result<Option<u64>, ClientEngineError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v < 0 {
+        return Err(ClientEngineError::Domain(DomainError::InvalidPosPayload));
+    }
+    let u =
+        u64::try_from(v).map_err(|_| ClientEngineError::Domain(DomainError::InvalidPosPayload))?;
+    if u > MAX_AMOUNT_MINOR {
+        return Err(ClientEngineError::Domain(DomainError::InvalidPosPayload));
+    }
+    Ok(Some(u))
+}
+
+fn encode_catalog_upsert_body(
+    actor_id: ActorId,
+    item_id: ItemId,
+    sku: Option<&str>,
+    item_name: Option<&str>,
+    selling_price_minor: Option<i64>,
+    is_active: Option<bool>,
+) -> Result<Vec<u8>, ClientEngineError> {
+    let mut entries = vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor_id.as_bytes())),
+        (KEY_ITEM_ID, CborValue::Bytes(item_id.as_bytes())),
+    ];
+    if let Some(s) = validate_opt_text(sku, MAX_CATALOG_SKU_BYTES)? {
+        entries.push((KEY_SKU, CborValue::Text(s)));
+    }
+    if let Some(n) = validate_opt_text(item_name, MAX_CATALOG_ITEM_NAME_BYTES)? {
+        entries.push((KEY_ITEM_NAME, CborValue::Text(n)));
+    }
+    if let Some(p) = validate_opt_price(selling_price_minor)? {
+        entries.push((KEY_SELLING_PRICE_MINOR, CborValue::Uint(p)));
+    }
+    if let Some(act) = is_active {
+        entries.push((KEY_IS_ACTIVE, CborValue::Uint(u64::from(act))));
+    }
+    let body_cbor = encode(&CborValue::Map(entries))?;
+    let full = atago_core::payload::encode_validated_payload(
+        1,
+        EVENT_TYPE_CATALOG_ITEM_UPSERT,
+        &body_cbor,
+        &actor_id,
+    )?;
+    let _ = parse_catalog_item_upsert_payload(&full)?;
+    Ok(body_cbor)
+}
+
+fn encode_catalog_price_body(
+    actor_id: ActorId,
+    item_id: ItemId,
+    selling_price_minor: Option<i64>,
+    is_active: Option<bool>,
+) -> Result<Vec<u8>, ClientEngineError> {
+    let mut entries = vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor_id.as_bytes())),
+        (KEY_ITEM_ID, CborValue::Bytes(item_id.as_bytes())),
+    ];
+    if let Some(p) = validate_opt_price(selling_price_minor)? {
+        entries.push((KEY_SELLING_PRICE_MINOR, CborValue::Uint(p)));
+    }
+    if let Some(act) = is_active {
+        entries.push((KEY_IS_ACTIVE, CborValue::Uint(u64::from(act))));
+    }
+    let body_cbor = encode(&CborValue::Map(entries))?;
+    let full = atago_core::payload::encode_validated_payload(
+        1,
+        EVENT_TYPE_CATALOG_PRICE_UPDATE,
+        &body_cbor,
+        &actor_id,
+    )?;
+    let _ = parse_catalog_price_update_payload(&full)?;
+    Ok(body_cbor)
+}

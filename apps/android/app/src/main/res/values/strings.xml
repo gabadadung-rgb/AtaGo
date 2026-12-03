@@ -1,0 +1,75 @@
+<resources>
+    <string name="app_name">AtaGO Kasir</string>
+
+    <string name="vault_title_provision">Aktifkan Brankas Kasir</string>
+    <string name="vault_title_locked">Brankas Terkunci</string>
+    <string name="vault_title_wiped">Brankas Direset Keamanan</string>
+    <string name="vault_subtitle_pin_only">Masukkan PIN 6 digit aktor untuk membuka sesi kasir. Kunci perangkat keras diverifikasi sebelum akses diberikan.</string>
+    <string name="vault_subtitle_shift_change">Pergantian shift kasir wajib menggunakan PIN aktor baru. Biometrik OS tidak menggantikan autentikasi PIN aktor.</string>
+    <string name="vault_hardware_verified">Kunci Perangkat Keras Terverifikasi</string>
+    <string name="vault_hardware_unavailable">Perangkat tanpa StrongBox/TEE. Sesuai kebijakan keamanan, brankas offline tidak dapat dibuka di perangkat ini.</string>
+    <string name="vault_biometric_unlock_button">Buka Kunci Perangkat (Biometrik)</string>
+    <string name="vault_biometric_prompt_title">Verifikasi Kunci Perangkat</string>
+    <string name="vault_biometric_prompt_subtitle">Membuka kunci pembungkus Keystore perangkat keras. PIN kasir tetap diperlukan untuk tanda tangan aktor.</string>
+    <string name="vault_biometric_prompt_cancel">Batal</string>
+    <string name="vault_actor_id_label">ID Aktor Kasir</string>
+    <string name="pin_submit_button">Buka Sesi</string>
+    <string name="pin_provision_button">Buat PIN Brankas</string>
+    <string name="pin_clear_button">Hapus</string>
+    <string name="pin_backspace_desc">Hapus satu digit PIN</string>
+    <string name="pin_min_length_hint">Minimal 6 digit PIN</string>
+    <string name="lock_reason_idle">Sesi dikunci otomatis karena tidak aktif selama 5 menit.</string>
+    <string name="lock_reason_shift">Sesi dikunci untuk pergantian shift kasir.</string>
+    <string name="lock_reason_rollback">Sesi dikunci karena deteksi kemunduran jam perangkat.</string>
+    <string name="lock_reason_pin_wipe">Bungkus kunci dihapus setelah batas gagal PIN tercapai.</string>
+
+    <string name="nav_cashier">Kasir</string>
+    <string name="nav_outbox">Sinkron</string>
+    <string name="nav_hardware">Perangkat</string>
+    <string name="action_lock_shift">Ganti Shift</string>
+    <string name="action_sync_now">Sinkronkan</string>
+    <string name="action_scan_barcode">Pindai Barcode</string>
+    <string name="action_manual_barcode">Input Barcode</string>
+
+    <string name="search_catalog_hint">Cari nama barang atau SKU…</string>
+    <string name="catalog_empty_title">Katalog Kosong</string>
+    <string name="catalog_empty_desc">Belum ada barang aktif di cache lokal. Sinkronkan atau muat katalog dari engine.</string>
+    <string name="cart_title">Keranjang Aktif</string>
+    <string name="cart_empty">Belum ada barang di keranjang</string>
+    <string name="cart_total_label">Total Tagihan</string>
+    <string name="cart_checkout_button">Bayar Tunai</string>
+    <string name="cart_clear_button">Kosongkan</string>
+    <string name="stock_oversell_badge">Stok Minus</string>
+    <string name="checkout_sheet_title">Konfirmasi Pembayaran</string>
+    <string name="checkout_cash_received_label">Uang Diterima (Rp)</string>
+    <string name="checkout_confirm_button">Selesaikan Transaksi</string>
+    <string name="checkout_exact_cash_button">Uang Pas</string>
+
+    <string name="receipt_sheet_title">Struk Transaksi</string>
+    <string name="receipt_print_button">Cetak Struk</string>
+    <string name="receipt_reprint_button">Cetak Ulang</string>
+    <string name="receipt_void_button">Batalkan (Step-Up)</string>
+    <string name="receipt_close_button">Tutup</string>
+    <string name="printer_status_ready">Printer ESC/POS Siap</string>
+    <string name="printer_status_disconnected">Printer Bluetooth belum terhubung</string>
+    <string name="printer_error_paper_out">Kertas printer habis. Pasang kertas lalu tekan Cetak Ulang — transaksi tidak digandakan.</string>
+    <string name="printer_error_bt_disconnected">Koneksi Bluetooth printer terputus. Hubungkan ulang lalu tekan Cetak Ulang.</string>
+    <string name="printer_success">Struk berhasil dicetak ke printer thermal.</string>
+
+    <string name="stepup_title">Otorisasi Aktor Kedua (Step-Up)</string>
+    <string name="stepup_desc">Aksi berisiko membutuhkan PIN &amp; kunci approver berbeda dari kasir aktif. Biometrik OS tidak dapat menggantikan persetujuan aktor kedua.</string>
+    <string name="stepup_approver_id_label">ID Approver</string>
+    <string name="stepup_reason_label">Alasan Otorisasi</string>
+    <string name="stepup_confirm_button">Tandatangani &amp; Setujui</string>
+    <string name="stepup_cancel_button">Batal</string>
+
+    <string name="outbox_title">Antrean &amp; Sinkronisasi Jalur A</string>
+    <string name="outbox_chain_blocked">Rantai perangkat perlu pemulihan sebelum transaksi baru dicatat.</string>
+    <string name="outbox_resign_button">Pulihkan &amp; Tandatangani Ulang</string>
+    <string name="outbox_abandon_button">Batalkan Event</string>
+    <string name="hal_title">Keamanan Perangkat &amp; HAL</string>
+    <string name="hal_printer_connect_bt">Hubungkan Printer Bluetooth</string>
+    <string name="hal_printer_sim_paper_out">Uji Simulasi Kertas Habis</string>
+    <string name="hal_scanner_test">Uji Scanner Barcode</string>
+    <string name="hal_permission_denied">Izin ditolak. Fitur perangkat lunak terkait tetap dapat dioperasikan secara manual.</string>
+</resources>

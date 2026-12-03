@@ -1,3 +1,14 @@
 /target
 .venv/
 *.zip
+*.gguf
+*.safetensors
+*.bin
+ai-assets/models/
+ai-assets/runs/
+__pycache__/
+ai-assets/datasets/train_synth.jsonl
+apps/android/.gradle/
+apps/android/build/
+apps/android/**/build/
+apps/android/local.properties

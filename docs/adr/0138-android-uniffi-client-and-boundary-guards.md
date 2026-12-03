@@ -32,3 +32,24 @@ Selain itu, target fuzz pada `fuzz/fuzz_targets/` (`admit_authorize_decide.rs` d
 
 4. **Perbaikan CI `2-P` (`.github/workflows/ci.yml` & `fuzz/fuzz_targets/`):**
    - Memperbaiki `std::process::abort()` dan borrow split pada target fuzz serta memastikan `g++` tersedia di job `p1-core-and-fuzz` tanpa melemahkan satu pun dari 13 gerbang `scripts/gates.sh`.
+
+## Alternatif yang Ditolak
+
+- **Menghitung subtotal, diskon, pajak, atau format struk di Kotlin/Compose:** Ditolak karena melanggar invarian *Zero-Logic UI* (`SAD-v0.4.7 §1 & §6.2`) dan berisiko memunculkan perbedaan pembulatan antar-platform.
+- **Menyimpan PIN pengguna sebagai `String` di state Compose atau menggantikan PIN *shift*/*step-up* dengan biometrik:** Ditolak karena `String` *immutable* bertahan di heap JVM dan biometrik perangkat tidak dapat memverifikasi tanda tangan aktor kedua `sig_approver_ed25519` (`SAD-v0.4.7 §5.2`).
+- **Mengizinkan perangkat tanpa hardware keystore (`StrongBox`/`TEE`) berjalan pada mode perangkat lunak di Android:** Ditolak karena kebijakan Android mewajibkan *fail-closed* tanpa keystore perangkat keras (`SAD-v0.4.7 §6.1`).
+
+## Konsekuensi
+
+- Seluruh logika uang (`i64`), kuantitas (`QTY_SCALE = 10_000`), dan rendering struk ESC/POS tetap terpusat di Rust, sementara lapisan Android (`apps/android/`) hanya mengirim *Intent*, memvalidasi batas perangkat keras/biometrik, dan merender `AppViewState`/`ReceiptViewState`.
+- Job CI `p2-android-gradle` menjalankan `testDebugUnitTest assembleDebug` pada setiap *push*/*pull request* ke `main` tanpa melonggarkan 13 gerbang Rust *workspace*.
+
+## Bukti
+
+- **Gerbang Workspace & Keamanan (`scripts/gates.sh`):** 13/13 gerbang (`fmt`, `secrets`, `produksi`, `clippy`, `test`, `test workspace`, `core no getrandom`, `uji core no getrandom`, `uji check_secrets`, `uji gates`, `uji gates strict`, `uji check_deny`, `deny`) lulus dengan 0 peringatan (`68/68` `test_check_deny.sh`).
+- **Konfigurasi CI Android (`.github/workflows/ci.yml`):** Job `p2-android-gradle` terpasang untuk memverifikasi `AtagoPosSecurityAndBoundaryTest`, `ExampleRobolectricTest`, dan kompilasi `assembleDebug` di GitHub Actions.
+
+## Batas Bukti
+
+- **Eksekusi Gradle Lokal vs CI:** Lingkungan Ubuntu lokal memiliki keterbatasan resolusi jaringan ke repositori plugin/Maven Gradle; verifikasi eksekusi penuh `testDebugUnitTest assembleDebug` berjalan melalui job `p2-android-gradle` di GitHub Actions CI.
+- **Integrasi Pustaka Native `.so` UniFFI Penuh & Perangkat Fisik:** Lapisan Android pada `11A-2` diverifikasi di atas antarmuka kontrak `AtagoEnginePort` (`LocalContractEngine`); kompilasi silang `cargo ndk` dan pengujian pada chip `StrongBox` serta printer thermal Bluetooth nyata dijadwalkan pada siklus integrasi native berikutnya.

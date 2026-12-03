@@ -324,6 +324,13 @@ mod kani_proofs {
             }
         };
         let formatted = counter.format_numeric_18_4();
-        kani::assert(formatted.is_ok(), "i64 scaled value formats cleanly");
+        if i128::from(signed).abs() <= MAX_NUMERIC_18_4_SCALED {
+            kani::assert(formatted.is_ok(), "in-range scaled value formats cleanly");
+        } else {
+            kani::assert(
+                formatted == Err(ProjectorError::NumericOverflow),
+                "out-of-range scaled value rejected",
+            );
+        }
     }
 }

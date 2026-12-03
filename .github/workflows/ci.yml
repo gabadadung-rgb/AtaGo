@@ -50,8 +50,10 @@ jobs:
         with:
           toolchain: "1.93.1"
           components: rustfmt, clippy
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+      - name: Install cargo-deny 0.21.0
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.21.0
       - name: Run full repository gates
         run: ./scripts/gates.sh
 

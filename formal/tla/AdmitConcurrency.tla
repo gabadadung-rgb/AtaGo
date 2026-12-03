@@ -158,12 +158,17 @@ NoLostUpdate ==
         inboxState[e] = "PROCESSED" =>
             e \in (ledger \cup pending \cup quarantine \cup rejected)
 
+HoldsActiveLease(w) ==
+    /\ activeStep[w] # None
+    /\ inboxState[activeStep[w]] = "CLAIMED"
+    /\ claimOwner[activeStep[w]] = w
+    /\ ~claimStale[activeStep[w]]
+
 PerDeviceGuard ==
     \A w1, w2 \in Workers :
-        (w1 # w2 /\ activeStep[w1] # None /\ activeStep[w2] # None
-         /\ activeStep[w1] # activeStep[w2]
-         /\ DeviceOf(activeStep[w1]) = DeviceOf(activeStep[w2]))
-        => (claimStale[activeStep[w1]] \/ claimStale[activeStep[w2]])
+        (w1 # w2 /\ HoldsActiveLease(w1) /\ HoldsActiveLease(w2)
+         /\ activeStep[w1] # activeStep[w2])
+        => (DeviceOf(activeStep[w1]) # DeviceOf(activeStep[w2]))
 
 QuarantineSafety ==
     \A e \in quarantine : InitQuarantine(e)

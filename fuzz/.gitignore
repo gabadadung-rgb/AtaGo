@@ -3,3 +3,4 @@ artifacts
 coverage
 corpus/*/*
 !corpus/*/golden_001
+!corpus/*/seed_*

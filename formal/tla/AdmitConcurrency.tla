@@ -44,6 +44,7 @@ Init ==
 
 CanClaim(w, e) ==
     /\ activeStep[w] = None
+    /\ e \notin (ledger \cup pending \cup quarantine \cup rejected)
     /\ \/ inboxState[e] = "UNCLAIMED"
        \/ (inboxState[e] = "CLAIMED" /\ claimStale[e] /\ claimOwner[e] # w)
     /\ ~\E p \in Events :
@@ -78,7 +79,9 @@ WorkerProcess(w) ==
            d == DeviceOf(e)
        IN
         /\ activeStep' = [activeStep EXCEPT ![w] = None]
-        /\ inboxState' = MarkIfOwner(w, e)
+        /\ inboxState' = IF e \in (ledger \cup pending \cup quarantine \cup rejected)
+                         THEN [inboxState EXCEPT ![e] = "PROCESSED"]
+                         ELSE MarkIfOwner(w, e)
         /\ IF e \in (ledger \cup pending \cup quarantine \cup rejected)
            THEN UNCHANGED <<claimOwner, claimStale, ledger, pending,
                             quarantine, rejected, applyCount, deviceHead>>

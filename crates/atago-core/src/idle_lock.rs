@@ -21,7 +21,7 @@ pub enum LockState {
 
 /// Idle lock. `last_activity == None` means locked (the latch); `Some(t)` means unlocked with
 /// the last activity at `t`. A locked vault with a stale timestamp cannot be represented.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdleLock {
     timeout_micros: u64,
     last_activity: Option<u64>,

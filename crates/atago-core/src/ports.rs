@@ -4,7 +4,8 @@
 
 use crate::error::DomainError;
 use crate::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, WindowsFallbackReason,
+    DeviceMemoryMib, DevicePasscodeStatus, LinuxFallbackReason, ProtectionLevel, VaultPlatform,
+    WindowsFallbackReason,
 };
 use zeroize::Zeroizing;
 
@@ -33,6 +34,9 @@ pub trait DeviceSecurityPort {
     fn passcode_status(&self) -> DevicePasscodeStatus;
     fn memory_stats(&self) -> Option<DeviceMemoryMib>;
     fn windows_fallback_reason(&self) -> Option<WindowsFallbackReason> {
+        None
+    }
+    fn linux_fallback_reason(&self) -> Option<LinuxFallbackReason> {
         None
     }
 }

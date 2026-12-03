@@ -1,25 +1,25 @@
-//! Authenticated pre-login protection metadata (`vault_meta.bin`, ADR-0104, ADR-0116).
+//! Authenticated pre-login protection metadata (`vault_meta.bin`, ADR-0104, ADR-0116, ADR-0136).
 //!
 //! Layout v1 (44 bytes, legacy Standard without fallback):
 //! - `[0..8]`: `VAULT_META_MAGIC` (`ATAGOMTA`)
 //! - `[8]`: `VAULT_META_VERSION` (`1`)
-//! - `[9]`: platform tag (`1` = Android, `2` = iOS, `3` = Windows)
+//! - `[9]`: platform tag (`1` = Android, `2` = iOS, `3` = Windows, `4` = Linux)
 //! - `[10]`: protection level tag (`1` = Hardware, `2` = Software)
 //! - `[11]`: device passcode status tag (`1` = Enabled, `2` = Disabled, `3` = Unknown)
 //! - `[12..44]`: 32-byte BLAKE3 tag over `VAULT_META_HASH_DOMAIN || device_id || tenant_id || header`
 //!
-//! Layout v2 (46 bytes, ADR-0116):
+//! Layout v2 (46 bytes, ADR-0116, ADR-0136):
 //! - `[0..12]`: same header prefix with version `2` at `[8]`
 //! - `[12]`: `tier_policy` tag (`1` = Standard, `2` = HighValue)
-//! - `[13]`: `windows_fallback_reason` tag (`0` = None, `1`..=`3`)
+//! - `[13]`: `fallback_reason` tag (`0` = None, `1`..=`3` = Windows, `4`..=`6` = Linux)
 //! - `[14..46]`: 32-byte BLAKE3 tag over `VAULT_META_HASH_DOMAIN || device_id || tenant_id || header`
 
 use atago_core::constants::CASUAL_PROTECTION_LABEL_ID;
 use atago_core::error::DomainError;
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_policy::{
-    DevicePasscodeStatus, ProtectionAssessment, ProtectionLevel, VaultPlatform, VaultTierPolicy,
-    WindowsFallbackReason,
+    DevicePasscodeStatus, LinuxFallbackReason, ProtectionAssessment, ProtectionLevel,
+    VaultPlatform, VaultTierPolicy, WindowsFallbackReason,
 };
 
 use crate::constants::{
@@ -30,6 +30,7 @@ use crate::constants::{
 const TAG_PLATFORM_ANDROID: u8 = 1;
 const TAG_PLATFORM_IOS: u8 = 2;
 const TAG_PLATFORM_WINDOWS: u8 = 3;
+const TAG_PLATFORM_LINUX: u8 = 4;
 
 const TAG_LEVEL_HARDWARE: u8 = 1;
 const TAG_LEVEL_SOFTWARE: u8 = 2;
@@ -45,6 +46,9 @@ const TAG_FALLBACK_NONE: u8 = 0;
 const TAG_FALLBACK_TPM_ABSENT: u8 = 1;
 const TAG_FALLBACK_CNG_UNAVAILABLE: u8 = 2;
 const TAG_FALLBACK_TPM_KEY_FAILED: u8 = 3;
+const TAG_FALLBACK_LINUX_TPM_ABSENT: u8 = 4;
+const TAG_FALLBACK_LINUX_TPM_PERMISSION: u8 = 5;
+const TAG_FALLBACK_LINUX_TPM_KEY_FAILED: u8 = 6;
 
 const OFF_MAGIC_END: usize = 8;
 const OFF_VERSION: usize = 8;
@@ -62,6 +66,7 @@ pub struct VaultProtectionMeta {
     pub passcode: DevicePasscodeStatus,
     pub tier_policy: VaultTierPolicy,
     pub windows_fallback_reason: Option<WindowsFallbackReason>,
+    pub linux_fallback_reason: Option<LinuxFallbackReason>,
 }
 
 impl VaultProtectionMeta {
@@ -73,12 +78,13 @@ impl VaultProtectionMeta {
             passcode: assessment.passcode,
             tier_policy: assessment.tier_policy,
             windows_fallback_reason: assessment.windows_fallback_reason,
+            linux_fallback_reason: assessment.linux_fallback_reason,
         }
     }
 
-    /// True when Windows software KSP fallback is active ("perlindungan kasual").
+    /// True when Windows or Linux software fallback is active ("perlindungan kasual").
     pub fn is_casual_protection(&self) -> bool {
-        matches!(self.platform, VaultPlatform::Windows)
+        matches!(self.platform, VaultPlatform::Windows | VaultPlatform::Linux)
             && matches!(self.level, ProtectionLevel::Software)
     }
 
@@ -93,10 +99,13 @@ impl VaultProtectionMeta {
 
     /// Encodes and authenticates metadata bound to `ctx` (`device_id` + `tenant_id`).
     /// Keeps v1 44-byte encoding for legacy `Standard` without fallback, and writes v2 (46 bytes)
-    /// when `HighValue` or a Windows fallback reason is recorded.
+    /// when `HighValue` or a Windows/Linux fallback reason is recorded.
     pub fn encode(&self, ctx: &VaultContext<'_>) -> Result<Vec<u8>, DomainError> {
         validate_meta_consistency(self)?;
-        if self.tier_policy == VaultTierPolicy::Standard && self.windows_fallback_reason.is_none() {
+        if self.tier_policy == VaultTierPolicy::Standard
+            && self.windows_fallback_reason.is_none()
+            && self.linux_fallback_reason.is_none()
+        {
             let header = self.build_header_v1()?;
             let tag = compute_meta_tag(&header, ctx);
             let mut out = Vec::with_capacity(VAULT_META_LEN);
@@ -162,7 +171,11 @@ impl VaultProtectionMeta {
         let level_tag = encode_level(self.level)?;
         let passcode_tag = encode_passcode(self.passcode);
         let tier_tag = encode_tier(self.tier_policy)?;
-        let fallback_tag = encode_fallback(self.windows_fallback_reason)?;
+        let fallback_tag = encode_fallback(
+            self.platform,
+            self.windows_fallback_reason,
+            self.linux_fallback_reason,
+        )?;
         let mut header = [0u8; VAULT_META_HEADER_V2_LEN];
         let (magic_dst, rest) = header.split_at_mut(OFF_MAGIC_END);
         magic_dst.copy_from_slice(&VAULT_META_MAGIC);
@@ -188,6 +201,11 @@ fn validate_meta_consistency(meta: &VaultProtectionMeta) -> Result<(), DomainErr
     {
         return Err(DomainError::InvalidVaultMeta);
     }
+    if meta.linux_fallback_reason.is_some()
+        && (meta.platform != VaultPlatform::Linux || meta.level != ProtectionLevel::Software)
+    {
+        return Err(DomainError::InvalidVaultMeta);
+    }
     Ok(())
 }
 
@@ -196,6 +214,7 @@ fn encode_platform(platform: VaultPlatform) -> Result<u8, DomainError> {
         VaultPlatform::Android => Ok(TAG_PLATFORM_ANDROID),
         VaultPlatform::Ios => Ok(TAG_PLATFORM_IOS),
         VaultPlatform::Windows => Ok(TAG_PLATFORM_WINDOWS),
+        VaultPlatform::Linux => Ok(TAG_PLATFORM_LINUX),
         _ => Err(DomainError::InvalidVaultMeta),
     }
 }
@@ -224,14 +243,33 @@ fn encode_tier(tier: VaultTierPolicy) -> Result<u8, DomainError> {
     }
 }
 
-fn encode_fallback(reason: Option<WindowsFallbackReason>) -> Result<u8, DomainError> {
-    match reason {
-        None => Ok(TAG_FALLBACK_NONE),
-        Some(WindowsFallbackReason::TpmAbsentOrDisabled) => Ok(TAG_FALLBACK_TPM_ABSENT),
-        Some(WindowsFallbackReason::CngPlatformProviderUnavailable) => {
-            Ok(TAG_FALLBACK_CNG_UNAVAILABLE)
+fn encode_fallback(
+    platform: VaultPlatform,
+    windows_reason: Option<WindowsFallbackReason>,
+    linux_reason: Option<LinuxFallbackReason>,
+) -> Result<u8, DomainError> {
+    match (platform, windows_reason, linux_reason) {
+        (_, None, None) => Ok(TAG_FALLBACK_NONE),
+        (VaultPlatform::Windows, Some(WindowsFallbackReason::TpmAbsentOrDisabled), None) => {
+            Ok(TAG_FALLBACK_TPM_ABSENT)
         }
-        Some(WindowsFallbackReason::TpmKeyStorageFailed) => Ok(TAG_FALLBACK_TPM_KEY_FAILED),
+        (
+            VaultPlatform::Windows,
+            Some(WindowsFallbackReason::CngPlatformProviderUnavailable),
+            None,
+        ) => Ok(TAG_FALLBACK_CNG_UNAVAILABLE),
+        (VaultPlatform::Windows, Some(WindowsFallbackReason::TpmKeyStorageFailed), None) => {
+            Ok(TAG_FALLBACK_TPM_KEY_FAILED)
+        }
+        (VaultPlatform::Linux, None, Some(LinuxFallbackReason::TpmAbsentOrDisabled)) => {
+            Ok(TAG_FALLBACK_LINUX_TPM_ABSENT)
+        }
+        (VaultPlatform::Linux, None, Some(LinuxFallbackReason::TpmDevicePermissionDenied)) => {
+            Ok(TAG_FALLBACK_LINUX_TPM_PERMISSION)
+        }
+        (VaultPlatform::Linux, None, Some(LinuxFallbackReason::TpmKeyStorageFailed)) => {
+            Ok(TAG_FALLBACK_LINUX_TPM_KEY_FAILED)
+        }
         _ => Err(DomainError::InvalidVaultMeta),
     }
 }
@@ -250,6 +288,7 @@ fn parse_common_prefix(
         Some(&TAG_PLATFORM_ANDROID) => VaultPlatform::Android,
         Some(&TAG_PLATFORM_IOS) => VaultPlatform::Ios,
         Some(&TAG_PLATFORM_WINDOWS) => VaultPlatform::Windows,
+        Some(&TAG_PLATFORM_LINUX) => VaultPlatform::Linux,
         _ => return Err(DomainError::InvalidVaultMeta),
     };
     let level = match header.get(OFF_LEVEL) {
@@ -274,6 +313,7 @@ fn parse_header_v1(header: &[u8]) -> Result<VaultProtectionMeta, DomainError> {
         passcode,
         tier_policy: VaultTierPolicy::Standard,
         windows_fallback_reason: None,
+        linux_fallback_reason: None,
     })
 }
 
@@ -284,21 +324,37 @@ fn parse_header_v2(header: &[u8]) -> Result<VaultProtectionMeta, DomainError> {
         Some(&TAG_TIER_HIGH_VALUE) => VaultTierPolicy::HighValue,
         _ => return Err(DomainError::InvalidVaultMeta),
     };
-    let windows_fallback_reason = match header.get(OFF_FALLBACK) {
-        Some(&TAG_FALLBACK_NONE) => None,
-        Some(&TAG_FALLBACK_TPM_ABSENT) => Some(WindowsFallbackReason::TpmAbsentOrDisabled),
-        Some(&TAG_FALLBACK_CNG_UNAVAILABLE) => {
-            Some(WindowsFallbackReason::CngPlatformProviderUnavailable)
-        }
-        Some(&TAG_FALLBACK_TPM_KEY_FAILED) => Some(WindowsFallbackReason::TpmKeyStorageFailed),
-        _ => return Err(DomainError::InvalidVaultMeta),
-    };
+    let (windows_fallback_reason, linux_fallback_reason) =
+        match (platform, header.get(OFF_FALLBACK)) {
+            (_, Some(&TAG_FALLBACK_NONE)) => (None, None),
+            (VaultPlatform::Windows, Some(&TAG_FALLBACK_TPM_ABSENT)) => {
+                (Some(WindowsFallbackReason::TpmAbsentOrDisabled), None)
+            }
+            (VaultPlatform::Windows, Some(&TAG_FALLBACK_CNG_UNAVAILABLE)) => (
+                Some(WindowsFallbackReason::CngPlatformProviderUnavailable),
+                None,
+            ),
+            (VaultPlatform::Windows, Some(&TAG_FALLBACK_TPM_KEY_FAILED)) => {
+                (Some(WindowsFallbackReason::TpmKeyStorageFailed), None)
+            }
+            (VaultPlatform::Linux, Some(&TAG_FALLBACK_LINUX_TPM_ABSENT)) => {
+                (None, Some(LinuxFallbackReason::TpmAbsentOrDisabled))
+            }
+            (VaultPlatform::Linux, Some(&TAG_FALLBACK_LINUX_TPM_PERMISSION)) => {
+                (None, Some(LinuxFallbackReason::TpmDevicePermissionDenied))
+            }
+            (VaultPlatform::Linux, Some(&TAG_FALLBACK_LINUX_TPM_KEY_FAILED)) => {
+                (None, Some(LinuxFallbackReason::TpmKeyStorageFailed))
+            }
+            _ => return Err(DomainError::InvalidVaultMeta),
+        };
     Ok(VaultProtectionMeta {
         platform,
         level,
         passcode,
         tier_policy,
         windows_fallback_reason,
+        linux_fallback_reason,
     })
 }
 

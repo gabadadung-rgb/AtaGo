@@ -12,8 +12,8 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultPolicyOptions,
-    VaultTierPolicy, WindowsFallbackReason,
+    DeviceMemoryMib, DevicePasscodeStatus, LinuxFallbackReason, ProtectionLevel, VaultPlatform,
+    VaultPolicyOptions, VaultTierPolicy, WindowsFallbackReason,
 };
 use atago_vault_store::io::StdIo;
 use atago_vault_store::{
@@ -332,5 +332,141 @@ fn v2_meta_persists_high_value_tier_and_auditable_fallback_and_blocks_tier_downg
     assert_eq!(
         unlocked.windows_fallback_reason,
         Some(WindowsFallbackReason::TpmAbsentOrDisabled)
+    );
+}
+
+struct StubLinuxFallbackSecurity {
+    level: ProtectionLevel,
+    passcode: DevicePasscodeStatus,
+    memory: Option<DeviceMemoryMib>,
+    fallback: Option<LinuxFallbackReason>,
+}
+
+impl DeviceSecurityPort for StubLinuxFallbackSecurity {
+    fn platform(&self) -> VaultPlatform {
+        VaultPlatform::Linux
+    }
+    fn protection_level(&self) -> ProtectionLevel {
+        self.level
+    }
+    fn passcode_status(&self) -> DevicePasscodeStatus {
+        self.passcode
+    }
+    fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+        self.memory
+    }
+    fn linux_fallback_reason(&self) -> Option<LinuxFallbackReason> {
+        self.fallback
+    }
+}
+
+#[test]
+fn linux_v2_meta_persists_casual_fallback_and_enforces_high_value_and_anti_downgrade() {
+    let dir = TempDir::new("linux_v2_meta");
+    let pin_path = dir.0.join("pin_state.bin");
+    let blob_path = dir.0.join("vault_dek.blob");
+    let ctx = VaultContext {
+        device_id: &[0x11; 16],
+        tenant_id: &[0x22; 16],
+    };
+    let secret = FixedSecret([0x33; KDF_SECRET_LEN]);
+    let mut entropy = CounterEntropy(40);
+    let dek = [0x99; VAULT_DEK_LEN];
+
+    let linux_sw = StubLinuxFallbackSecurity {
+        level: ProtectionLevel::Software,
+        passcode: DevicePasscodeStatus::Enabled,
+        memory: Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 1024,
+        }),
+        fallback: Some(LinuxFallbackReason::TpmDevicePermissionDenied),
+    };
+
+    let mut store = FilePinStateStore::open(pin_path, blob_path, StdIo);
+    assert_eq!(
+        provision_vault_with_options(
+            &mut store,
+            &dek,
+            b"654321",
+            &ctx,
+            &secret,
+            &linux_sw,
+            VaultPolicyOptions::high_value(),
+            &mut entropy,
+        ),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+
+    let (_blob, assessment) = provision_vault_with_options(
+        &mut store,
+        &dek,
+        b"654321",
+        &ctx,
+        &secret,
+        &linux_sw,
+        VaultPolicyOptions::strict_standard(),
+        &mut entropy,
+    )
+    .expect("provision linux software fallback");
+    assert_eq!(
+        assessment.linux_fallback_reason,
+        Some(LinuxFallbackReason::TpmDevicePermissionDenied)
+    );
+
+    let mut vault = DiskVault::open(store, IDLE_LOCK_TIMEOUT_SECS).expect("open vault");
+    let meta = vault
+        .read_protection_meta(&ctx)
+        .expect("read linux v2 meta");
+    assert!(meta.is_casual_protection());
+    assert_eq!(meta.casual_label(), Some(CASUAL_PROTECTION_LABEL_ID));
+    assert_eq!(
+        meta.linux_fallback_reason,
+        Some(LinuxFallbackReason::TpmDevicePermissionDenied)
+    );
+
+    let now = MonotonicMicros(30_000_000);
+    let other_reason = StubLinuxFallbackSecurity {
+        fallback: Some(LinuxFallbackReason::TpmAbsentOrDisabled),
+        ..linux_sw
+    };
+    assert_eq!(
+        vault.unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &other_reason,
+            VaultPolicyOptions::strict_standard(),
+            now,
+        ),
+        Err(DomainError::ProtectionDowngradeRejected)
+    );
+    assert_eq!(
+        vault.unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &linux_sw,
+            VaultPolicyOptions::high_value(),
+            now,
+        ),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+    assert!(!vault.is_wipe_required());
+
+    let (outcome, unlocked) = vault
+        .unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &linux_sw,
+            VaultPolicyOptions::strict_standard(),
+            now,
+        )
+        .expect("matching linux fallback unlocks");
+    assert_eq!(outcome, SubmitPinOutcome::Unlocked);
+    assert_eq!(
+        unlocked.linux_fallback_reason,
+        Some(LinuxFallbackReason::TpmDevicePermissionDenied)
     );
 }

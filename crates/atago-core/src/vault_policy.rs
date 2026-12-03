@@ -1,4 +1,4 @@
-//! Pure device protection policy for the local vault (SAD 6, ADR-0060, ADR-0104, ADR-0116).
+//! Pure device protection policy for the local vault (SAD 6, ADR-0060, ADR-0104, ADR-0116, ADR-0136).
 
 use crate::argon2id::KdfParams;
 use crate::constants::{
@@ -7,13 +7,14 @@ use crate::constants::{
 use crate::error::DomainError;
 use crate::ports::DeviceSecurityPort;
 
-/// Target operating system family for local vault protection (ADR-0060 P2-D, ADR-0104).
+/// Target operating system family for local vault protection (ADR-0060 P2-D, ADR-0104, ADR-0122).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VaultPlatform {
     Android,
     Ios,
     Windows,
+    Linux,
 }
 
 /// Hardware or software protection tier reported by the platform adapter (ADR-0104).
@@ -33,14 +34,14 @@ pub enum DevicePasscodeStatus {
     Unknown,
 }
 
-/// Tenant-level hardware requirement policy for local vaults (SAD 14, ADR-0060, ADR-0116).
+/// Tenant-level hardware requirement policy for local vaults (SAD 14, ADR-0060, ADR-0116, ADR-0122).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum VaultTierPolicy {
-    /// Standard tenant: Windows may use `Software` ("perlindungan kasual") if RAM >= threshold.
+    /// Standard tenant: Windows and Linux may use `Software` ("perlindungan kasual") if RAM >= threshold.
     #[default]
     Standard,
-    /// High-value tenant: Hardware keystore is required on all platforms, including Windows.
+    /// High-value tenant: Hardware keystore/TPM is required on all platforms, including Windows and Linux.
     HighValue,
 }
 
@@ -56,7 +57,19 @@ pub enum WindowsFallbackReason {
     TpmKeyStorageFailed,
 }
 
-/// Policy knobs controlling strict fallback audit and high-value tenant enforcement (ADR-0116).
+/// Auditable trigger explaining why Linux TPM 2.0 (`/dev/tpmrm0`) fell back to software protection (ADR-0122, ADR-0136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinuxFallbackReason {
+    /// `/dev/tpmrm0` is absent or TPM 2.0 is disabled in firmware/kernel.
+    TpmAbsentOrDisabled,
+    /// `/dev/tpmrm0` exists, but the OS user lacks read/write access permissions.
+    TpmDevicePermissionDenied,
+    /// TPM 2.0 probe, resource manager communication, or key seal/unseal failed.
+    TpmKeyStorageFailed,
+}
+
+/// Policy knobs controlling strict fallback audit and high-value tenant enforcement (ADR-0116, ADR-0136).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VaultPolicyOptions {
     pub tier_policy: VaultTierPolicy,
@@ -64,7 +77,7 @@ pub struct VaultPolicyOptions {
 }
 
 impl VaultPolicyOptions {
-    /// Standard tenant requiring an explicit auditable reason whenever Windows uses software mode.
+    /// Standard tenant requiring an explicit auditable reason whenever Windows or Linux uses software mode.
     pub const fn strict_standard() -> Self {
         Self {
             tier_policy: VaultTierPolicy::Standard,
@@ -72,7 +85,7 @@ impl VaultPolicyOptions {
         }
     }
 
-    /// High-value tenant requiring hardware keystore across all platforms.
+    /// High-value tenant requiring hardware keystore/TPM across all platforms.
     pub const fn high_value() -> Self {
         Self {
             tier_policy: VaultTierPolicy::HighValue,
@@ -98,6 +111,7 @@ pub struct ProtectionAssessment {
     pub required_kdf: KdfParams,
     pub tier_policy: VaultTierPolicy,
     pub windows_fallback_reason: Option<WindowsFallbackReason>,
+    pub linux_fallback_reason: Option<LinuxFallbackReason>,
 }
 
 /// Enforces `MIN_VAULT_PIN_LEN` when provisioning or changing a vault PIN (ADR-0104).
@@ -132,10 +146,16 @@ fn verify_software_memory(mem: Option<DeviceMemoryMib>) -> Result<(), DomainErro
 fn validate_fallback_consistency(
     platform: VaultPlatform,
     level: ProtectionLevel,
-    fallback: Option<WindowsFallbackReason>,
+    windows_fallback: Option<WindowsFallbackReason>,
+    linux_fallback: Option<LinuxFallbackReason>,
 ) -> Result<(), DomainError> {
-    if fallback.is_some()
+    if windows_fallback.is_some()
         && (platform != VaultPlatform::Windows || level != ProtectionLevel::Software)
+    {
+        return Err(DomainError::InconsistentProtectionReport);
+    }
+    if linux_fallback.is_some()
+        && (platform != VaultPlatform::Linux || level != ProtectionLevel::Software)
     {
         return Err(DomainError::InconsistentProtectionReport);
     }
@@ -158,6 +178,7 @@ fn evaluate_windows(
             required_kdf: KdfParams::hardware_tier(),
             tier_policy: options.tier_policy,
             windows_fallback_reason: None,
+            linux_fallback_reason: None,
         }),
         ProtectionLevel::Software => {
             if options.tier_policy == VaultTierPolicy::HighValue {
@@ -175,6 +196,48 @@ fn evaluate_windows(
                 required_kdf: KdfParams::software_tier(),
                 tier_policy: options.tier_policy,
                 windows_fallback_reason: fallback,
+                linux_fallback_reason: None,
+            })
+        }
+        _ => Err(DomainError::HardwareKeystoreRequired),
+    }
+}
+
+fn evaluate_linux(
+    level: ProtectionLevel,
+    passcode: DevicePasscodeStatus,
+    memory: Option<DeviceMemoryMib>,
+    fallback: Option<LinuxFallbackReason>,
+    options: VaultPolicyOptions,
+) -> Result<ProtectionAssessment, DomainError> {
+    match level {
+        ProtectionLevel::Hardware => Ok(ProtectionAssessment {
+            platform: VaultPlatform::Linux,
+            level,
+            passcode,
+            is_casual_protection: false,
+            required_kdf: KdfParams::hardware_tier(),
+            tier_policy: options.tier_policy,
+            windows_fallback_reason: None,
+            linux_fallback_reason: None,
+        }),
+        ProtectionLevel::Software => {
+            if options.tier_policy == VaultTierPolicy::HighValue {
+                return Err(DomainError::HardwareKeystoreRequired);
+            }
+            if options.require_auditable_fallback && fallback.is_none() {
+                return Err(DomainError::LinuxFallbackReasonRequired);
+            }
+            verify_software_memory(memory)?;
+            Ok(ProtectionAssessment {
+                platform: VaultPlatform::Linux,
+                level,
+                passcode,
+                is_casual_protection: true,
+                required_kdf: KdfParams::software_tier(),
+                tier_policy: options.tier_policy,
+                windows_fallback_reason: None,
+                linux_fallback_reason: fallback,
             })
         }
         _ => Err(DomainError::HardwareKeystoreRequired),
@@ -188,7 +251,7 @@ pub fn evaluate_device_protection(
     evaluate_device_protection_with_options(port, VaultPolicyOptions::default())
 }
 
-/// Evaluates device protection under explicit tenant tier and Windows fallback audit policy (ADR-0116).
+/// Evaluates device protection under explicit tenant tier and OS fallback audit policy (ADR-0116, ADR-0136).
 pub fn evaluate_device_protection_with_options(
     port: &impl DeviceSecurityPort,
     options: VaultPolicyOptions,
@@ -196,8 +259,9 @@ pub fn evaluate_device_protection_with_options(
     let platform = port.platform();
     let level = port.protection_level();
     let passcode = port.passcode_status();
-    let fallback = port.windows_fallback_reason();
-    validate_fallback_consistency(platform, level, fallback)?;
+    let windows_fallback = port.windows_fallback_reason();
+    let linux_fallback = port.linux_fallback_reason();
+    validate_fallback_consistency(platform, level, windows_fallback, linux_fallback)?;
 
     match platform {
         VaultPlatform::Android => match level {
@@ -209,6 +273,7 @@ pub fn evaluate_device_protection_with_options(
                 required_kdf: KdfParams::hardware_tier(),
                 tier_policy: options.tier_policy,
                 windows_fallback_reason: None,
+                linux_fallback_reason: None,
             }),
             _ => Err(DomainError::HardwareKeystoreRequired),
         },
@@ -222,14 +287,26 @@ pub fn evaluate_device_protection_with_options(
                     required_kdf: KdfParams::hardware_tier(),
                     tier_policy: options.tier_policy,
                     windows_fallback_reason: None,
+                    linux_fallback_reason: None,
                 })
             }
             ProtectionLevel::Hardware => Err(DomainError::DevicePasscodeRequired),
             _ => Err(DomainError::HardwareKeystoreRequired),
         },
-        VaultPlatform::Windows => {
-            evaluate_windows(level, passcode, port.memory_stats(), fallback, options)
-        }
+        VaultPlatform::Windows => evaluate_windows(
+            level,
+            passcode,
+            port.memory_stats(),
+            windows_fallback,
+            options,
+        ),
+        VaultPlatform::Linux => evaluate_linux(
+            level,
+            passcode,
+            port.memory_stats(),
+            linux_fallback,
+            options,
+        ),
     }
 }
 

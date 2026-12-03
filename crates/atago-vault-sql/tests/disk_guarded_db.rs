@@ -17,8 +17,8 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultPolicyOptions,
-    WindowsFallbackReason,
+    DeviceMemoryMib, DevicePasscodeStatus, LinuxFallbackReason, ProtectionLevel, VaultPlatform,
+    VaultPolicyOptions, WindowsFallbackReason,
 };
 use atago_vault_sql::guarded::GuardedDb;
 use atago_vault_sql::record::SignedRecordInput;
@@ -164,6 +164,7 @@ fn disk_vault_and_guarded_db_persist_report_record_events_and_wipe_on_five_wrong
     assert_eq!(report.passcode_status, "enabled");
     assert_eq!(report.tier_policy, "standard");
     assert_eq!(report.windows_fallback_reason, None);
+    assert_eq!(report.linux_fallback_reason, None);
 
     let body = sale_body_cbor(&actor_id, 15_000);
     let input = SignedRecordInput {
@@ -315,5 +316,119 @@ fn guarded_db_persists_auditable_windows_fallback_and_high_value_enforces_hardwa
     assert_eq!(
         report.windows_fallback_reason.as_deref(),
         Some("cng_platform_provider_unavailable")
+    );
+}
+
+#[test]
+fn guarded_db_persists_linux_casual_fallback_and_high_value_enforces_hardware() {
+    let dir = TempDir::new("linux_1b");
+    let pin_path = dir.0.join("pin_state.bin");
+    let blob_path = dir.0.join("vault_dek.blob");
+    let db_path = dir.0.join("local.sqlite");
+
+    let device_id = test_device_id();
+    let tenant_id = [TENANT_BYTE; 16];
+    let ctx = VaultContext {
+        device_id: device_id.as_bytes(),
+        tenant_id: &tenant_id,
+    };
+    let secret = FixedSecret([0x33; KDF_SECRET_LEN]);
+    let mut entropy = CounterEntropy(17);
+    let dek = [0xAA; VAULT_DEK_LEN];
+
+    struct StubLinuxFallback {
+        fallback: Option<LinuxFallbackReason>,
+    }
+    impl DeviceSecurityPort for StubLinuxFallback {
+        fn platform(&self) -> VaultPlatform {
+            VaultPlatform::Linux
+        }
+        fn protection_level(&self) -> ProtectionLevel {
+            ProtectionLevel::Software
+        }
+        fn passcode_status(&self) -> DevicePasscodeStatus {
+            DevicePasscodeStatus::Unknown
+        }
+        fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+            Some(DeviceMemoryMib {
+                total_mib: 4096,
+                available_mib: 1024,
+            })
+        }
+        fn linux_fallback_reason(&self) -> Option<LinuxFallbackReason> {
+            self.fallback
+        }
+    }
+
+    let linux_sw = StubLinuxFallback {
+        fallback: Some(LinuxFallbackReason::TpmAbsentOrDisabled),
+    };
+    let mut store = FilePinStateStore::open(pin_path, blob_path, StdIo);
+
+    assert_eq!(
+        provision_vault_with_options(
+            &mut store,
+            &dek,
+            b"654321",
+            &ctx,
+            &secret,
+            &linux_sw,
+            VaultPolicyOptions::high_value(),
+            &mut entropy,
+        ),
+        Err(DomainError::HardwareKeystoreRequired)
+    );
+
+    provision_vault_with_options(
+        &mut store,
+        &dek,
+        b"654321",
+        &ctx,
+        &secret,
+        &linux_sw,
+        VaultPolicyOptions::strict_standard(),
+        &mut entropy,
+    )
+    .expect("strict standard provision on linux");
+
+    let mut disk_vault = DiskVault::open(store, IDLE_LOCK_TIMEOUT_SECS).expect("open DiskVault");
+    let t0 = MonotonicMicros(3_000_000);
+    let (_outcome, assessment) = disk_vault
+        .unlock_with_options(
+            b"654321",
+            &ctx,
+            &secret,
+            &linux_sw,
+            VaultPolicyOptions::strict_standard(),
+            t0,
+        )
+        .expect("unlock linux vault");
+
+    let guarded = GuardedDb::open_with_dek_mldsa_policy(
+        &db_path,
+        &mut disk_vault,
+        device_id,
+        actor_signer(),
+        &assessment,
+        &mut entropy,
+        t0,
+    )
+    .expect("open GuardedDb");
+
+    let report = guarded
+        .protection_report()
+        .expect("query report")
+        .expect("report present");
+    assert_eq!(report.platform, "linux");
+    assert_eq!(report.level, "software");
+    assert_eq!(
+        report.casual_label.as_deref(),
+        Some(CASUAL_PROTECTION_LABEL_ID)
+    );
+    assert_eq!(report.tier_policy, "standard");
+    assert_eq!(report.windows_fallback_reason, None);
+    assert_eq!(
+        report.linux_fallback_reason.as_deref(),
+        Some("tpm_absent_or_disabled")
     );
 }

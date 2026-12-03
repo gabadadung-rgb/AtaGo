@@ -1,4 +1,4 @@
-//! Platform adapters (ADR-0068).
+//! Platform adapters (ADR-0068, ADR-0136).
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -12,12 +12,17 @@
 )]
 
 pub mod file_secret;
+pub mod linux_tpm;
 pub mod os_entropy;
 pub mod provision;
 pub mod secret_io;
 pub mod security;
 
 pub use file_secret::FileDeviceSecret;
+pub use linux_tpm::{
+    provision_linux_tpm_secret, DevTpmRm0Transport, LinuxTpmDeviceSecret, Tpm2Transport,
+    DEFAULT_TPM_RM_PATH,
+};
 pub use os_entropy::OsEntropy;
 pub use provision::provision_secret;
-pub use security::{parse_proc_meminfo_mib, StaticSecurityAdapter};
+pub use security::{parse_proc_meminfo_mib, LinuxSecurityAdapter, StaticSecurityAdapter};

@@ -106,6 +106,7 @@ fn map_cert_error(error: DomainError) -> RejectCode {
         | DomainError::RecoveryReversalTargetRejected
         | DomainError::RecoverySourceNotRecoverable
         | DomainError::WindowsFallbackReasonRequired
+        | DomainError::LinuxFallbackReasonRequired
         | DomainError::InconsistentProtectionReport
         | DomainError::InvalidPosPayload => FORBIDDEN,
     }

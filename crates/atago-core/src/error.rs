@@ -116,6 +116,8 @@ pub enum DomainError {
     RecoverySourceNotRecoverable,
     /// Windows software fallback requires an explicit auditable CNG/TPM fallback reason (ADR-0116).
     WindowsFallbackReasonRequired,
+    /// Linux software fallback requires an explicit auditable TPM 2.0 fallback reason (ADR-0136).
+    LinuxFallbackReasonRequired,
     /// Reported Windows fallback reason conflicts with platform or protection level (ADR-0116).
     InconsistentProtectionReport,
     /// POS module payload violates item, quantity, or reversal rules (ADR-0121).
@@ -317,6 +319,10 @@ impl fmt::Display for DomainError {
             Self::WindowsFallbackReasonRequired => write!(
                 f,
                 "Mode perangkat lunak pada Windows membutuhkan alasan fallback CNG/TPM yang tercatat agar dapat diaudit."
+            ),
+            Self::LinuxFallbackReasonRequired => write!(
+                f,
+                "Mode perangkat lunak pada Linux membutuhkan alasan fallback TPM 2.0 yang tercatat agar dapat diaudit."
             ),
             Self::InconsistentProtectionReport => write!(
                 f,

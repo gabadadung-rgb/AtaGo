@@ -107,6 +107,7 @@ impl<I: StoreIo> DiskVault<I> {
             || meta.level != assessment.level
             || meta.tier_policy != assessment.tier_policy
             || meta.windows_fallback_reason != assessment.windows_fallback_reason
+            || meta.linux_fallback_reason != assessment.linux_fallback_reason
         {
             return Err(DomainError::ProtectionDowngradeRejected);
         }

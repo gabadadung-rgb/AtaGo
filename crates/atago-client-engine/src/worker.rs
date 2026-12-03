@@ -222,6 +222,7 @@ where
                 let _ = event_tx.send(evt);
             }
             let _ = event_tx.send(EngineEvent::CommandFailed {
+                session_epoch: core.view_state().session_epoch,
                 command_name: cmd_name,
                 message: err.to_string(),
             });
@@ -255,6 +256,7 @@ where
         Err(err) => {
             let _ = state_tx.send(core.view_state());
             let _ = event_tx.send(EngineEvent::CommandFailed {
+                session_epoch: core.view_state().session_epoch,
                 command_name: "sync_now",
                 message: err.to_string(),
             });
@@ -454,6 +456,7 @@ where
                                     let _ = event_tx.send(e);
                                 }
                                 let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    session_epoch: core.view_state().session_epoch,
                                     command_name: cmd,
                                     message: err.to_string(),
                                 });
@@ -494,6 +497,7 @@ const fn intent_label(intent: &Intent) -> &'static str {
         Intent::RemoveCartItem { .. } => "remove_cart_item",
         Intent::ClearCart => "clear_cart",
         Intent::CheckoutSale { .. } => "checkout_sale",
+        Intent::CheckoutSaleWithHooks { .. } => "checkout_sale_with_hooks",
         Intent::VoidSale { .. } => "void_sale",
         Intent::SyncNow => "sync_now",
         Intent::ResignRecoveryEvent { .. } => "resign_recovery_event",

@@ -22,10 +22,38 @@ use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
 use crate::receipt::ReceiptViewState;
 use crate::spki_tls::SpkiPinSet;
 
+/// Maximum allowed forward wall-clock jump relative to active monotonic server anchor (`5 minutes`).
+pub const MAX_LOCAL_FORWARD_JUMP_US: i64 = 300_000_000;
+
 /// Injectable monotonic & wall clock port (`no hidden clock` in core logic/tests).
 pub trait TimeSource: Send + Sync + 'static {
     fn now_monotonic_micros(&self) -> u64;
     fn now_unix_micros(&self) -> i64;
+}
+
+/// Monotonic server anchor captured during session unlock or Jalur A/B sync (`lan-p2p-bounded-hlc-contract.md` §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionServerAnchor {
+    pub last_server_now_us: i64,
+    pub monotonic_at_sync_us: u64,
+}
+
+impl SessionServerAnchor {
+    pub fn trusted_anchor_us(&self, now_monotonic_us: u64) -> Option<i64> {
+        let elapsed_us = now_monotonic_us.checked_sub(self.monotonic_at_sync_us)?;
+        let elapsed_i64 = i64::try_from(elapsed_us).ok()?;
+        self.last_server_now_us.checked_add(elapsed_i64)
+    }
+
+    pub fn exceeds_forward_jump(&self, physical_now_us: i64, now_monotonic_us: u64) -> bool {
+        let Some(anchor_us) = self.trusted_anchor_us(now_monotonic_us) else {
+            return false;
+        };
+        let Some(limit_us) = anchor_us.checked_add(MAX_LOCAL_FORWARD_JUMP_US) else {
+            return false;
+        };
+        physical_now_us > limit_us
+    }
 }
 
 /// Real OS monotonic (`Instant`) + Unix wall clock (`SystemTime`).
@@ -198,10 +226,57 @@ pub enum VaultUiStatus {
     WipedLocked,
 }
 
+/// Multi-industry capability flags rendered by thin UIs (`multi-industry-kernel-and-sembako-contract.md` §2.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnabledCapabilities {
+    pub uom_packaging: bool,
+    pub fractional_scale_qty: bool,
+    pub wholesale_price_tiers: bool,
+    pub split_and_credit_payments: bool,
+    pub returnable_containers: bool,
+}
+
+/// Input quantity rule per UoM (`WholeUnitOnly` for DUS/RCG/BKS vs `FractionalScaled` for KG/LTR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QtyInputRule {
+    WholeUnitOnly,
+    FractionalScaled { min_step_scaled: u64 },
+}
+
+/// Wholesale price tier metadata (`i64` minor units, zero floats).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceTierView {
+    pub tier_code: String,
+    pub min_qty_scaled: u64,
+    pub unit_price_minor: i64,
+}
+
+/// Returnable container policy hook (LPG / gallon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerPolicyView {
+    pub container_item_id: ItemId,
+    pub deposit_minor: i64,
+    pub allow_loan: bool,
+}
+
+/// Sellable unit-of-measure option for a catalog item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UomOptionView {
+    pub uom_code: String,
+    pub barcode: Option<String>,
+    pub base_units_per_unit_scaled: u64,
+    pub qty_rule: QtyInputRule,
+    pub unit_price_minor: i64,
+    pub price_tiers: Vec<PriceTierView>,
+    pub auto_unpack_from_parent: bool,
+    pub container_policy: Option<ContainerPolicyView>,
+}
+
 /// Cashier-safe item view row (strictly omits `cost_price_minor`, `margin_minor`, and `payout_minor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogItemView {
     pub item_id: ItemId,
+    pub base_uom_code: String,
     pub sku: Option<String>,
     pub item_name: Option<String>,
     pub selling_price_minor: i64,
@@ -209,6 +284,29 @@ pub struct CatalogItemView {
     pub available_stock_scaled: i64,
     pub oversell_flag: bool,
     pub is_active: bool,
+    pub uom_options: Vec<UomOptionView>,
+}
+
+/// Customer credit standing (`Active`, `OverdueWarning`, `Blocked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomerCreditStatus {
+    Active,
+    OverdueWarning,
+    Blocked,
+}
+
+/// Cashier-safe customer credit & container loan summary (`multi-industry-kernel-and-sembako-contract.md` §2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomerSummaryView {
+    pub customer_id: [u8; 16],
+    pub display_name: String,
+    pub price_tier_code: String,
+    pub credit_limit_minor: i64,
+    pub active_ar_minor: i64,
+    pub overdue_ar_minor: i64,
+    pub available_credit_minor: i64,
+    pub credit_status: CustomerCreditStatus,
+    pub active_container_loans: u64,
 }
 
 /// One computed cart line item (`i64` minor units & `QTY_SCALE = 10_000`, zero floats).
@@ -216,6 +314,7 @@ pub struct CatalogItemView {
 pub struct CartLineView {
     pub item_id: ItemId,
     pub sku: Option<String>,
+    pub uom_code: String,
     pub item_name: String,
     pub qty_scaled: u64,
     pub unit_price_minor: i64,
@@ -261,9 +360,47 @@ pub struct SyncReport {
     pub reconcile: ReconcileReport,
 }
 
+/// Payment leg kind aligned with `multi-industry-kernel-and-sembako-contract.md` §4.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentMethodKind {
+    Cash,
+    BankQris,
+    BankTransfer,
+    ArCredit,
+}
+
+/// Single payment leg (`amount_minor > 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaymentLegInput {
+    pub method: PaymentMethodKind,
+    pub amount_minor: i64,
+}
+
+/// Step-up authorization reason code (`multi-industry-kernel-and-sembako-contract.md` §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpReason {
+    DiscountOverThreshold,
+    RoundingOverThreshold,
+    CreditLimitExceeded,
+    OverdueAccountOverride,
+    NegativeStockOverride,
+    ContainerLoanOverThreshold,
+    StockAdjustmentOverThreshold,
+}
+
+/// Explicit step-up metadata bound into `body.ext.step_up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepUpMetadata {
+    pub reason: StepUpReason,
+    pub threshold_value: i64,
+    pub observed_value: i64,
+}
+
 /// Full deterministic view snapshot rendered by thin UIs (`Kotlin`, `Swift`, `Slint/Iced`, `TS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppViewState {
+    pub session_epoch: u64,
+    pub capabilities: EnabledCapabilities,
     pub vault_status: VaultUiStatus,
     pub lock_reason: Option<SessionLockReason>,
     pub protection_level: Option<ProtectionLevel>,
@@ -271,8 +408,10 @@ pub struct AppViewState {
     pub active_actor_id: Option<ActorId>,
     pub store_name: String,
     pub device_id: DeviceId,
+    pub server_anchor: Option<SessionServerAnchor>,
     pub catalog: Vec<CatalogItemView>,
     pub cart: CartViewState,
+    pub selected_customer: Option<CustomerSummaryView>,
     pub last_receipt: Option<ReceiptViewState>,
     pub outbox: OutboxSummaryView,
     pub last_sync_error: Option<String>,
@@ -321,6 +460,15 @@ pub enum Intent {
     ClearCart,
     CheckoutSale {
         cash_received_minor: Option<i64>,
+    },
+    CheckoutSaleWithHooks {
+        client_intent_id: [u8; 16],
+        cash_received_minor: Option<i64>,
+        payment_legs: Vec<PaymentLegInput>,
+        rounding_minor: i64,
+        manual_discount_minor: i64,
+        customer_id: Option<[u8; 16]>,
+        step_up: Option<(StepUpApproverCredentials, StepUpMetadata)>,
     },
     VoidSale {
         parent_event_id: EventId,
@@ -376,6 +524,12 @@ impl fmt::Debug for Intent {
                 .finish(),
             Self::ClearCart => write!(f, "ClearCart"),
             Self::CheckoutSale { .. } => write!(f, "CheckoutSale(..)"),
+            Self::CheckoutSaleWithHooks {
+                client_intent_id, ..
+            } => f
+                .debug_struct("CheckoutSaleWithHooks")
+                .field("client_intent_id", client_intent_id)
+                .finish(),
             Self::VoidSale {
                 parent_event_id, ..
             } => f
@@ -401,7 +555,10 @@ impl fmt::Debug for Intent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     StateUpdated(AppViewState),
-    ReceiptIssued(ReceiptViewState),
+    ReceiptIssued {
+        session_epoch: u64,
+        receipt: ReceiptViewState,
+    },
     SessionLocked {
         reason: SessionLockReason,
         state: AppViewState,
@@ -411,6 +568,7 @@ pub enum EngineEvent {
         state: AppViewState,
     },
     CommandFailed {
+        session_epoch: u64,
         command_name: &'static str,
         message: String,
     },

@@ -48,11 +48,12 @@ ALLOWED_EXPRESSIONS = {
     "MIT OR Apache-2.0 OR BSD-1-Clause",
     "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
     "MIT/Apache-2.0",
+    "MPL-2.0",
     "Unlicense OR MIT",
     "Zlib",
     "Zlib OR Apache-2.0 OR MIT",
 }
-LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql", "atago-admit", "atago-server", "atago-sim", "atago-projector", "atago-auditor", "atago-client-engine"}
+LOCAL_UNLICENSED = {"atago-core", "atago-vault-store", "atago-vault-platform", "atago-vault-sql", "atago-admit", "atago-server", "atago-sim", "atago-projector", "atago-auditor", "atago-client-engine", "atago-ffi"}
 
 try:
     packages = json.load(sys.stdin)["packages"]

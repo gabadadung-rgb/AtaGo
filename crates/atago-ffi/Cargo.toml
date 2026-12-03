@@ -1,0 +1,16 @@
+[package]
+name = "atago-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Thin UniFFI boundary crate over atago-client-engine for Android/iOS (ADR-0138)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "atago_ffi"
+
+[dependencies]
+atago-client-engine = { path = "../atago-client-engine", version = "0.1.0" }
+atago-core = { path = "../atago-core", version = "0.1.0" }
+uniffi = { version = "0.33.0", default-features = false }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

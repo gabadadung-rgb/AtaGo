@@ -25,6 +25,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install C++ toolchain for libfuzzer-sys check
+        run: sudo apt-get update && sudo apt-get install -y g++
       - name: Check executable script modes & secrets
         run: |
           ./scripts/check_exec_modes.sh

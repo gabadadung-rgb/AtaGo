@@ -74,7 +74,7 @@ fn keys() -> &'static Keys {
             SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0x12u8; ED25519_SEED_LEN]));
         let dev_ml =
             SoftwareMldsa65DeviceSigner::new(device_id, Zeroizing::new([0x34u8; MLDSA65_SEED_LEN]))
-                .unwrap_or_else(|_| core::process::abort());
+                .unwrap_or_else(|_| std::process::abort());
         let actor_signer =
             SoftwareEd25519ActorSigner::new(actor_id, Zeroizing::new([0x56u8; ED25519_SEED_LEN]));
         let owner_signer =
@@ -108,7 +108,8 @@ fn run_raw_mode(data: &[u8]) {
     let prev = take_slice(&mut cur, HASH_LEN);
     let sig_ed = take_slice(&mut cur, ED25519_SIG_LEN);
     let sig_actor = take_slice(&mut cur, ED25519_SIG_LEN);
-    let sig_ml = take_slice(&mut cur, MLDSA65_SIG_LEN.min(cur.len()));
+    let ml_len = MLDSA65_SIG_LEN.min(cur.len());
+    let sig_ml = take_slice(&mut cur, ml_len);
     let cert_bytes = take_slice(&mut cur, 128);
     let payload = cur;
 

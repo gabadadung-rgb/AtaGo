@@ -84,7 +84,7 @@ fn fixture_keys() -> &'static FixtureKeys {
             SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0xA1u8; ED25519_SEED_LEN]));
         let dev_ml =
             SoftwareMldsa65DeviceSigner::new(device_id, Zeroizing::new([0xB2u8; MLDSA65_SEED_LEN]))
-                .unwrap_or_else(|_| core::process::abort());
+                .unwrap_or_else(|_| std::process::abort());
         let actor_signer =
             SoftwareEd25519ActorSigner::new(actor_id, Zeroizing::new([0xC3u8; ED25519_SEED_LEN]));
         let approver_signer = SoftwareEd25519ActorSigner::new(

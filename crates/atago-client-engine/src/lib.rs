@@ -34,9 +34,12 @@ pub use crate::error::ClientEngineError;
 pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
 pub use crate::types::{
-    ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView, EngineEvent,
-    EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView, ProvisionVaultRequest,
-    RecoverableEventView, SessionLockReason, StepUpApproverCredentials, SyncReport,
-    SystemTimeSource, TimeSource, UnlockVaultRequest, VaultUiStatus,
+    ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView,
+    ContainerPolicyView, CustomerCreditStatus, CustomerSummaryView, EnabledCapabilities,
+    EngineEvent, EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView, PaymentLegInput,
+    PaymentMethodKind, PriceTierView, ProvisionVaultRequest, QtyInputRule, RecoverableEventView,
+    SessionLockReason, SessionServerAnchor, StepUpApproverCredentials, StepUpMetadata,
+    StepUpReason, SyncReport, SystemTimeSource, TimeSource, UnlockVaultRequest, UomOptionView,
+    VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
 };
 pub use crate::worker::ClientEngineHandle;

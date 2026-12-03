@@ -50,9 +50,9 @@ use crate::receipt::{
     build_receipt_view, BuildReceiptInput, ReceiptKind, ReceiptLineView, ReceiptViewState,
 };
 use crate::types::{
-    AppViewState, CartLineView, CartViewState, CatalogItemView, EngineEvent, EngineRuntimeConfig,
-    Intent, OutboxSummaryView, RecoverableEventView, SessionLockReason, SyncReport, TimeSource,
-    VaultUiStatus,
+    AppViewState, CartLineView, CartViewState, CatalogItemView, EnabledCapabilities, EngineEvent,
+    EngineRuntimeConfig, Intent, OutboxSummaryView, RecoverableEventView, SessionLockReason,
+    SyncReport, TimeSource, VaultUiStatus,
 };
 use crate::wire_client::{ClientIngestOutcome, JalurASyncClient};
 
@@ -325,6 +325,28 @@ where
             Intent::CheckoutSale {
                 cash_received_minor,
             } => self.handle_checkout_sale(cash_received_minor, events),
+            Intent::CheckoutSaleWithHooks {
+                cash_received_minor,
+                payment_legs,
+                rounding_minor,
+                manual_discount_minor,
+                customer_id,
+                step_up,
+                ..
+            } => {
+                if !payment_legs.is_empty()
+                    || rounding_minor != 0
+                    || manual_discount_minor != 0
+                    || customer_id.is_some()
+                    || step_up.is_some()
+                {
+                    return Err(ClientEngineError::InvalidConfig(
+                        "Extension hooks Multi-Payment/Credit/Discount aktif di Fase 12B"
+                            .to_owned(),
+                    ));
+                }
+                self.handle_checkout_sale(cash_received_minor, events)
+            }
             Intent::VoidSale {
                 parent_event_id,
                 approver,
@@ -847,7 +869,10 @@ where
             change_minor,
         });
         self.last_receipt = Some(receipt.clone());
-        events.push(EngineEvent::ReceiptIssued(receipt));
+        events.push(EngineEvent::ReceiptIssued {
+            session_epoch: self.session_epoch,
+            receipt,
+        });
         self.touch_unlocked(now)
     }
 
@@ -904,7 +929,10 @@ where
             item_names: &item_names,
         })?;
         self.last_receipt = Some(receipt.clone());
-        events.push(EngineEvent::ReceiptIssued(receipt));
+        events.push(EngineEvent::ReceiptIssued {
+            session_epoch: self.session_epoch,
+            receipt,
+        });
         self.touch_unlocked(now)
     }
 
@@ -1254,6 +1282,8 @@ where
             )
         };
         AppViewState {
+            session_epoch: self.session_epoch,
+            capabilities: EnabledCapabilities::default(),
             vault_status,
             lock_reason: self.last_lock_reason,
             protection_level: self.session_meta.as_ref().map(|m| m.protection_level),
@@ -1264,8 +1294,10 @@ where
             active_actor_id: self.session_meta.as_ref().map(|m| m.actor_id),
             store_name: self.config.store_name.clone(),
             device_id: self.config.device_id,
+            server_anchor: None,
             catalog,
             cart,
+            selected_customer: None,
             last_receipt: (vault_status == VaultUiStatus::Unlocked)
                 .then(|| self.last_receipt.clone())
                 .flatten(),
@@ -1302,6 +1334,7 @@ where
                 .unwrap_or(i64::MAX);
             catalog.push(CatalogItemView {
                 item_id: row.item_id,
+                base_uom_code: "PCS".to_owned(),
                 sku: row.sku,
                 item_name: row.item_name,
                 selling_price_minor: price,
@@ -1309,6 +1342,7 @@ where
                 available_stock_scaled: row.stock_qty_scaled.saturating_sub(reserved),
                 oversell_flag: row.oversell_flag,
                 is_active: row.is_active,
+                uom_options: Vec::new(),
             });
         }
         catalog
@@ -1421,6 +1455,7 @@ fn build_single_cart_line(
     Ok(CartLineView {
         item_id,
         sku: row.sku.clone(),
+        uom_code: "PCS".to_owned(),
         item_name: row
             .item_name
             .clone()

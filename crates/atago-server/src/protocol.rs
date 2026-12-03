@@ -1,7 +1,12 @@
 //! Jalur A request/reply types and fixed-field boundary validators (SAD 7.1, ADR-0112).
 
+use std::collections::BTreeSet;
+
+use atago_core::catalog_lww::EVENT_TYPE_CATALOG_PRICE_UPDATE;
 use atago_core::constants::{ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN};
 use atago_core::decision::RejectCode;
+use atago_core::payload_shape::decode_payload;
+use atago_core::pos_m1::EVENT_TYPE_SALE_REVERSAL;
 
 use crate::api_error::ServerError;
 
@@ -161,4 +166,106 @@ pub fn validate_submission(item: &InboxEventSubmission) -> Result<(), ServerErro
         return Err(ServerError::UnpairedApproverFields);
     }
     Ok(())
+}
+
+/// Default Jalur A event types permitted to carry step-up approver fields (ADR-0023, ADR-0135).
+pub fn default_step_up_types() -> BTreeSet<String> {
+    BTreeSet::from([
+        EVENT_TYPE_SALE_REVERSAL.to_owned(),
+        EVENT_TYPE_CATALOG_PRICE_UPDATE.to_owned(),
+    ])
+}
+
+/// Validates structural lengths and enforces ADR-0023 Option A approver-field gating.
+///
+/// Only decodes `item.payload` when `approver_actor_id` is supplied so plain non-approver
+/// events missing approver on step-up types still reach `admit()` (`STEP_UP_REQUIRED`).
+pub fn validate_submission_step_up(
+    item: &InboxEventSubmission,
+    step_up_types: &BTreeSet<String>,
+) -> Result<(), ServerError> {
+    validate_submission(item)?;
+    if item.approver_actor_id.is_some() {
+        let (_, view) =
+            decode_payload(&item.payload).map_err(|_| ServerError::MalformedWirePayload)?;
+        if !step_up_types.contains(view.event_type) {
+            return Err(ServerError::UnexpectedApproverFields);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atago_core::constants::MLDSA65_SIG_LEN;
+    use atago_core::ids::ActorId;
+    use atago_core::payload::encode_validated_payload;
+
+    fn sample_submission(payload: Vec<u8>, with_approver: bool) -> InboxEventSubmission {
+        InboxEventSubmission {
+            event_id: [0x11; UUID_LEN],
+            device_id: [0x22; UUID_LEN],
+            device_prev_hash: [0x33; HASH_LEN],
+            occurred_at_us: 1_760_000_000_000_000,
+            payload,
+            sig_ed25519: [0x44; ED25519_SIG_LEN],
+            sig_mldsa65: vec![0x55; MLDSA65_SIG_LEN],
+            sig_actor_ed25519: [0x66; ED25519_SIG_LEN],
+            approver_actor_id: if with_approver {
+                Some([0x77; UUID_LEN])
+            } else {
+                None
+            },
+            sig_approver_ed25519: if with_approver {
+                Some([0x88; ED25519_SIG_LEN])
+            } else {
+                None
+            },
+        }
+    }
+
+    fn encoded_payload(event_type: &str) -> Result<Vec<u8>, ServerError> {
+        let actor = ActorId::from_bytes([0x99; UUID_LEN]);
+        let body = atago_core::cbor::encode(&atago_core::cbor::CborValue::Map(vec![(
+            "actor_id",
+            atago_core::cbor::CborValue::Bytes(actor.as_bytes()),
+        )]))
+        .map_err(|_| ServerError::MalformedWirePayload)?;
+        encode_validated_payload(1, event_type, &body, &actor)
+            .map_err(|_| ServerError::MalformedWirePayload)
+    }
+
+    #[test]
+    fn option_a_rejects_unexpected_approver_and_allows_step_up_types() -> Result<(), ServerError> {
+        let types = default_step_up_types();
+        let upsert_with_approver = sample_submission(encoded_payload("catalog_item_upsert")?, true);
+        assert_eq!(
+            validate_submission_step_up(&upsert_with_approver, &types),
+            Err(ServerError::UnexpectedApproverFields)
+        );
+
+        let bad_cbor_with_approver = sample_submission(vec![0xff, 0x00], true);
+        assert_eq!(
+            validate_submission_step_up(&bad_cbor_with_approver, &types),
+            Err(ServerError::MalformedWirePayload)
+        );
+
+        let price_with_approver =
+            sample_submission(encoded_payload(EVENT_TYPE_CATALOG_PRICE_UPDATE)?, true);
+        assert_eq!(
+            validate_submission_step_up(&price_with_approver, &types),
+            Ok(())
+        );
+
+        let rev_with_approver = sample_submission(encoded_payload(EVENT_TYPE_SALE_REVERSAL)?, true);
+        assert_eq!(
+            validate_submission_step_up(&rev_with_approver, &types),
+            Ok(())
+        );
+
+        let plain_dummy = sample_submission(vec![0x01, 0x02], false);
+        assert_eq!(validate_submission_step_up(&plain_dummy, &types), Ok(()));
+        Ok(())
+    }
 }

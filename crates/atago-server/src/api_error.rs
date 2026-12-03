@@ -13,6 +13,7 @@ pub enum ServerError {
     BatchTooLarge { count: usize, max: usize },
     InvalidFieldLength { field: &'static str },
     UnpairedApproverFields,
+    UnexpectedApproverFields,
     DeviceSessionMismatch,
     SessionNotActive,
     SessionTenantMismatch,
@@ -40,6 +41,7 @@ pub enum ServerError {
     ResourceNotFound,
     DomainRuleRejected,
     InvalidQuarantineRelease,
+    InvalidQuarantineDismiss,
     InvalidWebAuthnCredential,
     InvalidFido2Assertion,
     WebVirtualTerminalDisabled,
@@ -55,6 +57,7 @@ impl ServerError {
             Self::BatchTooLarge { .. } => "BATCH_TOO_LARGE",
             Self::InvalidFieldLength { .. } => "INVALID_FIELD_LENGTH",
             Self::UnpairedApproverFields => "UNPAIRED_APPROVER_FIELDS",
+            Self::UnexpectedApproverFields => "UNEXPECTED_APPROVER_FIELDS",
             Self::DeviceSessionMismatch => "DEVICE_SESSION_MISMATCH",
             Self::SessionNotActive => "SESSION_NOT_ACTIVE",
             Self::SessionTenantMismatch => "SESSION_TENANT_MISMATCH",
@@ -82,6 +85,7 @@ impl ServerError {
             Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
             Self::DomainRuleRejected => "DOMAIN_RULE_REJECTED",
             Self::InvalidQuarantineRelease => "INVALID_QUARANTINE_RELEASE",
+            Self::InvalidQuarantineDismiss => "INVALID_QUARANTINE_DISMISS",
             Self::InvalidWebAuthnCredential => "INVALID_WEBAUTHN_CREDENTIAL",
             Self::InvalidFido2Assertion => "INVALID_FIDO2_ASSERTION",
             Self::WebVirtualTerminalDisabled => "WEB_VIRTUAL_TERMINAL_DISABLED",
@@ -97,6 +101,7 @@ impl ServerError {
             | Self::BatchTooLarge { .. }
             | Self::InvalidFieldLength { .. }
             | Self::UnpairedApproverFields
+            | Self::UnexpectedApproverFields
             | Self::InvalidCompression
             | Self::MalformedWirePayload
             | Self::InvalidSessionHeaders => StatusCode::BAD_REQUEST,
@@ -119,6 +124,7 @@ impl ServerError {
             | Self::InvalidCapabilityCertificate
             | Self::DomainRuleRejected
             | Self::InvalidQuarantineRelease
+            | Self::InvalidQuarantineDismiss
             | Self::InvalidWebAuthnCredential
             | Self::InvalidFido2Assertion => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DatabaseUnavailable
@@ -147,6 +153,10 @@ impl fmt::Display for ServerError {
             Self::UnpairedApproverFields => write!(
                 f,
                 "Identitas dan tanda tangan approver harus dikirim berpasangan atau keduanya kosong."
+            ),
+            Self::UnexpectedApproverFields => write!(
+                f,
+                "Kolom persetujuan approver hanya diperbolehkan untuk jenis event yang memerlukan otorisasi berjenjang."
             ),
             Self::DeviceSessionMismatch => write!(
                 f,
@@ -222,6 +232,7 @@ impl fmt::Display for ServerError {
             | Self::ResourceNotFound
             | Self::DomainRuleRejected
             | Self::InvalidQuarantineRelease
+            | Self::InvalidQuarantineDismiss
             | Self::InvalidWebAuthnCredential
             | Self::InvalidFido2Assertion
             | Self::WebVirtualTerminalDisabled
@@ -326,6 +337,10 @@ fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Resul
         ServerError::InvalidQuarantineRelease => write!(
             f,
             "Perintah rilis karantina, waktu terbit, sertifikat kapabilitas, atau tanda tangan tidak sah."
+        ),
+        ServerError::InvalidQuarantineDismiss => write!(
+            f,
+            "Perintah penolakan karantina, alasan, waktu terbit, sertifikat kapabilitas, atau tanda tangan tidak sah."
         ),
         ServerError::InvalidWebAuthnCredential => write!(
             f,

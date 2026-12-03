@@ -1,5 +1,5 @@
-//! AtaGO POS M-1 PN-Counter stock reducer and PostgreSQL projection worker
-//! (SAD 3.1, 7.5; ADR-0120, ADR-0121).
+//! AtaGO POS M-1 PN-Counter stock reducer, LWW catalog/cost reducer, general reversal verifier,
+//! and PostgreSQL projection worker (SAD 3.1, 7.5; ADR-0120, ADR-0121, ADR-0134, ADR-0135).
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -16,5 +16,6 @@
 pub mod checkpoint;
 pub mod cli;
 pub mod error;
+pub mod lww_projector;
 pub mod pncounter;
 pub mod worker;

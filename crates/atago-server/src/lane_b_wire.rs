@@ -6,12 +6,13 @@ use atago_core::constants::{ED25519_SIG_LEN, UUID_LEN};
 use crate::api_error::ServerError;
 use crate::lane_b_protocol::{
     build_enroll_actor_request, build_enroll_device_request, build_issue_cert_request,
-    build_quarantine_release_request, EnrollActorReply, EnrollActorRequest, EnrollDeviceReply,
-    EnrollDeviceRequest, IssueCapCertReply, IssueCapCertRequest, LaneBChallengeReply,
-    LaneBChallengeRequest, LaneBLoginReply, LaneBLoginRequest, LaneBRevokeSessionReply,
-    QuarantineReleaseItemReply, QuarantineReleaseReply, QuarantineReleaseRequest, RevokeActorReply,
-    RevokeActorRequest, RevokeCapCertReply, RevokeCapCertRequest, RevokeDeviceReply,
-    RevokeDeviceRequest,
+    build_quarantine_dismiss_request, build_quarantine_release_request, EnrollActorReply,
+    EnrollActorRequest, EnrollDeviceReply, EnrollDeviceRequest, IssueCapCertReply,
+    IssueCapCertRequest, LaneBChallengeReply, LaneBChallengeRequest, LaneBLoginReply,
+    LaneBLoginRequest, LaneBRevokeSessionReply, QuarantineDismissItemReply, QuarantineDismissReply,
+    QuarantineDismissRequest, QuarantineReleaseItemReply, QuarantineReleaseReply,
+    QuarantineReleaseRequest, RevokeActorReply, RevokeActorRequest, RevokeCapCertReply,
+    RevokeCapCertRequest, RevokeDeviceReply, RevokeDeviceRequest,
 };
 use crate::wire_cbor::{KEY_SERVER_NOW_MICROS, WIRE_SCHEMA_V1};
 
@@ -48,6 +49,8 @@ const KEY_ITEMS: &str = "items";
 const KEY_ORD: &str = "ord";
 const KEY_EVENT_ID: &str = "event_id";
 const KEY_REJECT_CODE: &str = "reject_code";
+const KEY_DISMISS_ID: &str = "dismiss_id";
+const KEY_REASON: &str = "reason";
 
 type MapEntries<'a> = &'a [(&'a str, CborValue<'a>)];
 
@@ -103,6 +106,13 @@ fn require_sig64(
     let raw = require_bytes(entries, key)?;
     <[u8; ED25519_SIG_LEN]>::try_from(raw)
         .map_err(|_| ServerError::InvalidFieldLength { field: key })
+}
+
+fn require_text<'a>(entries: MapEntries<'a>, key: &str) -> Result<&'a str, ServerError> {
+    match lookup(entries, key) {
+        Some(CborValue::Text(raw)) => Ok(raw),
+        _ => Err(ServerError::MalformedWirePayload),
+    }
 }
 
 fn require_i64_uint(entries: MapEntries<'_>, key: &str) -> Result<i64, ServerError> {
@@ -490,4 +500,74 @@ pub fn encode_quarantine_release_reply(
     }
     let root = CborValue::Map(root_entries);
     encode(&root).map_err(|_| ServerError::InternalServerError)
+}
+
+/// Decodes `POST /v1/b/quarantine/dismiss` CBOR body (ADR-0135).
+pub fn decode_quarantine_dismiss_request(
+    bytes: &[u8],
+) -> Result<QuarantineDismissRequest, ServerError> {
+    let root = decode_deterministic(bytes).map_err(|_| ServerError::MalformedWirePayload)?;
+    let entries = expect_root_map(
+        &root,
+        &[
+            KEY_SCHEMA,
+            KEY_DISMISS_ID,
+            KEY_ACTOR_ID,
+            KEY_ISSUED_AT_US,
+            KEY_REASON,
+            KEY_EVENT_IDS,
+            KEY_OWNER_SIG_ED25519,
+        ],
+    )?;
+    build_quarantine_dismiss_request(
+        require_bytes(entries, KEY_DISMISS_ID)?,
+        require_bytes(entries, KEY_ACTOR_ID)?,
+        require_i64_uint(entries, KEY_ISSUED_AT_US)?,
+        require_text(entries, KEY_REASON)?,
+        require_bytes(entries, KEY_EVENT_IDS)?,
+        require_bytes(entries, KEY_OWNER_SIG_ED25519)?,
+    )
+}
+
+fn encode_dismiss_item_maps<'a>(
+    items: &'a [QuarantineDismissItemReply],
+) -> Result<Vec<Vec<(&'a str, CborValue<'a>)>>, ServerError> {
+    let mut item_maps = Vec::with_capacity(items.len());
+    for item in items {
+        let ord = u64::try_from(item.ord).map_err(|_| ServerError::InvalidDatabaseValue)?;
+        item_maps.push(vec![
+            (KEY_ORD, CborValue::Uint(ord)),
+            (KEY_EVENT_ID, CborValue::Bytes(&item.event_id)),
+            (KEY_STATUS, CborValue::Text(&item.status)),
+        ]);
+    }
+    Ok(item_maps)
+}
+
+/// Encodes `QuarantineDismissReply` as deterministic CBOR (ADR-0135).
+pub fn encode_quarantine_dismiss_reply(
+    reply: &QuarantineDismissReply,
+) -> Result<Vec<u8>, ServerError> {
+    let item_maps = encode_dismiss_item_maps(&reply.items)?;
+    let mut root_entries = vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (KEY_TENANT_ID, CborValue::Bytes(&reply.tenant_id)),
+        (KEY_DISMISS_ID, CborValue::Bytes(&reply.dismiss_id)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&reply.actor_id)),
+        (KEY_REASON, CborValue::Text(&reply.reason)),
+        (KEY_STATUS, CborValue::Text(&reply.status)),
+        (
+            KEY_ENQUEUED_AT_US,
+            CborValue::Uint(u64_time(reply.enqueued_at_us)?),
+        ),
+        (KEY_ITEMS, CborValue::MapList(item_maps)),
+        (
+            KEY_SERVER_NOW_MICROS,
+            CborValue::Uint(u64_time(reply.server_now_micros)?),
+        ),
+    ];
+    if let Some(auth_err) = reply.auth_error.as_deref() {
+        root_entries.push((KEY_AUTH_ERROR, CborValue::Text(auth_err)));
+    }
+    encode(&CborValue::Map(root_entries)).map_err(|_| ServerError::InternalServerError)
 }

@@ -130,7 +130,14 @@ print(f"SIG_REL_RB_T2={sign_seal('ADMIT_LEDGER', t2, d1, e_quar_rb, h_pend_rel, 
 PY
 )
 [[ -n "${VEC_ENV}" ]] || { echo "GAGAL: pembangkit vektor Python tidak menghasilkan output" >&2; exit 1; }
-eval "${VEC_ENV}"
+while IFS='=' read -r k v; do
+  [[ -n "$k" ]] || continue
+  if ! [[ "$k" =~ ^[A-Z0-9_]+$ && "$v" =~ ^[0-9a-fA-F]+$ ]]; then
+    echo "GAGAL: keluaran pembangkit vektor tidak valid ($k)" >&2
+    exit 1
+  fi
+  printf -v "$k" '%s' "$v"
+done <<< "${VEC_ENV}"
 [[ -n "${SEAL_PUB:-}" ]] || { echo "GAGAL: SEAL_PUB kosong setelah pembangkit vektor" >&2; exit 1; }
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres -f db/bootstrap_roles.sql >/dev/null
@@ -176,17 +183,21 @@ SQL
 
 run_expect_fail() {
   local desc=$1 expected_code=$2 expected_msg=$3 sql=$4
+  if [[ -z "$expected_code" || -z "$expected_msg" || -z "$sql" ]]; then
+    echo "GAGAL: run_expect_fail(${desc}) wajib menyertakan expected_code, expected_msg, dan sql" >&2
+    exit 1
+  fi
   local out rc=0
-  out=$(sudo -u postgres psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "${TEST_DB}" -c "$sql" 2>&1) || rc=$?
+  out=$(sudo -u postgres psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -d "${TEST_DB}" -c "$sql" 2>&1) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     echo "GAGAL: ${desc} seharusnya ditolak tetapi berhasil!" >&2
     exit 1
   fi
-  if [[ -n "$expected_code" ]] && ! [[ "$out" =~ ERROR:[[:space:]]+${expected_code}: ]]; then
+  if ! [[ "$out" =~ ERROR:[[:space:]]+${expected_code}: ]]; then
     echo "GAGAL: ${desc} gagal bukan dengan ERRCODE ${expected_code}; keluaran: ${out}" >&2
     exit 1
   fi
-  if [[ -n "$expected_msg" && "$out" != *"$expected_msg"* ]]; then
+  if [[ "$out" != *"$expected_msg"* ]]; then
     echo "GAGAL: ${desc} gagal tanpa pesan '${expected_msg}'; keluaran: ${out}" >&2
     exit 1
   fi
@@ -573,8 +584,8 @@ run_expect_fail "release tanpa sesi aktif ditolak" "P0001" "tenant does not matc
 run_expect_fail "release dengan segel rusak ditolak" "P0001" "invalid Ed25519 process seal signature" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB_BAD}', 'hex')); COMMIT;"
 
-run_expect_fail "release REVOKED_OR_STALE_DEVICE ditolak keras" "P0001" "quarantine reason REVOKED_OR_STALE_DEVICE cannot be released" \
-  "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e8', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_REVOKED}', 'hex')); COMMIT;"
+run_expect_fail "release REVOKED_OR_STALE_DEVICE saat perangkat masih REVOKED ditolak" "P0001" "quarantine reason REVOKED_OR_STALE_DEVICE cannot be released while device status is REVOKED" \
+  "BEGIN; UPDATE atago.tenant_devices SET status = 'REVOKED' WHERE tenant_id = '019a1101-0000-7000-8000-000000000001'::uuid AND device_id = '019a1101-0000-7000-8000-0000000000d1'::uuid; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000e8', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":7000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_REVOKED}', 'hex')); COMMIT;"
 
 run_expect_fail "release jurnal tidak seimbang ditolak" "23514" "unbalanced journal entries" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001', '019a1101-0000-7000-8000-0000000000ea', '019a1101-0000-7000-8000-000000000901', '019a1101-0000-7000-8000-0000000000a1', 1793491200000020, decode('${REL_OWNER_SIG_HEX}', 'hex'), decode('${H_PEND_REL}', 'hex'), decode('${H_REL_RB}', 'hex'), '[{\"entry_id\":\"019a1101-0000-7000-8000-000000000403\",\"account_code\":\"1101\",\"side\":\"DEBIT\",\"amount_minor\":7000},{\"entry_id\":\"019a1101-0000-7000-8000-000000000404\",\"account_code\":\"4101\",\"side\":\"CREDIT\",\"amount_minor\":6000}]'::jsonb, 'seal-v1-active', decode('${SIG_REL_RB}', 'hex')); COMMIT;"
@@ -1036,4 +1047,60 @@ SQL
 run_expect_fail "release_quarantined_to_ledger menolak PENDING_CAPACITY_EXCEEDED" "P0001" "quarantine reason PENDING_CAPACITY_EXCEEDED cannot be released" \
   "BEGIN; SET LOCAL ROLE atago_admit; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000102'; SELECT atago.release_quarantined_to_ledger('019a1101-0000-7000-8000-000000000001','019a1101-0000-7000-8000-0000000000ec','019a1101-0000-7000-8000-000000000903','019a1101-0000-7000-8000-0000000000a1',1793491200000052,decode(repeat('11',64),'hex'),decode('${H2}','hex'),decode('${H2}','hex'),'[]'::jsonb,'seal-v1-active',decode(repeat('11',64),'hex')); COMMIT;"
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, dan ADR-0117 0017 lulus)"  
+# Uji 10 (Fase 10A / ADR-0135, migrasi 0028): RLS/RBAC checkpoint V2, isolasi HPP, & antrean dismiss DUPLICATE_REVERSAL
+for tbl in projection_epoch_checkpoint_catalog projection_epoch_checkpoint_costs projection_epoch_checkpoint_journals lane_b_quarantine_dismiss_requests lane_b_quarantine_dismiss_items; do
+  TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+done
+
+for role in atago_cashier_reader atago_api_user; do
+  run_expect_fail "${role} ditolak SELECT projection_epoch_checkpoint_costs" "42501" "permission denied for table projection_epoch_checkpoint_costs" \
+    "BEGIN; SET LOCAL ROLE ${role}; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.projection_epoch_checkpoint_costs; COMMIT;"
+  run_expect_fail "${role} ditolak SELECT lane_b_quarantine_dismiss_requests" "42501" "permission denied for table lane_b_quarantine_dismiss_requests" \
+    "SET ROLE ${role}; SELECT COUNT(*) FROM atago.lane_b_quarantine_dismiss_requests;"
+  run_expect_fail "${role} ditolak SELECT lane_b_quarantine_dismiss_items" "42501" "permission denied for table lane_b_quarantine_dismiss_items" \
+    "SET ROLE ${role}; SELECT COUNT(*) FROM atago.lane_b_quarantine_dismiss_items;"
+done
+
+run_expect_fail "atago_cashier_reader ditolak DELETE projection_epoch_checkpoint_catalog" "42501" "permission denied for table projection_epoch_checkpoint_catalog" \
+  "SET ROLE atago_cashier_reader; DELETE FROM atago.projection_epoch_checkpoint_catalog;"
+
+run_expect_fail "atago_admit ditolak DELETE lane_b_quarantine_dismiss_requests" "42501" "permission denied for table lane_b_quarantine_dismiss_requests" \
+  "SET ROLE atago_admit; DELETE FROM atago.lane_b_quarantine_dismiss_requests;"
+
+for role in atago_api_user atago_auth_user atago_cashier_reader; do
+  run_expect_fail "${role} ditolak dismiss_quarantined_delta" "42501" "permission denied for function dismiss_quarantined_delta" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT atago.dismiss_quarantined_delta('019a1101-0000-7000-8000-000000000001'::uuid, '019a1101-0000-7000-8000-0000000000e8'::uuid, '019a1101-0000-7000-8000-000000000910'::uuid, '019a1101-0000-7000-8000-0000000000a1'::uuid, 1793491200000060::bigint, 'uji', decode(repeat('11', 64), 'hex')); COMMIT;"
+  run_expect_fail "${role} ditolak worker_claim_quarantine_dismisses" "42501" "permission denied for function worker_claim_quarantine_dismisses" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.worker_claim_quarantine_dismisses('019a1101-0000-7000-8000-000000000001'::uuid, 'w1', 10, 60); COMMIT;"
+  run_expect_fail "${role} ditolak worker_record_quarantine_dismiss_outcome" "42501" "permission denied for function worker_record_quarantine_dismiss_outcome" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT atago.worker_record_quarantine_dismiss_outcome('019a1101-0000-7000-8000-000000000001'::uuid, '019a1101-0000-7000-8000-000000000910'::uuid, 'w1', NULL, '[]'::jsonb); COMMIT;"
+done
+
+for role in atago_api_user atago_admit atago_cashier_reader; do
+  run_expect_fail "${role} ditolak lane_b_enqueue_quarantine_dismiss" "42501" "permission denied for function lane_b_enqueue_quarantine_dismiss" \
+    "BEGIN; SET LOCAL ROLE ${role}; SELECT * FROM atago.lane_b_enqueue_quarantine_dismiss('019a1101-0000-7000-8000-000000000001'::uuid, '019a1101-0000-7000-8000-000000000910'::uuid, '019a1101-0000-7000-8000-0000000000a1'::uuid, 1793491200000060::bigint, 'uji', ARRAY['019a1101-0000-7000-8000-0000000000e8'::uuid], decode(repeat('11', 64), 'hex')); COMMIT;"
+done
+
+PROJ_PRIVS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_catalog', 'SELECT')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_catalog', 'INSERT')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_catalog', 'UPDATE')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_costs', 'INSERT')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_costs', 'DELETE')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.projection_epoch_checkpoint_journals', 'INSERT')::text || '|' ||
+          has_table_privilege('atago_projector', 'atago.append_only_ledger', 'INSERT')::text;")
+[[ "$PROJ_PRIVS" == "true|true|false|true|false|true|false" ]] || { echo "GAGAL: hak tabel atago_projector pada 0028 tidak sesuai ($PROJ_PRIVS)" >&2; exit 1; }
+
+for fn in dismiss_quarantined_delta lane_b_enqueue_quarantine_dismiss worker_claim_quarantine_dismisses worker_record_quarantine_dismiss_outcome; do
+  FN_OWN=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = '${fn}' AND p.pronamespace = 'atago'::regnamespace;")
+  [[ "$FN_OWN" == "atago_migrator|false|false" ]] || { echo "GAGAL: pemilik ${fn} tidak sesuai ($FN_OWN)" >&2; exit 1; }
+done
+
+DISMISS_TRG_OWN=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'forbid_lane_b_dismiss_expired_quarantine' AND p.pronamespace = 'atago'::regnamespace;")
+[[ "$DISMISS_TRG_OWN" == "atago_rls_resolver|false|true" ]] || { echo "GAGAL: pemilik forbid_lane_b_dismiss_expired_quarantine tidak sesuai ($DISMISS_TRG_OWN)" >&2; exit 1; }
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, dan ADR-0135 0028 lulus)"

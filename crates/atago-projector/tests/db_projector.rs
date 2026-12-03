@@ -13,13 +13,24 @@
     clippy::fallible_impl_from
 )]
 
+use atago_core::catalog_lww::{
+    encode_catalog_item_upsert_payload, encode_catalog_price_update_payload, CatalogItemUpsertSpec,
+    CatalogPriceUpdateSpec,
+};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::constants::QUARANTINE_TTL_MICROS;
 use atago_core::constants::{
     DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE,
 };
+use atago_core::constants::{
+    KEY_ACCOUNT_CODE, KEY_AMOUNT_MINOR, KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF,
+    MIN_SCHEMA_VERSION,
+};
 use atago_core::ids::{ActorId, EventId, ItemId};
+use atago_core::journal_rows::extract_journal_rows;
 use atago_core::journal_rows::JournalSide;
+use atago_core::payload::encode_validated_payload;
+use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
     encode_sale_payload, encode_sale_reversal_payload, parse_sale_payload,
     parse_sale_reversal_payload, SaleItemLine, SaleJournalIds, SaleReversalSpec, SaleSpec,
@@ -28,12 +39,17 @@ use atago_core::pos_m1::{
 use atago_projector::checkpoint::{
     fold_from_epoch_and_tail, reducers_match_bit_identical, EpochFoldEvent,
 };
+use atago_projector::checkpoint::{
+    fold_v2_from_epoch_and_tail, full_reducers_match_bit_identical, verify_checkpoint_v2_snapshot,
+    FullEpochFoldEvent,
+};
 use atago_projector::cli::{run_projector_main, EXIT_OK, EXIT_RUNTIME_ERROR};
 use atago_projector::error::ProjectorError;
 use atago_projector::pncounter::PROJECTOR_NAME_POS_M1;
 use atago_projector::worker::{
-    load_latest_epoch_checkpoint, replay_from_checkpoint_and_tail, run_projection_batch,
-    seal_projection_epoch_checkpoint, DEFAULT_PROJECTION_BATCH_SIZE,
+    load_latest_epoch_checkpoint, load_latest_epoch_checkpoint_v2, replay_from_checkpoint_and_tail,
+    replay_v2_from_checkpoint_and_tail, run_projection_batch, seal_projection_epoch_checkpoint,
+    seal_projection_epoch_checkpoint_v2, DEFAULT_PROJECTION_BATCH_SIZE,
 };
 use postgres::{Client, Config, NoTls};
 
@@ -268,6 +284,12 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
     let url = db_url()?;
     let mut su = url.parse::<Config>()?.connect(NoTls)?;
     seed_base_fixtures(&mut su)?;
+    let base_seq: i64 = su
+        .query_one(
+            "SELECT COALESCE(MAX(seq), 0) FROM atago.append_only_ledger",
+            &[],
+        )?
+        .get(0);
 
     let mut proj = connect_as("atago_projector")?;
     let mut cashier = connect_as("atago_cashier_reader")?;
@@ -349,14 +371,14 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
     assert_eq!(rep1.sales_projected, 1);
     assert_eq!(rep1.reversals_projected, 0);
     assert_eq!(rep1.events_skipped_or_ignored, 1);
-    assert_eq!(rep1.last_ledger_seq, 2);
+    assert_eq!(rep1.last_ledger_seq, base_seq + 2);
     let _ = amt1;
 
     // Idempoten: batch kedua tanpa event baru tidak memproses ulang apapun
     let rep1_idem =
         run_projection_batch(&mut proj, &S_PROJ_T1, &T1, DEFAULT_PROJECTION_BATCH_SIZE)?;
     assert_eq!(rep1_idem.events_scanned, 0);
-    assert_eq!(rep1_idem.last_ledger_seq, 2);
+    assert_eq!(rep1_idem.last_ledger_seq, base_seq + 2);
 
     let t1b: &[u8] = &T1;
     let ik: &[u8] = &ITEM_KOPI;
@@ -466,7 +488,7 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
 
     let rep3 = run_projection_batch(&mut proj, &S_PROJ_T1, &T1, DEFAULT_PROJECTION_BATCH_SIZE)?;
     assert_eq!(rep3.reversals_projected, 1);
-    assert_eq!(rep3.last_ledger_seq, 4);
+    assert_eq!(rep3.last_ledger_seq, base_seq + 4);
 
     let row_after_rev2 = su.query_one(
         "SELECT stock_qty::text, oversell_flag FROM atago.cashier_catalog_projections
@@ -565,14 +587,15 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
             &[&t1b, &PROJECTOR_NAME_POS_M1],
         )?
         .get(0);
-    assert_eq!(offset_after_dup, 4);
+    assert_eq!(offset_after_dup, base_seq + 4);
 
     // 7. Kasus negatif B: ketidakcocokan baris jurnal payload vs ledger_entries ditolak JournalEntriesMismatch
+    let target_seq = base_seq + 5;
     su.execute(
         "UPDATE atago.projection_offsets
-         SET last_ledger_seq = 5
+         SET last_ledger_seq = $3
          WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2",
-        &[&t1b, &PROJECTOR_NAME_POS_M1],
+        &[&t1b, &PROJECTOR_NAME_POS_M1, &target_seq],
     )?;
     let ev_bad_journal = id_n(0x10, 6);
     let bj_d = id_n(0x20, 9);
@@ -1008,5 +1031,460 @@ fn verify_adr0134_9d2_epoch_checkpoint_sealing_and_replay(
     assert_eq!(q_cnt, 1);
     assert_eq!(qe_cnt, 1);
     assert_eq!(pe_cnt, 1);
+    Ok(())
+}
+
+fn make_general_journal_payload(
+    event_type: &str,
+    reversal_of: Option<&[u8; 16]>,
+    lines: &[([u8; 16], &str, &str, u64)],
+) -> Result<(Vec<u8>, Vec<atago_core::journal_rows::JournalRow>), Box<dyn std::error::Error>> {
+    let actor = ActorId::try_from_slice(&A1).map_err(|_| "actor_id tidak valid")?;
+    let mut maps = Vec::with_capacity(lines.len());
+    for (eid, acc, dir, amt) in lines {
+        maps.push(vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(eid)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(acc)),
+            (KEY_DIRECTION, CborValue::Text(dir)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(*amt)),
+        ]);
+    }
+    let mut body = vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor.as_bytes())),
+        (KEY_ENTRIES, CborValue::MapList(maps)),
+    ];
+    if let Some(parent) = reversal_of {
+        body.push((KEY_REVERSAL_OF, CborValue::Bytes(parent)));
+    }
+    let body_cbor = encode(&CborValue::Map(body)).map_err(|_| "encode body")?;
+    let payload = encode_validated_payload(MIN_SCHEMA_VERSION, event_type, &body_cbor, &actor)
+        .map_err(|_| "encode validated payload")?;
+    let (root, _) = decode_payload(&payload).map_err(|_| "decode_payload")?;
+    let rows = extract_journal_rows(&root).map_err(|_| "extract_journal_rows")?;
+    Ok((payload, rows))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn e2e_fase10a_lww_cost_general_reversal_and_v2_checkpoints() -> TestResult {
+    let url = db_url()?;
+    let mut su = url.parse::<Config>()?.connect(NoTls)?;
+    let mut proj = connect_as("atago_projector")?;
+    let mut cashier = connect_as("atago_cashier_reader")?;
+
+    let t4 = id_n(0x00, 0x44);
+    let s_proj_t4 = id_n(0x01, 0x44);
+    let s_cashier_t4 = id_n(0x01, 0x45);
+    let item_mie = id_n(0x05, 0x44);
+    let t4b: &[u8] = &t4;
+    let d1b: &[u8] = &D1;
+    let a1b: &[u8] = &A1;
+    let sp4: &[u8] = &s_proj_t4;
+    let sc4: &[u8] = &s_cashier_t4;
+    let pub32 = vec![0x11u8; 32];
+
+    su.execute(
+        "INSERT INTO atago.tenants (tenant_id, name) VALUES (encode($1::bytea, 'hex')::uuid, 'Warung Fase 10A') ON CONFLICT DO NOTHING",
+        &[&t4b],
+    )?;
+    su.execute(
+        "INSERT INTO atago.server_seal_keys (key_id, ed25519_pub, is_active) VALUES ('seal-proj-test', $1, true) ON CONFLICT DO NOTHING",
+        &[&pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, lease_expires_at) VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', now() + interval '30 days') ON CONFLICT DO NOTHING",
+        &[&t4b, &d1b, &pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE') ON CONFLICT DO NOTHING",
+        &[&t4b, &a1b, &pub32],
+    )?;
+    su.execute(
+        "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES          (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'WORKER', now() + interval '1 hour'),          (encode($5::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, 'CASHIER', now() + interval '1 hour')          ON CONFLICT DO NOTHING",
+        &[&sp4, &t4b, &d1b, &a1b, &sc4],
+    )?;
+
+    let actor = ActorId::from_bytes(A1);
+    let item = ItemId::from_bytes(item_mie);
+    let t0: i64 = 1_810_000_000_000_000;
+    let day_us: i64 = 86_400_000_000;
+    let mut full_events: Vec<FullEpochFoldEvent> = Vec::new();
+
+    let ev1 = id_n(0x41, 1);
+    let p1 = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: actor,
+        item_id: item,
+        sku: Some("MIE-GORENG".to_owned()),
+        item_name: Some("Mie Goreng".to_owned()),
+        selling_price_minor: None,
+        cost_price_minor: Some(8_500),
+        payout_minor: Some(500),
+        is_active: Some(true),
+    })
+    .map_err(|_| "encode p1")?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev1,
+            prev_hash: &[0u8; 32],
+            ev_hash: &[0x41u8; 32],
+            occurred_us: t0 + 5_000,
+            payload: &p1,
+            reversal_of: None,
+            journal_policy: "FORBIDDEN",
+            entries: &[],
+        },
+    )?;
+
+    let ev2 = id_n(0x41, 2);
+    let p2 = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: actor,
+        item_id: item,
+        sku: Some("STALE-SKU".to_owned()),
+        item_name: Some("Nama Usang".to_owned()),
+        selling_price_minor: Some(10_000),
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: Some(false),
+    })
+    .map_err(|_| "encode p2")?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev2,
+            prev_hash: &[0x41u8; 32],
+            ev_hash: &[0x42u8; 32],
+            occurred_us: t0 + 1_000,
+            payload: &p2,
+            reversal_of: None,
+            journal_policy: "FORBIDDEN",
+            entries: &[],
+        },
+    )?;
+
+    let ev3 = id_n(0x41, 3);
+    let p3 = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: actor,
+        item_id: item,
+        selling_price_minor: Some(7_000),
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: None,
+    })
+    .map_err(|_| "encode p3")?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev3,
+            prev_hash: &[0x42u8; 32],
+            ev_hash: &[0x43u8; 32],
+            occurred_us: t0 + 6_000,
+            payload: &p3,
+            reversal_of: None,
+            journal_policy: "FORBIDDEN",
+            entries: &[],
+        },
+    )?;
+
+    let ev4 = id_n(0x41, 4);
+    let (p4, amt4) = make_sale_payload(&item_mie, 20_000, 7_000, id_n(0x42, 1), id_n(0x42, 2))?;
+    let r4 = parse_sale_payload(&p4).map_err(|_| "parse s4")?.entries;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev4,
+            prev_hash: &[0x43u8; 32],
+            ev_hash: &[0x44u8; 32],
+            occurred_us: t0 + 7_000,
+            payload: &p4,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 1), ACCOUNT_CASH, DIRECTION_DEBIT, amt4),
+                (id_n(0x42, 2), ACCOUNT_SALES, DIRECTION_CREDIT, amt4),
+            ],
+        },
+    )?;
+
+    let ev5 = id_n(0x41, 5);
+    let (p5, r5) = make_general_journal_payload(
+        "expense",
+        None,
+        &[
+            (id_n(0x42, 3), "LISTRIK", DIRECTION_DEBIT, 30_000),
+            (id_n(0x42, 4), ACCOUNT_CASH, DIRECTION_CREDIT, 30_000),
+        ],
+    )?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev5,
+            prev_hash: &[0x44u8; 32],
+            ev_hash: &[0x45u8; 32],
+            occurred_us: t0 + 8_000,
+            payload: &p5,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 3), "LISTRIK", DIRECTION_DEBIT, 30_000),
+                (id_n(0x42, 4), ACCOUNT_CASH, DIRECTION_CREDIT, 30_000),
+            ],
+        },
+    )?;
+
+    for (ev, occ, payload, rows) in [
+        (ev1, t0 + 5_000, p1, vec![]),
+        (ev2, t0 + 1_000, p2, vec![]),
+        (ev3, t0 + 6_000, p3, vec![]),
+        (ev4, t0 + 7_000, p4, r4),
+        (ev5, t0 + 8_000, p5, r5),
+    ] {
+        let seq: i64 = su
+            .query_one(
+                "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+                &[&t4b, &ev.as_slice()],
+            )?
+            .get(0);
+        full_events.push(FullEpochFoldEvent {
+            seq,
+            occurred_at_us: occ,
+            event_id: EventId::from_bytes(ev),
+            payload,
+            ledger_entries: rows,
+        });
+    }
+
+    let rep = run_projection_batch(&mut proj, &s_proj_t4, &t4, DEFAULT_PROJECTION_BATCH_SIZE)?;
+    assert_eq!(rep.catalog_events_projected, 3);
+    assert_eq!(rep.sales_projected, 1);
+    assert_eq!(rep.general_journals_projected, 1);
+
+    let item_b: &[u8] = &item_mie;
+    let cat_row = su.query_one(
+        "SELECT sku, item_name, selling_price_minor, stock_qty::text, is_active, oversell_flag          FROM atago.cashier_catalog_projections          WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND item_id = encode($2::bytea, 'hex')::uuid",
+        &[&t4b, &item_b],
+    )?;
+    assert_eq!(
+        cat_row.get::<_, Option<String>>(0).as_deref(),
+        Some("MIE-GORENG")
+    );
+    assert_eq!(
+        cat_row.get::<_, Option<String>>(1).as_deref(),
+        Some("Mie Goreng")
+    );
+    assert_eq!(cat_row.get::<_, Option<i64>>(2), Some(7_000));
+    assert_eq!(cat_row.get::<_, String>(3), "-2.0000");
+    assert!(cat_row.get::<_, bool>(4));
+    assert!(cat_row.get::<_, bool>(5));
+
+    let cost_row = su.query_one(
+        "SELECT cost_price_minor, selling_price_minor, margin_minor, payout_minor          FROM atago.item_cost_projections          WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND item_id = encode($2::bytea, 'hex')::uuid",
+        &[&t4b, &item_b],
+    )?;
+    assert_eq!(cost_row.get::<_, Option<i64>>(0), Some(8_500));
+    assert_eq!(cost_row.get::<_, Option<i64>>(1), Some(7_000));
+    assert_eq!(cost_row.get::<_, Option<i64>>(2), Some(-1_500));
+    assert_eq!(cost_row.get::<_, i64>(3), 500);
+
+    let now_seal = t0 + QUARANTINE_TTL_MICROS + 10_000_000;
+    let cp_v2 = seal_projection_epoch_checkpoint_v2(&mut proj, &s_proj_t4, &t4, now_seal, day_us)?
+        .ok_or("cp_v2 seharusnya tersegel")?;
+    assert_eq!(cp_v2.base.epoch_seq, 1);
+    assert_eq!(cp_v2.catalog_entries.len(), 1);
+    assert_eq!(cp_v2.cost_entries.len(), 1);
+    assert_eq!(cp_v2.journal_events.len(), 1);
+    assert_eq!(
+        load_latest_epoch_checkpoint_v2(&mut proj, &s_proj_t4, &t4)?,
+        Some(cp_v2.clone())
+    );
+
+    let mut tampered = cp_v2;
+    if let Some(first_cost) = tampered.cost_entries.get_mut(0) {
+        first_cost.margin_minor = Some(123);
+    }
+    assert!(matches!(
+        verify_checkpoint_v2_snapshot(&tampered),
+        Err(ProjectorError::CheckpointIntegrityViolation { .. })
+    ));
+
+    for blocked_query in [
+        "SELECT COUNT(*) FROM atago.item_cost_projections",
+        "SELECT COUNT(*) FROM atago.projection_epoch_checkpoint_costs",
+    ] {
+        let mut tx_c = cashier.transaction()?;
+        tx_c.query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&sc4],
+        )?;
+        assert_eq!(
+            tx_c.query_one("SELECT COUNT(*) FROM atago.v_active_cashier_catalog", &[])?
+                .get::<_, i64>(0),
+            1
+        );
+        let deny = tx_c.query_one(blocked_query, &[]);
+        assert_eq!(
+            deny.err()
+                .and_then(|e| e.as_db_error().map(|d| d.code().code().to_owned()))
+                .as_deref(),
+            Some("42501")
+        );
+        tx_c.rollback()?;
+    }
+
+    let ev6 = id_n(0x41, 6);
+    let (p6, r6) = make_general_journal_payload(
+        "expense_reversal",
+        Some(&ev5),
+        &[
+            (id_n(0x42, 5), ACCOUNT_CASH, DIRECTION_DEBIT, 30_000),
+            (id_n(0x42, 6), "LISTRIK", DIRECTION_CREDIT, 30_000),
+        ],
+    )?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev6,
+            prev_hash: &[0x45u8; 32],
+            ev_hash: &[0x46u8; 32],
+            occurred_us: t0 + 9_000,
+            payload: &p6,
+            reversal_of: Some(&ev5),
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 5), ACCOUNT_CASH, DIRECTION_DEBIT, 30_000),
+                (id_n(0x42, 6), "LISTRIK", DIRECTION_CREDIT, 30_000),
+            ],
+        },
+    )?;
+    let seq6: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t4b, &ev6.as_slice()],
+        )?
+        .get(0);
+    full_events.push(FullEpochFoldEvent {
+        seq: seq6,
+        occurred_at_us: t0 + 9_000,
+        event_id: EventId::from_bytes(ev6),
+        payload: p6,
+        ledger_entries: r6,
+    });
+
+    let rep2 = run_projection_batch(&mut proj, &s_proj_t4, &t4, DEFAULT_PROJECTION_BATCH_SIZE)?;
+    assert_eq!(rep2.reversals_projected, 1);
+    assert_eq!(rep2.general_journals_projected, 1);
+
+    let full = fold_v2_from_epoch_and_tail(None, &full_events)?;
+    let replayed = replay_v2_from_checkpoint_and_tail(&mut proj, &s_proj_t4, &t4)?;
+    assert!(full_reducers_match_bit_identical(&full, &replayed));
+
+    let ev7 = id_n(0x41, 7);
+    let (p7, _) = make_general_journal_payload(
+        "expense_reversal",
+        Some(&ev6),
+        &[
+            (id_n(0x42, 7), "LISTRIK", DIRECTION_DEBIT, 30_000),
+            (id_n(0x42, 8), ACCOUNT_CASH, DIRECTION_CREDIT, 30_000),
+        ],
+    )?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev7,
+            prev_hash: &[0x46u8; 32],
+            ev_hash: &[0x47u8; 32],
+            occurred_us: t0 + 10_000,
+            payload: &p7,
+            reversal_of: Some(&ev6),
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 7), "LISTRIK", DIRECTION_DEBIT, 30_000),
+                (id_n(0x42, 8), ACCOUNT_CASH, DIRECTION_CREDIT, 30_000),
+            ],
+        },
+    )?;
+    let rev_of_rev_err =
+        run_projection_batch(&mut proj, &s_proj_t4, &t4, DEFAULT_PROJECTION_BATCH_SIZE)
+            .err()
+            .ok_or("reversal of reversal seharusnya gagal")?;
+    assert_eq!(rev_of_rev_err, ProjectorError::InvalidReversalTarget);
+
+    let seq7: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t4b, &ev7.as_slice()],
+        )?
+        .get(0);
+    su.execute(
+        "UPDATE atago.projection_offsets SET last_ledger_seq = $2 WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $3",
+        &[&t4b, &seq7, &PROJECTOR_NAME_POS_M1],
+    )?;
+
+    let ev8 = id_n(0x41, 8);
+    let (p8, _) = make_general_journal_payload(
+        "expense",
+        None,
+        &[
+            (id_n(0x42, 9), "AIR", DIRECTION_DEBIT, 12_000),
+            (id_n(0x42, 10), ACCOUNT_CASH, DIRECTION_CREDIT, 12_000),
+        ],
+    )?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev8,
+            prev_hash: &[0x47u8; 32],
+            ev_hash: &[0x48u8; 32],
+            occurred_us: t0 + 11_000,
+            payload: &p8,
+            reversal_of: None,
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 9), "AIR", DIRECTION_DEBIT, 12_000),
+                (id_n(0x42, 10), ACCOUNT_CASH, DIRECTION_CREDIT, 12_000),
+            ],
+        },
+    )?;
+    run_projection_batch(&mut proj, &s_proj_t4, &t4, DEFAULT_PROJECTION_BATCH_SIZE)?;
+
+    let ev9 = id_n(0x41, 9);
+    let (p9, _) = make_general_journal_payload(
+        "expense_reversal",
+        Some(&ev8),
+        &[
+            (id_n(0x42, 11), "AIR", DIRECTION_DEBIT, 12_000),
+            (id_n(0x42, 12), ACCOUNT_CASH, DIRECTION_CREDIT, 12_000),
+        ],
+    )?;
+    insert_ledger_event(
+        &mut su,
+        &LedgerEventSpec {
+            tenant: &t4,
+            event_id: &ev9,
+            prev_hash: &[0x48u8; 32],
+            ev_hash: &[0x49u8; 32],
+            occurred_us: t0 + 12_000,
+            payload: &p9,
+            reversal_of: Some(&ev8),
+            journal_policy: "REQUIRED",
+            entries: &[
+                (id_n(0x42, 11), "AIR", DIRECTION_DEBIT, 12_000),
+                (id_n(0x42, 12), ACCOUNT_CASH, DIRECTION_CREDIT, 12_000),
+            ],
+        },
+    )?;
+    let unflipped_err =
+        run_projection_batch(&mut proj, &s_proj_t4, &t4, DEFAULT_PROJECTION_BATCH_SIZE)
+            .err()
+            .ok_or("reversal tanpa balik sisi seharusnya gagal")?;
+    assert_eq!(unflipped_err, ProjectorError::JournalEntriesMismatch);
     Ok(())
 }

@@ -6,14 +6,15 @@ use atago_core::admit_stages_authorize::CertificateInput;
 use atago_core::capability_check::{check_certificate, validate_capability_cert_for_issuance};
 use atago_core::clock_drift_check::check_clock_drift;
 use atago_core::constants::{
-    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_CAPABILITY_CERT_BYTES, MLDSA65_PUBKEY_LEN,
-    RELEASE_QUARANTINE_ACTION, UUID_LEN,
+    DISMISS_QUARANTINE_ACTION, ED25519_PUBKEY_LEN, ED25519_SIG_LEN, MAX_CAPABILITY_CERT_BYTES,
+    MLDSA65_PUBKEY_LEN, RELEASE_QUARANTINE_ACTION, UUID_LEN,
 };
 use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, EventId};
 use atago_core::mldsa_signature::validate_mldsa65_enrollment_key;
 use atago_core::quarantine_release::{
-    verify_quarantine_release_signature, QuarantineReleaseCommand,
+    verify_quarantine_dismiss_signature, verify_quarantine_release_signature,
+    QuarantineDismissCommand, QuarantineReleaseCommand,
 };
 use atago_core::signature::{validate_ed25519_enrollment_key, verify_ed25519};
 use openssl::rand::rand_bytes;
@@ -397,6 +398,92 @@ pub struct QuarantineReleaseReply {
     pub server_now_micros: i64,
 }
 
+/// Maximum number of event IDs allowed in a single `POST /v1/b/quarantine/dismiss` command (ADR-0135).
+pub const MAX_QUARANTINE_DISMISS_EVENT_IDS: usize = 64;
+/// Only quarantine dismiss reason accepted by Jalur B (ADR-0041, ADR-0135).
+pub const DISMISS_REASON_DUPLICATE_REVERSAL: &str = "DUPLICATE_REVERSAL";
+
+/// Validated `POST /v1/b/quarantine/dismiss` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineDismissRequest {
+    pub dismiss_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub issued_at_us: i64,
+    pub reason: String,
+    pub event_ids: Vec<[u8; UUID_LEN]>,
+    pub owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+}
+
+/// Per-item status inside `QuarantineDismissReply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineDismissItemReply {
+    pub ord: i32,
+    pub event_id: [u8; UUID_LEN],
+    pub status: String,
+}
+
+/// Reply for `POST /v1/b/quarantine/dismiss`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineDismissReply {
+    pub tenant_id: [u8; UUID_LEN],
+    pub dismiss_id: [u8; UUID_LEN],
+    pub actor_id: [u8; UUID_LEN],
+    pub reason: String,
+    pub status: String,
+    pub auth_error: Option<String>,
+    pub enqueued_at_us: i64,
+    pub items: Vec<QuarantineDismissItemReply>,
+    pub server_now_micros: i64,
+}
+
+fn parse_unique_packed_event_ids(
+    event_ids_packed: &[u8],
+    max_count: usize,
+    invalid_err: ServerError,
+) -> Result<Vec<[u8; UUID_LEN]>, ServerError> {
+    let (chunks, rem) = event_ids_packed.as_chunks::<UUID_LEN>();
+    if !rem.is_empty() {
+        return Err(ServerError::InvalidFieldLength { field: "event_ids" });
+    }
+    if chunks.is_empty() || chunks.len() > max_count {
+        return Err(invalid_err);
+    }
+    let mut seen = BTreeSet::new();
+    let mut event_ids = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        if !seen.insert(*chunk) {
+            return Err(invalid_err);
+        }
+        event_ids.push(*chunk);
+    }
+    Ok(event_ids)
+}
+
+fn has_active_cert_for_action(
+    certs: &[(&[u8], &[u8; ED25519_SIG_LEN])],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    tenant_id: &[u8; UUID_LEN],
+    actor_id: &[u8; UUID_LEN],
+    action: &str,
+    issued_at_us: i64,
+) -> bool {
+    certs.iter().any(|&(cert_cbor, owner_sig)| {
+        check_certificate(
+            CertificateInput {
+                bytes: cert_cbor,
+                owner_sig,
+                revoked: false,
+            },
+            owner_pub,
+            tenant_id,
+            actor_id,
+            action,
+            issued_at_us,
+        )
+        .is_ok()
+    })
+}
+
 /// Validates wire field lengths, uniqueness, and bounds on `POST /v1/b/quarantine/release`.
 pub fn build_quarantine_release_request(
     release_id: &[u8],
@@ -419,25 +506,53 @@ pub fn build_quarantine_release_request(
     if issued_at_us < 0 {
         return Err(ServerError::InvalidQuarantineRelease);
     }
-    let (chunks, rem) = event_ids_packed.as_chunks::<UUID_LEN>();
-    if !rem.is_empty() {
-        return Err(ServerError::InvalidFieldLength { field: "event_ids" });
-    }
-    if chunks.is_empty() || chunks.len() > MAX_QUARANTINE_RELEASE_EVENT_IDS {
-        return Err(ServerError::InvalidQuarantineRelease);
-    }
-    let mut seen = BTreeSet::new();
-    let mut event_ids = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        if !seen.insert(*chunk) {
-            return Err(ServerError::InvalidQuarantineRelease);
-        }
-        event_ids.push(*chunk);
-    }
+    let event_ids = parse_unique_packed_event_ids(
+        event_ids_packed,
+        MAX_QUARANTINE_RELEASE_EVENT_IDS,
+        ServerError::InvalidQuarantineRelease,
+    )?;
     Ok(QuarantineReleaseRequest {
         release_id: release_fixed,
         actor_id: actor_fixed,
         issued_at_us,
+        event_ids,
+        owner_sig_ed25519: sig_fixed,
+    })
+}
+
+/// Validates wire field lengths, uniqueness, reason, and bounds on `POST /v1/b/quarantine/dismiss`.
+pub fn build_quarantine_dismiss_request(
+    dismiss_id: &[u8],
+    actor_id: &[u8],
+    issued_at_us: i64,
+    reason: &str,
+    event_ids_packed: &[u8],
+    owner_sig_ed25519: &[u8],
+) -> Result<QuarantineDismissRequest, ServerError> {
+    let dismiss_fixed =
+        <[u8; UUID_LEN]>::try_from(dismiss_id).map_err(|_| ServerError::InvalidFieldLength {
+            field: "dismiss_id",
+        })?;
+    let actor_fixed = <[u8; UUID_LEN]>::try_from(actor_id)
+        .map_err(|_| ServerError::InvalidFieldLength { field: "actor_id" })?;
+    let sig_fixed = <[u8; ED25519_SIG_LEN]>::try_from(owner_sig_ed25519).map_err(|_| {
+        ServerError::InvalidFieldLength {
+            field: "owner_sig_ed25519",
+        }
+    })?;
+    if issued_at_us < 0 || reason != DISMISS_REASON_DUPLICATE_REVERSAL {
+        return Err(ServerError::InvalidQuarantineDismiss);
+    }
+    let event_ids = parse_unique_packed_event_ids(
+        event_ids_packed,
+        MAX_QUARANTINE_DISMISS_EVENT_IDS,
+        ServerError::InvalidQuarantineDismiss,
+    )?;
+    Ok(QuarantineDismissRequest {
+        dismiss_id: dismiss_fixed,
+        actor_id: actor_fixed,
+        issued_at_us,
+        reason: reason.to_owned(),
         event_ids,
         owner_sig_ed25519: sig_fixed,
     })
@@ -456,22 +571,14 @@ pub fn verify_quarantine_release_request(
     if check_clock_drift(req.issued_at_us, clock_now_micros).is_err() {
         return Err(ServerError::InvalidQuarantineRelease);
     }
-    let has_cert = certs.iter().any(|&(cert_cbor, owner_sig)| {
-        check_certificate(
-            CertificateInput {
-                bytes: cert_cbor,
-                owner_sig,
-                revoked: false,
-            },
-            owner_pub,
-            tenant_id,
-            &req.actor_id,
-            RELEASE_QUARANTINE_ACTION,
-            req.issued_at_us,
-        )
-        .is_ok()
-    });
-    if !has_cert {
+    if !has_active_cert_for_action(
+        certs,
+        owner_pub,
+        tenant_id,
+        &req.actor_id,
+        RELEASE_QUARANTINE_ACTION,
+        req.issued_at_us,
+    ) {
         return Err(ServerError::InvalidQuarantineRelease);
     }
     let actor_id = ActorId::from_bytes(req.actor_id);
@@ -490,4 +597,48 @@ pub fn verify_quarantine_release_request(
     };
     verify_quarantine_release_signature(&cmd, actor_pub, &req.owner_sig_ed25519)
         .map_err(|_| ServerError::InvalidQuarantineRelease)
+}
+
+/// Verifies clock drift, capability certificate (`dismiss_quarantine`), and strict Ed25519 signature
+/// over `ATAGO_QUARANTINE_DISMISS_V1:` before enqueuing a quarantine dismiss command (ADR-0135).
+pub fn verify_quarantine_dismiss_request(
+    req: &QuarantineDismissRequest,
+    tenant_id: &[u8; UUID_LEN],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    actor_pub: &[u8; ED25519_PUBKEY_LEN],
+    certs: &[(&[u8], &[u8; ED25519_SIG_LEN])],
+    clock_now_micros: i64,
+) -> Result<(), ServerError> {
+    if req.reason != DISMISS_REASON_DUPLICATE_REVERSAL
+        || check_clock_drift(req.issued_at_us, clock_now_micros).is_err()
+    {
+        return Err(ServerError::InvalidQuarantineDismiss);
+    }
+    if !has_active_cert_for_action(
+        certs,
+        owner_pub,
+        tenant_id,
+        &req.actor_id,
+        DISMISS_QUARANTINE_ACTION,
+        req.issued_at_us,
+    ) {
+        return Err(ServerError::InvalidQuarantineDismiss);
+    }
+    let actor_id = ActorId::from_bytes(req.actor_id);
+    let event_ids: Vec<EventId> = req
+        .event_ids
+        .iter()
+        .copied()
+        .map(EventId::from_bytes)
+        .collect();
+    let cmd = QuarantineDismissCommand {
+        tenant_id,
+        dismiss_id: &req.dismiss_id,
+        actor_id: &actor_id,
+        issued_at_micros: req.issued_at_us,
+        reason: &req.reason,
+        event_ids: &event_ids,
+    };
+    verify_quarantine_dismiss_signature(&cmd, actor_pub, &req.owner_sig_ed25519)
+        .map_err(|_| ServerError::InvalidQuarantineDismiss)
 }

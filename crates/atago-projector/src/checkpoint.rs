@@ -2,20 +2,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use atago_core::constants::UUID_LEN;
+use atago_core::catalog_lww::{EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE};
+use atago_core::constants::{DIRECTION_CREDIT, DIRECTION_DEBIT, UUID_LEN};
 use atago_core::epoch_checkpoint::{
-    compute_checkpoint_snapshot_hash, EpochCheckpointItem, EpochCheckpointSale,
+    compute_checkpoint_snapshot_hash, compute_checkpoint_snapshot_hash_v2,
+    EpochCheckpointCatalogEntry, EpochCheckpointCostEntry, EpochCheckpointItem,
+    EpochCheckpointJournalEvent, EpochCheckpointJournalRow, EpochCheckpointSale,
     EpochCheckpointSaleState, EpochSnapshotHeader,
 };
 use atago_core::ids::{EventId, Hash32, ItemId};
-use atago_core::journal_rows::JournalRow;
+use atago_core::journal_rows::{extract_journal_rows, JournalRow, JournalSide};
 use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
     parse_sale_payload, DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
 
 use crate::error::ProjectorError;
-use crate::pncounter::{CatalogStockReducer, StockPnCounter, PROJECTOR_NAME_POS_M1};
+use crate::lww_projector::CatalogCostReducer;
+use crate::pncounter::{
+    verify_ledger_entries_match, CatalogStockReducer, StockPnCounter, PROJECTOR_NAME_POS_M1,
+};
 
 /// Bounds returned by `atago.read_frontier_bounds(tenant_id)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -334,6 +341,406 @@ pub fn collect_counters_map(items: &[EpochCheckpointItem]) -> BTreeMap<ItemId, S
         );
     }
     out
+}
+
+/// Full ledger event record for V2 epoch compaction (`stock` + `LWW` + general non-POS journals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullEpochFoldEvent {
+    pub seq: i64,
+    pub occurred_at_us: i64,
+    pub event_id: EventId,
+    pub payload: Vec<u8>,
+    pub ledger_entries: Vec<JournalRow>,
+}
+
+/// Outcome of applying one event into [`FullTenantReducer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullReductionDisposition {
+    Applied,
+    AlreadyApplied,
+}
+
+/// Pure full-tenant reducer unifying stock PN-Counters, catalog/cost LWW, and general non-POS journals.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FullTenantReducer {
+    pub stock: CatalogStockReducer,
+    pub lww: CatalogCostReducer,
+    applied_events: BTreeSet<EventId>,
+    active_journals: BTreeMap<EventId, Vec<JournalRow>>,
+    reversal_journals: BTreeMap<EventId, Vec<JournalRow>>,
+    reversed_journals: BTreeSet<EventId>,
+}
+
+impl FullTenantReducer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_journals(&self) -> &BTreeMap<EventId, Vec<JournalRow>> {
+        &self.active_journals
+    }
+
+    pub fn reversal_journals(&self) -> &BTreeMap<EventId, Vec<JournalRow>> {
+        &self.reversal_journals
+    }
+
+    pub fn reversed_journals(&self) -> &BTreeSet<EventId> {
+        &self.reversed_journals
+    }
+
+    /// Initializes a full reducer directly from a verified [`SealedEpochCheckpointV2`].
+    pub fn from_verified_v2(cp: &SealedEpochCheckpointV2) -> Result<Self, ProjectorError> {
+        let stock = reducer_from_verified_checkpoint(&cp.base)?;
+        let lww = CatalogCostReducer::from_epoch_state(&cp.catalog_entries, &cp.cost_entries)?;
+        let mut active_journals = BTreeMap::new();
+        let mut reversed_journals = BTreeSet::new();
+
+        for ev in &cp.journal_events {
+            match ev.state {
+                EpochCheckpointSaleState::Active => {
+                    let mut rows = Vec::with_capacity(ev.entries.len());
+                    for (idx, r) in ev.entries.iter().enumerate() {
+                        let side = match r.direction.as_str() {
+                            DIRECTION_DEBIT => JournalSide::Debit,
+                            DIRECTION_CREDIT => JournalSide::Credit,
+                            _ => {
+                                return Err(ProjectorError::CheckpointIntegrityViolation {
+                                    detail: "arah jurnal checkpoint V2 tidak valid".to_owned(),
+                                })
+                            }
+                        };
+                        let mut synth_id = [0u8; UUID_LEN];
+                        let idx_bytes = u64::try_from(idx.saturating_add(1))
+                            .map_err(|_| ProjectorError::InvalidDatabaseValue)?
+                            .to_be_bytes();
+                        if let Some(tail) = synth_id.get_mut(8..16) {
+                            tail.copy_from_slice(&idx_bytes);
+                        }
+                        rows.push(JournalRow {
+                            entry_id: synth_id,
+                            account_code: r.account_code.clone(),
+                            side,
+                            amount_minor: r.amount_minor,
+                        });
+                    }
+                    active_journals.insert(ev.event_id, rows);
+                }
+                EpochCheckpointSaleState::Reversed => {
+                    if !ev.entries.is_empty() {
+                        return Err(ProjectorError::CheckpointIntegrityViolation {
+                            detail: "event REVERSED checkpoint V2 tidak boleh membawa baris jurnal"
+                                .to_owned(),
+                        });
+                    }
+                    reversed_journals.insert(ev.event_id);
+                }
+            }
+        }
+
+        Ok(Self {
+            stock,
+            lww,
+            applied_events: BTreeSet::new(),
+            active_journals,
+            reversal_journals: BTreeMap::new(),
+            reversed_journals,
+        })
+    }
+
+    /// Applies one ledger event deterministically across POS stock, catalog/cost LWW, and general journals.
+    pub fn apply_event(
+        &mut self,
+        occurred_at_us: i64,
+        event_id: EventId,
+        payload_bytes: &[u8],
+        ledger_entries: &[JournalRow],
+    ) -> Result<FullReductionDisposition, ProjectorError> {
+        if self.applied_events.contains(&event_id) {
+            return Ok(FullReductionDisposition::AlreadyApplied);
+        }
+        let (root, view) =
+            decode_payload(payload_bytes).map_err(|_| ProjectorError::MalformedEventPayload)?;
+
+        match view.event_type {
+            EVENT_TYPE_SALE | EVENT_TYPE_SALE_REVERSAL => {
+                self.stock
+                    .apply_event(event_id, payload_bytes, ledger_entries)?;
+                self.applied_events.insert(event_id);
+                Ok(FullReductionDisposition::Applied)
+            }
+            EVENT_TYPE_CATALOG_ITEM_UPSERT | EVENT_TYPE_CATALOG_PRICE_UPDATE => {
+                let reversal_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if reversal_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if !payload_rows.is_empty() || !ledger_entries.is_empty() {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                self.lww
+                    .apply_event(occurred_at_us, event_id, payload_bytes)?;
+                self.applied_events.insert(event_id);
+                Ok(FullReductionDisposition::Applied)
+            }
+            _ => {
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                verify_ledger_entries_match(&payload_rows, ledger_entries)?;
+                let reversal_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                match reversal_of {
+                    None => {
+                        if !ledger_entries.is_empty() {
+                            self.active_journals
+                                .insert(event_id, ledger_entries.to_vec());
+                        }
+                        self.applied_events.insert(event_id);
+                        Ok(FullReductionDisposition::Applied)
+                    }
+                    Some(parent_id) => {
+                        if ledger_entries.is_empty() {
+                            return Err(ProjectorError::JournalEntriesMismatch);
+                        }
+                        if parent_id == event_id {
+                            return Err(ProjectorError::InvalidReversalTarget);
+                        }
+                        if self.reversed_journals.contains(&parent_id) {
+                            return Err(ProjectorError::DuplicateReversal);
+                        }
+                        if self.reversal_journals.contains_key(&parent_id) {
+                            return Err(ProjectorError::InvalidReversalTarget);
+                        }
+                        let parent_entries = self
+                            .active_journals
+                            .get(&parent_id)
+                            .ok_or(ProjectorError::InvalidReversalTarget)?;
+                        verify_general_reversal_journal(parent_entries, ledger_entries)
+                            .map_err(|_| ProjectorError::JournalEntriesMismatch)?;
+                        self.active_journals.remove(&parent_id);
+                        self.reversed_journals.insert(parent_id);
+                        self.reversal_journals
+                            .insert(event_id, ledger_entries.to_vec());
+                        self.applied_events.insert(event_id);
+                        Ok(FullReductionDisposition::Applied)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exports non-POS journal state as sorted [`EpochCheckpointJournalEvent`] rows for V2 sealing.
+    pub fn to_epoch_journal_events(&self) -> Vec<EpochCheckpointJournalEvent> {
+        let mut by_id: BTreeMap<EventId, EpochCheckpointJournalEvent> = BTreeMap::new();
+        for (ev_id, rows) in self
+            .active_journals
+            .iter()
+            .chain(self.reversal_journals.iter())
+        {
+            let entries = rows
+                .iter()
+                .map(|r| EpochCheckpointJournalRow {
+                    account_code: r.account_code.clone(),
+                    direction: r.side.label().to_owned(),
+                    amount_minor: r.amount_minor,
+                })
+                .collect();
+            by_id.insert(
+                *ev_id,
+                EpochCheckpointJournalEvent {
+                    event_id: *ev_id,
+                    state: EpochCheckpointSaleState::Active,
+                    entries,
+                },
+            );
+        }
+        for rev_id in &self.reversed_journals {
+            by_id.insert(
+                *rev_id,
+                EpochCheckpointJournalEvent {
+                    event_id: *rev_id,
+                    state: EpochCheckpointSaleState::Reversed,
+                    entries: Vec::new(),
+                },
+            );
+        }
+        by_id.into_values().collect()
+    }
+}
+
+/// Verified V2 sealed epoch checkpoint covering stock, catalog LWW, item cost LWW, and general journals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedEpochCheckpointV2 {
+    pub base: SealedEpochCheckpoint,
+    pub snapshot_hash_v2: Hash32,
+    pub catalog_entries: Vec<EpochCheckpointCatalogEntry>,
+    pub cost_entries: Vec<EpochCheckpointCostEntry>,
+    pub journal_events: Vec<EpochCheckpointJournalEvent>,
+}
+
+/// Verifies base V1 checkpoint integrity plus V2 canonical BLAKE3 digest and margin parity.
+pub fn verify_checkpoint_v2_snapshot(cp: &SealedEpochCheckpointV2) -> Result<(), ProjectorError> {
+    verify_checkpoint_snapshot(&cp.base)?;
+    let _ = CatalogCostReducer::from_epoch_state(&cp.catalog_entries, &cp.cost_entries)?;
+    let last_seq_u64 =
+        u64::try_from(cp.base.last_server_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let expected_v2 = compute_checkpoint_snapshot_hash_v2(
+        &EpochSnapshotHeader {
+            tenant_id: &cp.base.tenant_id,
+            projector_name: &cp.base.projector_name,
+            epoch_seq: cp.base.epoch_seq,
+            frontier_us: cp.base.frontier_us,
+            offline_window_us: cp.base.offline_window_us,
+            last_server_seq: last_seq_u64,
+        },
+        &cp.base.items,
+        &cp.base.sales,
+        &cp.catalog_entries,
+        &cp.cost_entries,
+        &cp.journal_events,
+    )
+    .map_err(|_| ProjectorError::CheckpointIntegrityViolation {
+        detail: "format checkpoint V2 tidak valid untuk hash kanonik".to_owned(),
+    })?;
+    if expected_v2 != cp.snapshot_hash_v2 {
+        return Err(ProjectorError::CheckpointIntegrityViolation {
+            detail: "snapshot_hash_v2 tidak cocok dengan isi checkpoint V2".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Rebuilds a [`FullTenantReducer`] strictly from an optional verified V2 checkpoint plus sorted tail events.
+pub fn fold_v2_from_epoch_and_tail(
+    checkpoint: Option<&SealedEpochCheckpointV2>,
+    tail: &[FullEpochFoldEvent],
+) -> Result<FullTenantReducer, ProjectorError> {
+    let mut base_seq: i64 = 0;
+    let mut reducer = match checkpoint {
+        None => FullTenantReducer::new(),
+        Some(cp) => {
+            verify_checkpoint_v2_snapshot(cp)?;
+            base_seq = cp.base.last_server_seq;
+            FullTenantReducer::from_verified_v2(cp)?
+        }
+    };
+
+    let mut last_seq = base_seq;
+    for ev in tail {
+        if ev.seq <= last_seq {
+            return Err(ProjectorError::CheckpointIntegrityViolation {
+                detail: format!(
+                    "urutan seq tail V2 tidak naik monotonik terhadap dasar {last_seq}: {}",
+                    ev.seq
+                ),
+            });
+        }
+        reducer.apply_event(
+            ev.occurred_at_us,
+            ev.event_id,
+            &ev.payload,
+            &ev.ledger_entries,
+        )?;
+        last_seq = ev.seq;
+    }
+
+    Ok(reducer)
+}
+
+/// Incrementally seals a [`SealedEpochCheckpointV2`] from optional `prev_checkpoint` plus delta events.
+pub fn build_sealed_checkpoint_v2_incremental(
+    params: &SealCheckpointParams,
+    prev_checkpoint: Option<&SealedEpochCheckpointV2>,
+    delta_events: &[FullEpochFoldEvent],
+) -> Result<SealedEpochCheckpointV2, ProjectorError> {
+    let v1_delta: Vec<EpochFoldEvent> = delta_events
+        .iter()
+        .map(|ev| EpochFoldEvent {
+            seq: ev.seq,
+            event_id: ev.event_id,
+            payload: ev.payload.clone(),
+            ledger_entries: ev.ledger_entries.clone(),
+        })
+        .collect();
+    let prev_base = prev_checkpoint.map(|cp| &cp.base);
+    let base = build_sealed_checkpoint_incremental(params, prev_base, &v1_delta)?;
+
+    let prev_seq = prev_checkpoint.map_or(0, |cp| cp.base.last_server_seq);
+    for ev in delta_events {
+        if ev.seq <= prev_seq || ev.seq > params.target_last_server_seq {
+            return Err(ProjectorError::CheckpointIntegrityViolation {
+                detail: format!(
+                    "event delta V2 seq {} berada di luar jendela ({prev_seq}..={})",
+                    ev.seq, params.target_last_server_seq
+                ),
+            });
+        }
+    }
+
+    let full = fold_v2_from_epoch_and_tail(prev_checkpoint, delta_events)?;
+    let catalog_entries = full.lww.to_epoch_catalog_entries();
+    let cost_entries = full.lww.to_epoch_cost_entries();
+    let journal_events = full.to_epoch_journal_events();
+
+    let seq_u64 =
+        u64::try_from(base.last_server_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let snapshot_hash_v2 = compute_checkpoint_snapshot_hash_v2(
+        &EpochSnapshotHeader {
+            tenant_id: &base.tenant_id,
+            projector_name: &base.projector_name,
+            epoch_seq: base.epoch_seq,
+            frontier_us: base.frontier_us,
+            offline_window_us: base.offline_window_us,
+            last_server_seq: seq_u64,
+        },
+        &base.items,
+        &base.sales,
+        &catalog_entries,
+        &cost_entries,
+        &journal_events,
+    )
+    .map_err(|_| ProjectorError::CheckpointIntegrityViolation {
+        detail: "gagal menghitung snapshot_hash_v2 checkpoint".to_owned(),
+    })?;
+
+    Ok(SealedEpochCheckpointV2 {
+        base,
+        snapshot_hash_v2,
+        catalog_entries,
+        cost_entries,
+        journal_events,
+    })
+}
+
+fn normalized_journal_map(
+    a: &BTreeMap<EventId, Vec<JournalRow>>,
+    b: &BTreeMap<EventId, Vec<JournalRow>>,
+) -> BTreeMap<EventId, Vec<(String, u8, i64)>> {
+    let side_rank = |s: JournalSide| match s {
+        JournalSide::Debit => 0u8,
+        JournalSide::Credit => 1u8,
+    };
+    let mut out = BTreeMap::new();
+    for (ev_id, rows) in a.iter().chain(b.iter()) {
+        let mut norm: Vec<(String, u8, i64)> = rows
+            .iter()
+            .map(|r| (r.account_code.clone(), side_rank(r.side), r.amount_minor))
+            .collect();
+        norm.sort();
+        out.insert(*ev_id, norm);
+    }
+    out
+}
+
+/// Compares two [`FullTenantReducer`] states for exact parity across stock, catalog/cost LWW, and journals.
+pub fn full_reducers_match_bit_identical(a: &FullTenantReducer, b: &FullTenantReducer) -> bool {
+    reducers_match_bit_identical(&a.stock, &b.stock)
+        && a.lww.catalog() == b.lww.catalog()
+        && a.lww.costs() == b.lww.costs()
+        && a.reversed_journals == b.reversed_journals
+        && normalized_journal_map(&a.active_journals, &a.reversal_journals)
+            == normalized_journal_map(&b.active_journals, &b.reversal_journals)
 }
 
 #[cfg(test)]

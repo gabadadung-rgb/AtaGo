@@ -1,8 +1,8 @@
-//! Error types for `atago-projector` (ADR-0121, ADR-0134).
+//! Error types for `atago-projector` (ADR-0121, ADR-0134, ADR-0135).
 
 use std::fmt;
 
-/// Errors raised by the PN-Counter stock reducer or PostgreSQL projection worker.
+/// Errors raised by the PN-Counter/LWW reducers or PostgreSQL projection worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectorError {
     NumericOverflow,
@@ -22,10 +22,10 @@ impl fmt::Display for ProjectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NumericOverflow => {
-                write!(f, "Nilai kuantitas stok melampaui batas NUMERIC(18,4).")
+                write!(f, "Nilai numerik stok atau margin melampaui batas presisi yang diizinkan.")
             }
             Self::MalformedEventPayload => {
-                write!(f, "Payload event transaksi POS tidak sesuai kontrak.")
+                write!(f, "Payload event transaksi atau katalog tidak sesuai kontrak.")
             }
             Self::JournalEntriesMismatch => write!(
                 f,
@@ -33,11 +33,11 @@ impl fmt::Display for ProjectorError {
             ),
             Self::InvalidReversalTarget => write!(
                 f,
-                "Target pembatalan tidak ditemukan atau bukan transaksi penjualan aktif."
+                "Target pembatalan tidak ditemukan, sudah dibatalkan, atau bukan transaksi induk yang sah."
             ),
             Self::DuplicateReversal => write!(
                 f,
-                "Transaksi penjualan induk sudah pernah dibatalkan sebelumnya."
+                "Transaksi induk sudah pernah dibatalkan sebelumnya."
             ),
             Self::SessionTenantMismatch => write!(
                 f,
@@ -48,16 +48,10 @@ impl fmt::Display for ProjectorError {
             }
             Self::DatabaseUnavailable => write!(f, "Basis data proyektor belum dapat dihubungi."),
             Self::InvalidDatabaseValue => {
-                write!(
-                    f,
-                    "Format data yang dibaca proyektor dari basis data tidak valid."
-                )
+                write!(f, "Format data yang dibaca proyektor dari basis data tidak valid.")
             }
             Self::CheckpointIntegrityViolation { detail } => {
-                write!(
-                    f,
-                    "Pelanggaran integritas epoch checkpoint proyektor: {detail}"
-                )
+                write!(f, "Pelanggaran integritas epoch checkpoint proyektor: {detail}")
             }
             Self::DatabaseOther { sqlstate } => {
                 write!(f, "Kesalahan basis data proyektor (SQLSTATE {sqlstate}).")
@@ -73,6 +67,9 @@ pub(crate) fn map_pg_error(err: &postgres::Error) -> ProjectorError {
         let code = db_err.code().code();
         if code == "42501" {
             return ProjectorError::DatabasePermissionDenied;
+        }
+        if code == "22003" {
+            return ProjectorError::NumericOverflow;
         }
         return ProjectorError::DatabaseOther {
             sqlstate: code.to_owned(),

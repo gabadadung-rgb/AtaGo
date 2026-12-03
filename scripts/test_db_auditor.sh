@@ -124,7 +124,18 @@ BEGIN
         'atago.actor_webauthn_credentials',
         'atago.webauthn_assertion_witnesses',
         'atago.pending_causal_events',
-        'atago.quarantined_deltas'
+        'atago.quarantined_deltas',
+        'atago.quarantine_expirations',
+        'atago.pending_causal_expirations',
+        'atago.quarantine_resolutions',
+        'atago.projection_epoch_checkpoints',
+        'atago.projection_epoch_checkpoint_items',
+        'atago.projection_epoch_checkpoint_sales',
+        'atago.projection_epoch_checkpoint_catalog',
+        'atago.projection_epoch_checkpoint_costs',
+        'atago.projection_epoch_checkpoint_journals',
+        'atago.lane_b_quarantine_dismiss_requests',
+        'atago.lane_b_quarantine_dismiss_items'
     ] LOOP
         IF NOT has_table_privilege('atago_auditor', v_tbl, 'SELECT') THEN
             RAISE EXCEPTION 'atago_auditor lacks SELECT on %', v_tbl;
@@ -140,6 +151,7 @@ $$;
 SELECT 'PASS: atago_auditor read-only privileges & RLS role assertions' AS preflight_result;
 SQL
 
+cargo test -p atago-auditor --test fase10a_verifier --locked
 cargo test -p atago-auditor --test db_auditor --locked -- --ignored --nocapture --test-threads=1
 
 printf '\n=== AUDITOR DATABASE E2E TEST PASSED ===\n'

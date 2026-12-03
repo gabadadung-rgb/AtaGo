@@ -71,7 +71,7 @@ fn check_approver_signature(
 }
 
 /// admit() check #12. Call after checks #1 to #11 have passed.
-// TODO(spec): a non-risky type that carries approver fields is ignored (ADR-0023).
+// Non-step-up types (StepUpPolicy::NotRequired) ignore approver fields (ADR-0023, ADR-0135).
 pub fn check_step_up(
     registry: &TypeRegistry,
     view: &PayloadView<'_>,

@@ -11,16 +11,20 @@ use crate::tls_config::{
 };
 use std::str::FromStr;
 
+use std::collections::BTreeMap;
+
 use atago_core::epoch_checkpoint::{
-    EpochCheckpointItem, EpochCheckpointSale, EpochCheckpointSaleState,
+    EpochCheckpointCatalogEntry, EpochCheckpointCostEntry, EpochCheckpointItem,
+    EpochCheckpointJournalEvent, EpochCheckpointJournalRow, EpochCheckpointSale,
+    EpochCheckpointSaleState,
 };
 use atago_core::ids::{EventId, ItemId};
 
 use crate::verifier::{
-    AuditActor, AuditChainHead, AuditDevice, AuditEpochCheckpoint, AuditExpirationRecord,
-    AuditInboxRow, AuditInput, AuditJournalEntry, AuditLedgerRow, AuditParkedEvent,
-    AuditParkedTimestamp, AuditSealKey, AuditWebAuthnCred, AuditWitness, DeviceKind,
-    JournalPolicyKind, WitnessRole,
+    AuditActor, AuditChainHead, AuditDevice, AuditEpochCheckpoint, AuditEpochCheckpointV2,
+    AuditExpirationRecord, AuditInboxRow, AuditInput, AuditJournalEntry, AuditLedgerRow,
+    AuditParkedEvent, AuditParkedTimestamp, AuditSealKey, AuditWebAuthnCred, AuditWitness,
+    DeviceKind, JournalPolicyKind, WitnessRole,
 };
 
 #[derive(Debug, Clone)]
@@ -85,11 +89,19 @@ pub fn connect_auditor_postgres_with_mtls(
     }
 }
 
-/// Loads an entire tenant audit snapshot under a `READ ONLY`, `FORCE RLS` transaction.
+/// Loads an entire tenant audit snapshot (V1) under a `READ ONLY`, `FORCE RLS` transaction.
 pub fn load_tenant_audit_snapshot(
     client: &mut Client,
     session: &AuditorSession,
 ) -> Result<AuditInput, AuditorError> {
+    load_tenant_audit_snapshot_with_v2(client, session).map(|(input, _)| input)
+}
+
+/// Loads an entire tenant audit snapshot plus sealed V2 epoch checkpoints (`ADR-0135`).
+pub fn load_tenant_audit_snapshot_with_v2(
+    client: &mut Client,
+    session: &AuditorSession,
+) -> Result<(AuditInput, Vec<AuditEpochCheckpointV2>), AuditorError> {
     let mut verified_tx = begin_auditor_readonly_tx(client, session)?;
     let tenant_id = *verified_tx.tenant_id();
     let tenant_bytes: &[u8] = &tenant_id;
@@ -360,7 +372,7 @@ pub fn load_tenant_audit_snapshot(
 
     let active_quar_rel_db = tx
         .query(
-            "SELECT uuid_send(q.event_id), q.occurred_at_us              FROM atago.quarantined_deltas q              WHERE q.tenant_id = encode($1::bytea, 'hex')::uuid                AND q.quarantine_reason IN ('CLOCK_ROLLBACK_SUSPECTED', 'OFFLINE_WINDOW_EXCEEDED')                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_resolutions r                    WHERE r.tenant_id = q.tenant_id AND r.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_expirations e                    WHERE e.tenant_id = q.tenant_id AND e.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.append_only_ledger l                    WHERE l.tenant_id = q.tenant_id AND l.event_id = q.event_id                )",
+            "SELECT uuid_send(q.event_id), q.occurred_at_us              FROM atago.quarantined_deltas q              WHERE q.tenant_id = encode($1::bytea, 'hex')::uuid                AND q.quarantine_reason IN ('CLOCK_ROLLBACK_SUSPECTED', 'OFFLINE_WINDOW_EXCEEDED', 'REVOKED_OR_STALE_DEVICE')                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_resolutions r                    WHERE r.tenant_id = q.tenant_id AND r.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.quarantine_expirations e                    WHERE e.tenant_id = q.tenant_id AND e.event_id = q.event_id                )                AND NOT EXISTS (                    SELECT 1 FROM atago.append_only_ledger l                    WHERE l.tenant_id = q.tenant_id AND l.event_id = q.event_id                )",
             &[&tenant_bytes],
         )
         .map_err(db_err)?;
@@ -387,90 +399,12 @@ pub fn load_tenant_audit_snapshot(
         });
     }
 
-    let cp_db = tx
-        .query(
-            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us,                     last_server_seq, snapshot_hash, sealed_at_us              FROM atago.projection_epoch_checkpoints              WHERE tenant_id = encode($1::bytea, 'hex')::uuid              ORDER BY projector_name ASC, epoch_seq ASC",
-            &[&tenant_bytes],
-        )
-        .map_err(db_err)?;
-
-    let mut epoch_checkpoints = Vec::with_capacity(cp_db.len());
-    for cp_row in &cp_db {
-        let projector_name: String = cp_row.try_get(0).map_err(db_err)?;
-        let epoch_seq_i64: i64 = cp_row.try_get(1).map_err(db_err)?;
-        let epoch_seq = u64::try_from(epoch_seq_i64).map_err(|_| AuditorError::DatabaseError {
-            detail: "epoch_seq di luar jangkauan u64".to_owned(),
-        })?;
-        let frontier_us: i64 = cp_row.try_get(2).map_err(db_err)?;
-        let offline_window_us: i64 = cp_row.try_get(3).map_err(db_err)?;
-        let last_server_seq: i64 = cp_row.try_get(4).map_err(db_err)?;
-        let snapshot_hash = row_fixed::<HASH_LEN>(cp_row, 5)?;
-        let sealed_at_us: i64 = cp_row.try_get(6).map_err(db_err)?;
-
-        let item_rows = tx
-            .query(
-                "SELECT uuid_send(item_id), positive_scaled::text, negative_scaled::text,                         net_stock_scaled, oversell_flag                  FROM atago.projection_epoch_checkpoint_items                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND projector_name = $2                    AND epoch_seq = $3                  ORDER BY item_id ASC",
-                &[&tenant_bytes, &projector_name, &epoch_seq_i64],
-            )
-            .map_err(db_err)?;
-        let mut items = Vec::with_capacity(item_rows.len());
-        for ir in &item_rows {
-            let pos_s: String = ir.try_get(1).map_err(db_err)?;
-            let neg_s: String = ir.try_get(2).map_err(db_err)?;
-            let positive_scaled =
-                u128::from_str(&pos_s).map_err(|_| AuditorError::DatabaseError {
-                    detail: "positive_scaled checkpoint tidak valid".to_owned(),
-                })?;
-            let negative_scaled =
-                u128::from_str(&neg_s).map_err(|_| AuditorError::DatabaseError {
-                    detail: "negative_scaled checkpoint tidak valid".to_owned(),
-                })?;
-            items.push(EpochCheckpointItem {
-                item_id: ItemId::from_bytes(row_fixed::<UUID_LEN>(ir, 0)?),
-                positive_scaled,
-                negative_scaled,
-                net_stock_scaled: ir.try_get(3).map_err(db_err)?,
-                oversell_flag: ir.try_get(4).map_err(db_err)?,
-            });
-        }
-
-        let sale_rows = tx
-            .query(
-                "SELECT uuid_send(sale_event_id), sale_state, sale_payload                  FROM atago.projection_epoch_checkpoint_sales                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND projector_name = $2                    AND epoch_seq = $3                  ORDER BY sale_event_id ASC",
-                &[&tenant_bytes, &projector_name, &epoch_seq_i64],
-            )
-            .map_err(db_err)?;
-        let mut sales = Vec::with_capacity(sale_rows.len());
-        for sr in &sale_rows {
-            let state_s: String = sr.try_get(1).map_err(db_err)?;
-            let state = EpochCheckpointSaleState::parse(&state_s).ok_or_else(|| {
-                AuditorError::DatabaseError {
-                    detail: format!("sale_state checkpoint tidak valid: {state_s}"),
-                }
-            })?;
-            sales.push(EpochCheckpointSale {
-                sale_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(sr, 0)?),
-                state,
-                sale_payload: sr.try_get(2).map_err(db_err)?,
-            });
-        }
-
-        epoch_checkpoints.push(AuditEpochCheckpoint {
-            projector_name,
-            epoch_seq,
-            frontier_us,
-            offline_window_us,
-            last_server_seq,
-            snapshot_hash,
-            sealed_at_us,
-            items,
-            sales,
-        });
-    }
+    let (epoch_checkpoints, epoch_checkpoints_v2) =
+        load_epoch_checkpoints_v1_and_v2(tx, tenant_bytes)?;
 
     verified_tx.commit()?;
 
-    Ok(AuditInput {
+    let input = AuditInput {
         tenant_id,
         chain_head,
         ledger,
@@ -487,7 +421,256 @@ pub fn load_tenant_audit_snapshot(
         pending_expirations,
         active_pending_timestamps,
         active_releasable_quarantine_timestamps,
-    })
+    };
+    Ok((input, epoch_checkpoints_v2))
+}
+
+fn load_epoch_checkpoints_v1_and_v2(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+) -> Result<(Vec<AuditEpochCheckpoint>, Vec<AuditEpochCheckpointV2>), AuditorError> {
+    let cp_db = tx
+        .query(
+            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us,                     last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2              FROM atago.projection_epoch_checkpoints              WHERE tenant_id = encode($1::bytea, 'hex')::uuid              ORDER BY projector_name ASC, epoch_seq ASC",
+            &[&tenant_bytes],
+        )
+        .map_err(db_err)?;
+
+    let mut checkpoints_v1 = Vec::with_capacity(cp_db.len());
+    let mut checkpoints_v2 = Vec::new();
+    for cp_row in &cp_db {
+        let projector_name: String = cp_row.try_get(0).map_err(db_err)?;
+        let epoch_seq_i64: i64 = cp_row.try_get(1).map_err(db_err)?;
+        let epoch_seq = u64::try_from(epoch_seq_i64).map_err(|_| AuditorError::DatabaseError {
+            detail: "epoch_seq di luar jangkauan u64".to_owned(),
+        })?;
+        let frontier_us: i64 = cp_row.try_get(2).map_err(db_err)?;
+        let offline_window_us: i64 = cp_row.try_get(3).map_err(db_err)?;
+        let last_server_seq: i64 = cp_row.try_get(4).map_err(db_err)?;
+        let snapshot_hash = row_fixed::<HASH_LEN>(cp_row, 5)?;
+        let sealed_at_us: i64 = cp_row.try_get(6).map_err(db_err)?;
+        let opt_hash_v2 = row_opt_fixed::<HASH_LEN>(cp_row, 7)?;
+
+        let items = load_v1_cp_items(tx, tenant_bytes, &projector_name, epoch_seq_i64)?;
+        let sales = load_v1_cp_sales(tx, tenant_bytes, &projector_name, epoch_seq_i64)?;
+        let catalog_entries = load_v2_cp_catalog(tx, tenant_bytes, &projector_name, epoch_seq_i64)?;
+        let cost_entries = load_v2_cp_costs(tx, tenant_bytes, &projector_name, epoch_seq_i64)?;
+        let journal_events = load_v2_cp_journals(tx, tenant_bytes, &projector_name, epoch_seq_i64)?;
+
+        match opt_hash_v2 {
+            Some(snapshot_hash_v2) => checkpoints_v2.push(AuditEpochCheckpointV2 {
+                projector_name: projector_name.clone(),
+                epoch_seq,
+                frontier_us,
+                offline_window_us,
+                last_server_seq,
+                snapshot_hash_v2,
+                catalog_entries,
+                cost_entries,
+                journal_events,
+            }),
+            None => {
+                if !catalog_entries.is_empty()
+                    || !cost_entries.is_empty()
+                    || !journal_events.is_empty()
+                {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: format!(
+                            "checkpoint {projector_name} epoch {epoch_seq} memuat tabel V2 tanpa snapshot_hash_v2"
+                        ),
+                    });
+                }
+            }
+        }
+
+        checkpoints_v1.push(AuditEpochCheckpoint {
+            projector_name,
+            epoch_seq,
+            frontier_us,
+            offline_window_us,
+            last_server_seq,
+            snapshot_hash,
+            sealed_at_us,
+            items,
+            sales,
+        });
+    }
+    Ok((checkpoints_v1, checkpoints_v2))
+}
+
+fn load_v1_cp_items(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+    epoch_seq_i64: i64,
+) -> Result<Vec<EpochCheckpointItem>, AuditorError> {
+    let item_rows = tx
+        .query(
+            "SELECT uuid_send(item_id), positive_scaled::text, negative_scaled::text,                     net_stock_scaled, oversell_flag              FROM atago.projection_epoch_checkpoint_items              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND projector_name = $2                AND epoch_seq = $3              ORDER BY item_id ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+    let mut items = Vec::with_capacity(item_rows.len());
+    for ir in &item_rows {
+        let pos_s: String = ir.try_get(1).map_err(db_err)?;
+        let neg_s: String = ir.try_get(2).map_err(db_err)?;
+        items.push(EpochCheckpointItem {
+            item_id: ItemId::from_bytes(row_fixed::<UUID_LEN>(ir, 0)?),
+            positive_scaled: u128::from_str(&pos_s).map_err(|_| AuditorError::DatabaseError {
+                detail: "positive_scaled checkpoint tidak valid".to_owned(),
+            })?,
+            negative_scaled: u128::from_str(&neg_s).map_err(|_| AuditorError::DatabaseError {
+                detail: "negative_scaled checkpoint tidak valid".to_owned(),
+            })?,
+            net_stock_scaled: ir.try_get(3).map_err(db_err)?,
+            oversell_flag: ir.try_get(4).map_err(db_err)?,
+        });
+    }
+    Ok(items)
+}
+
+fn load_v1_cp_sales(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+    epoch_seq_i64: i64,
+) -> Result<Vec<EpochCheckpointSale>, AuditorError> {
+    let sale_rows = tx
+        .query(
+            "SELECT uuid_send(sale_event_id), sale_state, sale_payload              FROM atago.projection_epoch_checkpoint_sales              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND projector_name = $2                AND epoch_seq = $3              ORDER BY sale_event_id ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+    let mut sales = Vec::with_capacity(sale_rows.len());
+    for sr in &sale_rows {
+        let state_s: String = sr.try_get(1).map_err(db_err)?;
+        let state = EpochCheckpointSaleState::parse(&state_s).ok_or_else(|| {
+            AuditorError::DatabaseError {
+                detail: format!("sale_state checkpoint tidak valid: {state_s}"),
+            }
+        })?;
+        sales.push(EpochCheckpointSale {
+            sale_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(sr, 0)?),
+            state,
+            sale_payload: sr.try_get(2).map_err(db_err)?,
+        });
+    }
+    Ok(sales)
+}
+
+fn load_v2_cp_catalog(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+    epoch_seq_i64: i64,
+) -> Result<Vec<EpochCheckpointCatalogEntry>, AuditorError> {
+    let rows = tx
+        .query(
+            "SELECT uuid_send(item_id), sku, sku_hlc_us, sku_event_id,                     item_name, item_name_hlc_us, item_name_event_id,                     selling_price_minor, price_hlc_us, price_event_id,                     is_active, is_active_hlc_us, is_active_event_id              FROM atago.projection_epoch_checkpoint_catalog              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND projector_name = $2                AND epoch_seq = $3              ORDER BY item_id ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(EpochCheckpointCatalogEntry {
+            item_id: ItemId::from_bytes(row_fixed::<UUID_LEN>(r, 0)?),
+            sku: r.try_get(1).map_err(db_err)?,
+            sku_hlc_us: r.try_get(2).map_err(db_err)?,
+            sku_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 3)?),
+            item_name: r.try_get(4).map_err(db_err)?,
+            item_name_hlc_us: r.try_get(5).map_err(db_err)?,
+            item_name_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 6)?),
+            selling_price_minor: r.try_get(7).map_err(db_err)?,
+            price_hlc_us: r.try_get(8).map_err(db_err)?,
+            price_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 9)?),
+            is_active: r.try_get(10).map_err(db_err)?,
+            is_active_hlc_us: r.try_get(11).map_err(db_err)?,
+            is_active_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 12)?),
+        });
+    }
+    Ok(out)
+}
+
+fn load_v2_cp_costs(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+    epoch_seq_i64: i64,
+) -> Result<Vec<EpochCheckpointCostEntry>, AuditorError> {
+    let rows = tx
+        .query(
+            "SELECT uuid_send(item_id), cost_price_minor, selling_price_minor, margin_minor,                     payout_minor, cost_hlc_us, cost_event_id, price_hlc_us, price_event_id,                     payout_hlc_us, payout_event_id              FROM atago.projection_epoch_checkpoint_costs              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND projector_name = $2                AND epoch_seq = $3              ORDER BY item_id ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(EpochCheckpointCostEntry {
+            item_id: ItemId::from_bytes(row_fixed::<UUID_LEN>(r, 0)?),
+            cost_price_minor: r.try_get(1).map_err(db_err)?,
+            selling_price_minor: r.try_get(2).map_err(db_err)?,
+            margin_minor: r.try_get(3).map_err(db_err)?,
+            payout_minor: r.try_get(4).map_err(db_err)?,
+            cost_hlc_us: r.try_get(5).map_err(db_err)?,
+            cost_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 6)?),
+            price_hlc_us: r.try_get(7).map_err(db_err)?,
+            price_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 8)?),
+            payout_hlc_us: r.try_get(9).map_err(db_err)?,
+            payout_event_id: EventId::from_bytes(row_fixed::<UUID_LEN>(r, 10)?),
+        });
+    }
+    Ok(out)
+}
+
+fn load_v2_cp_journals(
+    tx: &mut postgres::Transaction<'_>,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+    epoch_seq_i64: i64,
+) -> Result<Vec<EpochCheckpointJournalEvent>, AuditorError> {
+    let j_hdrs = tx
+        .query(
+            "SELECT uuid_send(event_id), journal_state              FROM atago.projection_epoch_checkpoint_journals              WHERE tenant_id = encode($1::bytea, 'hex')::uuid                AND projector_name = $2                AND epoch_seq = $3              ORDER BY event_id ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+    let j_lines = tx
+        .query(
+            "SELECT uuid_send(j.event_id), elem.val->>'account_code', elem.val->>'direction',                     (elem.val->>'amount_minor')::bigint              FROM atago.projection_epoch_checkpoint_journals j              CROSS JOIN LATERAL jsonb_array_elements(j.entries) WITH ORDINALITY AS elem(val, ord)              WHERE j.tenant_id = encode($1::bytea, 'hex')::uuid                AND j.projector_name = $2                AND j.epoch_seq = $3              ORDER BY j.event_id ASC, elem.ord ASC",
+            &[&tenant_bytes, &projector_name, &epoch_seq_i64],
+        )
+        .map_err(db_err)?;
+
+    let mut lines_by_event: BTreeMap<[u8; UUID_LEN], Vec<EpochCheckpointJournalRow>> =
+        BTreeMap::new();
+    for line in &j_lines {
+        let ev_bytes = row_fixed::<UUID_LEN>(line, 0)?;
+        lines_by_event
+            .entry(ev_bytes)
+            .or_default()
+            .push(EpochCheckpointJournalRow {
+                account_code: line.try_get(1).map_err(db_err)?,
+                direction: line.try_get(2).map_err(db_err)?,
+                amount_minor: line.try_get(3).map_err(db_err)?,
+            });
+    }
+
+    let mut out = Vec::with_capacity(j_hdrs.len());
+    for h in &j_hdrs {
+        let ev_bytes = row_fixed::<UUID_LEN>(h, 0)?;
+        let state_s: String = h.try_get(1).map_err(db_err)?;
+        let state = EpochCheckpointSaleState::parse(&state_s).ok_or_else(|| {
+            AuditorError::DatabaseError {
+                detail: format!("journal_state checkpoint V2 tidak valid: {state_s}"),
+            }
+        })?;
+        out.push(EpochCheckpointJournalEvent {
+            event_id: EventId::from_bytes(ev_bytes),
+            state,
+            entries: lines_by_event.remove(&ev_bytes).unwrap_or_default(),
+        });
+    }
+    Ok(out)
 }
 
 fn db_err(err: postgres::Error) -> AuditorError {

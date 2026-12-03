@@ -3,6 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use atago_core::catalog_lww::{
+    compute_margin_minor, is_newer_lww, parse_catalog_item_upsert_payload,
+    parse_catalog_price_update_payload, LwwWatermark, EVENT_TYPE_CATALOG_ITEM_UPSERT,
+    EVENT_TYPE_CATALOG_PRICE_UPDATE,
+};
 use atago_core::cbor::CborValue;
 use atago_core::chain_hash::compute_event_hash;
 use atago_core::constants::{
@@ -12,11 +17,13 @@ use atago_core::constants::{
 use atago_core::decision::Decision;
 use atago_core::device_head::next_device_head;
 use atago_core::epoch_checkpoint::{
-    compute_checkpoint_snapshot_hash, effective_compaction_window_us, is_beyond_quarantine_ttl,
-    EpochCheckpointItem, EpochCheckpointSale, EpochCheckpointSaleState, EpochSnapshotHeader,
+    compute_checkpoint_snapshot_hash, compute_checkpoint_snapshot_hash_v2,
+    effective_compaction_window_us, is_beyond_quarantine_ttl, EpochCheckpointCatalogEntry,
+    EpochCheckpointCostEntry, EpochCheckpointItem, EpochCheckpointJournalEvent,
+    EpochCheckpointJournalRow, EpochCheckpointSale, EpochCheckpointSaleState, EpochSnapshotHeader,
 };
-use atago_core::ids::{DeviceId, EventId, Hash32};
-use atago_core::journal_rows::{extract_journal_rows, JournalSide};
+use atago_core::ids::{DeviceId, EventId, Hash32, ItemId};
+use atago_core::journal_rows::{extract_journal_rows, JournalRow, JournalSide};
 use atago_core::mldsa_signature::verify_mldsa65;
 use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
@@ -24,6 +31,7 @@ use atago_core::pos_m1::{
     verify_reversal_matches_parent_sale, DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
 use atago_core::preimage::{approve_preimage, chain_preimage, device_preimage};
+use atago_core::reversal_check::verify_general_reversal_journal;
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
 
@@ -203,6 +211,20 @@ pub struct AuditEpochCheckpoint {
     pub sales: Vec<EpochCheckpointSale>,
 }
 
+/// V2 sealed epoch checkpoint covering LWW catalog/cost projections and general non-POS journals (`ADR-0135`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEpochCheckpointV2 {
+    pub projector_name: String,
+    pub epoch_seq: u64,
+    pub frontier_us: i64,
+    pub offline_window_us: i64,
+    pub last_server_seq: i64,
+    pub snapshot_hash_v2: [u8; HASH_LEN],
+    pub catalog_entries: Vec<EpochCheckpointCatalogEntry>,
+    pub cost_entries: Vec<EpochCheckpointCostEntry>,
+    pub journal_events: Vec<EpochCheckpointJournalEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditExpirationRecord {
     pub event_id: [u8; UUID_LEN],
@@ -245,7 +267,8 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         let mut step_up_types = BTreeSet::new();
-        step_up_types.insert("sale_reversal".to_owned());
+        step_up_types.insert(EVENT_TYPE_SALE_REVERSAL.to_owned());
+        step_up_types.insert(EVENT_TYPE_CATALOG_PRICE_UPDATE.to_owned());
         Self {
             expected_webauthn_origin: None,
             step_up_types,
@@ -304,6 +327,7 @@ pub fn verify_audit_snapshot(
     let mut expected_prev_hash = [0u8; HASH_LEN];
     let mut seen_ledger_events: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
     let mut seen_reversal_parents: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+    let mut reversal_events: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
     let mut vt_state = VtWitnessState {
         creds: &creds,
         seen_challenges: BTreeSet::new(),
@@ -406,27 +430,6 @@ pub fn verify_audit_snapshot(
                 detail: "kolom reversal_of ledger tidak cocok dengan payload CBOR".to_owned(),
             });
         }
-        if let Some(parent_id) = row.reversal_of {
-            if parent_id == row.event_id {
-                return Err(AuditorError::ReversalIntegrityError {
-                    event_id_hex: event_id_hex.clone(),
-                    detail: "self-reversal terlarang".to_owned(),
-                });
-            }
-            if !seen_ledger_events.contains(&parent_id) {
-                return Err(AuditorError::ReversalIntegrityError {
-                    event_id_hex: event_id_hex.clone(),
-                    detail: "event induk reversal belum ada sebelum seq ini".to_owned(),
-                });
-            }
-            if !seen_reversal_parents.insert(parent_id) {
-                return Err(AuditorError::ReversalIntegrityError {
-                    event_id_hex: event_id_hex.clone(),
-                    detail: "duplikasi reversal terhadap event induk yang sama".to_owned(),
-                });
-            }
-        }
-
         let entries = entries_by_event
             .get(&row.event_id)
             .map(Vec::as_slice)
@@ -436,6 +439,18 @@ pub fn verify_audit_snapshot(
             row.journal_policy,
             &verified_env.cbor_root,
             entries,
+        )?;
+        verify_ledger_reversal_link(
+            ReversalEventRef {
+                event_id: row.event_id,
+                event_id_hex: &event_id_hex,
+                reversal_of: row.reversal_of,
+                entries,
+            },
+            &seen_ledger_events,
+            &mut seen_reversal_parents,
+            &mut reversal_events,
+            &entries_by_event,
         )?;
 
         let event_witnesses = witnesses_by_event.get(&row.event_id);
@@ -603,6 +618,21 @@ pub fn verify_audit_snapshot(
         head_event_hash,
         verified_event_seq_by_hash,
     })
+}
+
+/// Verifies the full tenant snapshot plus V2 sealed epoch checkpoints (`ADR-0135`).
+pub fn verify_audit_snapshot_v2(
+    input: &AuditInput,
+    checkpoints_v2: &[AuditEpochCheckpointV2],
+    options: &AuditOptions,
+) -> Result<AuditReport, AuditorError> {
+    let report = verify_audit_snapshot(input, options)?;
+    if checkpoints_v2.is_empty() {
+        return Ok(report);
+    }
+    let entries_by_event = index_journal_entries(&input.journal_entries)?;
+    verify_v2_epoch_checkpoints(input, checkpoints_v2, &entries_by_event)?;
+    Ok(report)
 }
 
 /// Fetches and verifies every existing WORM anchor object for the tenant against a verified
@@ -1583,5 +1613,635 @@ fn verify_epoch_items_and_sales_match_replay(
         });
     }
 
+    Ok(())
+}
+
+struct ReversalEventRef<'a> {
+    event_id: [u8; UUID_LEN],
+    event_id_hex: &'a str,
+    reversal_of: Option<[u8; UUID_LEN]>,
+    entries: &'a [&'a AuditJournalEntry],
+}
+
+fn verify_ledger_reversal_link(
+    ev: ReversalEventRef<'_>,
+    seen_ledger_events: &BTreeSet<[u8; UUID_LEN]>,
+    seen_reversal_parents: &mut BTreeSet<[u8; UUID_LEN]>,
+    reversal_events: &mut BTreeSet<[u8; UUID_LEN]>,
+    entries_by_event: &BTreeMap<[u8; UUID_LEN], Vec<&AuditJournalEntry>>,
+) -> Result<(), AuditorError> {
+    let Some(parent_id) = ev.reversal_of else {
+        return Ok(());
+    };
+    if parent_id == ev.event_id {
+        return Err(AuditorError::ReversalIntegrityError {
+            event_id_hex: ev.event_id_hex.to_owned(),
+            detail: "self-reversal terlarang".to_owned(),
+        });
+    }
+    if !seen_ledger_events.contains(&parent_id) {
+        return Err(AuditorError::ReversalIntegrityError {
+            event_id_hex: ev.event_id_hex.to_owned(),
+            detail: "event induk reversal belum ada sebelum seq ini".to_owned(),
+        });
+    }
+    if reversal_events.contains(&parent_id) {
+        return Err(AuditorError::ReversalIntegrityError {
+            event_id_hex: ev.event_id_hex.to_owned(),
+            detail: "chained reversal terhadap event reversal terlarang".to_owned(),
+        });
+    }
+    if !seen_reversal_parents.insert(parent_id) {
+        return Err(AuditorError::ReversalIntegrityError {
+            event_id_hex: ev.event_id_hex.to_owned(),
+            detail: "duplikasi reversal terhadap event induk yang sama".to_owned(),
+        });
+    }
+    let parent_raw = entries_by_event
+        .get(&parent_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let parent_rows = to_core_journal_rows_for_event(ev.event_id_hex, parent_raw)?;
+    let rev_rows = to_core_journal_rows_for_event(ev.event_id_hex, ev.entries)?;
+    verify_general_reversal_journal(&parent_rows, &rev_rows).map_err(|_| {
+        AuditorError::ReversalIntegrityError {
+            event_id_hex: ev.event_id_hex.to_owned(),
+            detail: "jurnal reversal bukan inversi penuh yang sah dari event induk".to_owned(),
+        }
+    })?;
+    reversal_events.insert(ev.event_id);
+    Ok(())
+}
+
+fn to_core_journal_rows_for_event(
+    event_id_hex: &str,
+    entries: &[&AuditJournalEntry],
+) -> Result<Vec<JournalRow>, AuditorError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let side = match e.side.as_str() {
+            DIRECTION_DEBIT => JournalSide::Debit,
+            DIRECTION_CREDIT => JournalSide::Credit,
+            other => {
+                return Err(AuditorError::ReversalIntegrityError {
+                    event_id_hex: event_id_hex.to_owned(),
+                    detail: format!("arah jurnal tidak valid: {other}"),
+                })
+            }
+        };
+        out.push(JournalRow {
+            entry_id: e.entry_id,
+            account_code: e.account_code.clone(),
+            side,
+            amount_minor: e.amount_minor,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct V2CatalogRow {
+    sku: Option<String>,
+    sku_wm: LwwWatermark,
+    item_name: Option<String>,
+    item_name_wm: LwwWatermark,
+    selling_price_minor: Option<i64>,
+    price_wm: LwwWatermark,
+    is_active: bool,
+    is_active_wm: LwwWatermark,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct V2CostRow {
+    cost_price_minor: Option<i64>,
+    cost_wm: LwwWatermark,
+    selling_price_minor: Option<i64>,
+    price_wm: LwwWatermark,
+    margin_minor: Option<i64>,
+    payout_minor: i64,
+    payout_wm: LwwWatermark,
+}
+
+#[derive(Default)]
+struct V2ReplayState<'a> {
+    catalog: BTreeMap<ItemId, V2CatalogRow>,
+    costs: BTreeMap<ItemId, V2CostRow>,
+    active_journals: BTreeMap<[u8; UUID_LEN], Vec<&'a AuditJournalEntry>>,
+    reversal_journals: BTreeMap<[u8; UUID_LEN], Vec<&'a AuditJournalEntry>>,
+    reversed_journals: BTreeSet<[u8; UUID_LEN]>,
+}
+
+fn apply_v2_catalog_fields(
+    row: &mut V2CatalogRow,
+    hlc_us: i64,
+    event_id: EventId,
+    sku: Option<&str>,
+    item_name: Option<&str>,
+    selling_price_minor: Option<i64>,
+    is_active: Option<bool>,
+) {
+    if let Some(s) = sku {
+        if is_newer_lww(hlc_us, &event_id, &row.sku_wm) {
+            row.sku = Some(s.to_owned());
+            row.sku_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    if let Some(n) = item_name {
+        if is_newer_lww(hlc_us, &event_id, &row.item_name_wm) {
+            row.item_name = Some(n.to_owned());
+            row.item_name_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    if let Some(p) = selling_price_minor {
+        if is_newer_lww(hlc_us, &event_id, &row.price_wm) {
+            row.selling_price_minor = Some(p);
+            row.price_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    if let Some(a) = is_active {
+        if is_newer_lww(hlc_us, &event_id, &row.is_active_wm) {
+            row.is_active = a;
+            row.is_active_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+}
+
+fn apply_v2_cost_fields(
+    row: &mut V2CostRow,
+    hlc_us: i64,
+    event_id: EventId,
+    cost_price_minor: Option<i64>,
+    selling_price_minor: Option<i64>,
+    payout_minor: Option<i64>,
+) -> Result<(), AuditorError> {
+    if let Some(c) = cost_price_minor {
+        if is_newer_lww(hlc_us, &event_id, &row.cost_wm) {
+            row.cost_price_minor = Some(c);
+            row.cost_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    if let Some(p) = selling_price_minor {
+        if is_newer_lww(hlc_us, &event_id, &row.price_wm) {
+            row.selling_price_minor = Some(p);
+            row.price_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    if let Some(pay) = payout_minor {
+        if is_newer_lww(hlc_us, &event_id, &row.payout_wm) {
+            row.payout_minor = pay;
+            row.payout_wm = LwwWatermark { hlc_us, event_id };
+        }
+    }
+    row.margin_minor = match (row.selling_price_minor, row.cost_price_minor) {
+        (Some(sp), Some(cp)) => Some(compute_margin_minor(sp, cp).map_err(|_| {
+            AuditorError::EpochCheckpointViolation {
+                detail: "margin_minor V2 melampaui batas i64".to_owned(),
+            }
+        })?),
+        _ => None,
+    };
+    Ok(())
+}
+
+impl<'a> V2ReplayState<'a> {
+    fn apply_catalog_patch(
+        &mut self,
+        row: &'a AuditLedgerRow,
+        event_entries: &[&'a AuditJournalEntry],
+        is_upsert: bool,
+    ) -> Result<(), AuditorError> {
+        if row.reversal_of.is_some() || !event_entries.is_empty() {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "event katalog LWW {} tidak boleh membawa reversal_of atau entri jurnal",
+                    hex_lower(&row.event_id)
+                ),
+            });
+        }
+        let ev_id = EventId::from_bytes(row.event_id);
+        let (item_id, sku, item_name, selling, cost, payout, active) = if is_upsert {
+            let p = parse_catalog_item_upsert_payload(&row.payload).map_err(|_| {
+                AuditorError::MalformedPayload {
+                    event_id_hex: hex_lower(&row.event_id),
+                }
+            })?;
+            (
+                p.item_id,
+                p.sku,
+                p.item_name,
+                p.selling_price_minor,
+                p.cost_price_minor,
+                p.payout_minor,
+                p.is_active,
+            )
+        } else {
+            let p = parse_catalog_price_update_payload(&row.payload).map_err(|_| {
+                AuditorError::MalformedPayload {
+                    event_id_hex: hex_lower(&row.event_id),
+                }
+            })?;
+            (
+                p.item_id,
+                None,
+                None,
+                p.selling_price_minor,
+                p.cost_price_minor,
+                p.payout_minor,
+                p.is_active,
+            )
+        };
+        let mut cat = self.catalog.get(&item_id).cloned().unwrap_or(V2CatalogRow {
+            is_active: true,
+            ..V2CatalogRow::default()
+        });
+        apply_v2_catalog_fields(
+            &mut cat,
+            row.occurred_at_us,
+            ev_id,
+            sku.as_deref(),
+            item_name.as_deref(),
+            selling,
+            active,
+        );
+        self.catalog.insert(item_id, cat);
+        if cost.is_some()
+            || selling.is_some()
+            || payout.is_some()
+            || self.costs.contains_key(&item_id)
+        {
+            let mut crow = self.costs.get(&item_id).copied().unwrap_or_default();
+            apply_v2_cost_fields(&mut crow, row.occurred_at_us, ev_id, cost, selling, payout)?;
+            self.costs.insert(item_id, crow);
+        }
+        Ok(())
+    }
+
+    fn apply_row(
+        &mut self,
+        row: &'a AuditLedgerRow,
+        entries_by_event: &BTreeMap<[u8; UUID_LEN], Vec<&'a AuditJournalEntry>>,
+    ) -> Result<(), AuditorError> {
+        let (_, view) =
+            decode_payload(&row.payload).map_err(|_| AuditorError::MalformedPayload {
+                event_id_hex: hex_lower(&row.event_id),
+            })?;
+        let ev_entries = entries_by_event
+            .get(&row.event_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match view.event_type {
+            EVENT_TYPE_SALE | EVENT_TYPE_SALE_REVERSAL => Ok(()),
+            EVENT_TYPE_CATALOG_ITEM_UPSERT => {
+                self.apply_catalog_fields_dispatch(row, ev_entries, true)
+            }
+            EVENT_TYPE_CATALOG_PRICE_UPDATE => {
+                self.apply_catalog_fields_dispatch(row, ev_entries, false)
+            }
+            _ => match row.reversal_of {
+                None => {
+                    if !ev_entries.is_empty() {
+                        self.active_journals
+                            .insert(row.event_id, ev_entries.to_vec());
+                    }
+                    Ok(())
+                }
+                Some(parent_id) => {
+                    if self.active_journals.remove(&parent_id).is_none() {
+                        return Err(AuditorError::EpochCheckpointViolation {
+                            detail: format!(
+                                "reversal non-POS {} merujuk induk tidak aktif {}",
+                                hex_lower(&row.event_id),
+                                hex_lower(&parent_id)
+                            ),
+                        });
+                    }
+                    self.reversed_journals.insert(parent_id);
+                    self.reversal_journals
+                        .insert(row.event_id, ev_entries.to_vec());
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    fn apply_catalog_fields_dispatch(
+        &mut self,
+        row: &'a AuditLedgerRow,
+        event_entries: &[&'a AuditJournalEntry],
+        is_upsert: bool,
+    ) -> Result<(), AuditorError> {
+        self.apply_catalog_patch(row, event_entries, is_upsert)
+    }
+}
+
+fn validate_v2_cost_margins(cost_entries: &[EpochCheckpointCostEntry]) -> Result<(), AuditorError> {
+    for c in cost_entries {
+        if c.cost_hlc_us < 0 || c.price_hlc_us < 0 || c.payout_hlc_us < 0 || c.payout_minor < 0 {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "koordinat HLC atau payout biaya V2 negatif".to_owned(),
+            });
+        }
+        let expected_margin = match (c.selling_price_minor, c.cost_price_minor) {
+            (Some(sp), Some(cp)) => Some(compute_margin_minor(sp, cp).map_err(|_| {
+                AuditorError::EpochCheckpointViolation {
+                    detail: "selisih margin V2 tidak valid".to_owned(),
+                }
+            })?),
+            _ => None,
+        };
+        if c.margin_minor != expected_margin {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "margin_minor checkpoint V2 tidak konsisten dengan harga jual dan pokok"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_v2_catalog_matches_replay(
+    cp: &AuditEpochCheckpointV2,
+    expected: &BTreeMap<ItemId, V2CatalogRow>,
+) -> Result<(), AuditorError> {
+    let mut actual: BTreeMap<ItemId, V2CatalogRow> = BTreeMap::new();
+    for c in &cp.catalog_entries {
+        let row = V2CatalogRow {
+            sku: c.sku.clone(),
+            sku_wm: LwwWatermark {
+                hlc_us: c.sku_hlc_us,
+                event_id: c.sku_event_id,
+            },
+            item_name: c.item_name.clone(),
+            item_name_wm: LwwWatermark {
+                hlc_us: c.item_name_hlc_us,
+                event_id: c.item_name_event_id,
+            },
+            selling_price_minor: c.selling_price_minor,
+            price_wm: LwwWatermark {
+                hlc_us: c.price_hlc_us,
+                event_id: c.price_event_id,
+            },
+            is_active: c.is_active,
+            is_active_wm: LwwWatermark {
+                hlc_us: c.is_active_hlc_us,
+                event_id: c.is_active_event_id,
+            },
+        };
+        if actual.insert(c.item_id, row).is_some() {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "duplikasi item_id katalog pada checkpoint V2".to_owned(),
+            });
+        }
+    }
+    if expected != &actual {
+        return Err(AuditorError::EpochCheckpointViolation {
+            detail: format!(
+                "hasil katalog V2 epoch {} tidak cocok dengan replay ledger prefix",
+                cp.epoch_seq
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_v2_cost_matches_replay(
+    cp: &AuditEpochCheckpointV2,
+    expected: &BTreeMap<ItemId, V2CostRow>,
+) -> Result<(), AuditorError> {
+    let mut actual: BTreeMap<ItemId, V2CostRow> = BTreeMap::new();
+    for c in &cp.cost_entries {
+        let row = V2CostRow {
+            cost_price_minor: c.cost_price_minor,
+            cost_wm: LwwWatermark {
+                hlc_us: c.cost_hlc_us,
+                event_id: c.cost_event_id,
+            },
+            selling_price_minor: c.selling_price_minor,
+            price_wm: LwwWatermark {
+                hlc_us: c.price_hlc_us,
+                event_id: c.price_event_id,
+            },
+            margin_minor: c.margin_minor,
+            payout_minor: c.payout_minor,
+            payout_wm: LwwWatermark {
+                hlc_us: c.payout_hlc_us,
+                event_id: c.payout_event_id,
+            },
+        };
+        if actual.insert(c.item_id, row).is_some() {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "duplikasi item_id biaya pada checkpoint V2".to_owned(),
+            });
+        }
+    }
+    if expected != &actual {
+        return Err(AuditorError::EpochCheckpointViolation {
+            detail: format!(
+                "hasil biaya/margin V2 epoch {} tidak cocok dengan replay ledger prefix",
+                cp.epoch_seq
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn normalize_audit_journal_lines(entries: &[&AuditJournalEntry]) -> Vec<(String, String, i64)> {
+    let mut norm: Vec<(String, String, i64)> = entries
+        .iter()
+        .map(|e| (e.account_code.clone(), e.side.clone(), e.amount_minor))
+        .collect();
+    norm.sort();
+    norm
+}
+
+fn normalize_checkpoint_journal_lines(
+    entries: &[EpochCheckpointJournalRow],
+) -> Vec<(String, String, i64)> {
+    let mut norm: Vec<(String, String, i64)> = entries
+        .iter()
+        .map(|e| (e.account_code.clone(), e.direction.clone(), e.amount_minor))
+        .collect();
+    norm.sort();
+    norm
+}
+
+fn verify_v2_journals_match_replay(
+    cp: &AuditEpochCheckpointV2,
+    replay: &V2ReplayState<'_>,
+) -> Result<(), AuditorError> {
+    let mut actual_active: BTreeMap<[u8; UUID_LEN], Vec<(String, String, i64)>> = BTreeMap::new();
+    let mut actual_reversed: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+    for j in &cp.journal_events {
+        let ev_bytes = *j.event_id.as_bytes();
+        if actual_active.contains_key(&ev_bytes) || actual_reversed.contains(&ev_bytes) {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "duplikasi event_id jurnal pada checkpoint V2".to_owned(),
+            });
+        }
+        match j.state {
+            EpochCheckpointSaleState::Reversed => {
+                if !j.entries.is_empty() {
+                    return Err(AuditorError::EpochCheckpointViolation {
+                        detail: "jurnal REVERSED V2 tidak boleh membawa entri".to_owned(),
+                    });
+                }
+                actual_reversed.insert(ev_bytes);
+            }
+            EpochCheckpointSaleState::Active => {
+                actual_active.insert(ev_bytes, normalize_checkpoint_journal_lines(&j.entries));
+            }
+        }
+    }
+    let mut expected_active: BTreeMap<[u8; UUID_LEN], Vec<(String, String, i64)>> = BTreeMap::new();
+    for (ev_id, rows) in replay
+        .active_journals
+        .iter()
+        .chain(replay.reversal_journals.iter())
+    {
+        expected_active.insert(*ev_id, normalize_audit_journal_lines(rows));
+    }
+    if expected_active != actual_active || replay.reversed_journals != actual_reversed {
+        return Err(AuditorError::EpochCheckpointViolation {
+            detail: format!(
+                "set jurnal non-POS V2 epoch {} tidak cocok dengan replay ledger prefix",
+                cp.epoch_seq
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_v2_epoch_checkpoints(
+    input: &AuditInput,
+    checkpoints_v2: &[AuditEpochCheckpointV2],
+    entries_by_event: &BTreeMap<[u8; UUID_LEN], Vec<&AuditJournalEntry>>,
+) -> Result<(), AuditorError> {
+    let mut v1_by_key: BTreeMap<(&str, u64), &AuditEpochCheckpoint> = BTreeMap::new();
+    for cp in &input.epoch_checkpoints {
+        if v1_by_key
+            .insert((cp.projector_name.as_str(), cp.epoch_seq), cp)
+            .is_some()
+        {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "duplikasi header checkpoint V1".to_owned(),
+            });
+        }
+    }
+    let mut by_projector: BTreeMap<&str, Vec<&AuditEpochCheckpointV2>> = BTreeMap::new();
+    for cp in checkpoints_v2 {
+        by_projector
+            .entry(cp.projector_name.as_str())
+            .or_default()
+            .push(cp);
+    }
+    for (projector_name, mut cps) in by_projector {
+        cps.sort_by_key(|c| c.epoch_seq);
+        verify_v2_projector_series(input, projector_name, &cps, &v1_by_key, entries_by_event)?;
+    }
+    Ok(())
+}
+
+fn verify_v2_projector_series(
+    input: &AuditInput,
+    projector_name: &str,
+    cps: &[&AuditEpochCheckpointV2],
+    v1_by_key: &BTreeMap<(&str, u64), &AuditEpochCheckpoint>,
+    entries_by_event: &BTreeMap<[u8; UUID_LEN], Vec<&AuditJournalEntry>>,
+) -> Result<(), AuditorError> {
+    let mut prev_epoch = 0u64;
+    let mut prev_frontier = 0i64;
+    let mut prev_seq = 0i64;
+    let mut ledger_cursor = 0usize;
+    let mut replay = V2ReplayState::default();
+
+    for (idx, cp) in cps.iter().enumerate() {
+        let expected_epoch = prev_epoch.saturating_add(1);
+        if cp.epoch_seq != expected_epoch {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "epoch_seq V2 {projector_name} melompat pada {}",
+                    cp.epoch_seq
+                ),
+            });
+        }
+        if cp.frontier_us < 0 || cp.offline_window_us < 0 || cp.last_server_seq < 0 {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "koordinat checkpoint V2 bernilai negatif".to_owned(),
+            });
+        }
+        if idx > 0
+            && (cp.frontier_us < prev_frontier
+                || cp.last_server_seq < prev_seq
+                || (cp.frontier_us == prev_frontier && cp.last_server_seq == prev_seq))
+        {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!("koordinat checkpoint V2 {projector_name} tidak maju monotonik"),
+            });
+        }
+        let cp_v1 = v1_by_key
+            .get(&(projector_name, cp.epoch_seq))
+            .copied()
+            .ok_or_else(|| AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "checkpoint V2 {projector_name} epoch {} tidak memiliki header V1",
+                    cp.epoch_seq
+                ),
+            })?;
+        if cp_v1.frontier_us != cp.frontier_us
+            || cp_v1.offline_window_us != cp.offline_window_us
+            || cp_v1.last_server_seq != cp.last_server_seq
+        {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: "koordinat checkpoint V2 tidak cocok dengan header V1".to_owned(),
+            });
+        }
+        validate_v2_cost_margins(&cp.cost_entries)?;
+        let seq_u64 = u64::try_from(cp.last_server_seq).map_err(|_| {
+            AuditorError::EpochCheckpointViolation {
+                detail: "last_server_seq V2 negatif".to_owned(),
+            }
+        })?;
+        let expected_v2 = compute_checkpoint_snapshot_hash_v2(
+            &EpochSnapshotHeader {
+                tenant_id: &input.tenant_id,
+                projector_name: &cp.projector_name,
+                epoch_seq: cp.epoch_seq,
+                frontier_us: cp.frontier_us,
+                offline_window_us: cp.offline_window_us,
+                last_server_seq: seq_u64,
+            },
+            &cp_v1.items,
+            &cp_v1.sales,
+            &cp.catalog_entries,
+            &cp.cost_entries,
+            &cp.journal_events,
+        )
+        .map_err(|_| AuditorError::EpochCheckpointViolation {
+            detail: "gagal menyusun hash kanonik checkpoint V2".to_owned(),
+        })?;
+        if expected_v2.as_bytes() != &cp.snapshot_hash_v2 {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "snapshot_hash_v2 {projector_name} epoch {} tidak cocok",
+                    cp.epoch_seq
+                ),
+            });
+        }
+        if projector_name == "pos_m1_catalog" {
+            while let Some(row) = input.ledger.get(ledger_cursor) {
+                if row.seq > cp.last_server_seq {
+                    break;
+                }
+                replay.apply_row(row, entries_by_event)?;
+                ledger_cursor = ledger_cursor.saturating_add(1);
+            }
+            verify_v2_catalog_matches_replay(cp, &replay.catalog)?;
+            verify_v2_cost_matches_replay(cp, &replay.costs)?;
+            verify_v2_journals_match_replay(cp, &replay)?;
+        }
+        prev_epoch = cp.epoch_seq;
+        prev_frontier = cp.frontier_us;
+        prev_seq = cp.last_server_seq;
+    }
     Ok(())
 }

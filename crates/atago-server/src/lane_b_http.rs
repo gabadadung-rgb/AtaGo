@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use atago_core::constants::ED25519_PUBKEY_LEN;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
@@ -14,9 +15,10 @@ use crate::http_transport::{
     MEDIA_TYPE_CBOR,
 };
 use crate::lane_b_ops::{
-    enqueue_quarantine_release_with_keys, enroll_actor, enroll_device, issue_capability_cert,
-    issue_lane_b_challenge, login_lane_b_session, read_lane_b_db_owner_keys, revoke_actor,
-    revoke_capability_cert, revoke_device, revoke_lane_b_session, LaneBDbOwnerKeys,
+    enqueue_quarantine_dismiss_with_keys, enqueue_quarantine_release_with_keys, enroll_actor,
+    enroll_device, issue_capability_cert, issue_lane_b_challenge, login_lane_b_session,
+    read_lane_b_db_owner_keys, revoke_actor, revoke_capability_cert, revoke_device,
+    revoke_lane_b_session, LaneBDbOwnerKeys,
 };
 use crate::lane_b_protocol::verify_cert_issuance;
 use crate::lane_b_session::{AuthDbConnector, LaneBSession, VerifiedLaneBTx};
@@ -32,13 +34,15 @@ use crate::lane_b_vt_policy::{
 use crate::lane_b_wire::{
     decode_enroll_actor_request, decode_enroll_device_request, decode_issue_cert_request,
     decode_lane_b_challenge_request, decode_lane_b_login_request,
-    decode_lane_b_revoke_session_request, decode_quarantine_release_request,
-    decode_revoke_actor_request, decode_revoke_cert_request, decode_revoke_device_request,
-    encode_enroll_actor_reply, encode_enroll_device_reply, encode_issue_cert_reply,
-    encode_lane_b_challenge_reply, encode_lane_b_login_reply, encode_lane_b_revoke_session_reply,
+    decode_lane_b_revoke_session_request, decode_quarantine_dismiss_request,
+    decode_quarantine_release_request, decode_revoke_actor_request, decode_revoke_cert_request,
+    decode_revoke_device_request, encode_enroll_actor_reply, encode_enroll_device_reply,
+    encode_issue_cert_reply, encode_lane_b_challenge_reply, encode_lane_b_login_reply,
+    encode_lane_b_revoke_session_reply, encode_quarantine_dismiss_reply,
     encode_quarantine_release_reply, encode_revoke_actor_reply, encode_revoke_cert_reply,
     encode_revoke_device_reply,
 };
+use crate::owner_keys::OwnerPubResolver;
 
 const CONTENT_ENCODING_IDENTITY: &str = "identity";
 
@@ -331,6 +335,20 @@ pub(crate) async fn handle_lane_b_cert_revoke<C: ApiDbConnector>(
     .await
 }
 
+fn resolve_lane_b_trusted_owner_pubs(
+    tx: &mut VerifiedLaneBTx<'_>,
+    owner_keys: &dyn OwnerPubResolver,
+) -> Result<Vec<[u8; ED25519_PUBKEY_LEN]>, ServerError> {
+    let owner_pubs = match read_lane_b_db_owner_keys(tx)? {
+        LaneBDbOwnerKeys::Authoritative { trusted, .. } => trusted,
+        LaneBDbOwnerKeys::NotProvisioned => owner_keys.trusted_owner_pubs(&tx.tenant_id())?,
+    };
+    if owner_pubs.is_empty() {
+        return Err(ServerError::OwnerKeyUnavailable);
+    }
+    Ok(owner_pubs)
+}
+
 pub(crate) async fn handle_lane_b_quarantine_release<C: ApiDbConnector>(
     State(state): State<ServerAppState<C>>,
     headers: HeaderMap,
@@ -346,15 +364,31 @@ pub(crate) async fn handle_lane_b_quarantine_release<C: ApiDbConnector>(
     };
     let owner_keys = Arc::clone(&state.owner_keys);
     run_lane_b_blocking(auth, session, move |tx| {
-        let owner_pubs = match read_lane_b_db_owner_keys(tx)? {
-            LaneBDbOwnerKeys::Authoritative { trusted, .. } => trusted,
-            LaneBDbOwnerKeys::NotProvisioned => owner_keys.trusted_owner_pubs(&tx.tenant_id())?,
-        };
-        if owner_pubs.is_empty() {
-            return Err(ServerError::OwnerKeyUnavailable);
-        }
+        let owner_pubs = resolve_lane_b_trusted_owner_pubs(tx, owner_keys.as_ref())?;
         let reply = enqueue_quarantine_release_with_keys(tx, &owner_pubs, &req)?;
         encode_quarantine_release_reply(&reply)
+    })
+    .await
+}
+
+pub(crate) async fn handle_lane_b_quarantine_dismiss<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, auth) = match prepare_lane_b_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_quarantine_dismiss_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    let owner_keys = Arc::clone(&state.owner_keys);
+    run_lane_b_blocking(auth, session, move |tx| {
+        let owner_pubs = resolve_lane_b_trusted_owner_pubs(tx, owner_keys.as_ref())?;
+        let reply = enqueue_quarantine_dismiss_with_keys(tx, &owner_pubs, &req)?;
+        encode_quarantine_dismiss_reply(&reply)
     })
     .await
 }

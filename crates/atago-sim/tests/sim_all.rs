@@ -16,6 +16,9 @@ use atago_sim::scenarios::{
     scenario_19_adr0114_entry_collision_and_no_journal_rows,
     scenario_20_offline_multi_device_stale_and_recovery,
     scenario_21_adr0117_actor_status_and_cert_revocation,
+    scenario_22_adr0135_catalog_lww_and_cost_isolation,
+    scenario_23_adr0135_general_reversal_and_quarantine_dismiss,
+    scenario_24_adr0135_revoked_device_quarantine_release_and_ttl,
 };
 
 #[test]
@@ -41,6 +44,9 @@ fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
     scenario_19_adr0114_entry_collision_and_no_journal_rows()?;
     scenario_20_offline_multi_device_stale_and_recovery()?;
     scenario_21_adr0117_actor_status_and_cert_revocation()?;
+    scenario_22_adr0135_catalog_lww_and_cost_isolation()?;
+    scenario_23_adr0135_general_reversal_and_quarantine_dismiss()?;
+    scenario_24_adr0135_revoked_device_quarantine_release_and_ttl()?;
     Ok(())
 }
 

@@ -17,7 +17,10 @@ use crate::gcp_kms_seal_signer::GcpKmsSealSigner;
 use crate::openbao_seal_signer::OpenBaoSealSigner;
 use crate::pending_alarm::PendingAlarmTracker;
 use crate::process_batch::{process_batch, BatchDeps, BatchReport};
-use crate::quarantine_release::{process_quarantine_release_queue, QueueReleaseReport};
+use crate::quarantine_release::{
+    process_quarantine_dismiss_queue, process_quarantine_release_queue, QueueDismissReport,
+    QueueReleaseReport,
+};
 use crate::reject_log::WriterRejectLog;
 use crate::remote_kms_seal_signer::RemoteKmsSealSigner;
 use crate::round_log::RoundLogger;
@@ -949,6 +952,7 @@ fn run_tenant_round(
     deps: &BatchDeps<'_>,
     config: &WorkerConfig,
     qrelease_logs: &mut Vec<([u8; 16], QueueReleaseReport)>,
+    qdismiss_logs: &mut Vec<([u8; 16], QueueDismissReport)>,
 ) -> Result<BatchReport, WorkerError> {
     let tenant_deps = BatchDeps {
         offline_policy: config.offline_policy_for(&session.tenant_id),
@@ -958,6 +962,10 @@ fn run_tenant_round(
     let qrelease = process_quarantine_release_queue(client, session, worker_id, &tenant_deps)?;
     if qrelease.claimed > 0 || !qrelease.outcomes.is_empty() {
         qrelease_logs.push((session.tenant_id, qrelease));
+    }
+    let qdismiss = process_quarantine_dismiss_queue(client, session, worker_id, &tenant_deps)?;
+    if qdismiss.claimed > 0 || !qdismiss.outcomes.is_empty() {
+        qdismiss_logs.push((session.tenant_id, qdismiss));
     }
     Ok(batch)
 }
@@ -973,25 +981,49 @@ fn run_mode<W: Write>(
     match mode {
         RunMode::Once => {
             let mut qrelease_logs = Vec::new();
+            let mut qdismiss_logs = Vec::new();
             let outcome = runner.run_once(|session, worker_id| {
-                run_tenant_round(client, session, worker_id, deps, config, &mut qrelease_logs)
+                run_tenant_round(
+                    client,
+                    session,
+                    worker_id,
+                    deps,
+                    config,
+                    &mut qrelease_logs,
+                    &mut qdismiss_logs,
+                )
             });
             let log_res = round_logger.log_once_outcome(outcome);
             if !matches!(log_res, Err(LoopStopError::RoundLogFailed { .. })) {
                 for (tenant_id, report) in qrelease_logs {
                     round_logger.log_quarantine_releases(&tenant_id, &report)?;
                 }
+                for (tenant_id, report) in qdismiss_logs {
+                    round_logger.log_quarantine_dismisses(&tenant_id, &report)?;
+                }
             }
             log_res
         }
         RunMode::Polling => loop {
             let mut qrelease_logs = Vec::new();
+            let mut qdismiss_logs = Vec::new();
             let round = runner.run_round(|session, worker_id| {
-                run_tenant_round(client, session, worker_id, deps, config, &mut qrelease_logs)
+                run_tenant_round(
+                    client,
+                    session,
+                    worker_id,
+                    deps,
+                    config,
+                    &mut qrelease_logs,
+                    &mut qdismiss_logs,
+                )
             })?;
             round_logger.log_round(&round)?;
             for (tenant_id, report) in qrelease_logs {
                 round_logger.log_quarantine_releases(&tenant_id, &report)?;
+            }
+            for (tenant_id, report) in qdismiss_logs {
+                round_logger.log_quarantine_dismisses(&tenant_id, &report)?;
             }
             if runner.active_tenants().is_empty() {
                 return Err(LoopStopError::AllTenantsEvicted { last_round: round });

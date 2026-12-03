@@ -1,9 +1,11 @@
 //! Idempotent Jalur A ingestion into `atago.sync_inbox` (`atago_api_user`, SAD 7.1).
 
+use std::collections::BTreeSet;
+
 use atago_core::constants::UUID_LEN;
 
 use crate::api_error::{ensure_batch_bounds, map_pg_error, ServerError};
-use crate::protocol::{validate_submission, InboxEventSubmission};
+use crate::protocol::{default_step_up_types, validate_submission_step_up, InboxEventSubmission};
 use crate::session::VerifiedApiTx;
 
 /// Outcome of an idempotent Jalur A `sync_inbox` batch insertion.
@@ -34,10 +36,11 @@ const SQL_INSERT_INBOX: &str = "INSERT INTO atago.sync_inbox (
 fn validate_batch(
     expected_device_id: &[u8; UUID_LEN],
     events: &[InboxEventSubmission],
+    step_up_types: &BTreeSet<String>,
 ) -> Result<(), ServerError> {
     ensure_batch_bounds(events.len(), false)?;
     for event in events {
-        validate_submission(event)?;
+        validate_submission_step_up(event, step_up_types)?;
         if &event.device_id != expected_device_id {
             return Err(ServerError::DeviceSessionMismatch);
         }
@@ -45,55 +48,45 @@ fn validate_batch(
     Ok(())
 }
 
-/// Validates and inserts up to 250 events into `atago.sync_inbox`.
-/// Duplicate `event_id` rows succeed idempotently without modifying the stored payload (SAD 7.1).
-pub fn ingest_sync_batch(
+fn insert_single_inbox_event(
     tx: &mut VerifiedApiTx<'_>,
-    events: &[InboxEventSubmission],
-) -> Result<IngestOutcome, ServerError> {
-    let expected_device = tx.device_id();
-    validate_batch(&expected_device, events)?;
+    tenant_id: &[u8; UUID_LEN],
+    event: &InboxEventSubmission,
+) -> Result<bool, ServerError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let event_bytes: &[u8] = &event.event_id;
+    let device_bytes: &[u8] = &event.device_id;
+    let prev_bytes: &[u8] = &event.device_prev_hash;
+    let payload_bytes: &[u8] = &event.payload;
+    let dev_sig: &[u8] = &event.sig_ed25519;
+    let mldsa_sig: &[u8] = &event.sig_mldsa65;
+    let act_sig: &[u8] = &event.sig_actor_ed25519;
+    let approver_id = event.approver_actor_id.as_ref().map(|b| b.as_slice());
+    let approver_sig = event.sig_approver_ed25519.as_ref().map(|b| b.as_slice());
 
-    let tenant_id = tx.tenant_id();
-    let tenant_bytes: &[u8] = &tenant_id;
-    let mut accepted_ids = Vec::with_capacity(events.len());
-    let mut newly_inserted_count = 0usize;
+    let rows = tx
+        .transaction()
+        .execute(
+            SQL_INSERT_INBOX,
+            &[
+                &tenant_bytes,
+                &event_bytes,
+                &device_bytes,
+                &prev_bytes,
+                &event.occurred_at_us,
+                &payload_bytes,
+                &dev_sig,
+                &mldsa_sig,
+                &act_sig,
+                &approver_id,
+                &approver_sig,
+            ],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    Ok(rows == 1)
+}
 
-    for event in events {
-        let event_bytes: &[u8] = &event.event_id;
-        let device_bytes: &[u8] = &event.device_id;
-        let prev_bytes: &[u8] = &event.device_prev_hash;
-        let payload_bytes: &[u8] = &event.payload;
-        let dev_sig: &[u8] = &event.sig_ed25519;
-        let mldsa_sig: &[u8] = &event.sig_mldsa65;
-        let act_sig: &[u8] = &event.sig_actor_ed25519;
-        let approver_id = event.approver_actor_id.as_ref().map(|b| b.as_slice());
-        let approver_sig = event.sig_approver_ed25519.as_ref().map(|b| b.as_slice());
-
-        let rows = tx
-            .transaction()
-            .execute(
-                SQL_INSERT_INBOX,
-                &[
-                    &tenant_bytes,
-                    &event_bytes,
-                    &device_bytes,
-                    &prev_bytes,
-                    &event.occurred_at_us,
-                    &payload_bytes,
-                    &dev_sig,
-                    &mldsa_sig,
-                    &act_sig,
-                    &approver_id,
-                    &approver_sig,
-                ],
-            )
-            .map_err(|e| map_pg_error(&e))?;
-
-        newly_inserted_count = newly_inserted_count.saturating_add(usize::from(rows == 1));
-        accepted_ids.push(event.event_id);
-    }
-
+fn read_ingest_server_now(tx: &mut VerifiedApiTx<'_>) -> Result<i64, ServerError> {
     let now_row = tx
         .transaction()
         .query_one(
@@ -107,7 +100,40 @@ pub fn ingest_sync_batch(
     if server_now_micros < 0 {
         return Err(ServerError::InvalidDatabaseValue);
     }
+    Ok(server_now_micros)
+}
 
+/// Validates with canonical default step-up types and inserts up to 250 events into `atago.sync_inbox`.
+/// Duplicate `event_id` rows succeed idempotently without modifying the stored payload (SAD 7.1).
+pub fn ingest_sync_batch(
+    tx: &mut VerifiedApiTx<'_>,
+    events: &[InboxEventSubmission],
+) -> Result<IngestOutcome, ServerError> {
+    let defaults = default_step_up_types();
+    ingest_sync_batch_with_step_up_types(tx, events, &defaults)
+}
+
+/// Validates with an explicit step-up event type allowlist (ADR-0023 Option A) and inserts up to
+/// 250 events idempotently into `atago.sync_inbox`.
+pub fn ingest_sync_batch_with_step_up_types(
+    tx: &mut VerifiedApiTx<'_>,
+    events: &[InboxEventSubmission],
+    step_up_types: &BTreeSet<String>,
+) -> Result<IngestOutcome, ServerError> {
+    let expected_device = tx.device_id();
+    validate_batch(&expected_device, events, step_up_types)?;
+
+    let tenant_id = tx.tenant_id();
+    let mut accepted_ids = Vec::with_capacity(events.len());
+    let mut newly_inserted_count = 0usize;
+
+    for event in events {
+        let inserted = insert_single_inbox_event(tx, &tenant_id, event)?;
+        newly_inserted_count = newly_inserted_count.saturating_add(usize::from(inserted));
+        accepted_ids.push(event.event_id);
+    }
+
+    let server_now_micros = read_ingest_server_now(tx)?;
     Ok(IngestOutcome {
         accepted_ids,
         newly_inserted_count,

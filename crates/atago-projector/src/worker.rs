@@ -1,28 +1,39 @@
 //! PostgreSQL projection worker running under role `atago_projector` with `FORCE RLS`
-//! (SAD 7.5; ADR-0120, ADR-0121, ADR-0134).
+//! (SAD 7.5; ADR-0120, ADR-0121, ADR-0134, ADR-0135).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::str::FromStr;
 
+use atago_core::catalog_lww::{
+    parse_catalog_item_upsert_payload, parse_catalog_price_update_payload, LwwWatermark,
+    EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE,
+};
 use atago_core::constants::{DIRECTION_CREDIT, DIRECTION_DEBIT, HASH_LEN, UUID_LEN};
 use atago_core::epoch_checkpoint::{
-    compute_candidate_frontier_us, decide_epoch_seal, EpochCheckpointItem, EpochCheckpointSale,
-    EpochCheckpointSaleState, EpochFrontierInput, EpochSealDecision,
+    compute_candidate_frontier_us, decide_epoch_seal, EpochCheckpointCatalogEntry,
+    EpochCheckpointCostEntry, EpochCheckpointItem, EpochCheckpointJournalEvent,
+    EpochCheckpointJournalRow, EpochCheckpointSale, EpochCheckpointSaleState, EpochFrontierInput,
+    EpochSealDecision,
 };
 use atago_core::ids::{EventId, Hash32, ItemId};
-use atago_core::journal_rows::{JournalRow, JournalSide};
+use atago_core::journal_rows::{extract_journal_rows, JournalRow, JournalSide};
 use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
     parse_sale_payload, parse_sale_reversal_payload, verify_reversal_matches_parent_sale,
     EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
 use postgres::{Client, Row, Transaction};
 
 use crate::checkpoint::{
-    build_sealed_checkpoint_incremental, fold_from_epoch_and_tail, verify_checkpoint_snapshot,
-    EpochFoldEvent, FrontierBounds, SealCheckpointParams, SealedEpochCheckpoint,
+    build_sealed_checkpoint_incremental, build_sealed_checkpoint_v2_incremental,
+    fold_from_epoch_and_tail, fold_v2_from_epoch_and_tail, verify_checkpoint_snapshot,
+    verify_checkpoint_v2_snapshot, EpochFoldEvent, FrontierBounds, FullEpochFoldEvent,
+    FullTenantReducer, SealCheckpointParams, SealedEpochCheckpoint, SealedEpochCheckpointV2,
 };
 use crate::error::{map_pg_error, ProjectorError};
+use crate::lww_projector::{CatalogLwwRow, CostLwwRow};
 use crate::pncounter::{
     verify_ledger_entries_match, verify_ledger_reversal_entries, CatalogStockReducer,
     PROJECTOR_NAME_POS_M1,
@@ -39,6 +50,8 @@ pub struct ProjectionBatchReport {
     pub reversals_projected: usize,
     pub events_skipped_or_ignored: usize,
     pub last_ledger_seq: i64,
+    pub catalog_events_projected: usize,
+    pub general_journals_projected: usize,
 }
 
 fn uuid_from_row(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
@@ -54,6 +67,10 @@ fn hash32_from_row(row: &Row, idx: usize) -> Result<Hash32, ProjectorError> {
         .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
     let arr = <[u8; HASH_LEN]>::try_from(raw).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
     Ok(Hash32::from_bytes(arr))
+}
+
+fn event_id_from_row(row: &Row, idx: usize) -> Result<EventId, ProjectorError> {
+    Ok(EventId::from_bytes(uuid_from_row(row, idx)?))
 }
 
 fn begin_projector_tx<'a>(
@@ -132,16 +149,16 @@ fn load_event_journal_rows(
     Ok(out)
 }
 
-fn load_ledger_events_in_range(
+fn load_ledger_full_events_in_range(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     after_seq: i64,
     up_to_seq_inclusive: Option<i64>,
-) -> Result<Vec<EpochFoldEvent>, ProjectorError> {
+) -> Result<Vec<FullEpochFoldEvent>, ProjectorError> {
     let ledger_rows = match up_to_seq_inclusive {
         Some(max_seq) => tx
             .query(
-                "SELECT seq, uuid_send(event_id), payload \
+                "SELECT seq, occurred_at_us, uuid_send(event_id), payload \
                  FROM atago.append_only_ledger \
                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
                    AND seq > $2 AND seq <= $3 \
@@ -151,7 +168,7 @@ fn load_ledger_events_in_range(
             .map_err(|e| map_pg_error(&e))?,
         None => tx
             .query(
-                "SELECT seq, uuid_send(event_id), payload \
+                "SELECT seq, occurred_at_us, uuid_send(event_id), payload \
                  FROM atago.append_only_ledger \
                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
                    AND seq > $2 \
@@ -190,7 +207,7 @@ fn load_ledger_events_in_range(
     };
 
     for er in &entry_rows {
-        let ev_id = EventId::from_bytes(uuid_from_row(er, 0)?);
+        let ev_id = event_id_from_row(er, 0)?;
         let entry_id = uuid_from_row(er, 1)?;
         let account_code: String = er
             .try_get(2)
@@ -219,13 +236,17 @@ fn load_ledger_events_in_range(
         let seq: i64 = row
             .try_get(0)
             .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-        let event_id = EventId::from_bytes(uuid_from_row(row, 1)?);
+        let occurred_at_us: i64 = row
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let event_id = event_id_from_row(row, 2)?;
         let payload: Vec<u8> = row
-            .try_get(2)
+            .try_get(3)
             .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
         let ledger_entries = entry_map.remove(&event_id).unwrap_or_default();
-        out.push(EpochFoldEvent {
+        out.push(FullEpochFoldEvent {
             seq,
+            occurred_at_us,
             event_id,
             payload,
             ledger_entries,
@@ -234,27 +255,12 @@ fn load_ledger_events_in_range(
     Ok(out)
 }
 
-fn load_latest_checkpoint_in_tx(
+fn load_v1_checkpoint_parts(
     tx: &mut Transaction<'_>,
     tenant_id: &[u8; UUID_LEN],
-) -> Result<Option<SealedEpochCheckpoint>, ProjectorError> {
+    hdr: &Row,
+) -> Result<(SealedEpochCheckpoint, Option<Hash32>), ProjectorError> {
     let tenant_bytes: &[u8] = tenant_id;
-    let Some(hdr) = tx
-        .query_opt(
-            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us, \
-                    last_server_seq, snapshot_hash, sealed_at_us \
-             FROM atago.projection_epoch_checkpoints \
-             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
-               AND projector_name = $2 \
-             ORDER BY epoch_seq DESC \
-             LIMIT 1",
-            &[&tenant_bytes, &PROJECTOR_NAME_POS_M1],
-        )
-        .map_err(|e| map_pg_error(&e))?
-    else {
-        return Ok(None);
-    };
-
     let projector_name: String = hdr
         .try_get(0)
         .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
@@ -272,10 +278,21 @@ fn load_latest_checkpoint_in_tx(
     let last_server_seq: i64 = hdr
         .try_get(4)
         .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-    let snapshot_hash = hash32_from_row(&hdr, 5)?;
+    let snapshot_hash = hash32_from_row(hdr, 5)?;
     let sealed_at_us: i64 = hdr
         .try_get(6)
         .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let raw_hash_v2: Option<Vec<u8>> = hdr
+        .try_get(7)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let snapshot_hash_v2 = match raw_hash_v2 {
+        Some(bytes) => {
+            let arr = <[u8; HASH_LEN]>::try_from(bytes)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+            Some(Hash32::from_bytes(arr))
+        }
+        None => None,
+    };
 
     let item_rows = tx
         .query(
@@ -332,7 +349,7 @@ fn load_latest_checkpoint_in_tx(
 
     let mut sales = Vec::with_capacity(sale_rows.len());
     for r in &sale_rows {
-        let sale_event_id = EventId::from_bytes(uuid_from_row(r, 0)?);
+        let sale_event_id = event_id_from_row(r, 0)?;
         let state_str: String = r
             .try_get(1)
             .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
@@ -361,10 +378,376 @@ fn load_latest_checkpoint_in_tx(
         sales,
     };
     verify_checkpoint_snapshot(&cp)?;
+    Ok((cp, snapshot_hash_v2))
+}
+
+fn load_latest_checkpoint_in_tx(
+    tx: &mut Transaction<'_>,
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Option<SealedEpochCheckpoint>, ProjectorError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let Some(hdr) = tx
+        .query_opt(
+            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us, \
+                    last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2 \
+             FROM atago.projection_epoch_checkpoints \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND projector_name = $2 \
+             ORDER BY epoch_seq DESC \
+             LIMIT 1",
+            &[&tenant_bytes, &PROJECTOR_NAME_POS_M1],
+        )
+        .map_err(|e| map_pg_error(&e))?
+    else {
+        return Ok(None);
+    };
+    let (cp, _) = load_v1_checkpoint_parts(tx, tenant_id, &hdr)?;
     Ok(Some(cp))
 }
 
-/// Loads and verifies the latest sealed epoch checkpoint for `tenant_id`, if one exists.
+fn load_latest_checkpoint_v2_in_tx(
+    tx: &mut Transaction<'_>,
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let Some(hdr) = tx
+        .query_opt(
+            "SELECT projector_name, epoch_seq, frontier_us, offline_window_us, \
+                    last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2 \
+             FROM atago.projection_epoch_checkpoints \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND projector_name = $2 \
+             ORDER BY epoch_seq DESC \
+             LIMIT 1",
+            &[&tenant_bytes, &PROJECTOR_NAME_POS_M1],
+        )
+        .map_err(|e| map_pg_error(&e))?
+    else {
+        return Ok(None);
+    };
+
+    let (base, opt_hash_v2) = load_v1_checkpoint_parts(tx, tenant_id, &hdr)?;
+    let Some(snapshot_hash_v2) = opt_hash_v2 else {
+        return Err(ProjectorError::CheckpointIntegrityViolation {
+            detail: "checkpoint terbaru belum memiliki snapshot_hash_v2".to_owned(),
+        });
+    };
+    let epoch_seq_i64 =
+        i64::try_from(base.epoch_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+
+    let cat_rows = tx
+        .query(
+            "SELECT uuid_send(item_id), sku, sku_hlc_us, sku_event_id, \
+                    item_name, item_name_hlc_us, item_name_event_id, \
+                    selling_price_minor, price_hlc_us, price_event_id, \
+                    is_active, is_active_hlc_us, is_active_event_id \
+             FROM atago.projection_epoch_checkpoint_catalog \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND projector_name = $2 \
+               AND epoch_seq = $3 \
+             ORDER BY item_id ASC",
+            &[&tenant_bytes, &base.projector_name, &epoch_seq_i64],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    let mut catalog_entries = Vec::with_capacity(cat_rows.len());
+    for r in &cat_rows {
+        catalog_entries.push(EpochCheckpointCatalogEntry {
+            item_id: ItemId::from_bytes(uuid_from_row(r, 0)?),
+            sku: r
+                .try_get(1)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            sku_hlc_us: r
+                .try_get(2)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            sku_event_id: event_id_from_row(r, 3)?,
+            item_name: r
+                .try_get(4)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            item_name_hlc_us: r
+                .try_get(5)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            item_name_event_id: event_id_from_row(r, 6)?,
+            selling_price_minor: r
+                .try_get(7)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            price_hlc_us: r
+                .try_get(8)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            price_event_id: event_id_from_row(r, 9)?,
+            is_active: r
+                .try_get(10)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            is_active_hlc_us: r
+                .try_get(11)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            is_active_event_id: event_id_from_row(r, 12)?,
+        });
+    }
+
+    let cost_rows = tx
+        .query(
+            "SELECT uuid_send(item_id), cost_price_minor, selling_price_minor, margin_minor, payout_minor, \
+                    cost_hlc_us, cost_event_id, price_hlc_us, price_event_id, payout_hlc_us, payout_event_id \
+             FROM atago.projection_epoch_checkpoint_costs \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND projector_name = $2 \
+               AND epoch_seq = $3 \
+             ORDER BY item_id ASC",
+            &[&tenant_bytes, &base.projector_name, &epoch_seq_i64],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    let mut cost_entries = Vec::with_capacity(cost_rows.len());
+    for r in &cost_rows {
+        cost_entries.push(EpochCheckpointCostEntry {
+            item_id: ItemId::from_bytes(uuid_from_row(r, 0)?),
+            cost_price_minor: r
+                .try_get(1)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            selling_price_minor: r
+                .try_get(2)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            margin_minor: r
+                .try_get(3)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            payout_minor: r
+                .try_get(4)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            cost_hlc_us: r
+                .try_get(5)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            cost_event_id: event_id_from_row(r, 6)?,
+            price_hlc_us: r
+                .try_get(7)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            price_event_id: event_id_from_row(r, 8)?,
+            payout_hlc_us: r
+                .try_get(9)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            payout_event_id: event_id_from_row(r, 10)?,
+        });
+    }
+
+    let j_hdrs = tx
+        .query(
+            "SELECT uuid_send(event_id), journal_state \
+             FROM atago.projection_epoch_checkpoint_journals \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND projector_name = $2 \
+               AND epoch_seq = $3 \
+             ORDER BY event_id ASC",
+            &[&tenant_bytes, &base.projector_name, &epoch_seq_i64],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    let j_lines = tx
+        .query(
+            "SELECT uuid_send(j.event_id), elem.val->>'account_code', elem.val->>'direction', \
+                    (elem.val->>'amount_minor')::bigint \
+             FROM atago.projection_epoch_checkpoint_journals j \
+             CROSS JOIN LATERAL jsonb_array_elements(j.entries) WITH ORDINALITY AS elem(val, ord) \
+             WHERE j.tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND j.projector_name = $2 \
+               AND j.epoch_seq = $3 \
+             ORDER BY j.event_id ASC, elem.ord ASC",
+            &[&tenant_bytes, &base.projector_name, &epoch_seq_i64],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    let mut lines_by_event: BTreeMap<EventId, Vec<EpochCheckpointJournalRow>> = BTreeMap::new();
+    for line in &j_lines {
+        let ev_id = event_id_from_row(line, 0)?;
+        let account_code: String = line
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let direction: String = line
+            .try_get(2)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let amount_minor: i64 = line
+            .try_get(3)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        lines_by_event
+            .entry(ev_id)
+            .or_default()
+            .push(EpochCheckpointJournalRow {
+                account_code,
+                direction,
+                amount_minor,
+            });
+    }
+
+    let mut journal_events = Vec::with_capacity(j_hdrs.len());
+    for h in &j_hdrs {
+        let ev_id = event_id_from_row(h, 0)?;
+        let state_str: String = h
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let state = EpochCheckpointSaleState::parse(&state_str)
+            .ok_or(ProjectorError::InvalidDatabaseValue)?;
+        let entries = lines_by_event.remove(&ev_id).unwrap_or_default();
+        journal_events.push(EpochCheckpointJournalEvent {
+            event_id: ev_id,
+            state,
+            entries,
+        });
+    }
+
+    let cp_v2 = SealedEpochCheckpointV2 {
+        base,
+        snapshot_hash_v2,
+        catalog_entries,
+        cost_entries,
+        journal_events,
+    };
+    verify_checkpoint_v2_snapshot(&cp_v2)?;
+    Ok(Some(cp_v2))
+}
+
+fn read_frontier_bounds_in_tx(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+) -> Result<FrontierBounds, ProjectorError> {
+    let bounds_row = tx
+        .query_one(
+            "SELECT min_pending_occurred_at_us, \
+                    min_releasable_quarantine_occurred_at_us, \
+                    max_ledger_seq \
+             FROM atago.read_frontier_bounds(encode($1::bytea, 'hex')::uuid)",
+            &[&tenant_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    Ok(FrontierBounds {
+        min_pending_occurred_at_us: bounds_row
+            .try_get(0)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+        min_releasable_quarantine_occurred_at_us: bounds_row
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+        max_ledger_seq: bounds_row
+            .try_get(2)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+    })
+}
+
+fn insert_v1_checkpoint_rows(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    base: &SealedEpochCheckpoint,
+    snapshot_hash_v2: Option<&Hash32>,
+) -> Result<i64, ProjectorError> {
+    let epoch_seq_i64 =
+        i64::try_from(base.epoch_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let hash_bytes: &[u8] = base.snapshot_hash.as_bytes();
+    let hash_v2_opt: Option<&[u8]> = snapshot_hash_v2.map(|h| h.as_bytes().as_slice());
+    tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoints ( \
+             tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, \
+             last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2 \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9 \
+         )",
+        &[
+            &tenant_bytes,
+            &base.projector_name,
+            &epoch_seq_i64,
+            &base.frontier_us,
+            &base.offline_window_us,
+            &base.last_server_seq,
+            &hash_bytes,
+            &base.sealed_at_us,
+            &hash_v2_opt,
+        ],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+
+    for item in &base.items {
+        let item_bytes: &[u8] = item.item_id.as_bytes();
+        let pos_text = item.positive_scaled.to_string();
+        let neg_text = item.negative_scaled.to_string();
+        tx.execute(
+            "INSERT INTO atago.projection_epoch_checkpoint_items ( \
+                 tenant_id, projector_name, epoch_seq, item_id, \
+                 positive_scaled, negative_scaled, net_stock_scaled, oversell_flag \
+             ) VALUES ( \
+                 encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, \
+                 $5::text::numeric(39,0), $6::text::numeric(39,0), $7, $8 \
+             )",
+            &[
+                &tenant_bytes,
+                &base.projector_name,
+                &epoch_seq_i64,
+                &item_bytes,
+                &pos_text,
+                &neg_text,
+                &item.net_stock_scaled,
+                &item.oversell_flag,
+            ],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    }
+
+    for sale in &base.sales {
+        let sale_bytes: &[u8] = sale.sale_event_id.as_bytes();
+        let state_str = sale.state.as_str();
+        let payload_opt: Option<&[u8]> = sale.sale_payload.as_deref();
+        tx.execute(
+            "INSERT INTO atago.projection_epoch_checkpoint_sales ( \
+                 tenant_id, projector_name, epoch_seq, sale_event_id, sale_state, sale_payload \
+             ) VALUES ( \
+                 encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, $5, $6 \
+             )",
+            &[
+                &tenant_bytes,
+                &base.projector_name,
+                &epoch_seq_i64,
+                &sale_bytes,
+                &state_str,
+                &payload_opt,
+            ],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    }
+    Ok(epoch_seq_i64)
+}
+
+fn push_json_escaped(out: &mut String, raw: &str) {
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn journal_rows_to_json(rows: &[EpochCheckpointJournalRow]) -> String {
+    let mut out = String::from("[");
+    for (idx, r) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"account_code\":");
+        push_json_escaped(&mut out, &r.account_code);
+        out.push_str(",\"direction\":");
+        push_json_escaped(&mut out, &r.direction);
+        out.push_str(",\"amount_minor\":");
+        let _ = write!(out, "{}", r.amount_minor);
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// Loads and verifies the latest V1 sealed epoch checkpoint for `tenant_id`, if one exists.
 pub fn load_latest_epoch_checkpoint(
     client: &mut Client,
     session_id: &[u8; UUID_LEN],
@@ -376,9 +759,19 @@ pub fn load_latest_epoch_checkpoint(
     Ok(cp)
 }
 
-/// Reads safe frontier bounds (`min_pending`, `min_releasable_quarantine`, `max_ledger_seq`) via
-/// `atago.read_frontier_bounds(tenant_id)` and attempts to seal the next monotonic epoch
-/// checkpoint. Returns `Ok(None)` without mutating anything when monotonicity requires holding.
+/// Loads and verifies the latest V2 sealed epoch checkpoint for `tenant_id`, if one exists.
+pub fn load_latest_epoch_checkpoint_v2(
+    client: &mut Client,
+    session_id: &[u8; UUID_LEN],
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
+    let mut tx = begin_projector_tx(client, session_id, tenant_id)?;
+    let cp = load_latest_checkpoint_v2_in_tx(&mut tx, tenant_id)?;
+    tx.commit().map_err(|e| map_pg_error(&e))?;
+    Ok(cp)
+}
+
+/// Seals the next monotonic V1 epoch checkpoint when permitted by `DualCoordinateConsistency`.
 pub fn seal_projection_epoch_checkpoint(
     client: &mut Client,
     session_id: &[u8; UUID_LEN],
@@ -391,28 +784,7 @@ pub fn seal_projection_epoch_checkpoint(
     }
     let mut tx = begin_projector_tx(client, session_id, tenant_id)?;
     let tenant_bytes: &[u8] = tenant_id;
-
-    let bounds_row = tx
-        .query_one(
-            "SELECT min_pending_occurred_at_us, \
-                    min_releasable_quarantine_occurred_at_us, \
-                    max_ledger_seq \
-             FROM atago.read_frontier_bounds(encode($1::bytea, 'hex')::uuid)",
-            &[&tenant_bytes],
-        )
-        .map_err(|e| map_pg_error(&e))?;
-    let bounds = FrontierBounds {
-        min_pending_occurred_at_us: bounds_row
-            .try_get(0)
-            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
-        min_releasable_quarantine_occurred_at_us: bounds_row
-            .try_get(1)
-            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
-        max_ledger_seq: bounds_row
-            .try_get(2)
-            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
-    };
-
+    let bounds = read_frontier_bounds_in_tx(&mut tx, tenant_bytes)?;
     let prev_cp = load_latest_checkpoint_in_tx(&mut tx, tenant_id)?;
     let raw_cand = compute_candidate_frontier_us(EpochFrontierInput {
         now_us,
@@ -434,8 +806,17 @@ pub fn seal_projection_epoch_checkpoint(
     };
 
     let prev_seq = prev_cp.as_ref().map_or(0, |cp| cp.last_server_seq);
-    let delta_events =
-        load_ledger_events_in_range(&mut tx, tenant_bytes, prev_seq, Some(last_server_seq))?;
+    let delta_full =
+        load_ledger_full_events_in_range(&mut tx, tenant_bytes, prev_seq, Some(last_server_seq))?;
+    let delta_v1: Vec<EpochFoldEvent> = delta_full
+        .into_iter()
+        .map(|ev| EpochFoldEvent {
+            seq: ev.seq,
+            event_id: ev.event_id,
+            payload: ev.payload,
+            ledger_entries: ev.ledger_entries,
+        })
+        .collect();
     let next_epoch = prev_cp
         .as_ref()
         .map_or(1, |cp| cp.epoch_seq.saturating_add(1));
@@ -450,75 +831,168 @@ pub fn seal_projection_epoch_checkpoint(
             sealed_at_us: now_us,
         },
         prev_cp.as_ref(),
-        &delta_events,
+        &delta_v1,
     )?;
 
-    let epoch_seq_i64 =
-        i64::try_from(new_cp.epoch_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-    let hash_bytes: &[u8] = new_cp.snapshot_hash.as_bytes();
-    tx.execute(
-        "INSERT INTO atago.projection_epoch_checkpoints ( \
-             tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, \
-             last_server_seq, snapshot_hash, sealed_at_us \
-         ) VALUES ( \
-             encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8 \
-         )",
-        &[
-            &tenant_bytes,
-            &new_cp.projector_name,
-            &epoch_seq_i64,
-            &new_cp.frontier_us,
-            &new_cp.offline_window_us,
-            &new_cp.last_server_seq,
-            &hash_bytes,
-            &new_cp.sealed_at_us,
-        ],
-    )
-    .map_err(|e| map_pg_error(&e))?;
+    let _ = insert_v1_checkpoint_rows(&mut tx, tenant_bytes, &new_cp, None)?;
+    tx.commit().map_err(|e| map_pg_error(&e))?;
+    Ok(Some(new_cp))
+}
 
-    for item in &new_cp.items {
-        let item_bytes: &[u8] = item.item_id.as_bytes();
-        let pos_text = item.positive_scaled.to_string();
-        let neg_text = item.negative_scaled.to_string();
+/// Seals the next monotonic V2 epoch checkpoint covering stock, catalog/cost LWW, and general journals.
+pub fn seal_projection_epoch_checkpoint_v2(
+    client: &mut Client,
+    session_id: &[u8; UUID_LEN],
+    tenant_id: &[u8; UUID_LEN],
+    now_us: i64,
+    offline_window_us: i64,
+) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
+    if now_us < 0 || offline_window_us < 0 {
+        return Err(ProjectorError::InvalidDatabaseValue);
+    }
+    let mut tx = begin_projector_tx(client, session_id, tenant_id)?;
+    let tenant_bytes: &[u8] = tenant_id;
+    let bounds = read_frontier_bounds_in_tx(&mut tx, tenant_bytes)?;
+    let prev_cp = load_latest_checkpoint_v2_in_tx(&mut tx, tenant_id)?;
+    let raw_cand = compute_candidate_frontier_us(EpochFrontierInput {
+        now_us,
+        offline_window_us,
+        min_pending_occurred_at_us: bounds.min_pending_occurred_at_us,
+        min_releasable_quarantine_occurred_at_us: bounds.min_releasable_quarantine_occurred_at_us,
+    });
+    let prev_coords = prev_cp
+        .as_ref()
+        .map(|cp| (cp.base.frontier_us, cp.base.last_server_seq));
+
+    let EpochSealDecision::Seal {
+        frontier_us,
+        last_server_seq,
+    } = decide_epoch_seal(prev_coords, raw_cand, bounds.max_ledger_seq)
+    else {
+        tx.commit().map_err(|e| map_pg_error(&e))?;
+        return Ok(None);
+    };
+
+    let prev_seq = prev_cp.as_ref().map_or(0, |cp| cp.base.last_server_seq);
+    let delta_full =
+        load_ledger_full_events_in_range(&mut tx, tenant_bytes, prev_seq, Some(last_server_seq))?;
+    let next_epoch = prev_cp
+        .as_ref()
+        .map_or(1, |cp| cp.base.epoch_seq.saturating_add(1));
+
+    let new_cp = build_sealed_checkpoint_v2_incremental(
+        &SealCheckpointParams {
+            tenant_id: *tenant_id,
+            epoch_seq: next_epoch,
+            frontier_us,
+            offline_window_us,
+            target_last_server_seq: last_server_seq,
+            sealed_at_us: now_us,
+        },
+        prev_cp.as_ref(),
+        &delta_full,
+    )?;
+
+    let epoch_seq_i64 = insert_v1_checkpoint_rows(
+        &mut tx,
+        tenant_bytes,
+        &new_cp.base,
+        Some(&new_cp.snapshot_hash_v2),
+    )?;
+
+    for c in &new_cp.catalog_entries {
+        let item_b: &[u8] = c.item_id.as_bytes();
+        let sku_ev_b: &[u8] = c.sku_event_id.as_bytes();
+        let name_ev_b: &[u8] = c.item_name_event_id.as_bytes();
+        let price_ev_b: &[u8] = c.price_event_id.as_bytes();
+        let active_ev_b: &[u8] = c.is_active_event_id.as_bytes();
+        let sku_opt = c.sku.as_deref();
+        let name_opt = c.item_name.as_deref();
         tx.execute(
-            "INSERT INTO atago.projection_epoch_checkpoint_items ( \
+            "INSERT INTO atago.projection_epoch_checkpoint_catalog ( \
                  tenant_id, projector_name, epoch_seq, item_id, \
-                 positive_scaled, negative_scaled, net_stock_scaled, oversell_flag \
+                 sku, sku_hlc_us, sku_event_id, \
+                 item_name, item_name_hlc_us, item_name_event_id, \
+                 selling_price_minor, price_hlc_us, price_event_id, \
+                 is_active, is_active_hlc_us, is_active_event_id \
              ) VALUES ( \
                  encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, \
-                 $5::text::numeric(39,0), $6::text::numeric(39,0), $7, $8 \
+                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16 \
              )",
             &[
                 &tenant_bytes,
-                &new_cp.projector_name,
+                &new_cp.base.projector_name,
                 &epoch_seq_i64,
-                &item_bytes,
-                &pos_text,
-                &neg_text,
-                &item.net_stock_scaled,
-                &item.oversell_flag,
+                &item_b,
+                &sku_opt,
+                &c.sku_hlc_us,
+                &sku_ev_b,
+                &name_opt,
+                &c.item_name_hlc_us,
+                &name_ev_b,
+                &c.selling_price_minor,
+                &c.price_hlc_us,
+                &price_ev_b,
+                &c.is_active,
+                &c.is_active_hlc_us,
+                &active_ev_b,
             ],
         )
         .map_err(|e| map_pg_error(&e))?;
     }
 
-    for sale in &new_cp.sales {
-        let sale_bytes: &[u8] = sale.sale_event_id.as_bytes();
-        let state_str = sale.state.as_str();
-        let payload_opt: Option<&[u8]> = sale.sale_payload.as_deref();
+    for cost in &new_cp.cost_entries {
+        let item_b: &[u8] = cost.item_id.as_bytes();
+        let cost_ev_b: &[u8] = cost.cost_event_id.as_bytes();
+        let price_ev_b: &[u8] = cost.price_event_id.as_bytes();
+        let payout_ev_b: &[u8] = cost.payout_event_id.as_bytes();
         tx.execute(
-            "INSERT INTO atago.projection_epoch_checkpoint_sales ( \
-                 tenant_id, projector_name, epoch_seq, sale_event_id, sale_state, sale_payload \
+            "INSERT INTO atago.projection_epoch_checkpoint_costs ( \
+                 tenant_id, projector_name, epoch_seq, item_id, \
+                 cost_price_minor, selling_price_minor, margin_minor, payout_minor, \
+                 cost_hlc_us, cost_event_id, price_hlc_us, price_event_id, payout_hlc_us, payout_event_id \
              ) VALUES ( \
-                 encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, $5, $6 \
+                 encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, \
+                 $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 \
              )",
             &[
                 &tenant_bytes,
-                &new_cp.projector_name,
+                &new_cp.base.projector_name,
                 &epoch_seq_i64,
-                &sale_bytes,
+                &item_b,
+                &cost.cost_price_minor,
+                &cost.selling_price_minor,
+                &cost.margin_minor,
+                &cost.payout_minor,
+                &cost.cost_hlc_us,
+                &cost_ev_b,
+                &cost.price_hlc_us,
+                &price_ev_b,
+                &cost.payout_hlc_us,
+                &payout_ev_b,
+            ],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    }
+
+    for jev in &new_cp.journal_events {
+        let ev_b: &[u8] = jev.event_id.as_bytes();
+        let state_str = jev.state.as_str();
+        let entries_json = journal_rows_to_json(&jev.entries);
+        tx.execute(
+            "INSERT INTO atago.projection_epoch_checkpoint_journals ( \
+                 tenant_id, projector_name, epoch_seq, event_id, journal_state, entries \
+             ) VALUES ( \
+                 encode($1::bytea, 'hex')::uuid, $2, $3, encode($4::bytea, 'hex')::uuid, \
+                 $5, $6::text::jsonb \
+             )",
+            &[
+                &tenant_bytes,
+                &new_cp.base.projector_name,
+                &epoch_seq_i64,
+                &ev_b,
                 &state_str,
-                &payload_opt,
+                &entries_json,
             ],
         )
         .map_err(|e| map_pg_error(&e))?;
@@ -528,8 +1002,7 @@ pub fn seal_projection_epoch_checkpoint(
     Ok(Some(new_cp))
 }
 
-/// Rebuilds the pure PN-Counter stock reducer from the latest verified epoch checkpoint (if any)
-/// plus only tail ledger events with `seq > checkpoint.last_server_seq`.
+/// Rebuilds the pure PN-Counter stock reducer from the latest verified V1 epoch checkpoint plus tail.
 pub fn replay_from_checkpoint_and_tail(
     client: &mut Client,
     session_id: &[u8; UUID_LEN],
@@ -539,9 +1012,33 @@ pub fn replay_from_checkpoint_and_tail(
     let tenant_bytes: &[u8] = tenant_id;
     let cp = load_latest_checkpoint_in_tx(&mut tx, tenant_id)?;
     let start_seq = cp.as_ref().map_or(0, |c| c.last_server_seq);
-    let tail = load_ledger_events_in_range(&mut tx, tenant_bytes, start_seq, None)?;
+    let tail_full = load_ledger_full_events_in_range(&mut tx, tenant_bytes, start_seq, None)?;
     tx.commit().map_err(|e| map_pg_error(&e))?;
-    fold_from_epoch_and_tail(cp.as_ref(), &tail)
+    let tail_v1: Vec<EpochFoldEvent> = tail_full
+        .into_iter()
+        .map(|ev| EpochFoldEvent {
+            seq: ev.seq,
+            event_id: ev.event_id,
+            payload: ev.payload,
+            ledger_entries: ev.ledger_entries,
+        })
+        .collect();
+    fold_from_epoch_and_tail(cp.as_ref(), &tail_v1)
+}
+
+/// Rebuilds the [`FullTenantReducer`] from the latest verified V2 epoch checkpoint plus tail.
+pub fn replay_v2_from_checkpoint_and_tail(
+    client: &mut Client,
+    session_id: &[u8; UUID_LEN],
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<FullTenantReducer, ProjectorError> {
+    let mut tx = begin_projector_tx(client, session_id, tenant_id)?;
+    let tenant_bytes: &[u8] = tenant_id;
+    let cp = load_latest_checkpoint_v2_in_tx(&mut tx, tenant_id)?;
+    let start_seq = cp.as_ref().map_or(0, |c| c.base.last_server_seq);
+    let tail = load_ledger_full_events_in_range(&mut tx, tenant_bytes, start_seq, None)?;
+    tx.commit().map_err(|e| map_pg_error(&e))?;
+    fold_v2_from_epoch_and_tail(cp.as_ref(), &tail)
 }
 
 fn apply_sale_item_delta(
@@ -725,6 +1222,368 @@ fn project_sale_reversal_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_catalog_lww_to_db(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    occurred_at_us: i64,
+    event_id: &EventId,
+    event_type: &str,
+    item_id: ItemId,
+    sku: Option<&str>,
+    item_name: Option<&str>,
+    selling_price_minor: Option<i64>,
+    cost_price_minor: Option<i64>,
+    payout_minor: Option<i64>,
+    is_active: Option<bool>,
+) -> Result<(), ProjectorError> {
+    if occurred_at_us < 0 {
+        return Err(ProjectorError::MalformedEventPayload);
+    }
+    let item_bytes: &[u8] = item_id.as_bytes();
+    let existing_cat = tx
+        .query_opt(
+            "SELECT sku, sku_hlc_us, sku_event_id, \
+                    item_name, item_name_hlc_us, item_name_event_id, \
+                    selling_price_minor, selling_price_minor_hlc_us, selling_price_minor_event_id, \
+                    is_active, is_active_hlc_us, is_active_event_id \
+             FROM atago.cashier_catalog_projections \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND item_id = encode($2::bytea, 'hex')::uuid \
+             FOR UPDATE",
+            &[&tenant_bytes, &item_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    let mut cat_row = match existing_cat {
+        Some(r) => CatalogLwwRow {
+            sku: r
+                .try_get(0)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            sku_wm: LwwWatermark {
+                hlc_us: r
+                    .try_get(1)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                event_id: event_id_from_row(&r, 2)?,
+            },
+            item_name: r
+                .try_get(3)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            item_name_wm: LwwWatermark {
+                hlc_us: r
+                    .try_get(4)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                event_id: event_id_from_row(&r, 5)?,
+            },
+            selling_price_minor: r
+                .try_get(6)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            price_wm: LwwWatermark {
+                hlc_us: r
+                    .try_get(7)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                event_id: event_id_from_row(&r, 8)?,
+            },
+            is_active: r
+                .try_get(9)
+                .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+            is_active_wm: LwwWatermark {
+                hlc_us: r
+                    .try_get(10)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                event_id: event_id_from_row(&r, 11)?,
+            },
+        },
+        None => CatalogLwwRow::default(),
+    };
+    cat_row.apply_fields(
+        occurred_at_us,
+        *event_id,
+        sku,
+        item_name,
+        selling_price_minor,
+        is_active,
+    );
+
+    let sku_ev_b: &[u8] = cat_row.sku_wm.event_id.as_bytes();
+    let name_ev_b: &[u8] = cat_row.item_name_wm.event_id.as_bytes();
+    let price_ev_b: &[u8] = cat_row.price_wm.event_id.as_bytes();
+    let active_ev_b: &[u8] = cat_row.is_active_wm.event_id.as_bytes();
+    let sku_opt = cat_row.sku.as_deref();
+    let name_opt = cat_row.item_name.as_deref();
+
+    tx.execute(
+        "INSERT INTO atago.cashier_catalog_projections ( \
+             tenant_id, item_id, \
+             sku, sku_hlc_us, sku_event_id, \
+             item_name, item_name_hlc_us, item_name_event_id, \
+             selling_price_minor, selling_price_minor_hlc_us, selling_price_minor_event_id, \
+             is_active, is_active_hlc_us, is_active_event_id, \
+             updated_at \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+             $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now() \
+         ) \
+         ON CONFLICT (tenant_id, item_id) DO UPDATE SET \
+             sku = EXCLUDED.sku, \
+             sku_hlc_us = EXCLUDED.sku_hlc_us, \
+             sku_event_id = EXCLUDED.sku_event_id, \
+             item_name = EXCLUDED.item_name, \
+             item_name_hlc_us = EXCLUDED.item_name_hlc_us, \
+             item_name_event_id = EXCLUDED.item_name_event_id, \
+             selling_price_minor = EXCLUDED.selling_price_minor, \
+             selling_price_minor_hlc_us = EXCLUDED.selling_price_minor_hlc_us, \
+             selling_price_minor_event_id = EXCLUDED.selling_price_minor_event_id, \
+             is_active = EXCLUDED.is_active, \
+             is_active_hlc_us = EXCLUDED.is_active_hlc_us, \
+             is_active_event_id = EXCLUDED.is_active_event_id, \
+             updated_at = now()",
+        &[
+            &tenant_bytes,
+            &item_bytes,
+            &sku_opt,
+            &cat_row.sku_wm.hlc_us,
+            &sku_ev_b,
+            &name_opt,
+            &cat_row.item_name_wm.hlc_us,
+            &name_ev_b,
+            &cat_row.selling_price_minor,
+            &cat_row.price_wm.hlc_us,
+            &price_ev_b,
+            &cat_row.is_active,
+            &cat_row.is_active_wm.hlc_us,
+            &active_ev_b,
+        ],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+
+    let existing_cost = tx
+        .query_opt(
+            "SELECT cost_price_minor, cost_hlc_us, cost_event_id, \
+                    selling_price_minor, price_hlc_us, price_event_id, \
+                    margin_minor, payout_minor, payout_hlc_us, payout_event_id \
+             FROM atago.item_cost_projections \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND item_id = encode($2::bytea, 'hex')::uuid \
+             FOR UPDATE",
+            &[&tenant_bytes, &item_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+
+    if existing_cost.is_some()
+        || cost_price_minor.is_some()
+        || selling_price_minor.is_some()
+        || payout_minor.is_some()
+    {
+        let mut cost_row = match existing_cost {
+            Some(r) => CostLwwRow {
+                cost_price_minor: r
+                    .try_get(0)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                cost_wm: LwwWatermark {
+                    hlc_us: r
+                        .try_get(1)
+                        .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                    event_id: event_id_from_row(&r, 2)?,
+                },
+                selling_price_minor: r
+                    .try_get(3)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                price_wm: LwwWatermark {
+                    hlc_us: r
+                        .try_get(4)
+                        .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                    event_id: event_id_from_row(&r, 5)?,
+                },
+                margin_minor: r
+                    .try_get(6)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                payout_minor: r
+                    .try_get(7)
+                    .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                payout_wm: LwwWatermark {
+                    hlc_us: r
+                        .try_get(8)
+                        .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+                    event_id: event_id_from_row(&r, 9)?,
+                },
+            },
+            None => CostLwwRow::default(),
+        };
+        cost_row.apply_fields(
+            occurred_at_us,
+            *event_id,
+            cost_price_minor,
+            selling_price_minor,
+            payout_minor,
+        )?;
+        let cost_ev_b: &[u8] = cost_row.cost_wm.event_id.as_bytes();
+        let cprice_ev_b: &[u8] = cost_row.price_wm.event_id.as_bytes();
+        let payout_ev_b: &[u8] = cost_row.payout_wm.event_id.as_bytes();
+        tx.execute(
+            "INSERT INTO atago.item_cost_projections ( \
+                 tenant_id, item_id, \
+                 cost_price_minor, selling_price_minor, margin_minor, payout_minor, \
+                 cost_hlc_us, cost_event_id, price_hlc_us, price_event_id, \
+                 payout_hlc_us, payout_event_id, updated_at \
+             ) VALUES ( \
+                 encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+                 $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now() \
+             ) \
+             ON CONFLICT (tenant_id, item_id) DO UPDATE SET \
+                 cost_price_minor = EXCLUDED.cost_price_minor, \
+                 selling_price_minor = EXCLUDED.selling_price_minor, \
+                 margin_minor = EXCLUDED.margin_minor, \
+                 payout_minor = EXCLUDED.payout_minor, \
+                 cost_hlc_us = EXCLUDED.cost_hlc_us, \
+                 cost_event_id = EXCLUDED.cost_event_id, \
+                 price_hlc_us = EXCLUDED.price_hlc_us, \
+                 price_event_id = EXCLUDED.price_event_id, \
+                 payout_hlc_us = EXCLUDED.payout_hlc_us, \
+                 payout_event_id = EXCLUDED.payout_event_id, \
+                 updated_at = now()",
+            &[
+                &tenant_bytes,
+                &item_bytes,
+                &cost_row.cost_price_minor,
+                &cost_row.selling_price_minor,
+                &cost_row.margin_minor,
+                &cost_row.payout_minor,
+                &cost_row.cost_wm.hlc_us,
+                &cost_ev_b,
+                &cost_row.price_wm.hlc_us,
+                &cprice_ev_b,
+                &cost_row.payout_wm.hlc_us,
+                &payout_ev_b,
+            ],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    }
+
+    let event_bytes: &[u8] = event_id.as_bytes();
+    tx.execute(
+        "INSERT INTO atago.projected_events ( \
+             tenant_id, event_id, event_type, status, reversed_by_event_id \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
+         )",
+        &[&tenant_bytes, &event_bytes, &event_type],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+    Ok(())
+}
+
+fn project_general_journal_event(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    event_id: &EventId,
+    event_type: &str,
+    reversal_of: Option<EventId>,
+    ledger_entries: &[JournalRow],
+) -> Result<bool, ProjectorError> {
+    let event_bytes: &[u8] = event_id.as_bytes();
+    let Some(parent_id) = reversal_of else {
+        tx.execute(
+            "INSERT INTO atago.projected_events ( \
+                 tenant_id, event_id, event_type, status, reversed_by_event_id \
+             ) VALUES ( \
+                 encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
+             )",
+            &[&tenant_bytes, &event_bytes, &event_type],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+        return Ok(false);
+    };
+
+    if parent_id == *event_id {
+        return Err(ProjectorError::InvalidReversalTarget);
+    }
+    let parent_bytes: &[u8] = parent_id.as_bytes();
+    let parent_state = tx
+        .query_opt(
+            "SELECT event_type, status \
+             FROM atago.projected_events \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND event_id = encode($2::bytea, 'hex')::uuid \
+             FOR UPDATE",
+            &[&tenant_bytes, &parent_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    let Some(state_row) = parent_state else {
+        return Err(ProjectorError::InvalidReversalTarget);
+    };
+    let parent_type: String = state_row
+        .try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let parent_status: String = state_row
+        .try_get(1)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+
+    if parent_type == EVENT_TYPE_SALE
+        || parent_type == EVENT_TYPE_SALE_REVERSAL
+        || parent_type == EVENT_TYPE_CATALOG_ITEM_UPSERT
+        || parent_type == EVENT_TYPE_CATALOG_PRICE_UPDATE
+    {
+        return Err(ProjectorError::InvalidReversalTarget);
+    }
+    if parent_status == "REVERSED" {
+        return Err(ProjectorError::DuplicateReversal);
+    }
+    if parent_status != "ACTIVE" {
+        return Err(ProjectorError::InvalidReversalTarget);
+    }
+
+    let parent_ledger = tx
+        .query_opt(
+            "SELECT reversal_of IS NOT NULL, journal_policy \
+             FROM atago.append_only_ledger \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&tenant_bytes, &parent_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?
+        .ok_or(ProjectorError::InvalidReversalTarget)?;
+    let parent_is_reversal: bool = parent_ledger
+        .try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let parent_policy: String = parent_ledger
+        .try_get(1)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    if parent_is_reversal || parent_policy != "REQUIRED" {
+        return Err(ProjectorError::InvalidReversalTarget);
+    }
+
+    let parent_entries = load_event_journal_rows(tx, tenant_bytes, parent_bytes)?;
+    verify_general_reversal_journal(&parent_entries, ledger_entries)
+        .map_err(|_| ProjectorError::JournalEntriesMismatch)?;
+
+    let updated = tx
+        .execute(
+            "UPDATE atago.projected_events \
+             SET status = 'REVERSED', \
+                 reversed_by_event_id = encode($3::bytea, 'hex')::uuid \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND event_id = encode($2::bytea, 'hex')::uuid \
+               AND status = 'ACTIVE'",
+            &[&tenant_bytes, &parent_bytes, &event_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    if updated != 1 {
+        return Err(ProjectorError::DuplicateReversal);
+    }
+
+    tx.execute(
+        "INSERT INTO atago.projected_events ( \
+             tenant_id, event_id, event_type, status, reversed_by_event_id \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
+         )",
+        &[&tenant_bytes, &event_bytes, &event_type],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+    Ok(true)
+}
+
 /// Runs one incremental projection batch for a single tenant inside a session-scoped RLS
 /// transaction as `atago_projector`. Any verification failure rolls back the entire batch.
 pub fn run_projection_batch(
@@ -762,7 +1621,7 @@ pub fn run_projection_batch(
 
     let ledger_rows = tx
         .query(
-            "SELECT seq, uuid_send(event_id), payload \
+            "SELECT seq, uuid_send(event_id), occurred_at_us, payload, journal_policy \
              FROM atago.append_only_ledger \
              WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
                AND seq > $2 \
@@ -781,10 +1640,15 @@ pub fn run_projection_batch(
         let seq: i64 = row
             .try_get(0)
             .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-        let event_raw = uuid_from_row(row, 1)?;
-        let event_id = EventId::from_bytes(event_raw);
-        let payload: Vec<u8> = row
+        let event_id = event_id_from_row(row, 1)?;
+        let occurred_at_us: i64 = row
             .try_get(2)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let payload: Vec<u8> = row
+            .try_get(3)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let journal_policy: String = row
+            .try_get(4)
             .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
 
         report.events_scanned = report.events_scanned.saturating_add(1);
@@ -807,7 +1671,7 @@ pub fn run_projection_batch(
             continue;
         }
 
-        let (_, view) =
+        let (root, view) =
             decode_payload(&payload).map_err(|_| ProjectorError::MalformedEventPayload)?;
         let entries = load_event_journal_rows(&mut tx, tenant_bytes, event_bytes)?;
 
@@ -820,9 +1684,99 @@ pub fn run_projection_batch(
                 project_sale_reversal_event(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
             }
-            _ => {
-                report.events_skipped_or_ignored =
-                    report.events_skipped_or_ignored.saturating_add(1);
+            EVENT_TYPE_CATALOG_ITEM_UPSERT => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                let parsed = parse_catalog_item_upsert_payload(&payload)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                apply_catalog_lww_to_db(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    EVENT_TYPE_CATALOG_ITEM_UPSERT,
+                    parsed.item_id,
+                    parsed.sku.as_deref(),
+                    parsed.item_name.as_deref(),
+                    parsed.selling_price_minor,
+                    parsed.cost_price_minor,
+                    parsed.payout_minor,
+                    parsed.is_active,
+                )?;
+                report.catalog_events_projected = report.catalog_events_projected.saturating_add(1);
+            }
+            EVENT_TYPE_CATALOG_PRICE_UPDATE => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                let parsed = parse_catalog_price_update_payload(&payload)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                apply_catalog_lww_to_db(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    EVENT_TYPE_CATALOG_PRICE_UPDATE,
+                    parsed.item_id,
+                    None,
+                    None,
+                    parsed.selling_price_minor,
+                    parsed.cost_price_minor,
+                    parsed.payout_minor,
+                    parsed.is_active,
+                )?;
+                report.catalog_events_projected = report.catalog_events_projected.saturating_add(1);
+            }
+            other_type => {
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                verify_ledger_entries_match(&payload_rows, &entries)?;
+                let reversal_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy == "FORBIDDEN" {
+                    if !entries.is_empty() {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    if reversal_of.is_some() {
+                        return Err(ProjectorError::InvalidReversalTarget);
+                    }
+                    report.events_skipped_or_ignored =
+                        report.events_skipped_or_ignored.saturating_add(1);
+                } else {
+                    if entries.is_empty() {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    let is_rev = project_general_journal_event(
+                        &mut tx,
+                        tenant_bytes,
+                        &event_id,
+                        other_type,
+                        reversal_of,
+                        &entries,
+                    )?;
+                    if is_rev {
+                        report.reversals_projected = report.reversals_projected.saturating_add(1);
+                    }
+                    report.general_journals_projected =
+                        report.general_journals_projected.saturating_add(1);
+                }
             }
         }
     }

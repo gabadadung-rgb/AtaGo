@@ -3,6 +3,7 @@
 //! No `admit()` rules and no ledger writes live here. Every authenticated request delegates
 //! to `VerifiedApiTx` (`atago_api_user`, `role_name = 'API'`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use atago_core::constants::UUID_LEN;
@@ -21,17 +22,18 @@ use crate::api_error::ServerError;
 use crate::lane_b_http::{
     handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
     handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
-    handle_lane_b_quarantine_release, handle_lane_b_session_challenge, handle_lane_b_session_login,
-    handle_lane_b_session_revoke, handle_lane_b_vt_challenge, handle_lane_b_vt_device_enroll,
-    handle_lane_b_vt_events, handle_lane_b_vt_policy, handle_lane_b_webauthn_register,
-    handle_lane_b_webauthn_revoke,
+    handle_lane_b_quarantine_dismiss, handle_lane_b_quarantine_release,
+    handle_lane_b_session_challenge, handle_lane_b_session_login, handle_lane_b_session_revoke,
+    handle_lane_b_vt_challenge, handle_lane_b_vt_device_enroll, handle_lane_b_vt_events,
+    handle_lane_b_vt_policy, handle_lane_b_webauthn_register, handle_lane_b_webauthn_revoke,
 };
 use crate::lane_b_session::AuthDbConnector;
 use crate::lane_b_vt_events::MAX_VT_EVENT_BODY_BYTES;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
+use crate::protocol::default_step_up_types;
 use crate::session::{ApiSession, VerifiedApiTx};
-use crate::sync_ingest::ingest_sync_batch;
+use crate::sync_ingest::ingest_sync_batch_with_step_up_types;
 use crate::sync_status::query_sync_recovery_reply;
 use crate::vt_signer::VirtualTerminalSigner;
 use crate::wire_cbor::{
@@ -68,6 +70,8 @@ pub const ROUTE_LANE_B_SESSION_REVOKE: &str = "/v1/b/session/revoke";
 pub const ROUTE_LANE_B_CERT_REVOKE: &str = "/v1/b/certs/revoke";
 /// HTTP route for Jalur B quarantine release command queuing.
 pub const ROUTE_LANE_B_QUARANTINE_RELEASE: &str = "/v1/b/quarantine/release";
+/// HTTP route for Jalur B quarantine dismiss command queuing (ADR-0135).
+pub const ROUTE_LANE_B_QUARANTINE_DISMISS: &str = "/v1/b/quarantine/dismiss";
 /// HTTP route for Jalur B tenant virtual terminal policy configuration.
 pub const ROUTE_LANE_B_VT_POLICY: &str = "/v1/b/vt/policy";
 /// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL enrollment.
@@ -114,6 +118,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub owner_keys: Arc<dyn OwnerPubResolver>,
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub vt_webauthn_origin: Option<String>,
+    pub step_up_types: Arc<BTreeSet<String>>,
     pub tls_enabled: bool,
     pub max_compressed_bytes: usize,
     pub max_decompressed_bytes: usize,
@@ -129,6 +134,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             owner_keys: Arc::clone(&self.owner_keys),
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
             vt_webauthn_origin: self.vt_webauthn_origin.clone(),
+            step_up_types: Arc::clone(&self.step_up_types),
             tls_enabled: self.tls_enabled,
             max_compressed_bytes: self.max_compressed_bytes,
             max_decompressed_bytes: self.max_decompressed_bytes,
@@ -147,12 +153,19 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             owner_keys: Arc::new(EmptyOwnerPubResolver),
             vt_signer: None,
             vt_webauthn_origin: None,
+            step_up_types: Arc::new(default_step_up_types()),
             tls_enabled: false,
             max_compressed_bytes: MAX_ZSTD_COMPRESSED_BYTES,
             max_decompressed_bytes: MAX_ZSTD_DECOMPRESSED_BYTES,
             max_lane_b_body_bytes: MAX_LANE_B_BODY_BYTES,
             max_vt_event_body_bytes: MAX_VT_EVENT_BODY_BYTES,
         }
+    }
+
+    /// Overrides the Jalur A step-up approver event type allowlist (ADR-0023 Option A).
+    pub fn with_step_up_types(mut self, step_up_types: BTreeSet<String>) -> Self {
+        self.step_up_types = Arc::new(step_up_types);
+        self
     }
 
     /// Marks whether the HTTP transport is mounted behind an active TLS 1.3 listener.
@@ -228,6 +241,10 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(
             ROUTE_LANE_B_QUARANTINE_RELEASE,
             post(handle_lane_b_quarantine_release::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_QUARANTINE_DISMISS,
+            post(handle_lane_b_quarantine_dismiss::<C>),
         )
         .route(ROUTE_LANE_B_VT_POLICY, post(handle_lane_b_vt_policy::<C>))
         .route(
@@ -365,8 +382,11 @@ async fn handle_sync_ingest<C: ApiDbConnector>(
         Err(err) => return error_response(&err),
     };
     let connector = Arc::clone(&state.connector);
+    let step_up_types = Arc::clone(&state.step_up_types);
     let db_result = tokio::task::spawn_blocking(move || {
-        connector.run_in_session(&session, |tx| ingest_sync_batch(tx, &events))
+        connector.run_in_session(&session, |tx| {
+            ingest_sync_batch_with_step_up_types(tx, &events, &step_up_types)
+        })
     })
     .await;
 

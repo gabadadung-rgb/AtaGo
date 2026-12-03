@@ -25,33 +25,42 @@ use atago_core::admit_profile::AdmitProfile;
 use atago_core::admit_stages::{DeviceStageInput, ShapeInput};
 use atago_core::admit_stages_authorize::{ApproverMaterial, AuthorizeInput, CertificateInput};
 use atago_core::admit_stages_decide::{DecideInput, ParentEvidence};
+use atago_core::catalog_lww::{
+    compute_margin_minor, is_newer_lww, parse_any_catalog_lww_payload, register_catalog_lww_types,
+    LwwWatermark, EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE,
+};
 use atago_core::cbor::decode_deterministic;
 use atago_core::chain_hash::compute_event_hash;
 use atago_core::clock_drift_check::{AdmissionMode, CertValidityWindow, OfflinePolicy};
 use atago_core::constants::{
-    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN, MLDSA65_PUBKEY_LEN,
-    RELEASE_QUARANTINE_ACTION, UUID_LEN,
+    DISMISS_QUARANTINE_ACTION, ED25519_PUBKEY_LEN, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
+    MLDSA65_PUBKEY_LEN, RELEASE_QUARANTINE_ACTION, UUID_LEN,
 };
 use atago_core::decision::{AdmitOutcome, Decision, RejectCode};
 use atago_core::device_record::{DeviceRecord, DeviceStatus};
-use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
+use atago_core::epoch_checkpoint::is_beyond_quarantine_ttl;
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32, ItemId};
 use atago_core::payload_shape::decode_payload;
+use atago_core::pos_m1::EVENT_TYPE_SALE_REVERSAL;
 use atago_core::preimage::chain_preimage;
 use atago_core::quarantine_release::{
-    verify_quarantine_release_signature, QuarantineReleaseCommand,
+    verify_quarantine_dismiss_signature, verify_quarantine_release_signature,
+    QuarantineDismissCommand, QuarantineReleaseCommand,
 };
-use atago_core::reversal_check::ParentLookup;
+use atago_core::reversal_check::{verify_general_reversal_journal, ParentLookup};
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
-use atago_core::type_registry::{StepUpPolicy, TimePolicy, TypeRegistry};
+use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 
 use crate::error::SimError;
 use crate::rng::SimRng;
 use crate::types::{
     build_cap_cert_and_sig, AppliedLedgerRow, CashierCatalogView, EnvelopeData, InboxItem,
-    OwnerCostView, PendingRow, QuarantineResolutionRow, QuarantinedRow, SignedCert, SimOutcome,
-    SimRole, EVENT_TYPE_NO_JOURNAL_NOTE, EVENT_TYPE_PRICE_UPDATE, EVENT_TYPE_SALE, EVENT_TYPE_VOID,
+    LwwCashierCatalogItem, LwwOwnerCostItem, OwnerCostView, PendingRow, QuarantineDismissRow,
+    QuarantineResolutionRow, QuarantinedRow, SignedCert, SimOutcome, SimRole, EVENT_TYPE_EXPENSE,
+    EVENT_TYPE_EXPENSE_REVERSAL, EVENT_TYPE_NO_JOURNAL_NOTE, EVENT_TYPE_PRICE_UPDATE,
+    EVENT_TYPE_SALE, EVENT_TYPE_VOID,
 };
 
 type UuidKey = [u8; UUID_LEN];
@@ -95,7 +104,27 @@ pub struct SimWorld {
     pending: BTreeMap<UuidKey, PendingRow>,
     quarantined: BTreeMap<UuidKey, QuarantinedRow>,
     quarantine_resolutions: BTreeMap<UuidKey, QuarantineResolutionRow>,
+    quarantine_dismissals: BTreeMap<UuidKey, QuarantineDismissRow>,
+    lww_catalog: BTreeMap<UuidKey, SimLwwCatalogState>,
+    lww_costs: BTreeMap<UuidKey, SimLwwCostState>,
     pub chain_fork_retries: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SimLwwCatalogState {
+    row: LwwCashierCatalogItem,
+    sku_wm: LwwWatermark,
+    name_wm: LwwWatermark,
+    price_wm: LwwWatermark,
+    active_wm: LwwWatermark,
+}
+
+#[derive(Debug, Clone)]
+struct SimLwwCostState {
+    row: LwwOwnerCostItem,
+    cost_wm: LwwWatermark,
+    price_wm: LwwWatermark,
+    payout_wm: LwwWatermark,
 }
 
 impl SimWorld {
@@ -113,6 +142,21 @@ impl SimWorld {
             TimePolicy::StrictLww,
         )?;
         registry.register(EVENT_TYPE_NO_JOURNAL_NOTE, &[1])?;
+        register_catalog_lww_types(&mut registry)?;
+        registry.register_with_all_policies(
+            EVENT_TYPE_EXPENSE,
+            &[1],
+            StepUpPolicy::NotRequired,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
+        registry.register_with_all_policies(
+            EVENT_TYPE_EXPENSE_REVERSAL,
+            &[1],
+            StepUpPolicy::Required,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
 
         Ok(Self {
             tenant_id,
@@ -135,6 +179,9 @@ impl SimWorld {
             pending: BTreeMap::new(),
             quarantined: BTreeMap::new(),
             quarantine_resolutions: BTreeMap::new(),
+            quarantine_dismissals: BTreeMap::new(),
+            lww_catalog: BTreeMap::new(),
+            lww_costs: BTreeMap::new(),
             chain_fork_retries: 0,
         })
     }
@@ -189,6 +236,10 @@ impl SimWorld {
 
     pub fn resolutions(&self) -> &BTreeMap<UuidKey, QuarantineResolutionRow> {
         &self.quarantine_resolutions
+    }
+
+    pub fn dismissals(&self) -> &BTreeMap<UuidKey, QuarantineDismissRow> {
+        &self.quarantine_dismissals
     }
 
     pub fn reject_log(&self) -> &[(EventId, RejectCode)] {
@@ -327,11 +378,30 @@ impl SimWorld {
     /// Scenario 14: cashier projection omits cost/margin columns; only owner role can read cost fields.
     pub fn read_cashier_catalog(&self, role: SimRole) -> Result<Vec<CashierCatalogView>, SimError> {
         match role {
-            SimRole::CashierReader | SimRole::OwnerReader => Ok(vec![CashierCatalogView {
-                item_id: 1,
-                sku: "KOPI-01".into(),
-                selling_price_minor: 25_000,
-            }]),
+            SimRole::CashierReader | SimRole::OwnerReader => {
+                if self.lww_catalog.is_empty() {
+                    return Ok(vec![CashierCatalogView {
+                        item_id: 1,
+                        sku: "KOPI-01".into(),
+                        selling_price_minor: 25_000,
+                    }]);
+                }
+                let mut out = Vec::new();
+                for (idx, st) in self.lww_catalog.values().enumerate() {
+                    if let (true, Some(sku), Some(price)) = (
+                        st.row.is_active,
+                        st.row.sku.as_ref(),
+                        st.row.selling_price_minor,
+                    ) {
+                        out.push(CashierCatalogView {
+                            item_id: u64::try_from(idx.saturating_add(1)).unwrap_or(1),
+                            sku: sku.clone(),
+                            selling_price_minor: price,
+                        });
+                    }
+                }
+                Ok(out)
+            }
             SimRole::ApiUser | SimRole::AdmitWorker => Err(SimError::Invariant(
                 "role lacks projection SELECT privilege".into(),
             )),
@@ -343,12 +413,50 @@ impl SimWorld {
         role: SimRole,
     ) -> Result<Vec<OwnerCostView>, SimError> {
         match role {
-            SimRole::OwnerReader => Ok(vec![OwnerCostView {
-                item_id: 1,
-                cost_price_minor: 15_000,
-                margin_minor: 10_000,
-                payout_minor: 25_000,
-            }]),
+            SimRole::OwnerReader => {
+                if self.lww_costs.is_empty() {
+                    return Ok(vec![OwnerCostView {
+                        item_id: 1,
+                        cost_price_minor: 15_000,
+                        margin_minor: 10_000,
+                        payout_minor: 25_000,
+                    }]);
+                }
+                Ok(self
+                    .lww_costs
+                    .values()
+                    .enumerate()
+                    .map(|(idx, st)| OwnerCostView {
+                        item_id: u64::try_from(idx.saturating_add(1)).unwrap_or(1),
+                        cost_price_minor: st.row.cost_price_minor.unwrap_or(0),
+                        margin_minor: st.row.margin_minor.unwrap_or(0),
+                        payout_minor: st.row.payout_minor,
+                    })
+                    .collect())
+            }
+            SimRole::CashierReader | SimRole::ApiUser | SimRole::AdmitWorker => Err(
+                SimError::Invariant("role denied SELECT on item_cost_projections".into()),
+            ),
+        }
+    }
+
+    pub fn read_lww_cashier_catalog(
+        &self,
+        role: SimRole,
+    ) -> Result<Vec<LwwCashierCatalogItem>, SimError> {
+        match role {
+            SimRole::CashierReader | SimRole::OwnerReader => {
+                Ok(self.lww_catalog.values().map(|s| s.row.clone()).collect())
+            }
+            SimRole::ApiUser | SimRole::AdmitWorker => Err(SimError::Invariant(
+                "role lacks projection SELECT privilege".into(),
+            )),
+        }
+    }
+
+    pub fn read_lww_owner_costs(&self, role: SimRole) -> Result<Vec<LwwOwnerCostItem>, SimError> {
+        match role {
+            SimRole::OwnerReader => Ok(self.lww_costs.values().map(|s| s.row.clone()).collect()),
             SimRole::CashierReader | SimRole::ApiUser | SimRole::AdmitWorker => Err(
                 SimError::Invariant("role denied SELECT on item_cost_projections".into()),
             ),
@@ -526,6 +634,9 @@ impl SimWorld {
             Disposition::Reject(code) => return Ok(Err(code)),
             Disposition::Apply(p) => normalize_journal_plan(&p)?,
         };
+        if let Err(code) = self.verify_non_pos_reversal_plan(&env.payload, &plan) {
+            return Ok(Err(code));
+        }
         let prev_event_hash = self.chain_head;
         let (event_hash, seal_sig) = self.seal_plan(&env, &plan, prev_event_hash)?;
         Ok(Ok(PreparedApply {
@@ -576,6 +687,9 @@ impl SimWorld {
                     if self.used_entry_ids.contains_key(&row.entry_id) {
                         return Ok(Err(CONSTRAINT_ENTRY_ID));
                     }
+                }
+                if let Err(code) = self.verify_non_pos_reversal_plan(&env.payload, plan) {
+                    return Err(SimError::Reject(code));
                 }
                 self.insert_ledger_row(
                     env,
@@ -630,6 +744,170 @@ impl SimWorld {
         Ok(Ok(outcome))
     }
 
+    fn verify_non_pos_reversal_plan(
+        &self,
+        payload: &[u8],
+        plan: &ApplyPlan,
+    ) -> Result<(), RejectCode> {
+        if plan.decision != Decision::AdmitLedger || plan.journal_policy != JournalPolicy::Required
+        {
+            return Ok(());
+        }
+        let Some(parent_id) = plan.reversal_of else {
+            return Ok(());
+        };
+        let (_, view) = decode_payload(payload).map_err(|_| RejectCode::Malformed)?;
+        if view.event_type == EVENT_TYPE_SALE_REVERSAL || view.event_type == EVENT_TYPE_VOID {
+            return Ok(());
+        }
+        let parent_row = self
+            .ledger_by_event
+            .get(parent_id.as_bytes())
+            .and_then(|&idx| self.ledger.get(idx))
+            .ok_or(RejectCode::Unbalanced)?;
+        verify_general_reversal_journal(&parent_row.entries, &plan.rows)
+            .map_err(|_| RejectCode::Unbalanced)
+    }
+
+    fn apply_lww_catalog_and_cost(
+        &mut self,
+        event_type: &str,
+        env: &EnvelopeData,
+    ) -> Result<(), SimError> {
+        if event_type != EVENT_TYPE_CATALOG_ITEM_UPSERT
+            && event_type != EVENT_TYPE_CATALOG_PRICE_UPDATE
+        {
+            return Ok(());
+        }
+        let patch = parse_any_catalog_lww_payload(&env.payload)?;
+        let item_key = *patch.item_id.as_bytes();
+        let default_wm = LwwWatermark::default();
+
+        let cat = self
+            .lww_catalog
+            .entry(item_key)
+            .or_insert_with(|| SimLwwCatalogState {
+                row: LwwCashierCatalogItem {
+                    item_id: patch.item_id,
+                    sku: None,
+                    item_name: None,
+                    selling_price_minor: None,
+                    is_active: true,
+                },
+                sku_wm: default_wm,
+                name_wm: default_wm,
+                price_wm: default_wm,
+                active_wm: default_wm,
+            });
+        let wm = LwwWatermark {
+            hlc_us: env.occurred_at_us,
+            event_id: env.event_id,
+        };
+        if let Some(sku) = patch.sku {
+            if cat.sku_wm == default_wm
+                || is_newer_lww(env.occurred_at_us, &env.event_id, &cat.sku_wm)
+            {
+                cat.row.sku = Some(sku);
+                cat.sku_wm = wm;
+            }
+        }
+        if let Some(name) = patch.item_name {
+            if cat.name_wm == default_wm
+                || is_newer_lww(env.occurred_at_us, &env.event_id, &cat.name_wm)
+            {
+                cat.row.item_name = Some(name);
+                cat.name_wm = wm;
+            }
+        }
+        if let Some(price) = patch.selling_price_minor {
+            if cat.price_wm == default_wm
+                || is_newer_lww(env.occurred_at_us, &env.event_id, &cat.price_wm)
+            {
+                cat.row.selling_price_minor = Some(price);
+                cat.price_wm = wm;
+            }
+        }
+        if let Some(active) = patch.is_active {
+            if cat.active_wm == default_wm
+                || is_newer_lww(env.occurred_at_us, &env.event_id, &cat.active_wm)
+            {
+                cat.row.is_active = active;
+                cat.active_wm = wm;
+            }
+        }
+        self.apply_lww_cost_patch(
+            item_key,
+            wm,
+            patch.item_id,
+            patch.cost_price_minor,
+            patch.selling_price_minor,
+            patch.payout_minor,
+        )
+    }
+
+    fn apply_lww_cost_patch(
+        &mut self,
+        item_key: UuidKey,
+        wm: LwwWatermark,
+        item_id: ItemId,
+        cost_price_minor: Option<i64>,
+        selling_price_minor: Option<i64>,
+        payout_minor: Option<i64>,
+    ) -> Result<(), SimError> {
+        let occurred_at_us = wm.hlc_us;
+        let event_id = wm.event_id;
+        let default_wm = LwwWatermark::default();
+        if cost_price_minor.is_none()
+            && payout_minor.is_none()
+            && !self.lww_costs.contains_key(&item_key)
+        {
+            return Ok(());
+        }
+        let cost = self
+            .lww_costs
+            .entry(item_key)
+            .or_insert_with(|| SimLwwCostState {
+                row: LwwOwnerCostItem {
+                    item_id,
+                    cost_price_minor: None,
+                    selling_price_minor: None,
+                    margin_minor: None,
+                    payout_minor: 0,
+                },
+                cost_wm: default_wm,
+                price_wm: default_wm,
+                payout_wm: default_wm,
+            });
+        if let Some(c) = cost_price_minor {
+            if cost.cost_wm == default_wm || is_newer_lww(occurred_at_us, &event_id, &cost.cost_wm)
+            {
+                cost.row.cost_price_minor = Some(c);
+                cost.cost_wm = wm;
+            }
+        }
+        if let Some(p) = selling_price_minor {
+            if cost.price_wm == default_wm
+                || is_newer_lww(occurred_at_us, &event_id, &cost.price_wm)
+            {
+                cost.row.selling_price_minor = Some(p);
+                cost.price_wm = wm;
+            }
+        }
+        if let Some(pay) = payout_minor {
+            if cost.payout_wm == default_wm
+                || is_newer_lww(occurred_at_us, &event_id, &cost.payout_wm)
+            {
+                cost.row.payout_minor = pay;
+                cost.payout_wm = wm;
+            }
+        }
+        cost.row.margin_minor = match (cost.row.selling_price_minor, cost.row.cost_price_minor) {
+            (Some(s), Some(c)) => Some(compute_margin_minor(s, c)?),
+            _ => None,
+        };
+        Ok(())
+    }
+
     fn insert_ledger_row(
         &mut self,
         env: &EnvelopeData,
@@ -638,12 +916,17 @@ impl SimWorld {
         event_hash: Hash32,
         seal_sig: [u8; ED25519_SIG_LEN],
     ) -> Result<(), SimError> {
+        let (_, view) =
+            decode_payload(&env.payload).map_err(|_| SimError::Invariant("bad payload".into()))?;
+        let event_type = view.event_type.to_owned();
         let seq = u64::try_from(self.ledger.len() + 1)
             .map_err(|_| SimError::Invariant("ledger seq overflow".into()))?;
         let idx = self.ledger.len();
+        self.apply_lww_catalog_and_cost(&event_type, env)?;
         self.ledger.push(AppliedLedgerRow {
             seq,
             tenant_id: self.tenant_id,
+            event_type,
             event_id: env.event_id,
             device_id: env.device_id,
             occurred_at_us: env.occurred_at_us,
@@ -905,6 +1188,11 @@ impl SimWorld {
                         );
                     }
                 }
+                if let Err(code) = self.verify_non_pos_reversal_plan(&row.envelope.payload, &plan) {
+                    self.pending.remove(&child_key);
+                    self.reject_log.push((child_id, code));
+                    return Ok(());
+                }
                 self.pending.remove(&child_key);
                 self.insert_ledger_row(&row.envelope, &plan, prev_hash, event_hash, seal_sig)?;
                 self.reprocess_children(child_id, depth.saturating_add(1))?;
@@ -1013,13 +1301,87 @@ impl SimWorld {
         Ok(released_count)
     }
 
+    pub fn execute_quarantine_dismiss(
+        &mut self,
+        cmd: &QuarantineDismissCommand<'_>,
+        actor_sig: &[u8; ED25519_SIG_LEN],
+    ) -> Result<usize, SimError> {
+        if cmd.tenant_id != &self.tenant_id {
+            return Err(SimError::Invariant("dismiss tenant mismatch".into()));
+        }
+        let actor = self
+            .actors
+            .get(cmd.actor_id.as_bytes())
+            .ok_or_else(|| SimError::Invariant("unknown dismiss actor".into()))?;
+        verify_quarantine_dismiss_signature(cmd, &actor.ed25519_pub, actor_sig)?;
+        self.verify_actor_has_action(cmd.actor_id, DISMISS_QUARANTINE_ACTION)?;
+
+        let mut dismissed_count = 0usize;
+        for event_id in cmd.event_ids {
+            if dismissed_count >= MAX_QUARANTINE_RELEASES_PER_ROUND {
+                break;
+            }
+            let ev_key = *event_id.as_bytes();
+            if self.quarantine_dismissals.contains_key(&ev_key) {
+                continue;
+            }
+            if self.ledger_by_event.contains_key(&ev_key) {
+                return Err(SimError::Invariant("cannot dismiss event in ledger".into()));
+            }
+            let qrow = self
+                .quarantined
+                .get(&ev_key)
+                .cloned()
+                .ok_or_else(|| SimError::Invariant("event not in quarantine".into()))?;
+            if qrow.reason != QuarantineReason::DuplicateReversal {
+                return Err(SimError::Invariant(format!(
+                    "quarantine reason {} cannot be dismissed",
+                    qrow.reason.label()
+                )));
+            }
+            let zero = Hash32::from_bytes(GENESIS_DEVICE_HEAD);
+            let seal_bytes = seal_preimage(
+                Decision::Quarantine,
+                &self.tenant_id,
+                &qrow.device_id,
+                event_id,
+                &zero,
+                &zero,
+            )
+            .ok_or(SimError::InvalidSeal)?;
+            let seal_sig = self.seal_key.sign(&seal_bytes).to_bytes();
+            self.quarantined.remove(&ev_key);
+            self.quarantine_dismissals.insert(
+                ev_key,
+                QuarantineDismissRow {
+                    dismiss_id: *cmd.dismiss_id,
+                    event_id: *event_id,
+                    actor_id: *cmd.actor_id,
+                    reason: cmd.reason.to_owned(),
+                    issued_at_us: cmd.issued_at_micros,
+                    seal_sig,
+                },
+            );
+            dismissed_count += 1;
+        }
+        Ok(dismissed_count)
+    }
+
     fn verify_release_actor_capability(
         &self,
         cmd: &QuarantineReleaseCommand<'_>,
     ) -> Result<(), SimError> {
+        self.verify_actor_has_action(cmd.actor_id, RELEASE_QUARANTINE_ACTION)
+    }
+
+    fn verify_actor_has_action(
+        &self,
+        actor_id: &ActorId,
+        required_action: &str,
+    ) -> Result<(), SimError> {
         let cert = self
             .certs
-            .get(cmd.actor_id.as_bytes())
+            .get(actor_id.as_bytes())
             .ok_or(SimError::Reject(RejectCode::ForbiddenCapability))?;
         let owner_pub = self.owner_pub();
         let msg = [
@@ -1037,7 +1399,7 @@ impl SimWorld {
                         if k == atago_core::constants::KEY_ACTIONS {
                             match val {
                                 atago_core::cbor::CborValue::TextList(items) => {
-                                    Some(items.contains(&RELEASE_QUARANTINE_ACTION))
+                                    Some(items.contains(&required_action))
                                 }
                                 _ => None,
                             }
@@ -1067,13 +1429,20 @@ impl SimWorld {
             .cloned()
             .ok_or_else(|| SimError::Invariant("event not in quarantine".into()))?;
         match qrow.reason {
-            QuarantineReason::OfflineWindowExceeded | QuarantineReason::ClockRollbackSuspected => {}
+            QuarantineReason::OfflineWindowExceeded
+            | QuarantineReason::ClockRollbackSuspected
+            | QuarantineReason::RevokedOrStaleDevice => {}
             _ => {
                 return Err(SimError::Invariant(format!(
                     "quarantine reason {} cannot be released",
                     qrow.reason.label()
                 )))
             }
+        }
+        if is_beyond_quarantine_ttl(qrow.occurred_at_us, self.clock_now_micros) {
+            return Err(SimError::Invariant(
+                "quarantined event exceeded 90-day TTL".into(),
+            ));
         }
         let dev_entry = self
             .devices
@@ -1112,6 +1481,9 @@ impl SimWorld {
                     "entry_id collision blocks release".into(),
                 ));
             }
+        }
+        if let Err(code) = self.verify_non_pos_reversal_plan(&qrow.envelope.payload, &plan) {
+            return Err(SimError::Reject(code));
         }
 
         let prev_hash = self.chain_head;
@@ -1234,11 +1606,23 @@ impl SimWorld {
                     }
                 }
             }
-            if row.entries.len() < 2 || sum_debit != sum_credit {
-                return Err(SimError::Invariant(format!(
-                    "ledger balance violation at seq {}",
-                    row.seq
-                )));
+            match self.registry.journal_policy(&row.event_type) {
+                JournalPolicy::Required => {
+                    if row.entries.len() < 2 || sum_debit != sum_credit {
+                        return Err(SimError::Invariant(format!(
+                            "ledger balance violation at seq {}",
+                            row.seq
+                        )));
+                    }
+                }
+                JournalPolicy::Forbidden => {
+                    if !row.entries.is_empty() {
+                        return Err(SimError::Invariant(format!(
+                            "forbidden journal rows present at seq {}",
+                            row.seq
+                        )));
+                    }
+                }
             }
             hasher.update(&row.seq.to_le_bytes());
             hasher.update(row.event_id.as_bytes());
@@ -1263,6 +1647,23 @@ impl SimWorld {
             hasher.update(b"Q");
             hasher.update(ev_id);
             hasher.update(qrow.reason.label().as_bytes());
+        }
+        for (ev_id, drow) in &self.quarantine_dismissals {
+            hasher.update(b"D");
+            hasher.update(ev_id);
+            hasher.update(drow.reason.as_bytes());
+        }
+        for (item_key, cat) in &self.lww_catalog {
+            hasher.update(b"L");
+            hasher.update(item_key);
+            hasher.update(&cat.sku_wm.hlc_us.to_le_bytes());
+            hasher.update(&cat.price_wm.hlc_us.to_le_bytes());
+        }
+        for (item_key, cost) in &self.lww_costs {
+            hasher.update(b"C");
+            hasher.update(item_key);
+            hasher.update(&cost.cost_wm.hlc_us.to_le_bytes());
+            hasher.update(&cost.payout_wm.hlc_us.to_le_bytes());
         }
         for (ev_id, code) in &self.reject_log {
             hasher.update(b"R");

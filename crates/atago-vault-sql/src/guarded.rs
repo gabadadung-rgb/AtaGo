@@ -22,8 +22,10 @@ use atago_core::vault_unlock::VaultSessionPort;
 
 use crate::projection::{
     list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
-    rebuild_catalog_projection_cache_from_epoch, CatalogCacheEpochCheckpoint,
-    CatalogCacheSnapshotItem, LocalCatalogCacheRow, RebuildCacheReport, ServerTailEvent,
+    rebuild_catalog_projection_cache_from_epoch, rebuild_catalog_projection_cache_from_epoch_lww,
+    rebuild_catalog_projection_cache_with_lww, CatalogCacheEpochCheckpoint,
+    CatalogCacheSnapshotItem, LocalCatalogCacheRow, LwwCatalogEpochCheckpoint,
+    LwwCatalogSnapshotItem, LwwServerTailEvent, RebuildCacheReport, ServerTailEvent,
 };
 use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
@@ -357,6 +359,69 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         }
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         let report = rebuild_catalog_projection_cache_from_epoch(
+            db,
+            &self.device_id,
+            checkpoint,
+            server_tail,
+            quarantined_unreleased_ids,
+        )?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(report)
+    }
+
+    /// Rebuilds the local `catalog_projection_cache` with per-attribute LWW watermarks (`ADR-0135`).
+    pub fn rebuild_projection_cache_with_lww<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        snapshot: &[LwwCatalogSnapshotItem],
+        quarantined_unreleased_ids: &BTreeSet<EventId>,
+    ) -> Result<RebuildCacheReport, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let report = rebuild_catalog_projection_cache_with_lww(
+            db,
+            &self.device_id,
+            snapshot,
+            quarantined_unreleased_ids,
+        )?;
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(report)
+    }
+
+    /// Rebuilds the local `catalog_projection_cache` from an LWW-aware epoch checkpoint,
+    /// server tail with timestamps, and local outbox events (`ADR-0135`).
+    pub fn rebuild_projection_cache_from_epoch_lww<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        checkpoint: Option<&LwwCatalogEpochCheckpoint>,
+        server_tail: &[LwwServerTailEvent],
+        quarantined_unreleased_ids: &BTreeSet<EventId>,
+    ) -> Result<RebuildCacheReport, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(error) = session.require_unlocked(now) {
+            self.purge_secrets();
+            let _ = session.take_key_wipe_request();
+            return Err(error);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let report = rebuild_catalog_projection_cache_from_epoch_lww(
             db,
             &self.device_id,
             checkpoint,

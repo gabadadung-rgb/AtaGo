@@ -16,8 +16,9 @@ use atago_admit::owner_keys::TrustedOwnerKeys;
 use atago_admit::process_batch::{process_batch, BatchDeps};
 use atago_admit::process_event::{Completion, EventResult, PendingResult};
 use atago_admit::quarantine_release::{
-    process_batch_with_releases, process_quarantine_release, EventReleaseOutcome, ReleaseAuthError,
-    SignedQuarantineRelease,
+    process_batch_with_releases, process_quarantine_dismiss, process_quarantine_release,
+    DismissAuthError, EventDismissOutcome, EventReleaseOutcome, ReleaseAuthError,
+    SignedQuarantineDismiss, SignedQuarantineRelease,
 };
 use atago_admit::quarantine_ttl::{
     expire_pending_causal_beyond_ttl, expire_quarantined_beyond_ttl,
@@ -26,9 +27,10 @@ use atago_admit::session::WorkerSession;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::constants::{
-    DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACCOUNT_CODE, KEY_ACTOR_ID, KEY_AMOUNT_MINOR,
-    KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF, MIN_SCHEMA_VERSION,
-    MLDSA65_PUBKEY_LEN, MLDSA65_RND_LEN, QUARANTINE_TTL_MICROS, RELEASE_QUARANTINE_ACTION,
+    DIRECTION_CREDIT, DIRECTION_DEBIT, DISMISS_QUARANTINE_ACTION, KEY_ACCOUNT_CODE, KEY_ACTOR_ID,
+    KEY_AMOUNT_MINOR, KEY_DIRECTION, KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF,
+    MIN_SCHEMA_VERSION, MLDSA65_PUBKEY_LEN, MLDSA65_RND_LEN, QUARANTINE_TTL_MICROS,
+    RELEASE_QUARANTINE_ACTION,
 };
 use atago_core::decision::RejectCode;
 use atago_core::device_head::next_device_head;
@@ -37,7 +39,10 @@ use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::payload::encode_validated_payload;
 use atago_core::ports::EntropyPort;
 use atago_core::preimage::device_preimage;
-use atago_core::quarantine_release::{quarantine_release_preimage, QuarantineReleaseCommand};
+use atago_core::quarantine_release::{
+    quarantine_dismiss_preimage, quarantine_release_preimage, QuarantineDismissCommand,
+    QuarantineReleaseCommand,
+};
 use atago_core::signer::{DeviceMldsaSignerPort, SoftwareMldsa65DeviceSigner};
 use atago_core::type_registry::{StepUpPolicy, TypeRegistry};
 use common::{
@@ -862,15 +867,26 @@ fn release_rejects_revoked_quarantine_revoked_device_and_duplicate_reversal() ->
     )?;
     let rep = process_quarantine_release(&mut worker, &f.session, &deps, &req)?
         .map_err(|e| format!("unexpected auth err: {e:?}"))?;
-    assert_eq!(
-        rep.results[0].outcome,
-        EventReleaseOutcome::NonReleasableReason
-    );
+    assert_eq!(rep.results[0].outcome, EventReleaseOutcome::DeviceNotActive);
     assert_eq!(rep.results[1].outcome, EventReleaseOutcome::DeviceNotActive);
     assert_eq!(
         rep.results[2].outcome,
         EventReleaseOutcome::DuplicateReversalConflict
     );
+
+    // Fase 10A Option A: restoring dev_rev to ACTIVE allows releasing the quarantined event.
+    admin.execute(
+        "UPDATE atago.tenant_devices SET status = 'ACTIVE' \
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND device_id = encode($2::bytea, 'hex')::uuid",
+        &[&tb, &d_rev_b],
+    )?;
+    let req_recover = sign_release(&f, 2, T0_US + 20, vec![e_rev.event_id])?;
+    let rep_recover = process_quarantine_release(&mut worker, &f.session, &deps, &req_recover)?
+        .map_err(|e| format!("unexpected auth err: {e:?}"))?;
+    assert!(matches!(
+        rep_recover.results.first().map(|r| &r.outcome),
+        Some(EventReleaseOutcome::Released { .. })
+    ));
     Ok(())
 }
 
@@ -1187,7 +1203,8 @@ fn adr0117_revoked_cert_blocks_release_command_and_suspended_cashier_fails_reval
 mod adr0127_queue_and_forbidden_tests {
     use super::*;
     use atago_admit::quarantine_release::{
-        process_quarantine_release_queue, QueueReleaseOutcomeReport, QueueRequestStatus,
+        process_quarantine_dismiss_queue, process_quarantine_release_queue,
+        QueueDismissOutcomeReport, QueueReleaseOutcomeReport, QueueRequestStatus,
     };
     use atago_core::type_registry::{JournalPolicy, TimePolicy};
 
@@ -1558,6 +1575,290 @@ mod adr0127_queue_and_forbidden_tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    fn sign_dismiss(
+        f: &TenantFixture,
+        dismiss_n: u8,
+        issued_at_micros: i64,
+        reason: &str,
+        event_ids: Vec<[u8; 16]>,
+    ) -> Result<SignedQuarantineDismiss, Box<dyn std::error::Error>> {
+        let dismiss_id = id(0x9A, f.tenant_id[0], 0, dismiss_n);
+        let eids: Vec<EventId> = event_ids.iter().copied().map(EventId::from_bytes).collect();
+        let aid = ActorId::from_bytes(f.actor_id);
+        let cmd = QuarantineDismissCommand {
+            tenant_id: &f.tenant_id,
+            dismiss_id: &dismiss_id,
+            actor_id: &aid,
+            issued_at_micros,
+            reason,
+            event_ids: &eids,
+        };
+        let pre = quarantine_dismiss_preimage(&cmd)?;
+        Ok(SignedQuarantineDismiss {
+            dismiss_id,
+            actor_id: f.actor_id,
+            issued_at_micros,
+            reason: reason.to_owned(),
+            event_ids,
+            owner_sig_ed25519: f.actor_key.sign(&pre).to_bytes(),
+        })
+    }
+
+    fn enqueue_db_dismiss(
+        admin: &mut Client,
+        f: &TenantFixture,
+        dismiss_n: u8,
+        issued_at_us: i64,
+        reason: &str,
+        event_ids: &[[u8; 16]],
+    ) -> Result<[u8; 16], Box<dyn std::error::Error>> {
+        let req = sign_dismiss(f, dismiss_n, issued_at_us, reason, event_ids.to_vec())?;
+        let (tb, db, ab, sb): (&[u8], &[u8], &[u8], &[u8]) = (
+            &f.tenant_id,
+            &req.dismiss_id,
+            &f.actor_id,
+            &req.owner_sig_ed25519,
+        );
+        let hex_ids: Vec<String> = event_ids.iter().map(|e| hex_str(e)).collect();
+        admin.execute(
+            "INSERT INTO atago.lane_b_quarantine_dismiss_requests (
+                tenant_id, dismiss_id, actor_id, issued_at_us, reason, event_ids, owner_sig_ed25519, status
+             ) VALUES (
+                encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+                encode($3::bytea, 'hex')::uuid, $4, $5, $6::text[]::uuid[], $7, 'PENDING')",
+            &[&tb, &db, &ab, &issued_at_us, &reason, &hex_ids, &sb],
+        )?;
+        admin.execute(
+            "INSERT INTO atago.lane_b_quarantine_dismiss_items (
+                tenant_id, dismiss_id, ord, event_id, status
+             )
+             SELECT encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+                    (u.pos - 1)::integer, u.ev, 'PENDING'
+             FROM unnest($3::text[]::uuid[]) WITH ORDINALITY AS u(ev, pos)",
+            &[&tb, &db, &hex_ids],
+        )?;
+        Ok(req.dismiss_id)
+    }
+
+    #[test]
+    #[ignore = "requires temporary PostgreSQL; run scripts/test_db_worker.sh"]
+    fn adr0135_quarantine_dismiss_and_queue_lifecycle() -> TestResult {
+        let mut admin = connect_superuser()?;
+        let tag = 0xF4;
+        let f = setup_tenant(&mut admin, tag)?;
+        let dev_ok = DeviceKeys::new(tag, 1)?;
+        let dev_dup1 = DeviceKeys::new(tag, 2)?;
+        let dev_dup2 = DeviceKeys::new(tag, 3)?;
+        let dev_dup3 = DeviceKeys::new(tag, 4)?;
+        let dev_off = DeviceKeys::new(tag, 5)?;
+        for d in [&dev_ok, &dev_dup1, &dev_dup2, &dev_dup3, &dev_off] {
+            register_device(&mut admin, &f.tenant_id, d)?;
+        }
+
+        let reg = qr_registry()?;
+        let keys = owner_keys_for(&f);
+        let clock = FixedClock(Cell::new(T0_US + 1_000 * SEC_US));
+        let signer = TestSigner::new();
+        let deps = deps_for(&keys, &reg, &clock, &signer);
+        let mut worker = connect_worker()?;
+
+        let (parent_e, parent_head) = signed_sale(&f, &dev_ok, 1, [0u8; 32], T0_US, None)?;
+        let (first_rev, _) = signed_sale(
+            &f,
+            &dev_ok,
+            2,
+            *parent_head.as_bytes(),
+            T0_US + 1,
+            Some(parent_e.event_id),
+        )?;
+        let (dup1, _) = signed_sale(
+            &f,
+            &dev_dup1,
+            3,
+            [0u8; 32],
+            T0_US + 2,
+            Some(parent_e.event_id),
+        )?;
+        let (dup2, _) = signed_sale(
+            &f,
+            &dev_dup2,
+            4,
+            [0u8; 32],
+            T0_US + 3,
+            Some(parent_e.event_id),
+        )?;
+        let (dup3, _) = signed_sale(
+            &f,
+            &dev_dup3,
+            5,
+            [0u8; 32],
+            T0_US + 1_000 * SEC_US,
+            Some(parent_e.event_id),
+        )?;
+        let (off_e, _) = signed_sale(&f, &dev_off, 6, [0u8; 32], T0_US - 48 * HOUR_US, None)?;
+        for (i, row) in [&parent_e, &first_rev, &dup1, &dup2, &dup3, &off_e]
+            .iter()
+            .enumerate()
+        {
+            insert_inbox(&mut admin, row, T0_US + i64::try_from(i)?)?;
+        }
+        let batch = process_batch(&mut worker, &f.session, "w-dismiss-1", &deps)?;
+        assert_eq!(batch.claimed, 6);
+        assert_eq!(count_rows(&mut admin, "append_only_ledger", tag)?, 2);
+        assert_eq!(
+            q_reason(&mut admin, &f.tenant_id, &dup1.event_id)?,
+            "DUPLICATE_REVERSAL"
+        );
+
+        // Without DISMISS_QUARANTINE_ACTION cert, dismiss fails closed.
+        let unauth_req = sign_dismiss(
+            &f,
+            1,
+            clock.0.get(),
+            "DUPLICATE_REVERSAL",
+            vec![dup1.event_id],
+        )?;
+        assert_eq!(
+            process_quarantine_dismiss(&mut worker, &f.session, &deps, &unauth_req)?,
+            Err(DismissAuthError::ForbiddenOrBadSignature)
+        );
+
+        // Issue extended cert with DISMISS_QUARANTINE_ACTION.
+        let owner_sk = SigningKey::from_bytes(&[0x10_u8.wrapping_add(tag); 32]);
+        let dismiss_cert = CborValue::Map(vec![
+            ("schema", CborValue::Uint(1)),
+            ("tenant_id", CborValue::Bytes(&f.tenant_id)),
+            ("actor_id", CborValue::Bytes(&f.actor_id)),
+            (
+                "actions",
+                CborValue::TextList(vec![
+                    EVENT_SALE,
+                    RELEASE_QUARANTINE_ACTION,
+                    DISMISS_QUARANTINE_ACTION,
+                ]),
+            ),
+            (
+                "not_before",
+                CborValue::Uint(u64::try_from(T0_US - 100 * HOUR_US)?),
+            ),
+            (
+                "not_after",
+                CborValue::Uint(u64::try_from(T0_US + 3_000 * HOUR_US)?),
+            ),
+        ]);
+        let cert_cbor = encode(&dismiss_cert)?;
+        let mut cap_pre = Vec::with_capacity(CAP_CERT_PREFIX.len() + cert_cbor.len());
+        cap_pre.extend_from_slice(CAP_CERT_PREFIX);
+        cap_pre.extend_from_slice(&cert_cbor);
+        let cert_sig = owner_sk.sign(&cap_pre).to_bytes();
+        let tb: &[u8] = &f.tenant_id;
+        let cert_id_b = id(0xCC, tag, 0, 2);
+        let cb: &[u8] = &cert_id_b;
+        let ab: &[u8] = &f.actor_id;
+        let ccb: &[u8] = &cert_cbor;
+        let csb: &[u8] = &cert_sig;
+        admin.execute(
+            "INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519, issued_at)
+             VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, encode($3::bytea, 'hex')::uuid, $4, $5, now())",
+            &[&tb, &cb, &ab, &ccb, &csb],
+        )?;
+
+        let bad_reason = sign_dismiss(
+            &f,
+            2,
+            clock.0.get(),
+            "OFFLINE_WINDOW_EXCEEDED",
+            vec![off_e.event_id],
+        )?;
+        assert_eq!(
+            process_quarantine_dismiss(&mut worker, &f.session, &deps, &bad_reason)?,
+            Err(DismissAuthError::NonDismissibleReason)
+        );
+
+        let missing_ev = id(0x99, tag, 9, 9);
+        let req_direct = sign_dismiss(
+            &f,
+            3,
+            clock.0.get(),
+            "DUPLICATE_REVERSAL",
+            vec![dup1.event_id, off_e.event_id, missing_ev],
+        )?;
+        let rep1 = process_quarantine_dismiss(&mut worker, &f.session, &deps, &req_direct)?
+            .map_err(|e| format!("unexpected dismiss auth err: {e:?}"))?;
+        assert_eq!(
+            rep1.results.first().map(|r| &r.outcome),
+            Some(&EventDismissOutcome::Dismissed)
+        );
+        assert_eq!(
+            rep1.results.get(1).map(|r| &r.outcome),
+            Some(&EventDismissOutcome::NonDismissibleReason)
+        );
+        assert_eq!(
+            rep1.results.get(2).map(|r| &r.outcome),
+            Some(&EventDismissOutcome::NotFound)
+        );
+
+        // Idempotent replay of direct dismiss.
+        let rep2 = process_quarantine_dismiss(&mut worker, &f.session, &deps, &req_direct)?
+            .map_err(|e| format!("unexpected dismiss replay auth err: {e:?}"))?;
+        assert_eq!(
+            rep2.results.first().map(|r| &r.outcome),
+            Some(&EventDismissOutcome::AlreadyDismissed)
+        );
+
+        // Dismissed duplicate reversal can never be released into ledger.
+        let rel_dup = sign_release(&f, 4, clock.0.get(), vec![dup1.event_id])?;
+        let rel_dup_rep = process_quarantine_release(&mut worker, &f.session, &deps, &rel_dup)?
+            .map_err(|e| format!("unexpected rel err: {e:?}"))?;
+        assert_eq!(
+            rel_dup_rep.results.first().map(|r| &r.outcome),
+            Some(&EventReleaseOutcome::NonReleasableReason)
+        );
+        assert_eq!(count_rows(&mut admin, "append_only_ledger", tag)?, 2);
+
+        // Queue flow: enqueue [dup2, dup3] before dup2 reaches 90d TTL, then expire dup2.
+        let q_issued_at = T0_US + 3 + QUARANTINE_TTL_MICROS;
+        let q_id = enqueue_db_dismiss(
+            &mut admin,
+            &f,
+            5,
+            q_issued_at,
+            "DUPLICATE_REVERSAL",
+            &[dup2.event_id, dup3.event_id],
+        )?;
+        clock.0.set(q_issued_at);
+        assert_eq!(
+            expire_quarantined_beyond_ttl(&mut worker, &f.session, q_issued_at)?,
+            2
+        );
+
+        let q_rep =
+            process_quarantine_dismiss_queue(&mut worker, &f.session, "w-dismiss-q", &deps)?;
+        assert_eq!(q_rep.claimed, 1);
+        match q_rep.outcomes.first() {
+            Some(QueueDismissOutcomeReport::Processed {
+                dismiss_id,
+                final_status: QueueRequestStatus::Completed,
+                results,
+                ..
+            }) => {
+                assert_eq!(*dismiss_id, q_id);
+                assert_eq!(
+                    results.first().map(|r| &r.outcome),
+                    Some(&EventDismissOutcome::ExpiredBeyondTtl)
+                );
+                assert_eq!(
+                    results.get(1).map(|r| &r.outcome),
+                    Some(&EventDismissOutcome::Dismissed)
+                );
+            }
+            other => return Err(format!("unexpected queue dismiss outcome: {other:?}").into()),
+        }
+        assert_eq!(count_rows(&mut admin, "quarantine_resolutions", tag)?, 2);
+        assert_eq!(count_rows(&mut admin, "append_only_ledger", tag)?, 2);
         Ok(())
     }
 }

@@ -6,18 +6,23 @@ use atago_admit::apply::QuarantineReason;
 use atago_admit::constants::MAX_CHAIN_RETRIES;
 use atago_admit::unique::{classify_unique_violation, retry_allowed, UniqueViolationKind};
 use atago_core::actor_record::ActorStatus;
+use atago_core::catalog_lww::{
+    encode_catalog_item_upsert_payload, encode_catalog_price_update_payload, CatalogItemUpsertSpec,
+    CatalogPriceUpdateSpec, EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE,
+};
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::{CertValidityWindow, OfflinePolicy};
 use atago_core::constants::{
-    APPROVE_ACTION, GENESIS_DEVICE_HEAD, IDLE_LOCK_TIMEOUT_SECS, KEY_ACTOR_ID,
-    MAX_CLOCK_DRIFT_MICROS, MICROS_PER_SEC, RELEASE_QUARANTINE_ACTION, UUID_LEN,
+    APPROVE_ACTION, DISMISS_QUARANTINE_ACTION, GENESIS_DEVICE_HEAD, IDLE_LOCK_TIMEOUT_SECS,
+    KEY_ACTOR_ID, MAX_CLOCK_DRIFT_MICROS, MICROS_PER_SEC, QUARANTINE_TTL_MICROS,
+    RELEASE_QUARANTINE_ACTION, UUID_LEN,
 };
 use atago_core::decision::RejectCode;
 use atago_core::device_record::DeviceStatus;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ids::{ActorId, EventId, Hash32};
-use atago_core::quarantine_release::QuarantineReleaseCommand;
+use atago_core::ids::{ActorId, EventId, Hash32, ItemId};
+use atago_core::quarantine_release::{QuarantineDismissCommand, QuarantineReleaseCommand};
 use atago_core::signer::SoftwareEd25519ActorSigner;
 use atago_vault_sql::record::{SignedRecordInput, StepUpApproval};
 use atago_vault_sql::recovery::{
@@ -29,9 +34,11 @@ use crate::client::SimClient;
 use crate::error::SimError;
 use crate::rng::{SimRng, SimSeed};
 use crate::types::{
-    build_actor_only_body, build_sale_body, build_void_body, sign_quarantine_release, EnvelopeData,
-    SimOutcome, SimRole, EVENT_TYPE_NO_JOURNAL_NOTE, EVENT_TYPE_PRICE_UPDATE, EVENT_TYPE_SALE,
-    EVENT_TYPE_VOID,
+    build_actor_only_body, build_expense_body, build_general_reversal_body, build_journal_pair,
+    build_sale_body, build_void_body, extract_body_bytes, sign_quarantine_dismiss,
+    sign_quarantine_release, EnvelopeData, SimOutcome, SimRole, EVENT_TYPE_EXPENSE,
+    EVENT_TYPE_EXPENSE_REVERSAL, EVENT_TYPE_NO_JOURNAL_NOTE, EVENT_TYPE_PRICE_UPDATE,
+    EVENT_TYPE_SALE, EVENT_TYPE_VOID,
 };
 use crate::world::SimWorld;
 
@@ -73,7 +80,14 @@ fn setup_standard_env(seed: u64, tag: &str) -> Result<SetupEnv, SimError> {
     world.enroll_actor_with_cert(
         client.actor_id(),
         client.actor_ed25519_pub(),
-        &[EVENT_TYPE_SALE, EVENT_TYPE_VOID, EVENT_TYPE_NO_JOURNAL_NOTE],
+        &[
+            EVENT_TYPE_SALE,
+            EVENT_TYPE_VOID,
+            EVENT_TYPE_NO_JOURNAL_NOTE,
+            EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            EVENT_TYPE_EXPENSE,
+            EVENT_TYPE_EXPENSE_REVERSAL,
+        ],
         cert_window,
     )?;
 
@@ -95,7 +109,10 @@ fn setup_standard_env(seed: u64, tag: &str) -> Result<SetupEnv, SimError> {
             EVENT_TYPE_SALE,
             EVENT_TYPE_VOID,
             EVENT_TYPE_PRICE_UPDATE,
+            EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            EVENT_TYPE_CATALOG_PRICE_UPDATE,
             RELEASE_QUARANTINE_ACTION,
+            DISMISS_QUARANTINE_ACTION,
         ],
         cert_window,
     )?;
@@ -1331,10 +1348,10 @@ pub fn run_seeded_workload(seed: u64) -> Result<SimSummary, SimError> {
     let mut known_sales: Vec<EventId> = Vec::new();
     let mut offline_fifo: VecDeque<(EventId, EnvelopeData)> = VecDeque::new();
 
-    for step in 0_i64..12 {
+    for step in 0_i64..14 {
         let now_wall = BASE_WALL_MICROS + step * 60_000_000;
         env.world.set_clock_now(now_wall);
-        let choice = env.rng.next_usize_bounded(5);
+        let choice = env.rng.next_usize_bounded(6);
         match choice {
             0 | 1 => {
                 let amt1 =
@@ -1425,6 +1442,60 @@ pub fn run_seeded_workload(seed: u64) -> Result<SimSummary, SimError> {
                     let _ = env.world.process_inbox_item(is)?;
                     known_sales.push(parent_id);
                 }
+            }
+            4 => {
+                let item_id = ItemId::from_bytes(env.rng.derive_uuid(b"wl_item"));
+                let cat_payload = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+                    actor_id: env.client.actor_id(),
+                    item_id,
+                    sku: Some(format!("WL-{step}")),
+                    item_name: Some("Item Seeded".into()),
+                    selling_price_minor: Some(15_000),
+                    cost_price_minor: Some(9_000),
+                    payout_minor: Some(15_000),
+                    is_active: Some(true),
+                })?;
+                let cat_body = extract_body_bytes(&cat_payload)?;
+                let cid = next_event_id(&mut env.rng);
+                let cp = record_client(
+                    &mut env.client,
+                    RecordSpec {
+                        event_id: cid,
+                        event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+                        body_cbor: &cat_body,
+                        occurred_at_micros: now_wall,
+                        cert_validity: env.cert_window,
+                        step_up: None,
+                    },
+                    env.mono,
+                )?;
+                let ic = env.world.submit_to_inbox(cp)?;
+                let _ = env.world.process_inbox_item(ic)?;
+
+                let exp_id = next_event_id(&mut env.rng);
+                let (ee1, ee2) = next_entry_pair(&mut env.rng);
+                let eb = build_expense_body(
+                    &env.client.actor_id(),
+                    &ee1,
+                    &ee2,
+                    "SUPPLIES",
+                    "CASH",
+                    12_000,
+                )?;
+                let ep = record_client(
+                    &mut env.client,
+                    RecordSpec {
+                        event_id: exp_id,
+                        event_type: EVENT_TYPE_EXPENSE,
+                        body_cbor: &eb,
+                        occurred_at_micros: now_wall + 10,
+                        cert_validity: env.cert_window,
+                        step_up: None,
+                    },
+                    env.mono,
+                )?;
+                let ie = env.world.submit_to_inbox(ep)?;
+                let _ = env.world.process_inbox_item(ie)?;
             }
             _ => {
                 if let Some(&sale_id) = known_sales.last() {
@@ -1744,5 +1815,560 @@ pub fn run_all_with_seed(seed: u64) -> Result<SimSummary, SimError> {
     scenario_19_adr0114_entry_collision_and_no_journal_rows()?;
     scenario_20_offline_multi_device_stale_and_recovery()?;
     scenario_21_adr0117_actor_status_and_cert_revocation()?;
+    scenario_22_adr0135_catalog_lww_and_cost_isolation()?;
+    scenario_23_adr0135_general_reversal_and_quarantine_dismiss()?;
+    scenario_24_adr0135_revoked_device_quarantine_release_and_ttl()?;
     run_seeded_workload(seed)
+}
+
+fn s22_submit_catalog_and_check_lww(
+    env: &mut SetupEnv,
+    c2: &mut SimClient,
+    c3: &mut SimClient,
+    item_id: ItemId,
+) -> Result<(), SimError> {
+    let p_new = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: env.client.actor_id(),
+        item_id,
+        sku: Some("KOP-01".into()),
+        item_name: Some("Kopi Tubruk".into()),
+        selling_price_minor: Some(18_000),
+        cost_price_minor: Some(9_000),
+        payout_minor: Some(18_000),
+        is_active: Some(true),
+    })?;
+    let b_new = extract_body_bytes(&p_new)?;
+    let ev1 = next_event_id(&mut env.rng);
+    let pkt1 = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: ev1,
+            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            body_cbor: &b_new,
+            occurred_at_micros: BASE_WALL_MICROS + 10_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let i1 = env.world.submit_to_inbox(pkt1)?;
+    if env.world.process_inbox_item(i1)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s22 initial upsert failed".into()));
+    }
+
+    let p_old = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: c2.actor_id(),
+        item_id,
+        sku: Some("OLD-SKU".into()),
+        item_name: Some("Old Kopi".into()),
+        selling_price_minor: Some(12_000),
+        cost_price_minor: Some(6_000),
+        payout_minor: None,
+        is_active: Some(true),
+    })?;
+    let b_old = extract_body_bytes(&p_old)?;
+    let ev2 = next_event_id(&mut env.rng);
+    let pkt2 = record_client(
+        c2,
+        RecordSpec {
+            event_id: ev2,
+            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            body_cbor: &b_old,
+            occurred_at_micros: BASE_WALL_MICROS + 5_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let i2 = env.world.submit_to_inbox(pkt2)?;
+    if env.world.process_inbox_item(i2)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s22 older upsert failed".into()));
+    }
+
+    let p_nostep = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: c2.actor_id(),
+        item_id,
+        selling_price_minor: Some(20_000),
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: None,
+    })?;
+    let b_nostep = extract_body_bytes(&p_nostep)?;
+    let ev_ns = next_event_id(&mut env.rng);
+    let pkt_ns = record_client(
+        c2,
+        RecordSpec {
+            event_id: ev_ns,
+            event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
+            body_cbor: &b_nostep,
+            occurred_at_micros: BASE_WALL_MICROS + 12_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let ins = env.world.submit_to_inbox(pkt_ns)?;
+    if env.world.process_inbox_item(ins)? != SimOutcome::Rejected(RejectCode::StepUpRequired) {
+        return Err(SimError::Invariant("s22 expected StepUpRequired".into()));
+    }
+    let c2_head = env
+        .world
+        .device_head(&c2.device_id())
+        .ok_or_else(|| SimError::Invariant("s22 missing c2 device_head".into()))?;
+    let c2_last_at = env.world.device_last_occurred_at(&c2.device_id());
+    c2.reconcile_sync_status(
+        env.mono,
+        &SyncStatusReply {
+            horizon: DeviceHorizon {
+                device_head_hash: c2_head,
+                last_accepted_occurred_at: c2_last_at,
+            },
+            statuses: vec![
+                SyncStatusEntry {
+                    event_id: ev2,
+                    status: SyncEventStatus::Acked,
+                },
+                SyncStatusEntry {
+                    event_id: ev_ns,
+                    status: SyncEventStatus::Rejected(RejectCode::StepUpRequired),
+                },
+            ],
+            server_now_micros: BASE_WALL_MICROS + 12_000,
+        },
+    )?;
+
+    // Equal-timestamp tie-break between c2 and c3 -> higher EventId bytes wins.
+    let ev_low = EventId::from_bytes([0x10; UUID_LEN]);
+    let ev_high = EventId::from_bytes([0xF0; UUID_LEN]);
+    let p_high = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: c3.actor_id(),
+        item_id,
+        selling_price_minor: Some(21_000),
+        cost_price_minor: Some(12_000),
+        payout_minor: Some(21_000),
+        is_active: None,
+    })?;
+    let b_high = extract_body_bytes(&p_high)?;
+    let pkt_high = record_client(
+        c3,
+        RecordSpec {
+            event_id: ev_high,
+            event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
+            body_cbor: &b_high,
+            occurred_at_micros: BASE_WALL_MICROS + 20_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &env.approver_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let ih = env.world.submit_to_inbox(pkt_high)?;
+    if env.world.process_inbox_item(ih)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s22 tie high failed".into()));
+    }
+
+    let p_low = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: c2.actor_id(),
+        item_id,
+        selling_price_minor: Some(10_000),
+        cost_price_minor: Some(9_999),
+        payout_minor: Some(10_000),
+        is_active: None,
+    })?;
+    let b_low = extract_body_bytes(&p_low)?;
+    let pkt_low = record_client(
+        c2,
+        RecordSpec {
+            event_id: ev_low,
+            event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
+            body_cbor: &b_low,
+            occurred_at_micros: BASE_WALL_MICROS + 20_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &env.approver_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let il = env.world.submit_to_inbox(pkt_low)?;
+    if env.world.process_inbox_item(il)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s22 tie low failed".into()));
+    }
+    Ok(())
+}
+
+/// Fase 10A (ADR-0135): `StrictLww` catalog/price folding, step-up enforcement, `Forbidden`
+/// journal guard, tie-breaking, and strict cashier vs owner HPP/margin isolation.
+pub fn scenario_22_adr0135_catalog_lww_and_cost_isolation() -> Result<(), SimError> {
+    let mut env = setup_standard_env(1220, "s22a")?;
+    let mut c2 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s22b", env.mono)?;
+    let mut c3 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s22c", env.mono)?;
+    for c in [&c2, &c3] {
+        env.world.enroll_device(
+            c.device_id(),
+            c.device_ed25519_pub(),
+            c.device_mldsa65_pub(),
+        );
+        env.world.enroll_actor_with_cert(
+            c.actor_id(),
+            c.actor_ed25519_pub(),
+            &[
+                EVENT_TYPE_CATALOG_ITEM_UPSERT,
+                EVENT_TYPE_CATALOG_PRICE_UPDATE,
+            ],
+            env.cert_window,
+        )?;
+    }
+
+    let item_a = ItemId::from_bytes(env.rng.derive_uuid(b"item_a"));
+    s22_submit_catalog_and_check_lww(&mut env, &mut c2, &mut c3, item_a)?;
+
+    // Unexpected journal rows on Forbidden event -> Quarantined(UnexpectedJournalRows)
+    let (ue1, ue2) = next_entry_pair(&mut env.rng);
+    let bad_body = encode(&CborValue::Map(vec![
+        (
+            KEY_ACTOR_ID,
+            CborValue::Bytes(env.client.actor_id().as_bytes()),
+        ),
+        (
+            "entries",
+            build_journal_pair(&ue1, &ue2, "CASH", "SALES", 1_000, 1_000),
+        ),
+    ]))?;
+    let ev_bad = next_event_id(&mut env.rng);
+    let pkt_bad = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: ev_bad,
+            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            body_cbor: &bad_body,
+            occurred_at_micros: BASE_WALL_MICROS + 30_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let ib = env.world.submit_to_inbox(pkt_bad)?;
+    if env.world.process_inbox_item(ib)?
+        != SimOutcome::Quarantined(QuarantineReason::UnexpectedJournalRows)
+    {
+        return Err(SimError::Invariant(
+            "s22 expected UnexpectedJournalRows".into(),
+        ));
+    }
+
+    let cashier_rows = env.world.read_lww_cashier_catalog(SimRole::CashierReader)?;
+    let cat = cashier_rows
+        .first()
+        .ok_or_else(|| SimError::Invariant("s22 missing cashier catalog row".into()))?;
+    if cat.sku.as_deref() != Some("KOP-01") || cat.selling_price_minor != Some(21_000) {
+        return Err(SimError::Invariant("s22 LWW catalog mismatch".into()));
+    }
+    if env
+        .world
+        .read_lww_owner_costs(SimRole::CashierReader)
+        .is_ok()
+    {
+        return Err(SimError::Invariant(
+            "s22 cashier leaked owner cost projection".into(),
+        ));
+    }
+    let owner_rows = env.world.read_lww_owner_costs(SimRole::OwnerReader)?;
+    let cost = owner_rows
+        .first()
+        .ok_or_else(|| SimError::Invariant("s22 missing owner cost row".into()))?;
+    if cost.cost_price_minor != Some(12_000)
+        || cost.margin_minor != Some(9_000)
+        || cost.payout_minor != 21_000
+    {
+        return Err(SimError::Invariant("s22 owner cost/margin mismatch".into()));
+    }
+    env.world.verify_invariants_and_digest()?;
+    Ok(())
+}
+
+/// Fase 10A (`ADR-0024` & `ADR-0041`): general non-POS multiset reversal check and signed owner
+/// quarantine dismiss for `DUPLICATE_REVERSAL` only.
+pub fn scenario_23_adr0135_general_reversal_and_quarantine_dismiss() -> Result<(), SimError> {
+    let mut env = setup_standard_env(1230, "s23a")?;
+    let mut c2 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s23b", env.mono)?;
+    env.world.enroll_device(
+        c2.device_id(),
+        c2.device_ed25519_pub(),
+        c2.device_mldsa65_pub(),
+    );
+    env.world.enroll_actor_with_cert(
+        c2.actor_id(),
+        c2.actor_ed25519_pub(),
+        &[EVENT_TYPE_EXPENSE_REVERSAL],
+        env.cert_window,
+    )?;
+
+    let exp_id = next_event_id(&mut env.rng);
+    let (e1, e2) = next_entry_pair(&mut env.rng);
+    let exp_body = build_expense_body(
+        &env.client.actor_id(),
+        &e1,
+        &e2,
+        "RENT_EXPENSE",
+        "CASH",
+        150_000,
+    )?;
+    let exp_pkt = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: exp_id,
+            event_type: EVENT_TYPE_EXPENSE,
+            body_cbor: &exp_body,
+            occurred_at_micros: BASE_WALL_MICROS,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let ie = env.world.submit_to_inbox(exp_pkt)?;
+    if env.world.process_inbox_item(ie)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s23 expense failed".into()));
+    }
+
+    // Wrong-account non-POS reversal -> Rejected(Unbalanced)
+    let bad_rev_id = next_event_id(&mut env.rng);
+    let (b1, b2) = next_entry_pair(&mut env.rng);
+    let bad_body = build_general_reversal_body(
+        &c2.actor_id(),
+        &exp_id,
+        &b1,
+        &b2,
+        "CASH",
+        "WRONG_EXPENSE",
+        150_000,
+    )?;
+    let bad_pkt = record_client(
+        &mut c2,
+        RecordSpec {
+            event_id: bad_rev_id,
+            event_type: EVENT_TYPE_EXPENSE_REVERSAL,
+            body_cbor: &bad_body,
+            occurred_at_micros: BASE_WALL_MICROS + 1_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &env.approver_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let ib = env.world.submit_to_inbox(bad_pkt)?;
+    if env.world.process_inbox_item(ib)? != SimOutcome::Rejected(RejectCode::Unbalanced) {
+        return Err(SimError::Invariant("s23 expected Unbalanced".into()));
+    }
+    let c2_head = env
+        .world
+        .device_head(&c2.device_id())
+        .unwrap_or_else(|| Hash32::from_bytes(GENESIS_DEVICE_HEAD));
+    let c2_last_at = env.world.device_last_occurred_at(&c2.device_id());
+    c2.reconcile_sync_status(
+        env.mono,
+        &SyncStatusReply {
+            horizon: DeviceHorizon {
+                device_head_hash: c2_head,
+                last_accepted_occurred_at: c2_last_at,
+            },
+            statuses: vec![SyncStatusEntry {
+                event_id: bad_rev_id,
+                status: SyncEventStatus::Rejected(RejectCode::Unbalanced),
+            }],
+            server_now_micros: BASE_WALL_MICROS + 1_000,
+        },
+    )?;
+
+    // Valid flipped reversal -> Admitted
+    let rev1_id = next_event_id(&mut env.rng);
+    let (r1, r2) = next_entry_pair(&mut env.rng);
+    let rev1_body = build_general_reversal_body(
+        &env.client.actor_id(),
+        &exp_id,
+        &r1,
+        &r2,
+        "CASH",
+        "RENT_EXPENSE",
+        150_000,
+    )?;
+    let rev1_pkt = record_client(
+        &mut env.client,
+        RecordSpec {
+            event_id: rev1_id,
+            event_type: EVENT_TYPE_EXPENSE_REVERSAL,
+            body_cbor: &rev1_body,
+            occurred_at_micros: BASE_WALL_MICROS + 2_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &env.approver_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let ir1 = env.world.submit_to_inbox(rev1_pkt)?;
+    if env.world.process_inbox_item(ir1)? != SimOutcome::Admitted {
+        return Err(SimError::Invariant("s23 valid reversal failed".into()));
+    }
+
+    // Second reversal for same parent -> Quarantined(DuplicateReversal)
+    let dup_id = next_event_id(&mut env.rng);
+    let (d1, d2) = next_entry_pair(&mut env.rng);
+    let dup_body = build_general_reversal_body(
+        &c2.actor_id(),
+        &exp_id,
+        &d1,
+        &d2,
+        "CASH",
+        "RENT_EXPENSE",
+        150_000,
+    )?;
+    let dup_pkt = record_client(
+        &mut c2,
+        RecordSpec {
+            event_id: dup_id,
+            event_type: EVENT_TYPE_EXPENSE_REVERSAL,
+            body_cbor: &dup_body,
+            occurred_at_micros: BASE_WALL_MICROS + 3_000,
+            cert_validity: env.cert_window,
+            step_up: Some(StepUpApproval {
+                approver_signer: &env.approver_signer,
+            }),
+        },
+        env.mono,
+    )?;
+    let idup = env.world.submit_to_inbox(dup_pkt)?;
+    if env.world.process_inbox_item(idup)?
+        != SimOutcome::Quarantined(QuarantineReason::DuplicateReversal)
+    {
+        return Err(SimError::Invariant("s23 expected DuplicateReversal".into()));
+    }
+
+    let head_before = env.world.device_head(&c2.device_id());
+    let did = env.rng.derive_uuid(b"dismiss_id");
+    let ids = [dup_id];
+    let ten = env.world.tenant_id();
+    let owner_actor = env.owner_actor_id;
+    let dcmd = QuarantineDismissCommand {
+        tenant_id: &ten,
+        dismiss_id: &did,
+        actor_id: &owner_actor,
+        issued_at_micros: BASE_WALL_MICROS + 10_000,
+        reason: "duplicate_expense_reversal",
+        event_ids: &ids,
+    };
+    let owner_key_copy = EdSigningKey::from_bytes(&env.world.owner_key().to_bytes());
+    let dsig = sign_quarantine_dismiss(&owner_key_copy, &dcmd)?;
+    if env.world.execute_quarantine_dismiss(&dcmd, &dsig)? != 1 {
+        return Err(SimError::Invariant("s23 expected dismiss = 1".into()));
+    }
+    if env.world.execute_quarantine_dismiss(&dcmd, &dsig)? != 0
+        || env.world.device_head(&c2.device_id()) != head_before
+        || !env.world.quarantined().is_empty()
+        || env.world.dismissals().len() != 1
+    {
+        return Err(SimError::Invariant(
+            "s23 dismiss post-state mismatch".into(),
+        ));
+    }
+    env.world.verify_invariants_and_digest()?;
+    Ok(())
+}
+
+/// Fase 10A (`ADR-0088` & `ADR-0134`): `REVOKED_OR_STALE_DEVICE` cannot release while non-Active,
+/// can release once device returns `ACTIVE` within 90d TTL, and fails past 90d TTL.
+pub fn scenario_24_adr0135_revoked_device_quarantine_release_and_ttl() -> Result<(), SimError> {
+    let mut env = setup_standard_env(1240, "s24a")?;
+    env.world
+        .set_device_status(&env.client.device_id(), DeviceStatus::Revoked)?;
+    let (ev1, out1) = record_and_submit_sale(&mut env, BASE_WALL_MICROS, 25_000, None)?;
+    if out1 != SimOutcome::Quarantined(QuarantineReason::RevokedOrStaleDevice) {
+        return Err(SimError::Invariant(
+            "s24 expected RevokedOrStaleDevice".into(),
+        ));
+    }
+
+    let ten = env.world.tenant_id();
+    let owner_actor = env.owner_actor_id;
+    let owner_key_copy = EdSigningKey::from_bytes(&env.world.owner_key().to_bytes());
+    let rel1 = env.rng.derive_uuid(b"s24_rel1");
+    let ids1 = [ev1];
+    let cmd1 = QuarantineReleaseCommand {
+        tenant_id: &ten,
+        release_id: &rel1,
+        actor_id: &owner_actor,
+        issued_at_micros: BASE_WALL_MICROS + 1_000,
+        event_ids: &ids1,
+    };
+    let sig1 = sign_quarantine_release(&owner_key_copy, &cmd1)?;
+    if env.world.execute_quarantine_release(&cmd1, &sig1).is_ok() {
+        return Err(SimError::Invariant(
+            "s24 allowed release while device Revoked".into(),
+        ));
+    }
+
+    env.world
+        .set_device_status(&env.client.device_id(), DeviceStatus::Active)?;
+    if env.world.execute_quarantine_release(&cmd1, &sig1)? != 1 || env.world.ledger().len() != 1 {
+        return Err(SimError::Invariant("s24 reactivated release failed".into()));
+    }
+
+    // Expired 90d TTL quarantine event cannot be released even when device returns ACTIVE
+    let mut c2 = SimClient::provision(&mut env.rng, env.world.tenant_id(), "s24b", env.mono)?;
+    env.world.enroll_device(
+        c2.device_id(),
+        c2.device_ed25519_pub(),
+        c2.device_mldsa65_pub(),
+    );
+    env.world.enroll_actor_with_cert(
+        c2.actor_id(),
+        c2.actor_ed25519_pub(),
+        &[EVENT_TYPE_SALE],
+        env.cert_window,
+    )?;
+    env.world
+        .set_device_status(&c2.device_id(), DeviceStatus::Stale)?;
+    let ev2 = next_event_id(&mut env.rng);
+    let (s2a, s2b) = next_entry_pair(&mut env.rng);
+    let b2 = build_sale_body(&c2.actor_id(), &s2a, &s2b, 15_000, 15_000, None)?;
+    let p2 = record_client(
+        &mut c2,
+        RecordSpec {
+            event_id: ev2,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &b2,
+            occurred_at_micros: BASE_WALL_MICROS + 2_000,
+            cert_validity: env.cert_window,
+            step_up: None,
+        },
+        env.mono,
+    )?;
+    let i2 = env.world.submit_to_inbox(p2)?;
+    if env.world.process_inbox_item(i2)?
+        != SimOutcome::Quarantined(QuarantineReason::RevokedOrStaleDevice)
+    {
+        return Err(SimError::Invariant("s24 expected Stale quarantine".into()));
+    }
+
+    env.world
+        .set_device_status(&c2.device_id(), DeviceStatus::Active)?;
+    env.world
+        .set_clock_now(BASE_WALL_MICROS + 2_000 + QUARANTINE_TTL_MICROS);
+    let rel2 = env.rng.derive_uuid(b"s24_rel2");
+    let ids2 = [ev2];
+    let cmd2 = QuarantineReleaseCommand {
+        tenant_id: &ten,
+        release_id: &rel2,
+        actor_id: &owner_actor,
+        issued_at_micros: BASE_WALL_MICROS + 2_000 + QUARANTINE_TTL_MICROS,
+        event_ids: &ids2,
+    };
+    let sig2 = sign_quarantine_release(&owner_key_copy, &cmd2)?;
+    if env.world.execute_quarantine_release(&cmd2, &sig2).is_ok() {
+        return Err(SimError::Invariant("s24 released past 90d TTL".into()));
+    }
+    env.world.verify_invariants_and_digest()?;
+    Ok(())
 }

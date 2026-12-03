@@ -9,7 +9,8 @@ use crate::pending_alarm::{AlarmState, AlarmTransition, PendingAlarmTracker};
 use crate::process_batch::{BatchReport, EventReport};
 use crate::process_event::{EventResult, PendingEventReport, PendingResult, StuckReason};
 use crate::quarantine_release::{
-    EventReleaseOutcome, QueueReleaseOutcomeReport, QueueReleaseReport, QueueRequestStatus,
+    DismissAuthError, EventDismissOutcome, EventReleaseOutcome, QueueDismissOutcomeReport,
+    QueueDismissReport, QueueReleaseOutcomeReport, QueueReleaseReport, QueueRequestStatus,
     ReleaseAuthError,
 };
 use crate::reject_log::hex16;
@@ -30,6 +31,10 @@ const KEY_QRELEASE_ITEM: &str = "QRELEASE_ITEM";
 const KEY_QRELEASE_AUTH_REJECTED: &str = "QRELEASE_AUTH_REJECTED";
 const KEY_QRELEASE_DEFERRED: &str = "QRELEASE_DEFERRED";
 const KEY_QRELEASE_ERROR: &str = "QRELEASE_ERROR";
+const KEY_QDISMISS: &str = "QDISMISS";
+const KEY_QDISMISS_ITEM: &str = "QDISMISS_ITEM";
+const KEY_QDISMISS_AUTH_REJECTED: &str = "QDISMISS_AUTH_REJECTED";
+const KEY_QDISMISS_DEFERRED: &str = "QDISMISS_DEFERRED";
 const STATE_ALARM: &str = "alarm";
 const STATE_NORMAL: &str = "normal";
 const SOURCE_EVENT: &str = "event";
@@ -178,6 +183,18 @@ impl<W: Write> RoundLogger<W> {
     ) -> Result<(), RoundLogError> {
         let line = format_quarantine_release_error_line(tenant_id, error);
         write_line_flushed(&mut self.out, &line)
+    }
+
+    /// Writes `QDISMISS` lines for one tenant's quarantine dismiss queue pass, flushing per line.
+    pub fn log_quarantine_dismisses(
+        &mut self,
+        tenant_id: &[u8; 16],
+        report: &QueueDismissReport,
+    ) -> Result<(), RoundLogError> {
+        for line in format_quarantine_dismiss_lines(tenant_id, report) {
+            write_line_flushed(&mut self.out, &line)?;
+        }
+        Ok(())
     }
 }
 
@@ -530,6 +547,81 @@ fn release_auth_error_log_code(error: &ReleaseAuthError) -> String {
         ReleaseAuthError::MissingActorOrCert => "missing_actor_or_cert".to_owned(),
         ReleaseAuthError::ForbiddenOrBadSignature => "forbidden_or_bad_signature".to_owned(),
         ReleaseAuthError::Worker(w) => worker_error_code(w),
+    }
+}
+
+/// Formats `QDISMISS` log lines for one tenant's quarantine dismiss queue pass.
+pub fn format_quarantine_dismiss_lines(
+    tenant_id: &[u8; 16],
+    report: &QueueDismissReport,
+) -> Vec<String> {
+    if report.claimed == 0 && report.outcomes.is_empty() {
+        return Vec::new();
+    }
+    let tenant = hex16(tenant_id);
+    let mut out = vec![format!(
+        "{KEY_QDISMISS} tenant={tenant} claimed={} outcomes={}",
+        report.claimed,
+        report.outcomes.len()
+    )];
+    for outcome in &report.outcomes {
+        match outcome {
+            QueueDismissOutcomeReport::Processed {
+                dismiss_id,
+                final_status,
+                results,
+            } => {
+                let mut dismissed = 0usize;
+                let mut already = 0usize;
+                let mut rejected = 0usize;
+                for r in results {
+                    match r.outcome {
+                        EventDismissOutcome::Dismissed => dismissed += 1,
+                        EventDismissOutcome::AlreadyDismissed => already += 1,
+                        _ => rejected += 1,
+                    }
+                }
+                out.push(format!(
+                    "{KEY_QDISMISS_ITEM} tenant={tenant} dismiss={} status={} items={} dismissed={dismissed} already_dismissed={already} rejected={rejected}",
+                    hex16(dismiss_id),
+                    queue_request_status_label(*final_status),
+                    results.len()
+                ));
+            }
+            QueueDismissOutcomeReport::AuthRejected {
+                dismiss_id,
+                error,
+                final_status,
+            } => {
+                out.push(format!(
+                    "{KEY_QDISMISS_AUTH_REJECTED} tenant={tenant} dismiss={} status={} reason={}",
+                    hex16(dismiss_id),
+                    queue_request_status_label(*final_status),
+                    dismiss_auth_error_log_code(error)
+                ));
+            }
+            QueueDismissOutcomeReport::ClaimReleasedTransient { dismiss_id, error } => {
+                out.push(format!(
+                    "{KEY_QDISMISS_DEFERRED} tenant={tenant} dismiss={} reason={}",
+                    hex16(dismiss_id),
+                    dismiss_auth_error_log_code(error)
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn dismiss_auth_error_log_code(error: &DismissAuthError) -> String {
+    match error {
+        DismissAuthError::EmptyEventList => "empty_event_list".to_owned(),
+        DismissAuthError::InvalidTimestamp => "invalid_timestamp".to_owned(),
+        DismissAuthError::FutureIssuedAt => "future_issued_at".to_owned(),
+        DismissAuthError::NonDismissibleReason => "non_dismissible_reason".to_owned(),
+        DismissAuthError::OwnerKeyUnavailable => "owner_key_unavailable".to_owned(),
+        DismissAuthError::MissingActorOrCert => "missing_actor_or_cert".to_owned(),
+        DismissAuthError::ForbiddenOrBadSignature => "forbidden_or_bad_signature".to_owned(),
+        DismissAuthError::Worker(w) => worker_error_code(w),
     }
 }
 

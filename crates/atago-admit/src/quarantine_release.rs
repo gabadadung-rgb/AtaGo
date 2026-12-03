@@ -7,16 +7,19 @@
 
 use atago_core::actor_record::{ActorRecord, ActorStatus};
 use atago_core::admit::admit_with_outcome;
-use atago_core::capability_check::check_certificate;
+use atago_core::capability_check::{check_certificate, CertificateInput};
 use atago_core::clock_drift_check::{check_clock_drift, AdmissionMode};
-use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, RELEASE_QUARANTINE_ACTION};
+use atago_core::constants::{
+    DISMISS_QUARANTINE_ACTION, ED25519_PUBKEY_LEN, ED25519_SIG_LEN, RELEASE_QUARANTINE_ACTION,
+};
 use atago_core::decision::{Decision, QuarantineReason as CoreQuarantineReason, RejectCode};
 use atago_core::epoch_checkpoint::is_beyond_quarantine_ttl;
 use atago_core::ids::{ActorId, DeviceId, EventId};
 use atago_core::journal_rows::{extract_journal_rows, JournalRow};
 use atago_core::payload_shape::decode_payload;
 use atago_core::quarantine_release::{
-    verify_quarantine_release_signature, QuarantineReleaseCommand,
+    verify_quarantine_dismiss_signature, verify_quarantine_release_signature,
+    QuarantineDismissCommand, QuarantineReleaseCommand,
 };
 use atago_core::seal::seal_preimage;
 use atago_core::type_registry::{JournalPolicy, TypeRegistry};
@@ -25,7 +28,8 @@ use postgres::Client;
 use crate::admit_input::{build_admit_input_with_mode, AdmitContext};
 use crate::admit_material::for_pending_reprocess;
 use crate::apply::{
-    ledger_event_hash, QUARANTINE_REASON_CLOCK_ROLLBACK, QUARANTINE_REASON_OFFLINE_WINDOW,
+    ledger_event_hash, QUARANTINE_REASON_CLOCK_ROLLBACK, QUARANTINE_REASON_DEVICE,
+    QUARANTINE_REASON_DUPLICATE_REVERSAL, QUARANTINE_REASON_OFFLINE_WINDOW,
 };
 use crate::chain_head::read_chain_head;
 use crate::constants::{CLAIM_STALE_SECS, MAX_QUARANTINE_RELEASES_PER_ROUND};
@@ -809,7 +813,7 @@ fn read_quarantine_state(
     let row = tx
         .transaction()
         .query_one(
-            "SELECT                 (SELECT quarantine_reason FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT occurred_at_us FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_resolutions                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.append_only_ledger                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_expirations                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid)",
+            "SELECT                 (SELECT quarantine_reason FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT occurred_at_us FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT resolution FROM atago.quarantine_resolutions                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.append_only_ledger                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_expirations                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid)",
             &[&tenant_bytes, &event_bytes],
         )
         .map_err(|error| map_pg_error(&error))?;
@@ -819,7 +823,7 @@ fn read_quarantine_state(
     let occurred_at_us: Option<i64> = row
         .try_get(1)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
-    let in_resolutions: bool = row
+    let resolution: Option<String> = row
         .try_get(2)
         .map_err(|_| WorkerError::InvalidDatabaseValue)?;
     let in_ledger: bool = row
@@ -831,7 +835,7 @@ fn read_quarantine_state(
     Ok(classify_state(
         reason.as_deref(),
         occurred_at_us,
-        in_resolutions,
+        resolution.as_deref(),
         in_ledger,
         in_expirations,
         now_micros,
@@ -841,31 +845,29 @@ fn read_quarantine_state(
 fn classify_state(
     reason: Option<&str>,
     occurred_at_us: Option<i64>,
-    in_resolutions: bool,
+    resolution: Option<&str>,
     in_ledger: bool,
     in_expirations: bool,
     now_micros: i64,
 ) -> EventQuarantineState {
-    if in_resolutions && in_ledger {
-        return EventQuarantineState::AlreadyReleased;
-    }
-    if in_resolutions != in_ledger {
-        return EventQuarantineState::Inconsistent;
+    match (resolution, in_ledger) {
+        (Some("RELEASED"), true) => return EventQuarantineState::AlreadyReleased,
+        (Some("DISMISSED"), false) => return EventQuarantineState::NonReleasable,
+        (Some(_), _) | (None, true) => return EventQuarantineState::Inconsistent,
+        (None, false) => {}
     }
     if in_expirations {
         return EventQuarantineState::Expired;
     }
     match reason {
         None => EventQuarantineState::NotFound,
-        Some(QUARANTINE_REASON_CLOCK_ROLLBACK) | Some(QUARANTINE_REASON_OFFLINE_WINDOW) => {
-            match occurred_at_us {
-                Some(occ) if is_beyond_quarantine_ttl(occ, now_micros) => {
-                    EventQuarantineState::Expired
-                }
-                Some(_) => EventQuarantineState::Releasable,
-                None => EventQuarantineState::Inconsistent,
-            }
-        }
+        Some(QUARANTINE_REASON_CLOCK_ROLLBACK)
+        | Some(QUARANTINE_REASON_OFFLINE_WINDOW)
+        | Some(QUARANTINE_REASON_DEVICE) => match occurred_at_us {
+            Some(occ) if is_beyond_quarantine_ttl(occ, now_micros) => EventQuarantineState::Expired,
+            Some(_) => EventQuarantineState::Releasable,
+            None => EventQuarantineState::Inconsistent,
+        },
         Some(_) => EventQuarantineState::NonReleasable,
     }
 }
@@ -1128,6 +1130,678 @@ fn classify_pg_release_err(pg_err: &postgres::Error) -> SqlReleaseAttempt {
     }
 }
 
+const OUTCOME_DISMISSED: &str = "DISMISSED";
+const OUTCOME_ALREADY_DISMISSED: &str = "ALREADY_DISMISSED";
+
+/// Owner-signed command requesting dismissal of one or more `DUPLICATE_REVERSAL` quarantined events (ADR-0041, ADR-0135).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedQuarantineDismiss {
+    pub dismiss_id: [u8; 16],
+    pub actor_id: [u8; 16],
+    pub issued_at_micros: i64,
+    pub reason: String,
+    pub event_ids: Vec<[u8; 16]>,
+    pub owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+}
+
+/// Reason a dismiss command failed verification before touching any event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DismissAuthError {
+    EmptyEventList,
+    InvalidTimestamp,
+    FutureIssuedAt,
+    NonDismissibleReason,
+    OwnerKeyUnavailable,
+    MissingActorOrCert,
+    ForbiddenOrBadSignature,
+    Worker(WorkerError),
+}
+
+impl std::fmt::Display for DismissAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyEventList => write!(f, "daftar event dismiss karantina kosong"),
+            Self::InvalidTimestamp => write!(f, "timestamp dismiss karantina tidak valid"),
+            Self::FutureIssuedAt => {
+                write!(f, "issued_at dismiss karantina terlalu jauh di masa depan")
+            }
+            Self::NonDismissibleReason => {
+                write!(f, "alasan dismiss karantina harus DUPLICATE_REVERSAL")
+            }
+            Self::OwnerKeyUnavailable => write!(f, "kunci owner tidak tersedia"),
+            Self::MissingActorOrCert => write!(f, "aktor atau sertifikat dismiss tidak ditemukan"),
+            Self::ForbiddenOrBadSignature => {
+                write!(f, "kapabilitas atau tanda tangan dismiss tidak valid")
+            }
+            Self::Worker(err) => write!(f, "error worker saat dismiss karantina: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DismissAuthError {}
+
+/// Per-event outcome when processing a valid signed dismiss command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventDismissOutcome {
+    Dismissed,
+    AlreadyDismissed,
+    ExpiredBeyondTtl,
+    NotFound,
+    NonDismissibleReason,
+    AlreadyInLedger,
+    InvalidDatabaseState,
+}
+
+/// Report for one event inside a dismiss report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventDismissReport {
+    pub event_id: [u8; 16],
+    pub outcome: EventDismissOutcome,
+}
+
+/// Outcome of processing one `SignedQuarantineDismiss` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineDismissReport {
+    pub dismiss_id: [u8; 16],
+    pub results: Vec<EventDismissReport>,
+}
+
+/// Queued owner quarantine dismiss request claimed from PostgreSQL (ADR-0135).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedQuarantineDismiss {
+    pub request: SignedQuarantineDismiss,
+    pub pending_event_ids: Vec<[u8; 16]>,
+}
+
+/// Outcome of processing one claimed dismiss queue request during a worker round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueDismissOutcomeReport {
+    Processed {
+        dismiss_id: [u8; 16],
+        final_status: QueueRequestStatus,
+        results: Vec<EventDismissReport>,
+    },
+    AuthRejected {
+        dismiss_id: [u8; 16],
+        error: DismissAuthError,
+        final_status: QueueRequestStatus,
+    },
+    ClaimReleasedTransient {
+        dismiss_id: [u8; 16],
+        error: DismissAuthError,
+    },
+}
+
+/// Summary of draining the Jalur B quarantine dismiss queue for one tenant in a round.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueueDismissReport {
+    pub claimed: usize,
+    pub outcomes: Vec<QueueDismissOutcomeReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventDismissState {
+    Dismissible,
+    AlreadyDismissed,
+    NotFound,
+    NonDismissible,
+    Expired,
+    AlreadyInLedger,
+    Inconsistent,
+}
+
+/// Pure check of owner-authorized dismiss command reason, capability, timestamp, and Ed25519 signature.
+pub fn verify_dismiss_command_pure(
+    tenant_id: &[u8; 16],
+    owner_pub: &[u8; ED25519_PUBKEY_LEN],
+    actor_record: &ActorRecord,
+    actor_certs: &[CertificateInput<'_>],
+    clock_now_micros: i64,
+    request: &SignedQuarantineDismiss,
+) -> Result<(), DismissAuthError> {
+    if request.event_ids.is_empty() {
+        return Err(DismissAuthError::EmptyEventList);
+    }
+    if request.issued_at_micros < 0 {
+        return Err(DismissAuthError::InvalidTimestamp);
+    }
+    if check_clock_drift(request.issued_at_micros, clock_now_micros).is_err() {
+        return Err(DismissAuthError::FutureIssuedAt);
+    }
+    if request.reason != QUARANTINE_REASON_DUPLICATE_REVERSAL {
+        return Err(DismissAuthError::NonDismissibleReason);
+    }
+    if actor_record.actor_id.as_bytes() != &request.actor_id
+        || actor_record.status != ActorStatus::Active
+    {
+        return Err(DismissAuthError::ForbiddenOrBadSignature);
+    }
+    let has_cert = actor_certs.iter().any(|cert| {
+        check_certificate(
+            *cert,
+            owner_pub,
+            tenant_id,
+            &request.actor_id,
+            DISMISS_QUARANTINE_ACTION,
+            request.issued_at_micros,
+        )
+        .is_ok()
+    });
+    if !has_cert {
+        return Err(DismissAuthError::ForbiddenOrBadSignature);
+    }
+    let event_ids: Vec<EventId> = request
+        .event_ids
+        .iter()
+        .copied()
+        .map(EventId::from_bytes)
+        .collect();
+    let cmd = QuarantineDismissCommand {
+        tenant_id,
+        dismiss_id: &request.dismiss_id,
+        actor_id: &actor_record.actor_id,
+        issued_at_micros: request.issued_at_micros,
+        reason: &request.reason,
+        event_ids: &event_ids,
+    };
+    verify_quarantine_dismiss_signature(&cmd, &actor_record.ed25519_pub, &request.owner_sig_ed25519)
+        .map_err(|_| DismissAuthError::ForbiddenOrBadSignature)
+}
+
+/// Verifies a quarantine-dismiss command against one or more trusted owner public keys.
+pub fn verify_dismiss_command_with_keys(
+    tenant_id: &[u8; 16],
+    owner_pubs: &[[u8; ED25519_PUBKEY_LEN]],
+    actor_record: &ActorRecord,
+    actor_certs: &[CertificateInput<'_>],
+    clock_now_micros: i64,
+    request: &SignedQuarantineDismiss,
+) -> Result<(), DismissAuthError> {
+    if owner_pubs.is_empty() {
+        return Err(DismissAuthError::OwnerKeyUnavailable);
+    }
+    let mut last_err = DismissAuthError::ForbiddenOrBadSignature;
+    for owner_pub in owner_pubs {
+        match verify_dismiss_command_pure(
+            tenant_id,
+            owner_pub,
+            actor_record,
+            actor_certs,
+            clock_now_micros,
+            request,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err @ DismissAuthError::EmptyEventList)
+            | Err(err @ DismissAuthError::InvalidTimestamp)
+            | Err(err @ DismissAuthError::FutureIssuedAt)
+            | Err(err @ DismissAuthError::NonDismissibleReason) => return Err(err),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Maps permanent dismiss authentication errors to SQL codes; returns `None` for transient errors.
+pub fn dismiss_auth_error_code(err: &DismissAuthError) -> Option<&'static str> {
+    match err {
+        DismissAuthError::EmptyEventList => Some("EMPTY_EVENT_LIST"),
+        DismissAuthError::InvalidTimestamp => Some("INVALID_TIMESTAMP"),
+        DismissAuthError::FutureIssuedAt => Some("FUTURE_ISSUED_AT"),
+        DismissAuthError::NonDismissibleReason => Some("NON_DISMISSIBLE_REASON"),
+        DismissAuthError::MissingActorOrCert => Some("MISSING_ACTOR_OR_CERT"),
+        DismissAuthError::ForbiddenOrBadSignature => Some("FORBIDDEN_OR_BAD_SIGNATURE"),
+        DismissAuthError::OwnerKeyUnavailable | DismissAuthError::Worker(_) => None,
+    }
+}
+
+/// Serializes per-item dismiss outcomes as JSON for `atago.worker_record_quarantine_dismiss_outcome`.
+pub fn dismiss_item_outcomes_to_json(results: &[EventDismissReport]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in results.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let status = match item.outcome {
+            EventDismissOutcome::Dismissed => "DISMISSED",
+            EventDismissOutcome::AlreadyDismissed => "ALREADY_DISMISSED",
+            EventDismissOutcome::ExpiredBeyondTtl => "QUARANTINE_EXPIRED",
+            EventDismissOutcome::NotFound => "NOT_FOUND",
+            EventDismissOutcome::NonDismissibleReason => "NON_DISMISSIBLE_REASON",
+            EventDismissOutcome::AlreadyInLedger => "ALREADY_IN_LEDGER",
+            EventDismissOutcome::InvalidDatabaseState => "INVALID_DATABASE_STATE",
+        };
+        out.push_str("{\"event_id\":\"");
+        out.push_str(&uuid_text(&item.event_id));
+        out.push_str("\",\"status\":\"");
+        out.push_str(status);
+        out.push_str("\"}");
+    }
+    out.push(']');
+    out
+}
+
+/// Processes a single signed quarantine dismiss command directly against PostgreSQL.
+pub fn process_quarantine_dismiss(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    request: &SignedQuarantineDismiss,
+) -> Result<Result<QuarantineDismissReport, DismissAuthError>, WorkerError> {
+    if request.event_ids.is_empty() {
+        return Ok(Err(DismissAuthError::EmptyEventList));
+    }
+    if request.issued_at_micros < 0 {
+        return Ok(Err(DismissAuthError::InvalidTimestamp));
+    }
+    if let Err(auth_err) = verify_dismiss_with_db(client, session, deps, request)? {
+        return Ok(Err(auth_err));
+    }
+    let results = process_dismiss_event_list(client, session, deps, request, &request.event_ids)?;
+    Ok(Ok(QuarantineDismissReport {
+        dismiss_id: request.dismiss_id,
+        results,
+    }))
+}
+
+/// Claims and processes queued Jalur B quarantine dismiss commands for one tenant.
+pub fn process_quarantine_dismiss_queue(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    deps: &BatchDeps<'_>,
+) -> Result<QueueDismissReport, WorkerError> {
+    let claimed = claim_dismiss_step(client, session, worker_id)?;
+    if claimed.is_empty() {
+        return Ok(QueueDismissReport::default());
+    }
+    let mut outcomes = Vec::with_capacity(claimed.len());
+    for queued in &claimed {
+        if let Err(auth_err) = verify_dismiss_with_db(client, session, deps, &queued.request)? {
+            if let DismissAuthError::Worker(ref werr) = auth_err {
+                if is_batch_fatal(werr) {
+                    return Err(werr.clone());
+                }
+            }
+            if let Some(code) = dismiss_auth_error_code(&auth_err) {
+                let final_status = record_dismiss_queue_outcome(
+                    client,
+                    session,
+                    worker_id,
+                    &queued.request.dismiss_id,
+                    Some(code),
+                    None,
+                )?;
+                outcomes.push(QueueDismissOutcomeReport::AuthRejected {
+                    dismiss_id: queued.request.dismiss_id,
+                    error: auth_err,
+                    final_status,
+                });
+            } else {
+                let _ = record_dismiss_queue_outcome(
+                    client,
+                    session,
+                    worker_id,
+                    &queued.request.dismiss_id,
+                    None,
+                    None,
+                )?;
+                outcomes.push(QueueDismissOutcomeReport::ClaimReleasedTransient {
+                    dismiss_id: queued.request.dismiss_id,
+                    error: auth_err,
+                });
+            }
+            continue;
+        }
+        let results = process_dismiss_event_list(
+            client,
+            session,
+            deps,
+            &queued.request,
+            &queued.pending_event_ids,
+        )?;
+        let json = dismiss_item_outcomes_to_json(&results);
+        let final_status = record_dismiss_queue_outcome(
+            client,
+            session,
+            worker_id,
+            &queued.request.dismiss_id,
+            None,
+            Some(&json),
+        )?;
+        outcomes.push(QueueDismissOutcomeReport::Processed {
+            dismiss_id: queued.request.dismiss_id,
+            final_status,
+            results,
+        });
+    }
+    Ok(QueueDismissReport {
+        claimed: claimed.len(),
+        outcomes,
+    })
+}
+
+fn map_rel_to_dismiss_auth(err: ReleaseAuthError) -> DismissAuthError {
+    match err {
+        ReleaseAuthError::EmptyEventList => DismissAuthError::EmptyEventList,
+        ReleaseAuthError::InvalidTimestamp => DismissAuthError::InvalidTimestamp,
+        ReleaseAuthError::FutureIssuedAt => DismissAuthError::FutureIssuedAt,
+        ReleaseAuthError::OwnerKeyUnavailable => DismissAuthError::OwnerKeyUnavailable,
+        ReleaseAuthError::MissingActorOrCert => DismissAuthError::MissingActorOrCert,
+        ReleaseAuthError::ForbiddenOrBadSignature => DismissAuthError::ForbiddenOrBadSignature,
+        ReleaseAuthError::Worker(w) => DismissAuthError::Worker(w),
+    }
+}
+
+fn verify_dismiss_with_db(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    request: &SignedQuarantineDismiss,
+) -> Result<Result<(), DismissAuthError>, WorkerError> {
+    let now_us = deps.clock.now_micros()?;
+    let configured_pubs = match deps.owner_keys.trusted_owner_pubs(&session.tenant_id) {
+        Ok(pubs) => pubs,
+        Err(err) if is_batch_fatal(&err) => return Err(err),
+        Err(err) => return Ok(Err(DismissAuthError::Worker(err))),
+    };
+    let (actor, certs, db_lookup) = match read_actor_and_certs(client, session, &request.actor_id)?
+    {
+        Ok(triple) => triple,
+        Err(auth_err) => return Ok(Err(map_rel_to_dismiss_auth(auth_err))),
+    };
+    let owner_pubs: Vec<[u8; ED25519_PUBKEY_LEN]> = match db_lookup {
+        DbOwnerKeysLookup::Authoritative(keys) => keys.into_iter().map(|k| k.pub_key).collect(),
+        DbOwnerKeysLookup::NotProvisioned => configured_pubs,
+    };
+    if owner_pubs.is_empty() {
+        return Ok(Err(DismissAuthError::OwnerKeyUnavailable));
+    }
+    let cert_inputs: Vec<CertificateInput<'_>> = certs.iter().map(CertMaterial::as_input).collect();
+    Ok(verify_dismiss_command_with_keys(
+        &session.tenant_id,
+        &owner_pubs,
+        &actor,
+        &cert_inputs,
+        now_us,
+        request,
+    ))
+}
+
+fn process_dismiss_event_list(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    request: &SignedQuarantineDismiss,
+    target_event_ids: &[[u8; 16]],
+) -> Result<Vec<EventDismissReport>, WorkerError> {
+    let mut results = Vec::with_capacity(target_event_ids.len());
+    for event_id in target_event_ids {
+        let outcome = dismiss_one_event(client, session, deps, request, event_id)?;
+        results.push(EventDismissReport {
+            event_id: *event_id,
+            outcome,
+        });
+    }
+    Ok(results)
+}
+
+fn dismiss_one_event(
+    client: &mut Client,
+    session: &WorkerSession,
+    deps: &BatchDeps<'_>,
+    request: &SignedQuarantineDismiss,
+    event_id: &[u8; 16],
+) -> Result<EventDismissOutcome, WorkerError> {
+    let now_us = deps.clock.now_micros()?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let state = read_dismiss_state(&mut tx, event_id, now_us)?;
+    match state {
+        EventDismissState::AlreadyDismissed => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::AlreadyDismissed);
+        }
+        EventDismissState::NotFound => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::NotFound);
+        }
+        EventDismissState::NonDismissible => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::NonDismissibleReason);
+        }
+        EventDismissState::Expired => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::ExpiredBeyondTtl);
+        }
+        EventDismissState::AlreadyInLedger => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::AlreadyInLedger);
+        }
+        EventDismissState::Inconsistent => {
+            tx.commit()?;
+            return Ok(EventDismissOutcome::InvalidDatabaseState);
+        }
+        EventDismissState::Dismissible => {}
+    }
+    let tenant_id = tx.tenant_id();
+    let tb: &[u8] = &tenant_id;
+    let eb: &[u8] = event_id;
+    let db: &[u8] = &request.dismiss_id;
+    let ab: &[u8] = &request.actor_id;
+    let sig_b: &[u8] = &request.owner_sig_ed25519;
+    let row = match tx.transaction().query_one(
+        "SELECT atago.dismiss_quarantined_delta(             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,              encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid,              $5::bigint, $6::text, $7::bytea)",
+        &[&tb, &eb, &db, &ab, &request.issued_at_micros, &request.reason, &sig_b],
+    ) {
+        Ok(row) => row,
+        Err(pg_err) => {
+            let mapped = map_pg_error(&pg_err);
+            let _ = tx.rollback();
+            if is_batch_fatal(&mapped) {
+                return Err(mapped);
+            }
+            return Ok(EventDismissOutcome::InvalidDatabaseState);
+        }
+    };
+    tx.commit()?;
+    let status: String = row
+        .try_get(0)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    match status.as_str() {
+        OUTCOME_DISMISSED => Ok(EventDismissOutcome::Dismissed),
+        OUTCOME_ALREADY_DISMISSED => Ok(EventDismissOutcome::AlreadyDismissed),
+        _ => Err(WorkerError::InvalidDatabaseValue),
+    }
+}
+
+fn read_dismiss_state(
+    tx: &mut VerifiedTx<'_>,
+    event_id: &[u8; 16],
+    now_micros: i64,
+) -> Result<EventDismissState, WorkerError> {
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let event_bytes: &[u8] = event_id;
+    let row = tx
+        .transaction()
+        .query_one(
+            "SELECT                 (SELECT quarantine_reason FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT occurred_at_us FROM atago.quarantined_deltas                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 (SELECT resolution FROM atago.quarantine_resolutions                  WHERE tenant_id = encode($1::bytea, 'hex')::uuid                    AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.append_only_ledger                         WHERE tenant_id = encode($1::bytea, 'hex')::uuid                           AND event_id = encode($2::bytea, 'hex')::uuid),                 EXISTS (SELECT 1 FROM atago.quarantine_expirations                         WHERE tenant_id = encode($1::bytea, 'hex')::uuid                           AND event_id = encode($2::bytea, 'hex')::uuid)",
+            &[&tenant_bytes, &event_bytes],
+        )
+        .map_err(|error| map_pg_error(&error))?;
+    let reason: Option<String> = row
+        .try_get(0)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let occurred_at_us: Option<i64> = row
+        .try_get(1)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let resolution: Option<String> = row
+        .try_get(2)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let in_ledger: bool = row
+        .try_get(3)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let in_expirations: bool = row
+        .try_get(4)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    Ok(classify_dismiss_state(
+        reason.as_deref(),
+        occurred_at_us,
+        resolution.as_deref(),
+        in_ledger,
+        in_expirations,
+        now_micros,
+    ))
+}
+
+fn classify_dismiss_state(
+    reason: Option<&str>,
+    occurred_at_us: Option<i64>,
+    resolution: Option<&str>,
+    in_ledger: bool,
+    in_expirations: bool,
+    now_micros: i64,
+) -> EventDismissState {
+    if in_ledger {
+        return if resolution == Some(OUTCOME_DISMISSED) {
+            EventDismissState::Inconsistent
+        } else {
+            EventDismissState::AlreadyInLedger
+        };
+    }
+    if resolution == Some(OUTCOME_DISMISSED) {
+        return EventDismissState::AlreadyDismissed;
+    }
+    if resolution.is_some() {
+        return EventDismissState::Inconsistent;
+    }
+    if in_expirations {
+        return EventDismissState::Expired;
+    }
+    match reason {
+        None => EventDismissState::NotFound,
+        Some(QUARANTINE_REASON_DUPLICATE_REVERSAL) => match occurred_at_us {
+            Some(occ) if is_beyond_quarantine_ttl(occ, now_micros) => EventDismissState::Expired,
+            Some(_) => EventDismissState::Dismissible,
+            None => EventDismissState::Inconsistent,
+        },
+        Some(_) => EventDismissState::NonDismissible,
+    }
+}
+
+fn claim_dismiss_step(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+) -> Result<Vec<QueuedQuarantineDismiss>, WorkerError> {
+    if worker_id.trim().is_empty() {
+        return Err(WorkerError::InvalidWorkerId);
+    }
+    let stale_secs =
+        i32::try_from(CLAIM_STALE_SECS).map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let mut tx = begin_worker_tx(client, session)?;
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let rows = match tx.transaction().query(
+        "SELECT uuid_send(q.dismiss_id),                 uuid_send(q.actor_id),                 q.issued_at_us,                 q.reason,                 ARRAY(SELECT uuid_send(x) FROM unnest(q.event_ids) WITH ORDINALITY AS u(x, p) ORDER BY u.p),                 q.owner_sig_ed25519,                 ARRAY(SELECT uuid_send(x) FROM unnest(q.pending_event_ids) WITH ORDINALITY AS u(x, p) ORDER BY u.p)          FROM atago.worker_claim_quarantine_dismisses(             encode($1::bytea, 'hex')::uuid, $2::text, $3::integer, $4::integer) AS q",
+        &[&tenant_bytes, &worker_id, &QUEUE_CLAIM_LIMIT, &stale_secs],
+    ) {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback();
+            return Err(map_pg_error(&err));
+        }
+    };
+    let mut claimed = Vec::with_capacity(rows.len());
+    for row in &rows {
+        match decode_queued_dismiss(row) {
+            Ok(item) => claimed.push(item),
+            Err(err) => {
+                let _ = tx.rollback();
+                return Err(err);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(claimed)
+}
+
+fn decode_queued_dismiss(row: &postgres::Row) -> Result<QueuedQuarantineDismiss, WorkerError> {
+    let dismiss_id = decode_uuid16(row, 0)?;
+    let actor_id = decode_uuid16(row, 1)?;
+    let issued_at_micros: i64 = row
+        .try_get(2)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let reason: String = row
+        .try_get(3)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_event_ids: Vec<Vec<u8>> = row
+        .try_get(4)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_sig: Vec<u8> = row
+        .try_get(5)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let raw_pending_ids: Vec<Vec<u8>> = row
+        .try_get(6)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    if raw_event_ids.is_empty() {
+        return Err(WorkerError::InvalidDatabaseValue);
+    }
+    let mut event_ids = Vec::with_capacity(raw_event_ids.len());
+    for raw in raw_event_ids {
+        event_ids.push(<[u8; 16]>::try_from(raw).map_err(|_| WorkerError::InvalidDatabaseValue)?);
+    }
+    let owner_sig_ed25519 = <[u8; ED25519_SIG_LEN]>::try_from(raw_sig)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    let mut pending_event_ids = Vec::with_capacity(raw_pending_ids.len());
+    for raw in raw_pending_ids {
+        pending_event_ids
+            .push(<[u8; 16]>::try_from(raw).map_err(|_| WorkerError::InvalidDatabaseValue)?);
+    }
+    Ok(QueuedQuarantineDismiss {
+        request: SignedQuarantineDismiss {
+            dismiss_id,
+            actor_id,
+            issued_at_micros,
+            reason,
+            event_ids,
+            owner_sig_ed25519,
+        },
+        pending_event_ids,
+    })
+}
+
+fn record_dismiss_queue_outcome(
+    client: &mut Client,
+    session: &WorkerSession,
+    worker_id: &str,
+    dismiss_id: &[u8; 16],
+    auth_error: Option<&str>,
+    item_outcomes_json: Option<&str>,
+) -> Result<QueueRequestStatus, WorkerError> {
+    if worker_id.trim().is_empty() {
+        return Err(WorkerError::InvalidWorkerId);
+    }
+    let mut tx = begin_worker_tx(client, session)?;
+    let tenant_id = tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let dismiss_bytes: &[u8] = dismiss_id;
+    let row = match tx.transaction().query_one(
+        "SELECT atago.worker_record_quarantine_dismiss_outcome(             encode($1::bytea, 'hex')::uuid,              encode($2::bytea, 'hex')::uuid,              $3::text,              $4::text,              $5::text::jsonb)",
+        &[&tenant_bytes, &dismiss_bytes, &worker_id, &auth_error, &item_outcomes_json],
+    ) {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = tx.rollback();
+            return Err(map_pg_error(&err));
+        }
+    };
+    tx.commit()?;
+    let status: String = row
+        .try_get(0)
+        .map_err(|_| WorkerError::InvalidDatabaseValue)?;
+    parse_queue_request_status(&status).ok_or(WorkerError::InvalidDatabaseValue)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,7 +1964,7 @@ mod tests {
             classify_state(
                 Some(QUARANTINE_REASON_OFFLINE_WINDOW),
                 Some(occ),
-                false,
+                None,
                 false,
                 false,
                 occ + ttl - 1,
@@ -1301,7 +1975,7 @@ mod tests {
             classify_state(
                 Some(QUARANTINE_REASON_OFFLINE_WINDOW),
                 Some(occ),
-                false,
+                None,
                 false,
                 false,
                 occ + ttl,
@@ -1312,12 +1986,91 @@ mod tests {
             classify_state(
                 Some(QUARANTINE_REASON_CLOCK_ROLLBACK),
                 Some(occ),
-                false,
+                None,
                 false,
                 true,
                 occ + 1,
             ),
             EventQuarantineState::Expired
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_DEVICE),
+                Some(occ),
+                None,
+                false,
+                false,
+                occ + ttl - 1,
+            ),
+            EventQuarantineState::Releasable
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_DEVICE),
+                Some(occ),
+                None,
+                false,
+                false,
+                occ + ttl,
+            ),
+            EventQuarantineState::Expired
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_OFFLINE_WINDOW),
+                Some(occ),
+                Some("DISMISSED"),
+                false,
+                false,
+                occ + 1,
+            ),
+            EventQuarantineState::NonReleasable
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_OFFLINE_WINDOW),
+                Some(occ),
+                Some("RELEASED"),
+                true,
+                false,
+                occ + 1,
+            ),
+            EventQuarantineState::AlreadyReleased
+        );
+        assert_eq!(
+            classify_state(
+                Some(QUARANTINE_REASON_OFFLINE_WINDOW),
+                Some(occ),
+                Some("DISMISSED"),
+                true,
+                false,
+                occ + 1,
+            ),
+            EventQuarantineState::Inconsistent
+        );
+    }
+
+    #[test]
+    fn dismiss_item_outcomes_and_auth_codes_match_migration_0028() {
+        let json = dismiss_item_outcomes_to_json(&[
+            EventDismissReport {
+                event_id: [0x01; 16],
+                outcome: EventDismissOutcome::Dismissed,
+            },
+            EventDismissReport {
+                event_id: [0x02; 16],
+                outcome: EventDismissOutcome::ExpiredBeyondTtl,
+            },
+        ]);
+        assert!(json.contains("\"status\":\"DISMISSED\""));
+        assert!(json.contains("\"status\":\"QUARANTINE_EXPIRED\""));
+        assert_eq!(
+            dismiss_auth_error_code(&DismissAuthError::NonDismissibleReason),
+            Some("NON_DISMISSIBLE_REASON")
+        );
+        assert_eq!(
+            dismiss_auth_error_code(&DismissAuthError::OwnerKeyUnavailable),
+            None
         );
     }
 }

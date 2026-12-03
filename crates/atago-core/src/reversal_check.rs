@@ -1,15 +1,14 @@
-//! admit() check #13, reversal parent (SAD 5.1, section 5 row 13; ADR-0024).
-//!
-//! Pure. An event may name the event it reverses in `body.reversal_of`. The lookup of that
-//! parent belongs to the caller (worker): this module only reads the id and turns the lookup
-//! result into a verdict. A missing parent is not a rejection: the caller maps
-//! `CausalCheck::ParentMissing` to `Decision::PendingCausal`. Every shape defect of the id
-//! is MALFORMED (ADR-0024 item 2).
+//! admit() check #13, reversal parent (SAD 5.1, section 5 row 13; ADR-0024)
+//! and general non-POS journal multiset inversion verifier (ADR-0135).
+
+use std::collections::BTreeSet;
 
 use crate::cbor::CborValue;
-use crate::constants::{KEY_BODY, KEY_REVERSAL_OF};
+use crate::constants::{KEY_BODY, KEY_REVERSAL_OF, UUID_LEN};
 use crate::decision::RejectCode;
+use crate::error::DomainError;
 use crate::ids::EventId;
+use crate::journal_rows::{JournalRow, JournalSide};
 use crate::payload_shape::{as_map, lookup};
 
 /// Answer of the caller's lookup of the parent event.
@@ -27,8 +26,6 @@ pub enum CausalCheck {
     ParentMissing,
 }
 
-/// `reversal_of` is a byte string of exactly 16 bytes (ADR-0024 item 1). Any other type or
-/// length fails.
 fn read_parent(value: &CborValue<'_>) -> Result<EventId, RejectCode> {
     match value {
         CborValue::Bytes(raw) => EventId::try_from_slice(raw).map_err(|_| RejectCode::Malformed),
@@ -36,11 +33,7 @@ fn read_parent(value: &CborValue<'_>) -> Result<EventId, RejectCode> {
     }
 }
 
-/// Reads `body.reversal_of`. Call after check #2 has passed. No key means the event is not a
-/// reversal (`Ok(None)`). A root or body that is not a map is a shape defect owned by check
-/// #2, so it is MALFORMED here, as in `check_journal`. The comparison with the event's own
-/// id is `check_reversal_not_self` (ADR-0041 item 3), which the caller runs after this
-/// function and after check #14.
+/// Reads `body.reversal_of`. Call after check #2 has passed.
 pub fn extract_reversal_parent(root: &CborValue<'_>) -> Result<Option<EventId>, RejectCode> {
     let root_entries = as_map(root)?;
     let body_value = lookup(root_entries, KEY_BODY).ok_or(RejectCode::Malformed)?;
@@ -51,8 +44,7 @@ pub fn extract_reversal_parent(root: &CborValue<'_>) -> Result<Option<EventId>, 
     }
 }
 
-/// Turns the parent id and the caller's lookup into a verdict. Infallible: every shape defect
-/// was already caught by `extract_reversal_parent`. Without a parent the lookup is ignored.
+/// Turns the parent id and the caller's lookup into a verdict.
 pub fn check_reversal_parent(parent: Option<EventId>, parent_lookup: ParentLookup) -> CausalCheck {
     match (parent, parent_lookup) {
         (None, _) => CausalCheck::NotReversal,
@@ -61,12 +53,7 @@ pub fn check_reversal_parent(parent: Option<EventId>, parent_lookup: ParentLooku
     }
 }
 
-/// Rejects a reversal that names its own event as the parent (ADR-0041 item 3). Call after
-/// check #14 has cleared the device, in the same position as `extract_reversal_parent`. A
-/// REVOKED or STALE device is quarantined by #14 before this check runs (ADR-0027 item 2,
-/// ADR-0031 item 2). A shape defect of `reversal_of` is not this function's concern: it is
-/// MALFORMED in `read_parent`, which runs before this function in the decide
-/// stage (ADR-0024 item 2).
+/// Rejects a reversal that names its own event as the parent (ADR-0041 item 3).
 pub fn check_reversal_not_self(
     parent: Option<EventId>,
     event_id: &EventId,
@@ -74,5 +61,70 @@ pub fn check_reversal_not_self(
     match parent {
         Some(found) if found == *event_id => Err(RejectCode::Malformed),
         _ => Ok(()),
+    }
+}
+
+fn flipped_side(side: JournalSide) -> JournalSide {
+    match side {
+        JournalSide::Debit => JournalSide::Credit,
+        JournalSide::Credit => JournalSide::Debit,
+    }
+}
+
+fn side_rank(side: JournalSide) -> u8 {
+    match side {
+        JournalSide::Debit => 0,
+        JournalSide::Credit => 1,
+    }
+}
+
+/// Verifies that `reversal_entries` is the exact multiset `(account_code, flipped_side, amount_minor)`
+/// inversion of `parent_entries` with strictly fresh, disjoint `entry_id`s (ADR-0024, ADR-0135).
+pub fn verify_general_reversal_journal(
+    parent_entries: &[JournalRow],
+    reversal_entries: &[JournalRow],
+) -> Result<(), DomainError> {
+    if parent_entries.len() < 2 || parent_entries.len() != reversal_entries.len() {
+        return Err(DomainError::InvalidPosPayload);
+    }
+    let mut parent_ids: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+    let mut reversal_ids: BTreeSet<[u8; UUID_LEN]> = BTreeSet::new();
+    let mut expected: Vec<(&str, JournalSide, i64)> = Vec::with_capacity(parent_entries.len());
+    let mut actual: Vec<(&str, JournalSide, i64)> = Vec::with_capacity(reversal_entries.len());
+
+    for row in parent_entries {
+        if row.amount_minor <= 0 || !parent_ids.insert(row.entry_id) {
+            return Err(DomainError::InvalidPosPayload);
+        }
+        expected.push((
+            row.account_code.as_str(),
+            flipped_side(row.side),
+            row.amount_minor,
+        ));
+    }
+    for row in reversal_entries {
+        if row.amount_minor <= 0
+            || parent_ids.contains(&row.entry_id)
+            || !reversal_ids.insert(row.entry_id)
+        {
+            return Err(DomainError::InvalidPosPayload);
+        }
+        actual.push((row.account_code.as_str(), row.side, row.amount_minor));
+    }
+
+    expected.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| side_rank(a.1).cmp(&side_rank(b.1)))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    actual.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then_with(|| side_rank(a.1).cmp(&side_rank(b.1)))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(DomainError::InvalidPosPayload)
     }
 }

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use crate::cbor::{encode, CborValue};
 use crate::chain_hash::compute_event_hash;
 use crate::constants::{
-    EPOCH_CHECKPOINT_HASH_PREFIX, KEY_REVERSAL_OF, QUARANTINE_TTL_MICROS, UUID_LEN,
+    DIRECTION_CREDIT, DIRECTION_DEBIT, EPOCH_CHECKPOINT_HASH_PREFIX,
+    EPOCH_CHECKPOINT_V2_HASH_PREFIX, KEY_REVERSAL_OF, QUARANTINE_TTL_MICROS, UUID_LEN,
 };
 use crate::error::DomainError;
 use crate::ids::{EventId, Hash32, ItemId};
@@ -284,6 +285,246 @@ pub fn compute_checkpoint_snapshot_hash(
         preimage.extend_from_slice(&row_cbor);
     }
 
+    Ok(compute_event_hash(&preimage))
+}
+
+/// Folded LWW catalog entry stored in a V2 sealed epoch checkpoint (`ADR-0135`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochCheckpointCatalogEntry {
+    pub item_id: ItemId,
+    pub sku: Option<String>,
+    pub sku_hlc_us: i64,
+    pub sku_event_id: EventId,
+    pub item_name: Option<String>,
+    pub item_name_hlc_us: i64,
+    pub item_name_event_id: EventId,
+    pub selling_price_minor: Option<i64>,
+    pub price_hlc_us: i64,
+    pub price_event_id: EventId,
+    pub is_active: bool,
+    pub is_active_hlc_us: i64,
+    pub is_active_event_id: EventId,
+}
+
+/// Folded LWW cost/HPP/margin entry stored in a V2 sealed epoch checkpoint (`SAD §8.2`, `ADR-0135`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochCheckpointCostEntry {
+    pub item_id: ItemId,
+    pub cost_price_minor: Option<i64>,
+    pub selling_price_minor: Option<i64>,
+    pub margin_minor: Option<i64>,
+    pub payout_minor: i64,
+    pub cost_hlc_us: i64,
+    pub cost_event_id: EventId,
+    pub price_hlc_us: i64,
+    pub price_event_id: EventId,
+    pub payout_hlc_us: i64,
+    pub payout_event_id: EventId,
+}
+
+/// Minimal journal entry tuple recorded inside a V2 checkpoint for non-POS reversal checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochCheckpointJournalRow {
+    pub account_code: String,
+    pub direction: String,
+    pub amount_minor: i64,
+}
+
+/// Active/reversed general non-POS journal event carried across a V2 checkpoint boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochCheckpointJournalEvent {
+    pub event_id: EventId,
+    pub state: EpochCheckpointSaleState,
+    pub entries: Vec<EpochCheckpointJournalRow>,
+}
+
+fn opt_u64_pair(val: Option<i64>) -> Result<(u64, u64), DomainError> {
+    match val {
+        None => Ok((0, 0)),
+        Some(v) => Ok((1, u64::try_from(v).map_err(|_| DomainError::MalformedCbor)?)),
+    }
+}
+
+fn signed_i64_pair(val: Option<i64>) -> Result<(u64, u64, u64), DomainError> {
+    match val {
+        None => Ok((0, 0, 0)),
+        Some(v) => Ok((1, u64::from(v < 0), v.unsigned_abs())),
+    }
+}
+
+fn hlc_u64(val: i64) -> Result<u64, DomainError> {
+    u64::try_from(val).map_err(|_| DomainError::MalformedCbor)
+}
+
+fn encode_v2_catalog_row(c: &EpochCheckpointCatalogEntry) -> Result<Vec<u8>, DomainError> {
+    let (has_price, price_val) = opt_u64_pair(c.selling_price_minor)?;
+    encode(&CborValue::Map(vec![
+        (
+            "has_item_name",
+            CborValue::Uint(u64::from(c.item_name.is_some())),
+        ),
+        ("has_price", CborValue::Uint(has_price)),
+        ("has_sku", CborValue::Uint(u64::from(c.sku.is_some()))),
+        ("is_active", CborValue::Uint(u64::from(c.is_active))),
+        (
+            "is_active_ev",
+            CborValue::Bytes(c.is_active_event_id.as_bytes()),
+        ),
+        (
+            "is_active_hlc",
+            CborValue::Uint(hlc_u64(c.is_active_hlc_us)?),
+        ),
+        ("item_id", CborValue::Bytes(c.item_id.as_bytes())),
+        (
+            "item_name",
+            CborValue::Text(c.item_name.as_deref().unwrap_or("")),
+        ),
+        (
+            "item_name_ev",
+            CborValue::Bytes(c.item_name_event_id.as_bytes()),
+        ),
+        (
+            "item_name_hlc",
+            CborValue::Uint(hlc_u64(c.item_name_hlc_us)?),
+        ),
+        ("price", CborValue::Uint(price_val)),
+        ("price_ev", CborValue::Bytes(c.price_event_id.as_bytes())),
+        ("price_hlc", CborValue::Uint(hlc_u64(c.price_hlc_us)?)),
+        ("sku", CborValue::Text(c.sku.as_deref().unwrap_or(""))),
+        ("sku_ev", CborValue::Bytes(c.sku_event_id.as_bytes())),
+        ("sku_hlc", CborValue::Uint(hlc_u64(c.sku_hlc_us)?)),
+    ]))
+}
+
+fn encode_v2_cost_row(c: &EpochCheckpointCostEntry) -> Result<Vec<u8>, DomainError> {
+    let (has_cost, cost_val) = opt_u64_pair(c.cost_price_minor)?;
+    let (has_price, price_val) = opt_u64_pair(c.selling_price_minor)?;
+    let (has_margin, margin_neg, margin_abs) = signed_i64_pair(c.margin_minor)?;
+    let payout_val = hlc_u64(c.payout_minor)?;
+    encode(&CborValue::Map(vec![
+        ("cost", CborValue::Uint(cost_val)),
+        ("cost_ev", CborValue::Bytes(c.cost_event_id.as_bytes())),
+        ("cost_hlc", CborValue::Uint(hlc_u64(c.cost_hlc_us)?)),
+        ("has_cost", CborValue::Uint(has_cost)),
+        ("has_margin", CborValue::Uint(has_margin)),
+        ("has_price", CborValue::Uint(has_price)),
+        ("item_id", CborValue::Bytes(c.item_id.as_bytes())),
+        ("margin_abs", CborValue::Uint(margin_abs)),
+        ("margin_neg", CborValue::Uint(margin_neg)),
+        ("payout", CborValue::Uint(payout_val)),
+        ("payout_ev", CborValue::Bytes(c.payout_event_id.as_bytes())),
+        ("payout_hlc", CborValue::Uint(hlc_u64(c.payout_hlc_us)?)),
+        ("price", CborValue::Uint(price_val)),
+        ("price_ev", CborValue::Bytes(c.price_event_id.as_bytes())),
+        ("price_hlc", CborValue::Uint(hlc_u64(c.price_hlc_us)?)),
+    ]))
+}
+
+fn encode_v2_journal_row(j: &EpochCheckpointJournalEvent) -> Result<Vec<u8>, DomainError> {
+    if j.state == EpochCheckpointSaleState::Reversed && !j.entries.is_empty() {
+        return Err(DomainError::MalformedCbor);
+    }
+    let mut entry_maps = Vec::with_capacity(j.entries.len());
+    for row in &j.entries {
+        if row.direction != DIRECTION_DEBIT && row.direction != DIRECTION_CREDIT {
+            return Err(DomainError::MalformedCbor);
+        }
+        if row.amount_minor <= 0 {
+            return Err(DomainError::MalformedCbor);
+        }
+        let amt = u64::try_from(row.amount_minor).map_err(|_| DomainError::MalformedCbor)?;
+        entry_maps.push(vec![
+            ("account_code", CborValue::Text(row.account_code.as_str())),
+            ("amount_minor", CborValue::Uint(amt)),
+            ("direction", CborValue::Text(row.direction.as_str())),
+        ]);
+    }
+    encode(&CborValue::Map(vec![
+        ("entries", CborValue::MapList(entry_maps)),
+        ("event_id", CborValue::Bytes(j.event_id.as_bytes())),
+        ("state", CborValue::Text(j.state.as_str())),
+    ]))
+}
+
+/// Computes an injective, order-independent canonical BLAKE3 digest for V2 sealed epoch state,
+/// chaining cleanly atop the V1 checkpoint digest (`ADR-0135`).
+pub fn compute_checkpoint_snapshot_hash_v2(
+    hdr: &EpochSnapshotHeader<'_>,
+    items: &[EpochCheckpointItem],
+    sales: &[EpochCheckpointSale],
+    catalog_entries: &[EpochCheckpointCatalogEntry],
+    cost_entries: &[EpochCheckpointCostEntry],
+    journal_events: &[EpochCheckpointJournalEvent],
+) -> Result<Hash32, DomainError> {
+    let base_v1 = compute_checkpoint_snapshot_hash(hdr, items, sales)?;
+    let mut sorted_cat: BTreeMap<[u8; UUID_LEN], &EpochCheckpointCatalogEntry> = BTreeMap::new();
+    for entry in catalog_entries {
+        if sorted_cat
+            .insert(*entry.item_id.as_bytes(), entry)
+            .is_some()
+        {
+            return Err(DomainError::DuplicateMapKey);
+        }
+    }
+    let mut sorted_cost: BTreeMap<[u8; UUID_LEN], &EpochCheckpointCostEntry> = BTreeMap::new();
+    for entry in cost_entries {
+        if sorted_cost
+            .insert(*entry.item_id.as_bytes(), entry)
+            .is_some()
+        {
+            return Err(DomainError::DuplicateMapKey);
+        }
+    }
+    let mut sorted_journals: BTreeMap<[u8; UUID_LEN], &EpochCheckpointJournalEvent> =
+        BTreeMap::new();
+    for entry in journal_events {
+        if sorted_journals
+            .insert(*entry.event_id.as_bytes(), entry)
+            .is_some()
+        {
+            return Err(DomainError::DuplicateMapKey);
+        }
+    }
+
+    let counts = encode(&CborValue::Map(vec![
+        ("base_v1", CborValue::Bytes(base_v1.as_bytes())),
+        (
+            "catalog_count",
+            CborValue::Uint(
+                u64::try_from(sorted_cat.len()).map_err(|_| DomainError::CborLengthOverflow)?,
+            ),
+        ),
+        (
+            "cost_count",
+            CborValue::Uint(
+                u64::try_from(sorted_cost.len()).map_err(|_| DomainError::CborLengthOverflow)?,
+            ),
+        ),
+        (
+            "journal_count",
+            CborValue::Uint(
+                u64::try_from(sorted_journals.len())
+                    .map_err(|_| DomainError::CborLengthOverflow)?,
+            ),
+        ),
+    ]))?;
+
+    let mut preimage = Vec::with_capacity(
+        EPOCH_CHECKPOINT_V2_HASH_PREFIX
+            .len()
+            .saturating_add(counts.len()),
+    );
+    preimage.extend_from_slice(EPOCH_CHECKPOINT_V2_HASH_PREFIX);
+    preimage.extend_from_slice(&counts);
+    for entry in sorted_cat.values() {
+        preimage.extend_from_slice(&encode_v2_catalog_row(entry)?);
+    }
+    for entry in sorted_cost.values() {
+        preimage.extend_from_slice(&encode_v2_cost_row(entry)?);
+    }
+    for entry in sorted_journals.values() {
+        preimage.extend_from_slice(&encode_v2_journal_row(entry)?);
+    }
     Ok(compute_event_hash(&preimage))
 }
 

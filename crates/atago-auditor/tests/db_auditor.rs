@@ -23,17 +23,22 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use atago_auditor::db::load_tenant_audit_snapshot;
+use atago_auditor::db::{load_tenant_audit_snapshot, load_tenant_audit_snapshot_with_v2};
 use atago_auditor::error::AuditorError;
 use atago_auditor::session::AuditorSession;
 use atago_auditor::verifier::{
-    verify_audit_snapshot, verify_worm_anchors_against_report, AuditOptions,
+    verify_audit_snapshot, verify_audit_snapshot_v2, verify_worm_anchors_against_report,
+    AuditOptions,
 };
 use atago_auditor::webauthn_verify::base64url_encode_nopad;
 use atago_auditor::worm_s3::{
     decode_worm_anchor_payload, encode_worm_anchor_payload, format_worm_object_key, ObjectLockMode,
     S3EndpointConfig, S3SigV4WormAnchorStore, S3UrlStyle, WormSecurityProfile,
     DEFAULT_WORM_RETAIN_DAYS, WORM_ANCHOR_PAYLOAD_LEN,
+};
+use atago_core::catalog_lww::{
+    encode_catalog_item_upsert_payload, encode_catalog_price_update_payload, CatalogItemUpsertSpec,
+    CatalogPriceUpdateSpec,
 };
 use atago_core::cbor::{encode, CborValue};
 use atago_core::chain_hash::compute_event_hash;
@@ -46,7 +51,9 @@ use atago_core::constants::{
 use atago_core::decision::Decision;
 use atago_core::device_head::next_device_head;
 use atago_core::epoch_checkpoint::{
-    compute_checkpoint_snapshot_hash, EpochCheckpointItem, EpochCheckpointSale,
+    compute_checkpoint_snapshot_hash, compute_checkpoint_snapshot_hash_v2,
+    EpochCheckpointCatalogEntry, EpochCheckpointCostEntry, EpochCheckpointItem,
+    EpochCheckpointJournalEvent, EpochCheckpointJournalRow, EpochCheckpointSale,
     EpochCheckpointSaleState, EpochSnapshotHeader,
 };
 use atago_core::error::DomainError;
@@ -1439,6 +1446,7 @@ fn e2e_auditor_db_verifies_mixed_ledger_rls_readonly_and_cli_worm() -> TestResul
     assert!(!out_bad_cli.status.success());
 
     verify_adr0134_9d2_epoch_checkpoints_and_expirations(&mut su)?;
+    verify_adr0135_10a_v2_checkpoints_lww_and_revoked_quarantine(&mut su)?;
 
     Ok(())
 }
@@ -2117,5 +2125,564 @@ fn verify_adr0134_9d2_epoch_checkpoints_and_expirations(su: &mut Client) -> Test
         .err()
         .ok_or("expected EpochCheckpointViolation on tampered checkpoint")?;
     assert!(matches!(err, AuditorError::EpochCheckpointViolation { .. }));
+    Ok(())
+}
+
+fn encode_test_journal_payload(
+    actor_id: [u8; UUID_LEN],
+    event_type: &str,
+    reversal_of: Option<[u8; UUID_LEN]>,
+    entries: &[([u8; UUID_LEN], &str, &str, u64)],
+) -> TestResult<Vec<u8>> {
+    let mut cbor_list = Vec::with_capacity(entries.len());
+    for (eid, acct, side, amt) in entries {
+        cbor_list.push(vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(eid.as_slice())),
+            (KEY_ACCOUNT_CODE, CborValue::Text(acct)),
+            (KEY_DIRECTION, CborValue::Text(side)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(*amt)),
+        ]);
+    }
+    let mut map = vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor_id.as_slice())),
+        (KEY_ENTRIES, CborValue::MapList(cbor_list)),
+    ];
+    if let Some(ref parent) = reversal_of {
+        map.push((KEY_REVERSAL_OF, CborValue::Bytes(parent.as_slice())));
+    }
+    let body = encode(&CborValue::Map(map))?;
+    Ok(encode_validated_payload(
+        MIN_SCHEMA_VERSION,
+        event_type,
+        &body,
+        &ActorId::from_bytes(actor_id),
+    )?)
+}
+
+fn verify_adr0135_10a_v2_checkpoints_lww_and_revoked_quarantine(su: &mut Client) -> TestResult {
+    let t4 = id_n(0x00, 0x04);
+    let t4b: &[u8] = &t4;
+    let seal_k1 = SigningKey::from_bytes(&[0x16u8; 32]);
+    let s1_pub = seal_k1.verifying_key().to_bytes();
+
+    su.execute(
+        "INSERT INTO atago.tenants (tenant_id, name, vault_tier_policy, web_virtual_terminal_enabled)          VALUES (encode($1::bytea, 'hex')::uuid, 'Warung Audit 10A', 'STANDARD', false) ON CONFLICT DO NOTHING",
+        &[&t4b],
+    )?;
+    su.execute(
+        "INSERT INTO atago.server_seal_keys (key_id, ed25519_pub, is_active) VALUES ('seal_10a_v1', $1, true) ON CONFLICT (key_id) DO NOTHING",
+        &[&s1_pub.as_slice()],
+    )?;
+
+    let d4_main = id_n(0x4d, 0x01);
+    let d4_main_ed = SigningKey::from_bytes(&[0x63u8; 32]);
+    let d4_main_ml = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(d4_main),
+        Zeroizing::new([0x73u8; MLDSA65_SEED_LEN]),
+    )?;
+    let d4_rev = id_n(0x4d, 0x02);
+    let d4_rev_ed = SigningKey::from_bytes(&[0x64u8; 32]);
+    let d4_rev_ml = SoftwareMldsa65DeviceSigner::new(
+        DeviceId::from_bytes(d4_rev),
+        Zeroizing::new([0x74u8; MLDSA65_SEED_LEN]),
+    )?;
+
+    for (did, ed_pub, ml_pub, status) in [
+        (
+            d4_main,
+            d4_main_ed.verifying_key().to_bytes(),
+            d4_main_ml.public_key_bytes(),
+            "ACTIVE",
+        ),
+        (
+            d4_rev,
+            d4_rev_ed.verifying_key().to_bytes(),
+            d4_rev_ml.public_key_bytes(),
+            "REVOKED",
+        ),
+    ] {
+        su.execute(
+            "INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, mldsa65_pub, status, lease_expires_at, device_kind)              VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, $4, $5, now() + interval '7 days', 'OFFLINE_VAULT')",
+            &[&t4b, &did.as_slice(), &ed_pub.as_slice(), &ml_pub.as_slice(), &status],
+        )?;
+    }
+
+    let a4_cashier = id_n(0x4a, 0x01);
+    let a4_cashier_ed = SigningKey::from_bytes(&[0x83u8; 32]);
+    let a4_owner = id_n(0x4a, 0x02);
+    let a4_owner_ed = SigningKey::from_bytes(&[0x84u8; 32]);
+    for (aid, ed_pub, role) in [
+        (
+            a4_cashier,
+            a4_cashier_ed.verifying_key().to_bytes(),
+            "CASHIER",
+        ),
+        (a4_owner, a4_owner_ed.verifying_key().to_bytes(), "OWNER"),
+    ] {
+        su.execute(
+            "INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status, role_name)              VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', $4)",
+            &[&t4b, &aid.as_slice(), &ed_pub.as_slice(), &role],
+        )?;
+    }
+
+    let s_admit_t4 = id_n(0x45, 0x01);
+    let s_aud_t4 = id_n(0x45, 0x02);
+    for (sid, role) in [(s_admit_t4, "WORKER"), (s_aud_t4, "AUDITOR")] {
+        su.execute(
+            "INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at)              VALUES (encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,                      encode($3::bytea, 'hex')::uuid, encode($4::bytea, 'hex')::uuid, $5, now() + interval '1 hour')",
+            &[&sid.as_slice(), &t4b, &d4_main.as_slice(), &a4_owner.as_slice(), &role],
+        )?;
+    }
+
+    let t_base: i64 = 1_710_000_000_000_000;
+    let item_id = ItemId::from_bytes(id_n(0x4c, 0x01));
+    let actor_cashier = ActorId::from_bytes(a4_cashier);
+
+    let ev1 = id_n(0x4e, 0x01);
+    let p1 = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: actor_cashier,
+        item_id,
+        sku: Some("BERAS-5KG".to_owned()),
+        item_name: Some("Beras 5Kg".to_owned()),
+        selling_price_minor: Some(68_000),
+        cost_price_minor: Some(62_000),
+        payout_minor: None,
+        is_active: Some(true),
+    })?;
+    let (lh1, dh1) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_main,
+            device_ed: &d4_main_ed,
+            device_mldsa: &d4_main_ml,
+            device_prev_hash: GENESIS_DEVICE_HEAD,
+            actor_ed: &a4_cashier_ed,
+            approver: None,
+            event_id: ev1,
+            occurred_at_us: t_base + 1_000_000,
+            payload: &p1,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &[],
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: [0u8; HASH_LEN],
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "FORBIDDEN",
+        },
+    )?;
+
+    let ev2 = id_n(0x4e, 0x02);
+    let p2 = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: actor_cashier,
+        item_id,
+        selling_price_minor: Some(70_000),
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: None,
+    })?;
+    let (lh2, dh2) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_main,
+            device_ed: &d4_main_ed,
+            device_mldsa: &d4_main_ml,
+            device_prev_hash: dh1,
+            actor_ed: &a4_cashier_ed,
+            approver: Some((a4_owner, &a4_owner_ed)),
+            event_id: ev2,
+            occurred_at_us: t_base + 2_000_000,
+            payload: &p2,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &[],
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh1,
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "FORBIDDEN",
+        },
+    )?;
+
+    let ev3 = id_n(0x4e, 0x03);
+    let e3_lines = [
+        (id_n(0x4f, 0x01), "LISTRIK", DIRECTION_DEBIT, 40_000_u64),
+        (id_n(0x4f, 0x02), "CASH", DIRECTION_CREDIT, 40_000_u64),
+    ];
+    let p3 = encode_test_journal_payload(a4_cashier, "expense", None, &e3_lines)?;
+    let (lh3, dh3) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_main,
+            device_ed: &d4_main_ed,
+            device_mldsa: &d4_main_ml,
+            device_prev_hash: dh2,
+            actor_ed: &a4_cashier_ed,
+            approver: None,
+            event_id: ev3,
+            occurred_at_us: t_base + 3_000_000,
+            payload: &p3,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &e3_lines,
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh2,
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    let ev4 = id_n(0x4e, 0x04);
+    let e4_lines = [
+        (id_n(0x4f, 0x03), "CASH", DIRECTION_DEBIT, 40_000_u64),
+        (id_n(0x4f, 0x04), "LISTRIK", DIRECTION_CREDIT, 40_000_u64),
+    ];
+    let p4 = encode_test_journal_payload(a4_cashier, "expense_reversal", Some(ev3), &e4_lines)?;
+    let (lh4, dh4) = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_main,
+            device_ed: &d4_main_ed,
+            device_mldsa: &d4_main_ml,
+            device_prev_hash: dh3,
+            actor_ed: &a4_cashier_ed,
+            approver: Some((a4_owner, &a4_owner_ed)),
+            event_id: ev4,
+            occurred_at_us: t_base + 4_000_000,
+            payload: &p4,
+            reversal_of: Some(ev3),
+            quarantine_reason: None,
+            entries: &e4_lines,
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh3,
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "REQUIRED",
+        },
+    )?;
+
+    // Park a REVOKED_OR_STALE_DEVICE quarantined event at t_base + 5_000_000
+    let ev_q = id_n(0x4e, 0x05);
+    let p_q = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: actor_cashier,
+        item_id,
+        sku: None,
+        item_name: Some("Beras Abaikan".to_owned()),
+        selling_price_minor: None,
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: None,
+    })?;
+    let _ = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_rev,
+            device_ed: &d4_rev_ed,
+            device_mldsa: &d4_rev_ml,
+            device_prev_hash: GENESIS_DEVICE_HEAD,
+            actor_ed: &a4_cashier_ed,
+            approver: None,
+            event_id: ev_q,
+            occurred_at_us: t_base + 5_000_000,
+            payload: &p_q,
+            reversal_of: None,
+            quarantine_reason: Some("REVOKED_OR_STALE_DEVICE"),
+            entries: &[],
+            decision: Decision::Quarantine,
+            prev_ledger_hash: [0u8; HASH_LEN],
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "FORBIDDEN",
+        },
+    )?;
+
+    let seq4: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t4b, &ev4.as_slice()],
+        )?
+        .get(0);
+    let frontier1 = t_base + 5_000_000;
+    let offline_win: i64 = 86_400_000_000;
+    let sealed_at_1 = frontier1 + QUARANTINE_TTL_MICROS;
+    let cat_rows = vec![EpochCheckpointCatalogEntry {
+        item_id,
+        sku: Some("BERAS-5KG".to_owned()),
+        sku_hlc_us: t_base + 1_000_000,
+        sku_event_id: EventId::from_bytes(ev1),
+        item_name: Some("Beras 5Kg".to_owned()),
+        item_name_hlc_us: t_base + 1_000_000,
+        item_name_event_id: EventId::from_bytes(ev1),
+        selling_price_minor: Some(70_000),
+        price_hlc_us: t_base + 2_000_000,
+        price_event_id: EventId::from_bytes(ev2),
+        is_active: true,
+        is_active_hlc_us: t_base + 1_000_000,
+        is_active_event_id: EventId::from_bytes(ev1),
+    }];
+    let cost_rows = vec![EpochCheckpointCostEntry {
+        item_id,
+        cost_price_minor: Some(62_000),
+        selling_price_minor: Some(70_000),
+        margin_minor: Some(8_000),
+        payout_minor: 0,
+        cost_hlc_us: t_base + 1_000_000,
+        cost_event_id: EventId::from_bytes(ev1),
+        price_hlc_us: t_base + 2_000_000,
+        price_event_id: EventId::from_bytes(ev2),
+        payout_hlc_us: 0,
+        payout_event_id: EventId::from_bytes([0u8; UUID_LEN]),
+    }];
+    let j_rows = vec![
+        EpochCheckpointJournalEvent {
+            event_id: EventId::from_bytes(ev3),
+            state: EpochCheckpointSaleState::Reversed,
+            entries: vec![],
+        },
+        EpochCheckpointJournalEvent {
+            event_id: EventId::from_bytes(ev4),
+            state: EpochCheckpointSaleState::Active,
+            entries: vec![
+                EpochCheckpointJournalRow {
+                    account_code: "CASH".to_owned(),
+                    direction: DIRECTION_DEBIT.to_owned(),
+                    amount_minor: 40_000,
+                },
+                EpochCheckpointJournalRow {
+                    account_code: "LISTRIK".to_owned(),
+                    direction: DIRECTION_CREDIT.to_owned(),
+                    amount_minor: 40_000,
+                },
+            ],
+        },
+    ];
+    let hdr1 = EpochSnapshotHeader {
+        tenant_id: &t4,
+        projector_name: "pos_m1_catalog",
+        epoch_seq: 1,
+        frontier_us: frontier1,
+        offline_window_us: offline_win,
+        last_server_seq: u64::try_from(seq4)?,
+    };
+    let h_v1 = compute_checkpoint_snapshot_hash(&hdr1, &[], &[])?;
+    let h_v2 =
+        compute_checkpoint_snapshot_hash_v2(&hdr1, &[], &[], &cat_rows, &cost_rows, &j_rows)?;
+
+    let mut cp_tx = su.transaction()?;
+    cp_tx.batch_execute("SET LOCAL ROLE atago_projector")?;
+    let _: String = cp_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&s_admit_t4.as_slice()],
+        )?
+        .try_get(0)?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoints          (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2)          VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &t4b,
+            &frontier1,
+            &offline_win,
+            &seq4,
+            &h_v1.as_bytes().as_slice(),
+            &sealed_at_1,
+            &h_v2.as_bytes().as_slice(),
+        ],
+    )?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoint_catalog          (tenant_id, projector_name, epoch_seq, item_id, sku, sku_hlc_us, sku_event_id,           item_name, item_name_hlc_us, item_name_event_id, selling_price_minor, price_hlc_us, price_event_id,           is_active, is_active_hlc_us, is_active_event_id)          VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($2::bytea, 'hex')::uuid,                  'BERAS-5KG', $3, $4, 'Beras 5Kg', $3, $4, 70000, $5, $6, true, $3, $4)",
+        &[
+            &t4b,
+            &item_id.as_bytes().as_slice(),
+            &(t_base + 1_000_000),
+            &ev1.as_slice(),
+            &(t_base + 2_000_000),
+            &ev2.as_slice(),
+        ],
+    )?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoint_costs          (tenant_id, projector_name, epoch_seq, item_id, cost_price_minor, selling_price_minor, margin_minor, payout_minor,           cost_hlc_us, cost_event_id, price_hlc_us, price_event_id, payout_hlc_us, payout_event_id)          VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($2::bytea, 'hex')::uuid,                  62000, 70000, 8000, 0, $3, $4, $5, $6, 0, $7)",
+        &[
+            &t4b,
+            &item_id.as_bytes().as_slice(),
+            &(t_base + 1_000_000),
+            &ev1.as_slice(),
+            &(t_base + 2_000_000),
+            &ev2.as_slice(),
+            &[0u8; UUID_LEN].as_slice(),
+        ],
+    )?;
+    cp_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoint_journals          (tenant_id, projector_name, epoch_seq, event_id, journal_state, entries) VALUES          (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($2::bytea, 'hex')::uuid, 'REVERSED', '[]'::jsonb),          (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 1, encode($3::bytea, 'hex')::uuid, 'ACTIVE',           '[{\"account_code\":\"CASH\",\"direction\":\"DEBIT\",\"amount_minor\":40000},{\"account_code\":\"LISTRIK\",\"direction\":\"CREDIT\",\"amount_minor\":40000}]'::jsonb)",
+        &[&t4b, &ev3.as_slice(), &ev4.as_slice()],
+    )?;
+    cp_tx.commit()?;
+
+    let mut auditor = connect_as("atago_auditor")?;
+    let (snap4, cp_v2_4) = load_tenant_audit_snapshot_with_v2(
+        &mut auditor,
+        &AuditorSession {
+            session_id: s_aud_t4,
+            tenant_id: t4,
+        },
+    )?;
+    assert_eq!(cp_v2_4.len(), 1);
+    assert!(
+        snap4
+            .active_releasable_quarantine_timestamps
+            .iter()
+            .any(|q| q.event_id == ev_q),
+        "REVOKED_OR_STALE_DEVICE event must appear in active_releasable_quarantine_timestamps"
+    );
+    let rep4 = verify_audit_snapshot_v2(&snap4, &cp_v2_4, &AuditOptions::default())?;
+    assert_eq!(rep4.total_ledger_events, 4);
+
+    // Negative DB trigger test: frontier past REVOKED_OR_STALE_DEVICE event is rejected
+    {
+        let mut neg_tx = su.transaction()?;
+        neg_tx.batch_execute("SET LOCAL ROLE atago_projector")?;
+        let _: String = neg_tx
+            .query_one(
+                "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+                &[&s_admit_t4.as_slice()],
+            )?
+            .try_get(0)?;
+        let res = neg_tx.execute(
+            "INSERT INTO atago.projection_epoch_checkpoints              (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2)              VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 2, $2, $3, $4, $5, $6, $5)",
+            &[
+                &t4b,
+                &(frontier1 + 1_000_000),
+                &offline_win,
+                &seq4,
+                &[0xBBu8; HASH_LEN].as_slice(),
+                &(sealed_at_1 + 2_000_000),
+            ],
+        );
+        assert!(
+            res.is_err(),
+            "frontier past REVOKED_OR_STALE_DEVICE must fail in DB trigger"
+        );
+    }
+
+    // Negative verifier & CLI test: valid epoch 2 coordinate advance with tampered snapshot_hash_v2
+    let ev5 = id_n(0x4e, 0x06);
+    let p5 = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
+        actor_id: actor_cashier,
+        item_id,
+        selling_price_minor: Some(71_000),
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: None,
+    })?;
+    let _ = insert_raw_and_apply(
+        su,
+        &RawInboxAndApplySpec {
+            tenant_id: t4,
+            admit_session_id: s_admit_t4,
+            device_id: d4_main,
+            device_ed: &d4_main_ed,
+            device_mldsa: &d4_main_ml,
+            device_prev_hash: dh4,
+            actor_ed: &a4_cashier_ed,
+            approver: Some((a4_owner, &a4_owner_ed)),
+            event_id: ev5,
+            occurred_at_us: t_base + 6_000_000,
+            payload: &p5,
+            reversal_of: None,
+            quarantine_reason: None,
+            entries: &[],
+            decision: Decision::AdmitLedger,
+            prev_ledger_hash: lh4,
+            seal_key_id: "seal_10a_v1",
+            seal_key: &seal_k1,
+            journal_policy: "FORBIDDEN",
+        },
+    )?;
+    let seq5: i64 = su
+        .query_one(
+            "SELECT seq FROM atago.append_only_ledger WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND event_id = encode($2::bytea, 'hex')::uuid",
+            &[&t4b, &ev5.as_slice()],
+        )?
+        .get(0);
+    let hdr2 = EpochSnapshotHeader {
+        tenant_id: &t4,
+        projector_name: "pos_m1_catalog",
+        epoch_seq: 2,
+        frontier_us: frontier1,
+        offline_window_us: offline_win,
+        last_server_seq: u64::try_from(seq5)?,
+    };
+    let h2_v1 = compute_checkpoint_snapshot_hash(&hdr2, &[], &[])?;
+    let tampered_v2 = [0xCCu8; HASH_LEN];
+
+    let mut bad_tx = su.transaction()?;
+    bad_tx.batch_execute("SET LOCAL ROLE atago_projector")?;
+    let _: String = bad_tx
+        .query_one(
+            "SELECT set_config('app.current_session_id', encode($1::bytea, 'hex'), true)",
+            &[&s_admit_t4.as_slice()],
+        )?
+        .try_get(0)?;
+    bad_tx.execute(
+        "INSERT INTO atago.projection_epoch_checkpoints          (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2)          VALUES (encode($1::bytea, 'hex')::uuid, 'pos_m1_catalog', 2, $2, $3, $4, $5, $6, $7)",
+        &[
+            &t4b,
+            &frontier1,
+            &offline_win,
+            &seq5,
+            &h2_v1.as_bytes().as_slice(),
+            &(sealed_at_1 + 1_000_000),
+            &tampered_v2.as_slice(),
+        ],
+    )?;
+    bad_tx.commit()?;
+
+    let (bad_snap, bad_cp_v2) = load_tenant_audit_snapshot_with_v2(
+        &mut auditor,
+        &AuditorSession {
+            session_id: s_aud_t4,
+            tenant_id: t4,
+        },
+    )?;
+    let err_v2 = verify_audit_snapshot_v2(&bad_snap, &bad_cp_v2, &AuditOptions::default())
+        .err()
+        .ok_or("expected EpochCheckpointViolation on tampered V2 hash")?;
+    assert!(matches!(
+        err_v2,
+        AuditorError::EpochCheckpointViolation { .. }
+    ));
+
+    let (pg_host, pg_port, pg_db) = parse_pg_conn_parts(&db_url()?)?;
+    let bin = env!("CARGO_BIN_EXE_atago-auditor");
+    let out_bad_v2 = Command::new(bin)
+        .args([
+            "audit-once",
+            "--db-host",
+            &pg_host,
+            "--db-port",
+            &pg_port,
+            "--db-name",
+            &pg_db,
+            "--db-user",
+            "atago_auditor",
+            "--db-ssl-mode",
+            "disable",
+            "--tenant-id",
+            &hex_bytes(&t4),
+            "--session-id",
+            &hex_bytes(&s_aud_t4),
+        ])
+        .output()?;
+    assert!(!out_bad_v2.status.success());
     Ok(())
 }

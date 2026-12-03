@@ -24,6 +24,7 @@ pub mod admit_stages;
 pub mod admit_stages_authorize;
 pub mod argon2id;
 pub mod capability_check;
+pub mod catalog_lww;
 pub mod cbor;
 pub mod chain_hash;
 pub mod clock_drift_check;

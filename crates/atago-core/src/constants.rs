@@ -252,3 +252,13 @@ pub const QUARANTINE_TTL_MICROS: i64 =
     (QUARANTINE_TTL_DAYS * HOURS_PER_DAY * MINS_PER_HOUR * SECS_PER_MINUTE * MICROS_PER_SEC) as i64;
 /// Domain-separation prefix for sealed epoch checkpoint snapshot digests (ADR-0134).
 pub const EPOCH_CHECKPOINT_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V1:";
+
+/// Domain-separation prefix for sealed owner quarantine dismissal commands (ADR-0041, ADR-0135).
+pub const QUARANTINE_DISMISS_PREFIX: &[u8] = b"ATAGO_QUARANTINE_DISMISS_V1:";
+pub const QUARANTINE_DISMISS_SCHEMA_VERSION: u64 = 1;
+pub const KEY_DISMISS_ID: &str = "dismiss_id";
+pub const KEY_REASON: &str = "reason";
+/// Capability action for owner quarantine dismissal commands (`DUPLICATE_REVERSAL`).
+pub const DISMISS_QUARANTINE_ACTION: &str = "dismiss_quarantine";
+/// Domain-separation prefix for V2 epoch checkpoint snapshot digests (ADR-0135).
+pub const EPOCH_CHECKPOINT_V2_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V2:";

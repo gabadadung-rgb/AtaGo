@@ -55,7 +55,7 @@ fn main() -> ExitCode {
     match run_all_with_seed(seed) {
         Ok(summary) => {
             println!(
-                "OK atago-sim seed={} scenarios=21 ledger_events={} retries={} digest={}",
+                "OK atago-sim seed={} scenarios=24 ledger_events={} retries={} digest={}",
                 summary.seed,
                 summary.ledger_events,
                 summary.chain_fork_retries,

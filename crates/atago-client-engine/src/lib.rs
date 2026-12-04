@@ -19,6 +19,7 @@
 pub mod constants;
 pub mod engine_core;
 pub mod error;
+pub mod lan_bucket;
 pub mod peer_hlc;
 pub mod receipt;
 pub mod spki_tls;
@@ -32,6 +33,10 @@ pub use crate::constants::{
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
+pub use crate::lan_bucket::{
+    bucket_hash, bucket_id_for, event_sig_digest, BucketEntry, LanBucketError, LAN_BUCKET_PREFIX,
+    LAN_BUCKET_SPAN_MICROS,
+};
 pub use crate::peer_hlc::{
     evaluate_peer_occurred_at, PeerHlcDecision, PeerHlcError, LAN_PEER_DRIFT_BOUND_MICROS,
     PEER_CLOCK_AHEAD_WARNING_MESSAGE,

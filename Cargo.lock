@@ -98,6 +98,7 @@ dependencies = [
  "atago-vault-sql",
  "atago-vault-store",
  "axum",
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "http",

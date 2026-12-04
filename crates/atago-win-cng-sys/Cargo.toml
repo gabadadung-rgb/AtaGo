@@ -1,0 +1,6 @@
+[package]
+name = "atago-win-cng-sys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Isolated Win32 CNG (ncrypt.dll) and GlobalMemoryStatusEx FFI boundary (ADR-0139)"

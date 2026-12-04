@@ -1,4 +1,4 @@
-//! Platform adapters (ADR-0068, ADR-0136).
+//! Platform adapters (ADR-0068, ADR-0136, ADR-0139).
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -17,6 +17,7 @@ pub mod os_entropy;
 pub mod provision;
 pub mod secret_io;
 pub mod security;
+pub mod windows_cng;
 
 pub use file_secret::FileDeviceSecret;
 pub use linux_tpm::{
@@ -26,3 +27,7 @@ pub use linux_tpm::{
 pub use os_entropy::OsEntropy;
 pub use provision::provision_secret;
 pub use security::{parse_proc_meminfo_mib, LinuxSecurityAdapter, StaticSecurityAdapter};
+pub use windows_cng::{
+    provision_windows_cng_secret, HostWinCngBackend, WinCngBackend, WinCngBackendError,
+    WinCngProviderTier, WindowsCngDeviceSecret, WindowsCngSecurityAdapter,
+};

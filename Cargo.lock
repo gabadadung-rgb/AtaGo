@@ -61,6 +61,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-agent"
+version = "0.1.0"
+dependencies = [
+ "atago-client-engine",
+ "atago-core",
+ "atago-vault-platform",
+ "atago-vault-sql",
+ "atago-vault-store",
+ "ed25519-dalek",
+ "openssl",
+ "tokio",
+ "tokio-openssl",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-auditor"
 version = "0.1.0"
 dependencies = [
@@ -165,6 +181,7 @@ version = "0.1.0"
 dependencies = [
  "atago-core",
  "atago-vault-store",
+ "atago-win-cng-sys",
  "getrandom 0.2.17",
  "zeroize",
 ]
@@ -188,6 +205,10 @@ dependencies = [
  "blake3",
  "zeroize",
 ]
+
+[[package]]
+name = "atago-win-cng-sys"
+version = "0.1.0"
 
 [[package]]
 name = "atomic-waker"

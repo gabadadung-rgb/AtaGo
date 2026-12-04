@@ -3,12 +3,15 @@ name = "atago-vault-platform"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "AtaGO platform adapters (ADR-0068)"
+description = "AtaGO platform adapters (ADR-0068, ADR-0136, ADR-0139)"
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 getrandom = "0.2.15"
+
+[target.'cfg(windows)'.dependencies]
+atago-win-cng-sys = { path = "../atago-win-cng-sys", version = "0.1.0" }
 
 [dev-dependencies]
 atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }

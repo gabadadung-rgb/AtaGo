@@ -65,6 +65,7 @@ pub struct LocalCatalogCacheRow {
 pub struct RebuildCacheReport {
     pub snapshot_items_loaded: usize,
     pub local_events_applied: usize,
+    pub peer_events_applied: usize,
     pub excluded_events_count: usize,
 }
 
@@ -154,11 +155,39 @@ impl LwwCacheItemState {
     }
 }
 
+const ORIGIN_LOCAL: i64 = 0;
+const ORIGIN_PEER: i64 = 1;
+
+const SQL_MERGED_FOLD_EVENTS: &str = "
+    SELECT 0, le.event_id, le.cbor, le.created_at, so.status, 0
+    FROM local_events le
+    LEFT JOIN sync_outbox so ON so.event_id = le.event_id
+    UNION ALL
+    SELECT 1, pe.event_id, pe.envelope_cbor, pe.occurred_at, NULL, pe.clock_warning
+    FROM peer_replicated_events pe
+    ORDER BY 4 ASC, 2 ASC
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOrigin {
+    Local(OutboxStatus),
+    Peer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventApplyOutcome {
+    Applied,
+    AlreadyApplied,
+    Excluded,
+}
+
 struct FoldState {
     items: BTreeMap<ItemId, LwwCacheItemState>,
     known_sales: BTreeMap<EventId, DecodedSale>,
     reversed_sales: BTreeSet<EventId>,
+    server_reversed_sales: BTreeSet<EventId>,
     seen_event_ids: BTreeSet<EventId>,
+    applied_event_ids: BTreeSet<EventId>,
 }
 
 impl FoldState {
@@ -167,7 +196,9 @@ impl FoldState {
             items: BTreeMap::new(),
             known_sales: BTreeMap::new(),
             reversed_sales: BTreeSet::new(),
+            server_reversed_sales: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
+            applied_event_ids: BTreeSet::new(),
         }
     }
 }
@@ -231,19 +262,27 @@ fn apply_sale_to_state(
 fn apply_reversal_to_state(
     state: &mut FoldState,
     payload: &[u8],
-    allow_already_reversed_acked: bool,
-) -> Result<bool, DomainError> {
+    allow_already_reversed_from_server: bool,
+    allow_orphan_peer: bool,
+) -> Result<EventApplyOutcome, DomainError> {
     let reversal = parse_sale_reversal_payload(payload)?;
+    if allow_already_reversed_from_server
+        && state.server_reversed_sales.contains(&reversal.reversal_of)
+    {
+        return Ok(EventApplyOutcome::AlreadyApplied);
+    }
     if state.reversed_sales.contains(&reversal.reversal_of) {
-        if allow_already_reversed_acked {
-            return Ok(false);
+        if allow_orphan_peer {
+            return Ok(EventApplyOutcome::Excluded);
         }
         return Err(DomainError::InvalidPosPayload);
     }
-    let parent_sale = state
-        .known_sales
-        .remove(&reversal.reversal_of)
-        .ok_or(DomainError::InvalidPosPayload)?;
+    let Some(parent_sale) = state.known_sales.remove(&reversal.reversal_of) else {
+        if allow_orphan_peer {
+            return Ok(EventApplyOutcome::Excluded);
+        }
+        return Err(DomainError::InvalidPosPayload);
+    };
     verify_reversal_matches_parent_sale(&parent_sale, &reversal)?;
     for line in &parent_sale.items {
         let delta = i64::try_from(line.qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
@@ -259,7 +298,7 @@ fn apply_reversal_to_state(
         entry.row.oversell_flag = entry.row.stock_qty_scaled < 0;
     }
     state.reversed_sales.insert(reversal.reversal_of);
-    Ok(true)
+    Ok(EventApplyOutcome::Applied)
 }
 
 fn apply_catalog_lww_to_state(
@@ -317,24 +356,28 @@ fn apply_event_payload_to_state(
     event_id: EventId,
     occurred_at_opt: Option<i64>,
     payload: &[u8],
-    allow_already_reversed_acked: bool,
-) -> Result<bool, DomainError> {
+    allow_already_reversed_from_server: bool,
+    allow_orphan_peer: bool,
+) -> Result<EventApplyOutcome, DomainError> {
     let (_, view) = decode_payload(payload).map_err(|_| DomainError::DatabaseCorrupt)?;
     match view.event_type {
         EVENT_TYPE_SALE => {
             apply_sale_to_state(state, event_id, payload)?;
-            Ok(true)
+            Ok(EventApplyOutcome::Applied)
         }
-        EVENT_TYPE_SALE_REVERSAL => {
-            apply_reversal_to_state(state, payload, allow_already_reversed_acked)
-        }
+        EVENT_TYPE_SALE_REVERSAL => apply_reversal_to_state(
+            state,
+            payload,
+            allow_already_reversed_from_server,
+            allow_orphan_peer,
+        ),
         EVENT_TYPE_CATALOG_ITEM_UPSERT | EVENT_TYPE_CATALOG_PRICE_UPDATE => {
             if let Some(occurred_at_us) = occurred_at_opt {
                 apply_catalog_lww_to_state(state, event_id, occurred_at_us, payload)?;
             }
-            Ok(true)
+            Ok(EventApplyOutcome::Applied)
         }
-        _ => Ok(true),
+        _ => Ok(EventApplyOutcome::Applied),
     }
 }
 
@@ -394,6 +437,7 @@ fn apply_epoch_base(
             }
             (EpochCheckpointSaleState::Reversed, None) => {
                 state.reversed_sales.insert(cp_sale.sale_event_id);
+                state.server_reversed_sales.insert(cp_sale.sale_event_id);
             }
             _ => return Err(DomainError::DatabaseCorrupt),
         }
@@ -463,7 +507,120 @@ fn apply_epoch_catalog_lww(state: &mut FoldState, entries: &[EpochCheckpointCata
     }
 }
 
-fn fold_local_events_and_write_cache(
+struct DecodedMergedRow {
+    origin: EventOrigin,
+    event_id: EventId,
+    cbor: Vec<u8>,
+    row_occurred_at_us: i64,
+    clock_warning: bool,
+}
+
+fn decode_merged_row(row: &rusqlite::Row<'_>) -> Result<DecodedMergedRow, DomainError> {
+    let origin_raw: i64 = row.get(0).map_err(map_statement_error)?;
+    let id_bytes: Vec<u8> = row.get(1).map_err(map_statement_error)?;
+    let cbor: Vec<u8> = row.get(2).map_err(map_statement_error)?;
+    let row_occurred_at_us: i64 = row.get(3).map_err(map_statement_error)?;
+    let status_opt: Option<i64> = row.get(4).map_err(map_statement_error)?;
+    let clock_warning_raw: i64 = row.get(5).map_err(map_statement_error)?;
+
+    let raw_id = <[u8; UUID_LEN]>::try_from(id_bytes.as_slice())
+        .map_err(|_| DomainError::DatabaseCorrupt)?;
+    let event_id = EventId::from_bytes(raw_id);
+    let origin = match origin_raw {
+        ORIGIN_LOCAL => {
+            let raw_status = status_opt.ok_or(DomainError::DatabaseCorrupt)?;
+            EventOrigin::Local(OutboxStatus::from_i64(raw_status)?)
+        }
+        ORIGIN_PEER => EventOrigin::Peer,
+        _ => return Err(DomainError::DatabaseCorrupt),
+    };
+    Ok(DecodedMergedRow {
+        origin,
+        event_id,
+        cbor,
+        row_occurred_at_us,
+        clock_warning: clock_warning_raw != 0,
+    })
+}
+
+fn should_exclude_before_fold(
+    row: &DecodedMergedRow,
+    quarantined_unreleased_ids: &BTreeSet<EventId>,
+) -> bool {
+    if quarantined_unreleased_ids.contains(&row.event_id) {
+        return true;
+    }
+    match row.origin {
+        EventOrigin::Local(status) => !should_fold_status(status),
+        EventOrigin::Peer => row.clock_warning,
+    }
+}
+
+fn already_covered_by_fold_or_epoch(
+    state: &FoldState,
+    event_id: &EventId,
+    skip_known_sales_and_seen: bool,
+) -> bool {
+    if state.applied_event_ids.contains(event_id) {
+        return true;
+    }
+    skip_known_sales_and_seen
+        && (state.seen_event_ids.contains(event_id)
+            || state.known_sales.contains_key(event_id)
+            || state.reversed_sales.contains(event_id))
+}
+
+fn record_applied_origin(report: &mut RebuildCacheReport, origin: EventOrigin) {
+    match origin {
+        EventOrigin::Local(_) => {
+            report.local_events_applied = report.local_events_applied.saturating_add(1);
+        }
+        EventOrigin::Peer => {
+            report.peer_events_applied = report.peer_events_applied.saturating_add(1);
+        }
+    }
+}
+
+fn apply_merged_row(
+    state: &mut FoldState,
+    report: &mut RebuildCacheReport,
+    row: &DecodedMergedRow,
+    skip_known_sales_and_seen: bool,
+) -> Result<(), DomainError> {
+    let (payload, occurred_at_us) = extract_envelope_payload_and_occurred_at(&row.cbor)?;
+    if row.row_occurred_at_us != occurred_at_us {
+        return Err(DomainError::DatabaseCorrupt);
+    }
+    let (allow_dup_rev_from_server, allow_orphan_peer) = match row.origin {
+        EventOrigin::Local(status) => (
+            skip_known_sales_and_seen && status == OutboxStatus::Acked,
+            false,
+        ),
+        EventOrigin::Peer => (skip_known_sales_and_seen, true),
+    };
+    match apply_event_payload_to_state(
+        state,
+        row.event_id,
+        Some(occurred_at_us),
+        &payload,
+        allow_dup_rev_from_server,
+        allow_orphan_peer,
+    )? {
+        EventApplyOutcome::Applied => {
+            state.applied_event_ids.insert(row.event_id);
+            record_applied_origin(report, row.origin);
+        }
+        EventApplyOutcome::AlreadyApplied => {
+            state.applied_event_ids.insert(row.event_id);
+        }
+        EventApplyOutcome::Excluded => {
+            report.excluded_events_count = report.excluded_events_count.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+fn fold_merged_events(
     tx: &Transaction<'_>,
     state: &mut FoldState,
     quarantined_unreleased_ids: &BTreeSet<EventId>,
@@ -471,62 +628,30 @@ fn fold_local_events_and_write_cache(
     skip_known_sales_and_seen: bool,
 ) -> Result<RebuildCacheReport, DomainError> {
     let mut stmt = tx
-        .prepare(
-            "SELECT le.event_id, le.cbor, so.status \
-             FROM local_events le \
-             LEFT JOIN sync_outbox so ON so.event_id = le.event_id \
-             ORDER BY le.rowid ASC",
-        )
+        .prepare(SQL_MERGED_FOLD_EVENTS)
         .map_err(map_statement_error)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })
-        .map_err(map_statement_error)?;
-
+    let mut rows = stmt.query([]).map_err(map_statement_error)?;
     let mut report = RebuildCacheReport {
         snapshot_items_loaded,
         local_events_applied: 0,
+        peer_events_applied: 0,
         excluded_events_count: 0,
     };
-
-    for item_res in rows {
-        let (id_bytes, cbor, status_opt) = item_res.map_err(map_statement_error)?;
-        let raw_id = <[u8; UUID_LEN]>::try_from(id_bytes.as_slice())
-            .map_err(|_| DomainError::DatabaseCorrupt)?;
-        let event_id = EventId::from_bytes(raw_id);
-        let raw_status = status_opt.ok_or(DomainError::DatabaseCorrupt)?;
-        let status = OutboxStatus::from_i64(raw_status)?;
-
-        if !should_fold_status(status) || quarantined_unreleased_ids.contains(&event_id) {
+    while let Some(row) = rows.next().map_err(map_statement_error)? {
+        let decoded = decode_merged_row(row)?;
+        if should_exclude_before_fold(&decoded, quarantined_unreleased_ids) {
             report.excluded_events_count = report.excluded_events_count.saturating_add(1);
             continue;
         }
-        if skip_known_sales_and_seen
-            && (state.seen_event_ids.contains(&event_id)
-                || state.known_sales.contains_key(&event_id)
-                || state.reversed_sales.contains(&event_id))
-        {
+        if already_covered_by_fold_or_epoch(state, &decoded.event_id, skip_known_sales_and_seen) {
             continue;
         }
-        let (payload, occurred_at_us) = extract_envelope_payload_and_occurred_at(&cbor)?;
-        let allow_dup_rev = skip_known_sales_and_seen && status == OutboxStatus::Acked;
-        if apply_event_payload_to_state(
-            state,
-            event_id,
-            Some(occurred_at_us),
-            &payload,
-            allow_dup_rev,
-        )? {
-            report.local_events_applied = report.local_events_applied.saturating_add(1);
-        }
+        apply_merged_row(state, &mut report, &decoded, skip_known_sales_and_seen)?;
     }
-    drop(stmt);
+    Ok(report)
+}
 
+fn write_projection_cache_rows(tx: &Transaction<'_>, state: &FoldState) -> Result<(), DomainError> {
     tx.execute("DELETE FROM catalog_projection_cache", [])
         .map_err(map_statement_error)?;
     for item in state.items.values() {
@@ -547,6 +672,24 @@ fn fold_local_events_and_write_cache(
         )
         .map_err(map_statement_error)?;
     }
+    Ok(())
+}
+
+fn fold_local_events_and_write_cache(
+    tx: &Transaction<'_>,
+    state: &mut FoldState,
+    quarantined_unreleased_ids: &BTreeSet<EventId>,
+    snapshot_items_loaded: usize,
+    skip_known_sales_and_seen: bool,
+) -> Result<RebuildCacheReport, DomainError> {
+    let report = fold_merged_events(
+        tx,
+        state,
+        quarantined_unreleased_ids,
+        snapshot_items_loaded,
+        skip_known_sales_and_seen,
+    )?;
+    write_projection_cache_rows(tx, state)?;
     Ok(report)
 }
 
@@ -620,8 +763,10 @@ pub(crate) fn rebuild_catalog_projection_cache_from_epoch(
         }
         prev_tail_seq = ev.seq;
         state.seen_event_ids.insert(ev.event_id);
-        let _ = apply_event_payload_to_state(&mut state, ev.event_id, None, &ev.payload, false)?;
+        let _ =
+            apply_event_payload_to_state(&mut state, ev.event_id, None, &ev.payload, false, false)?;
     }
+    state.server_reversed_sales = state.reversed_sales.clone();
 
     let report = fold_local_events_and_write_cache(
         &tx,
@@ -671,8 +816,10 @@ pub(crate) fn rebuild_catalog_projection_cache_from_epoch_lww(
             Some(ev.occurred_at_us),
             &ev.payload,
             false,
+            false,
         )?;
     }
+    state.server_reversed_sales = state.reversed_sales.clone();
 
     let report = fold_local_events_and_write_cache(
         &tx,

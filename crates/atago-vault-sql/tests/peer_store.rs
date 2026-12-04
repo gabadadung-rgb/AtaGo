@@ -26,7 +26,7 @@ use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultPolicyOptions,
 };
 use atago_vault_sql::guarded::GuardedDb;
-use atago_vault_sql::peer_store::{PeerEventInput, PeerEventStoreOutcome};
+use atago_vault_sql::peer_store::{PeerClockEffect, PeerEventInput, PeerEventStoreOutcome};
 use atago_vault_store::io::StdIo;
 use atago_vault_store::provision::provision_vault_with_options;
 use atago_vault_store::state_store::FilePinStateStore;
@@ -239,6 +239,112 @@ fn locked_vault_is_refused() -> Result<(), Box<dyn std::error::Error>> {
     let env = [0xa0u8];
     assert_eq!(
         guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env)),
+        Err(DomainError::VaultLocked)
+    );
+    Ok(())
+}
+
+#[test]
+fn advance_sets_clock_to_event_time() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    let got = guard.store_peer_event_with_clock(
+        &input(0x51, 0x61, OCC, RCV, &env),
+        PeerClockEffect::AdvanceToEventTime,
+    )?;
+    assert_eq!(got, PeerEventStoreOutcome::Inserted);
+    assert_eq!(guard.last_local_occurred_at()?, Some(OCC));
+    Ok(())
+}
+
+#[test]
+fn advance_never_lowers_the_clock() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    guard.store_peer_event_with_clock(
+        &input(0x51, 0x61, OCC + 1_000, RCV, &env),
+        PeerClockEffect::AdvanceToEventTime,
+    )?;
+    guard.store_peer_event_with_clock(
+        &input(0x51, 0x62, OCC, RCV, &env),
+        PeerClockEffect::AdvanceToEventTime,
+    )?;
+    assert_eq!(guard.last_local_occurred_at()?, Some(OCC + 1_000));
+    Ok(())
+}
+
+#[test]
+fn hold_stores_warned_event_and_leaves_clock_untouched() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    let before = guard.last_local_occurred_at()?;
+    let mut warned = input(0x51, 0x61, OCC, RCV, &env);
+    warned.clock_warning = true;
+    let got = guard.store_peer_event_with_clock(&warned, PeerClockEffect::Hold)?;
+    assert_eq!(got, PeerEventStoreOutcome::Inserted);
+    assert_eq!(guard.last_local_occurred_at()?, before);
+    Ok(())
+}
+
+#[test]
+fn duplicate_event_does_not_advance_the_clock() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    let ev = input(0x51, 0x61, OCC, RCV, &env);
+    guard.store_peer_event_with_clock(&ev, PeerClockEffect::Hold)?;
+    let before = guard.last_local_occurred_at()?;
+    let got = guard.store_peer_event_with_clock(&ev, PeerClockEffect::AdvanceToEventTime)?;
+    assert_eq!(got, PeerEventStoreOutcome::AlreadyPresent);
+    assert_eq!(guard.last_local_occurred_at()?, before);
+    Ok(())
+}
+
+#[test]
+fn warned_event_cannot_advance_the_clock_and_is_not_stored(
+) -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    let before = guard.last_local_occurred_at()?;
+    let mut warned = input(0x51, 0x61, OCC, RCV, &env);
+    warned.clock_warning = true;
+    assert_eq!(
+        guard.store_peer_event_with_clock(&warned, PeerClockEffect::AdvanceToEventTime),
+        Err(DomainError::InvalidTimestamp)
+    );
+    assert_eq!(guard.last_local_occurred_at()?, before);
+    assert_eq!(
+        guard.store_peer_event_with_clock(&warned, PeerClockEffect::Hold)?,
+        PeerEventStoreOutcome::Inserted
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_input_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    let before = guard.last_local_occurred_at()?;
+    assert_eq!(
+        guard.store_peer_event_with_clock(
+            &input(0x51, 0x61, -1, RCV, &env),
+            PeerClockEffect::AdvanceToEventTime
+        ),
+        Err(DomainError::InvalidTimestamp)
+    );
+    assert_eq!(guard.last_local_occurred_at()?, before);
+    Ok(())
+}
+
+#[test]
+fn locked_vault_is_refused_with_clock_effect() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    guard.lock_on_shift_change(&mut vault);
+    let env = [0xa0u8];
+    assert_eq!(
+        guard.store_peer_event_with_clock(
+            &input(0x51, 0x61, OCC, RCV, &env),
+            PeerClockEffect::AdvanceToEventTime
+        ),
         Err(DomainError::VaultLocked)
     );
     Ok(())

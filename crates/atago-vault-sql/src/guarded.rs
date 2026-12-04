@@ -20,7 +20,10 @@ use atago_core::signer::{
 use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
-use crate::peer_store::{store_peer_event, PeerEventInput, PeerEventStoreOutcome};
+use crate::peer_store::{
+    store_peer_event, store_peer_event_with_clock, PeerClockEffect, PeerEventInput,
+    PeerEventStoreOutcome,
+};
 use crate::projection::{
     list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
     rebuild_catalog_projection_cache_from_epoch, rebuild_catalog_projection_cache_from_epoch_lww,
@@ -329,6 +332,17 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     ) -> Result<PeerEventStoreOutcome, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         store_peer_event(db, input)
+    }
+
+    /// Stores one verified LAN peer event and, in the same transaction, optionally raises
+    /// `last_local_occurred_at` to the event time (never lowers it, never for a warned event).
+    pub fn store_peer_event_with_clock(
+        &self,
+        input: &PeerEventInput<'_>,
+        effect: PeerClockEffect,
+    ) -> Result<PeerEventStoreOutcome, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        store_peer_event_with_clock(db, input, effect)
     }
 
     /// Lists all `sync_outbox` rows ordered by append sequence.

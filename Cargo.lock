@@ -207,6 +207,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-wasm"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+]
+
+[[package]]
 name = "atago-win-cng-sys"
 version = "0.1.0"
 

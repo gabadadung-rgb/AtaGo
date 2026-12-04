@@ -1,0 +1,13 @@
+[package]
+name = "atago-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Read-only WebAssembly verification, integer receipt projection, and Jalur B CBOR codec (ADR-0141)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "atago_wasm"
+
+[dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }

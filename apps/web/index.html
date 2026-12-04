@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>AtaGO Web Kelas B — Backoffice Owner &amp; WEB_VIRTUAL_TERMINAL</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>AtaGO Kelas B</h1>
+      <p class="subtitle">Zero-Secret Browser Client &middot; Sesi Cookie HttpOnly &middot; FIDO2 / WebAuthn</p>
+    </div>
+    <div class="status-group">
+      <span id="network-badge" class="badge badge-offline" role="status">OFFLINE — TRANSAKSI DITAHAN</span>
+      <span id="policy-badge" class="badge badge-locked">VT: BELUM DIVERIFIKASI</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section id="fail-closed-banner" class="banner banner-danger" role="alert">
+      <strong>Mode Fail-Closed Aktif:</strong> Koneksi ke server atau kebijakan <code>WEB_VIRTUAL_TERMINAL</code> belum aktif. Tidak ada data rahasia atau antrean penjualan yang disimpan di browser.
+    </section>
+
+    <nav class="tabs" aria-label="Mode Kerja Web Kelas B">
+      <button id="tab-vt" type="button" class="tab active" data-mode="vt">Kasir Online (WEB_VIRTUAL_TERMINAL)</button>
+      <button id="tab-owner" type="button" class="tab" data-mode="owner">Backoffice Owner (Jalur B)</button>
+    </nav>
+
+    <section id="panel-vt" class="panel" aria-labelledby="tab-vt">
+      <h2>Terminal Kasir Virtual (Online-Only)</h2>
+      <p class="hint">Setiap transaksi diverifikasi passkey FIDO2 (<code>userVerification = required</code>) dan ditandatangani di KMS server.</p>
+
+      <div class="grid-two">
+        <div class="card">
+          <h3>Tambah Item Keranjang</h3>
+          <label for="vt-sku">Kode SKU</label>
+          <input id="vt-sku" type="text" maxlength="32" autocomplete="off" placeholder="BRS-5KG">
+
+          <label for="vt-name">Nama Barang</label>
+          <input id="vt-name" type="text" maxlength="80" autocomplete="off" placeholder="Beras 5kg">
+
+          <label for="vt-price">Harga Satuan (Rupiah Utuh)</label>
+          <input id="vt-price" type="text" inputmode="numeric" pattern="[0-9]+" autocomplete="off" placeholder="72500">
+
+          <label for="vt-qty">Kuantitas (Skala 10.000 = 1,0000)</label>
+          <input id="vt-qty" type="text" inputmode="numeric" pattern="[0-9]+" autocomplete="off" value="10000">
+
+          <button id="btn-add-line" type="button" class="btn-secondary">Tambah ke Keranjang</button>
+        </div>
+
+        <div class="card">
+          <h3>Ringkasan Struk &amp; Komit FIDO2</h3>
+          <table class="receipt-table">
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th>Qty (10<sup>-4</sup>)</th>
+                <th>Subtotal (Rp)</th>
+              </tr>
+            </thead>
+            <tbody id="cart-rows"></tbody>
+          </table>
+          <p class="total-row">Total: <strong id="cart-total">Rp 0</strong></p>
+          <p id="stepup-notice" class="hint hidden">Transaksi melebihi ambang step-up: wajib dua persetujuan FIDO2 (Kasir + Approver berbeda).</p>
+          <button id="btn-commit-sale" type="button" class="btn-primary" disabled>Konfirmasi Penjualan via FIDO2</button>
+        </div>
+      </div>
+
+      <div id="vt-receipt-audit" class="card receipt-audit hidden" aria-live="polite">
+        <h3>Bukti Audit Server (WEB_VIRTUAL_TERMINAL)</h3>
+        <dl class="audit-list">
+          <dt>Event ID</dt><dd id="audit-event-id">-</dd>
+          <dt>Device Head Hash</dt><dd id="audit-head-hash">-</dd>
+          <dt>Actor Witness ID</dt><dd id="audit-actor-witness">-</dd>
+          <dt>Approver Witness ID</dt><dd id="audit-approver-witness">-</dd>
+        </dl>
+      </div>
+    </section>
+
+    <section id="panel-owner" class="panel hidden" aria-labelledby="tab-owner">
+      <h2>Backoffice Owner &amp; Kontrol Jalur B</h2>
+      <div class="grid-two">
+        <div class="card">
+          <h3>Kebijakan WEB_VIRTUAL_TERMINAL Tenant</h3>
+          <p class="hint">Hanya tersedia untuk tenant <code>STANDARD</code>. Tenant <code>HIGH_VALUE</code> dikunci mati secara permanen (<code>403 WEB_VIRTUAL_TERMINAL_DISABLED</code>).</p>
+          <div class="button-row">
+            <button id="btn-enable-vt" type="button" class="btn-primary">Aktifkan VT (STANDARD)</button>
+            <button id="btn-disable-vt" type="button" class="btn-danger">Matikan VT (Kill-Switch)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Registrasi Passkey FIDO2 / WebAuthn</h3>
+          <p class="hint">Mendaftarkan kunci publik passkey perangkat untuk saksi transaksi <code>WEB_VIRTUAL_TERMINAL</code>.</p>
+          <label for="owner-rp-id">Relying Party ID (Domain)</label>
+          <input id="owner-rp-id" type="text" maxlength="255" autocomplete="off" placeholder="pos.atago.id">
+          <button id="btn-register-passkey" type="button" class="btn-secondary">Daftarkan Passkey FIDO2</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./src/app.ts"></script>
+</body>
+</html>

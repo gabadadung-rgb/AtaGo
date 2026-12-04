@@ -10,9 +10,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use atago_core::constants::MLDSA65_PUBKEY_LEN;
+use atago_core::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ids::{DeviceId, EventId, ItemId};
+use atago_core::ids::{DeviceId, EventId, Hash32, ItemId};
 use atago_core::ports::EntropyPort;
 use atago_core::signer::{
     ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort, SoftwareMldsa65DeviceSigner,
@@ -21,9 +22,14 @@ use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
 use crate::lan_bucket_rows::{for_each_lan_bucket_row, LanBucketRow, LanBucketRowsError};
+use crate::peer_roster::{
+    load_store_roster, read_peer_device_head, save_store_roster, RosterSaveOutcome,
+    StoreRosterSnapshot, StoredStoreRoster,
+};
 use crate::peer_store::{
-    store_peer_event, store_peer_event_with_clock, PeerClockEffect, PeerEventInput,
-    PeerEventStoreOutcome,
+    classify_existing_peer_event, store_peer_event, store_peer_event_with_clock,
+    store_verified_peer_event, PeerClockEffect, PeerEventInput, PeerEventStoreOutcome,
+    VerifiedPeerStoreInput,
 };
 use crate::projection::{
     list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
@@ -350,6 +356,58 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
             return Ok(PeerEventStoreOutcome::OwnDeviceEvent);
         }
         store_peer_event_with_clock(db, input, effect)
+    }
+
+    /// Saves a store roster snapshot into `store_roster_cache` with anti-rollback protection.
+    pub fn save_store_roster(
+        &self,
+        snapshot: &StoreRosterSnapshot,
+        received_at_micros: i64,
+        trusted_server_roster_pub: Option<&[u8; ED25519_PUBKEY_LEN]>,
+    ) -> Result<RosterSaveOutcome, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        save_store_roster(db, snapshot, received_at_micros, trusted_server_roster_pub)
+    }
+
+    /// Loads the latest cached store roster for `tenant_id`, if present.
+    pub fn load_store_roster(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<Option<StoredStoreRoster>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        load_store_roster(db, tenant_id)
+    }
+
+    /// Reads the authoritative local peer chain head for `device_id` (`peer_device_heads`).
+    pub fn peer_device_head(&self, device_id: &DeviceId) -> Result<Option<Hash32>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        read_peer_device_head(db, device_id)
+    }
+
+    /// Classifies an incoming peer event before head checks (already present / equivocation / conflict).
+    pub fn classify_existing_peer_event(
+        &self,
+        device_id: &DeviceId,
+        event_id: &EventId,
+        envelope_cbor: &[u8],
+    ) -> Result<Option<PeerEventStoreOutcome>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        if *device_id == self.device_id {
+            return Ok(Some(PeerEventStoreOutcome::OwnDeviceEvent));
+        }
+        classify_existing_peer_event(db, device_id, event_id, envelope_cbor)
+    }
+
+    /// Atomically commits a verified peer event, advances `peer_device_heads`, and updates HLC if requested.
+    pub fn store_verified_peer_event(
+        &self,
+        input: &VerifiedPeerStoreInput<'_>,
+    ) -> Result<PeerEventStoreOutcome, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        if input.event.device_id == self.device_id {
+            return Ok(PeerEventStoreOutcome::OwnDeviceEvent);
+        }
+        store_verified_peer_event(db, input)
     }
 
     /// Streams the rows that feed LAN bucket hashes for `[from_us, to_us_exclusive)`: local

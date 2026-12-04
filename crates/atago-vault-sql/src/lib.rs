@@ -13,6 +13,7 @@
 
 pub mod guarded;
 pub mod lan_bucket_rows;
+pub mod peer_roster;
 pub mod peer_store;
 pub mod projection;
 pub mod record;
@@ -131,6 +132,9 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::TRIGGER_NO_DELETE,
         schema::TRIGGER_PEER_NO_UPDATE,
         schema::TRIGGER_PEER_NO_DELETE,
+        schema::CREATE_STORE_ROSTER_CACHE,
+        schema::CREATE_PEER_DEVICE_HEADS,
+        schema::CREATE_PEER_KNOWN_CHAIN_HEADS,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

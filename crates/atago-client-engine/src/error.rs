@@ -4,6 +4,7 @@ use std::fmt;
 
 use atago_core::error::DomainError;
 
+use crate::peer_verify::PeerVerifyError;
 use crate::types::SessionLockReason;
 
 /// Structured errors emitted by `atago-client-engine`.
@@ -50,6 +51,7 @@ pub enum ClientEngineError {
         code: String,
         message: String,
     },
+    PeerVerify(PeerVerifyError),
     WorkerChannelClosed,
 }
 
@@ -145,6 +147,7 @@ impl fmt::Display for ClientEngineError {
                 code,
                 message,
             } => write!(f, "Server menolak permintaan ({status} {code}): {message}"),
+            Self::PeerVerify(err) => write!(f, "{err}"),
             Self::WorkerChannelClosed => write!(f, "Utas pekerja mesin klien sudah berhenti."),
         }
     }

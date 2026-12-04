@@ -18,7 +18,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 128;
 
 enum WorkerMessage {
     Dispatch {
-        intent: Intent,
+        intent: Box<Intent>,
         reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
     },
     Shutdown {
@@ -116,7 +116,7 @@ impl ClientEngineHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(WorkerMessage::Dispatch {
-                intent,
+                intent: Box::new(intent),
                 reply: reply_tx,
             })
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
@@ -167,7 +167,7 @@ async fn run_worker_loop<S, P, D, E, T>(
                     WorkerMessage::Dispatch { intent, reply } => {
                         let keep_running = handle_message(
                             &mut core,
-                            intent,
+                            *intent,
                             reply,
                             rx,
                             &event_tx,
@@ -429,10 +429,9 @@ where
                         let _ = reply.send(());
                         return (Err(ClientEngineError::WorkerChannelClosed), false);
                     }
-                    WorkerMessage::Dispatch {
-                        intent: Intent::LockShiftChange,
-                        reply,
-                    } => {
+                    WorkerMessage::Dispatch { intent, reply }
+                        if matches!(*intent, Intent::LockShiftChange) =>
+                    {
                         let out = core.lock_shift_change();
                         publish_output(&out, event_tx, state_tx);
                         let _ = reply.send(Ok(out.state));
@@ -444,6 +443,7 @@ where
                         );
                     }
                     WorkerMessage::Dispatch { intent, reply } => {
+                        let intent = *intent;
                         let cmd = intent_label(&intent);
                         match core.dispatch_local(intent) {
                             Ok(out) => {
@@ -502,5 +502,7 @@ const fn intent_label(intent: &Intent) -> &'static str {
         Intent::SyncNow => "sync_now",
         Intent::ResignRecoveryEvent { .. } => "resign_recovery_event",
         Intent::AbandonRecoveryEvent { .. } => "abandon_recovery_event",
+        Intent::LoadStoreRoster { .. } => "load_store_roster",
+        Intent::IngestPeerEnvelope { .. } => "ingest_peer_envelope",
     }
 }

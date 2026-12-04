@@ -24,6 +24,8 @@ pub mod lan_bucket_build;
 pub mod peer_envelope;
 pub mod peer_hlc;
 pub mod peer_ingest;
+pub mod peer_roster;
+pub mod peer_verify;
 pub mod receipt;
 pub mod spki_tls;
 pub mod types;
@@ -52,6 +54,13 @@ pub use crate::peer_hlc::{
 pub use crate::peer_ingest::{
     ingest_peer_event, plan_peer_ingest, PeerClockInputs, PeerIngestError, PeerIngestOutcome,
     PeerIngestPlan,
+};
+pub use crate::peer_roster::{
+    evaluate_roster_freshness, RosterFreshnessLevel, RosterStatusView, StoreRiskTier,
+    StoreRosterSnapshot,
+};
+pub use crate::peer_verify::{
+    pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
 };
 pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};

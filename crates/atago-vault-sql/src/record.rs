@@ -602,6 +602,16 @@ fn insert_event(
     envelope_cbor: &[u8],
     created_at_micros: i64,
 ) -> Result<(), DomainError> {
+    let exists_in_peer: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_replicated_events WHERE event_id = ?1)",
+            params![event_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(map_statement_error)?;
+    if exists_in_peer != 0 {
+        return Err(DomainError::DatabaseFailed);
+    }
     tx.execute(
         SQL_INSERT_EVENT,
         params![

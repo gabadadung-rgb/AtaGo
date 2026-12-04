@@ -112,7 +112,9 @@ fn to_outcome(stored: PeerEventStoreOutcome, clock_warning: bool) -> PeerIngestO
         }
         PeerEventStoreOutcome::Inserted => PeerIngestOutcome::Inserted,
         PeerEventStoreOutcome::AlreadyPresent => PeerIngestOutcome::AlreadyPresent,
-        PeerEventStoreOutcome::ConflictingEventId => PeerIngestOutcome::ConflictingEventId,
+        PeerEventStoreOutcome::ConflictingEventId | PeerEventStoreOutcome::EquivocatingEvent => {
+            PeerIngestOutcome::ConflictingEventId
+        }
         PeerEventStoreOutcome::OwnDeviceEvent => PeerIngestOutcome::OwnDeviceEvent,
     }
 }

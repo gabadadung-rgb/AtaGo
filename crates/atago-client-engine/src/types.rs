@@ -19,6 +19,7 @@ use atago_vault_sql::recovery::{OutboxStatus, ReconcileReport};
 use zeroize::Zeroizing;
 
 use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
+use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
 use crate::receipt::ReceiptViewState;
 use crate::spki_tls::SpkiPinSet;
 
@@ -415,6 +416,7 @@ pub struct AppViewState {
     pub last_receipt: Option<ReceiptViewState>,
     pub outbox: OutboxSummaryView,
     pub last_sync_error: Option<String>,
+    pub roster_status: RosterStatusView,
 }
 
 /// All intents sent from thin UIs into `atago-client-engine`.
@@ -482,6 +484,13 @@ pub enum Intent {
     AbandonRecoveryEvent {
         original_event_id: EventId,
     },
+    LoadStoreRoster {
+        snapshot: StoreRosterSnapshot,
+        trusted_server_roster_pub: Option<[u8; 32]>,
+    },
+    IngestPeerEnvelope {
+        envelope_cbor: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for Intent {
@@ -546,6 +555,14 @@ impl fmt::Debug for Intent {
             Self::AbandonRecoveryEvent { original_event_id } => f
                 .debug_struct("AbandonRecoveryEvent")
                 .field("original_event_id", original_event_id)
+                .finish(),
+            Self::LoadStoreRoster { snapshot, .. } => f
+                .debug_struct("LoadStoreRoster")
+                .field("roster_seq", &snapshot.roster_seq)
+                .finish(),
+            Self::IngestPeerEnvelope { envelope_cbor } => f
+                .debug_struct("IngestPeerEnvelope")
+                .field("bytes_len", &envelope_cbor.len())
                 .finish(),
         }
     }

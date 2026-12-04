@@ -100,3 +100,34 @@ pub const TRIGGER_PEER_NO_DELETE: &str = "
         SELECT RAISE(ABORT, 'peer_replicated_events is append-only');
     END;
 ";
+
+/// Cached server-signed store roster snapshot for offline LAN peer verification (ADR-0143).
+pub const CREATE_STORE_ROSTER_CACHE: &str = "
+    CREATE TABLE IF NOT EXISTS store_roster_cache (
+        tenant_id          BLOB PRIMARY KEY CHECK (length(tenant_id) = 16),
+        roster_seq         INTEGER NOT NULL CHECK (roster_seq >= 1),
+        issued_at_micros   INTEGER NOT NULL CHECK (issued_at_micros >= 0),
+        received_at_micros INTEGER NOT NULL CHECK (received_at_micros >= 0),
+        store_tier         TEXT NOT NULL CHECK (store_tier IN ('STANDARD', 'HIGH_VALUE')),
+        roster_cbor        BLOB NOT NULL CHECK (length(roster_cbor) > 0)
+    );
+";
+
+/// Authoritative local view of each peer device's chain head without server rewind (ADR-0143).
+pub const CREATE_PEER_DEVICE_HEADS: &str = "
+    CREATE TABLE IF NOT EXISTS peer_device_heads (
+        device_id        BLOB PRIMARY KEY CHECK (length(device_id) = 16),
+        current_head     BLOB NOT NULL CHECK (length(current_head) = 32),
+        last_server_head BLOB NOT NULL CHECK (length(last_server_head) = 32),
+        updated_at_seq   INTEGER NOT NULL DEFAULT 0
+    );
+";
+
+/// Historical chain heads already observed for each peer device to prevent LAN rewind on stale rosters.
+pub const CREATE_PEER_KNOWN_CHAIN_HEADS: &str = "
+    CREATE TABLE IF NOT EXISTS peer_known_chain_heads (
+        device_id  BLOB NOT NULL CHECK (length(device_id) = 16),
+        head_hash  BLOB NOT NULL CHECK (length(head_hash) = 32),
+        PRIMARY KEY (device_id, head_hash)
+    );
+";

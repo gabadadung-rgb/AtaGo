@@ -45,3 +45,15 @@ pub const MAX_CART_LINES: usize = 200;
 
 /// Default worker background idle-lock poll cadence in milliseconds.
 pub const DEFAULT_WORKER_TICK_MILLIS: u64 = 250;
+
+/// Microseconds in one 24-hour calendar day.
+pub const MICROS_PER_DAY: i64 = 24 * 60 * 60 * 1_000_000;
+
+/// Standard store roster freshness thresholds (`ADR-0143`).
+pub const STANDARD_ROSTER_SOFT_WARN_STAGE1_DAYS: u64 = 14;
+pub const STANDARD_ROSTER_SOFT_WARN_STAGE2_DAYS: u64 = 21;
+pub const STANDARD_ROSTER_MAX_AGE_DAYS: u64 = 30;
+
+/// High-value store roster freshness thresholds (`ADR-0143`).
+pub const HIGH_VALUE_ROSTER_SOFT_WARN_DAYS: u64 = 7;
+pub const HIGH_VALUE_ROSTER_MAX_AGE_DAYS: u64 = 14;

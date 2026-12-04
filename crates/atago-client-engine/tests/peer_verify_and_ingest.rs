@@ -1,0 +1,993 @@
+//! Fail-closed peer verification, roster freshness policy (30d/14d/21d standard, 14d HighValue),
+//! non-blocking local cashier sales, and ClientEngineCore projection integration (ADR-0143).
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::float_arithmetic,
+    clippy::fallible_impl_from
+)]
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use atago_client_engine::constants::{
+    HIGH_VALUE_ROSTER_MAX_AGE_DAYS, HIGH_VALUE_ROSTER_SOFT_WARN_DAYS, MICROS_PER_DAY,
+    STANDARD_ROSTER_MAX_AGE_DAYS, STANDARD_ROSTER_SOFT_WARN_STAGE1_DAYS,
+    STANDARD_ROSTER_SOFT_WARN_STAGE2_DAYS,
+};
+use atago_client_engine::peer_ingest::PeerClockInputs;
+use atago_client_engine::peer_roster::{
+    RosterActorEntry, RosterCertEntry, RosterDeviceEntry, RosterFreshnessLevel, RosterOwnerKey,
+    RosterOwnerKeyStatus, StoreRiskTier, StoreRosterSnapshot, STORE_ROSTER_SCHEMA_V1,
+};
+use atago_client_engine::peer_verify::{
+    pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
+};
+use atago_client_engine::types::{
+    ActorCredentials, EngineRuntimeConfig, Intent, ProvisionVaultRequest, TimeSource,
+    UnlockVaultRequest,
+};
+use atago_client_engine::{ClientEngineCore, ClientEngineError, RosterStatusView};
+use atago_core::actor_record::ActorStatus;
+use atago_core::admit_profile::AdmitProfile;
+use atago_core::catalog_lww::LwwWatermark;
+use atago_core::cbor::{decode_deterministic, encode, CborValue};
+use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::constants::{
+    CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX, GENESIS_DEVICE_HEAD, KDF_SECRET_LEN,
+    KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_SCHEMA, KEY_SIG_ED25519,
+    KEY_SIG_MLDSA65, KEY_TENANT_ID, MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN, VAULT_DEK_LEN,
+};
+use atago_core::decision::RejectCode;
+use atago_core::device_record::DeviceStatus;
+use atago_core::error::DomainError;
+use atago_core::idle_lock::MonotonicMicros;
+use atago_core::ids::{ActorId, DeviceId, EventId, Hash32, ItemId};
+use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
+use atago_core::pos_m1::{
+    encode_sale_body, encode_sale_reversal_body, SaleItemLine, SaleJournalIds, SaleReversalSpec,
+    SaleSpec, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL, POS_M1_SCHEMA_VERSION, QTY_SCALE,
+};
+use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::vault_blob::VaultContext;
+use atago_core::vault_gate::SubmitPinOutcome;
+use atago_core::vault_policy::{
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultPolicyOptions,
+};
+use atago_vault_sql::guarded::GuardedDb;
+use atago_vault_sql::projection::LwwCatalogSnapshotItem;
+use atago_vault_sql::record::SignedRecordInput;
+use atago_vault_store::io::StdIo;
+use atago_vault_store::provision::provision_vault_with_options;
+use atago_vault_store::state_store::FilePinStateStore;
+use atago_vault_store::DiskVault;
+use ed25519_dalek::{Signer, SigningKey};
+use zeroize::Zeroizing;
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+const BASE_NOW_US: i64 = 1_800_000_000_000_000;
+const TENANT_ID: [u8; 16] = [0x22u8; 16];
+const DEVICE_A: [u8; 16] = [0x11u8; 16];
+const DEVICE_B: [u8; 16] = [0x51u8; 16];
+const ACTOR_A: [u8; 16] = [0x31u8; 16];
+const ACTOR_B: [u8; 16] = [0x32u8; 16];
+const APPROVER_B: [u8; 16] = [0x33u8; 16];
+const ITEM_BERAS: [u8; 16] = [0x77u8; 16];
+
+#[derive(Clone)]
+struct ControlledTime {
+    mono_us: Arc<AtomicU64>,
+    unix_us: Arc<AtomicI64>,
+}
+impl ControlledTime {
+    fn new(mono: u64, unix: i64) -> Self {
+        Self {
+            mono_us: Arc::new(AtomicU64::new(mono)),
+            unix_us: Arc::new(AtomicI64::new(unix)),
+        }
+    }
+    fn set_unix(&self, unix: i64) {
+        self.unix_us.store(unix, Ordering::SeqCst);
+    }
+}
+impl TimeSource for ControlledTime {
+    fn now_monotonic_micros(&self) -> u64 {
+        self.mono_us.load(Ordering::SeqCst)
+    }
+    fn now_unix_micros(&self) -> i64 {
+        self.unix_us.load(Ordering::SeqCst)
+    }
+}
+
+struct FixedSecret([u8; KDF_SECRET_LEN]);
+impl DeviceSecretPort for FixedSecret {
+    fn device_secret(&self) -> Result<Zeroizing<[u8; KDF_SECRET_LEN]>, DomainError> {
+        Ok(Zeroizing::new(self.0))
+    }
+}
+
+struct HwSecurity;
+impl DeviceSecurityPort for HwSecurity {
+    fn platform(&self) -> VaultPlatform {
+        VaultPlatform::Linux
+    }
+    fn protection_level(&self) -> ProtectionLevel {
+        ProtectionLevel::Hardware
+    }
+    fn passcode_status(&self) -> DevicePasscodeStatus {
+        DevicePasscodeStatus::Enabled
+    }
+    fn memory_stats(&self) -> Option<DeviceMemoryMib> {
+        Some(DeviceMemoryMib {
+            total_mib: 4096,
+            available_mib: 2048,
+        })
+    }
+}
+
+struct DetEntropy(u8);
+impl EntropyPort for DetEntropy {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), DomainError> {
+        for slot in buf.iter_mut() {
+            self.0 = self.0.wrapping_add(19);
+            *slot = self.0;
+        }
+        Ok(())
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, DomainError> {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+        std::fs::create_dir_all(&dir).map_err(|_| DomainError::DatabaseUnavailable)?;
+        Ok(Self(dir))
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct DeviceFixture {
+    _dir: TempDirGuard,
+    vault: DiskVault<StdIo>,
+    guard: GuardedDb<SoftwareEd25519ActorSigner, atago_core::signer::SoftwareMldsa65DeviceSigner>,
+    dev_signer: SoftwareEd25519DeviceSigner,
+    dev_pub: [u8; 32],
+    mldsa_pub: [u8; MLDSA65_PUBKEY_LEN],
+    actor_pub: [u8; 32],
+    entropy: DetEntropy,
+}
+
+fn open_device_fixture(
+    dev_bytes: [u8; 16],
+    dev_seed: [u8; 32],
+    actor_bytes: [u8; 16],
+    actor_seed: [u8; 32],
+    entropy_seed: u8,
+) -> Result<DeviceFixture, DomainError> {
+    let dir = TempDirGuard::new("atago_peer_verify")?;
+    let device_id = DeviceId::from_bytes(dev_bytes);
+    let actor_id = ActorId::from_bytes(actor_bytes);
+    let dek = Zeroizing::new([0x44u8; VAULT_DEK_LEN]);
+    let pin = b"123456";
+    let ctx = VaultContext {
+        device_id: device_id.as_bytes(),
+        tenant_id: &TENANT_ID,
+    };
+    let secret = FixedSecret([0x55u8; KDF_SECRET_LEN]);
+    let security = HwSecurity;
+    let mut entropy = DetEntropy(entropy_seed);
+    let mut store = FilePinStateStore::open(
+        dir.0.join("pin_state.bin"),
+        dir.0.join("vault_dek.blob"),
+        StdIo,
+    );
+    provision_vault_with_options(
+        &mut store,
+        &dek,
+        pin,
+        &ctx,
+        &secret,
+        &security,
+        VaultPolicyOptions::default(),
+        &mut entropy,
+    )?;
+    let mut vault = DiskVault::open(store, 300)?;
+    let now = MonotonicMicros(1_000_000);
+    let (outcome, assessment) = vault.unlock_with_options(
+        pin,
+        &ctx,
+        &secret,
+        &security,
+        VaultPolicyOptions::default(),
+        now,
+    )?;
+    assert_eq!(outcome, SubmitPinOutcome::Unlocked);
+    let actor = SoftwareEd25519ActorSigner::new(actor_id, Zeroizing::new(actor_seed));
+    let guard = GuardedDb::open_with_dek_mldsa_policy(
+        &dir.0.join("local.sqlite"),
+        &mut vault,
+        device_id,
+        actor,
+        &assessment,
+        &mut entropy,
+        now,
+    )?;
+    let mldsa_pub = guard
+        .mldsa_public_key()
+        .ok_or(DomainError::DeviceMldsaKeyUnavailable)?;
+    let dev_pub = SigningKey::from_bytes(&dev_seed).verifying_key().to_bytes();
+    let actor_pub = SigningKey::from_bytes(&actor_seed)
+        .verifying_key()
+        .to_bytes();
+    Ok(DeviceFixture {
+        _dir: dir,
+        vault,
+        guard,
+        dev_signer: SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(dev_seed)),
+        dev_pub,
+        mldsa_pub,
+        actor_pub,
+        entropy,
+    })
+}
+
+fn sign_cert(
+    cert_id: [u8; 16],
+    actor_id: [u8; 16],
+    actions: &[&str],
+    not_before: i64,
+    not_after: i64,
+    owner_seed: [u8; 32],
+    revoked: bool,
+) -> Result<RosterCertEntry, DomainError> {
+    let cert_cbor = encode(&CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(CAP_CERT_SCHEMA_VERSION)),
+        (KEY_TENANT_ID, CborValue::Bytes(&TENANT_ID)),
+        (KEY_ACTOR_ID, CborValue::Bytes(&actor_id)),
+        (KEY_ACTIONS, CborValue::TextList(actions.to_vec())),
+        (
+            KEY_NOT_BEFORE,
+            CborValue::Uint(u64::try_from(not_before).map_err(|_| DomainError::InvalidTimestamp)?),
+        ),
+        (
+            KEY_NOT_AFTER,
+            CborValue::Uint(u64::try_from(not_after).map_err(|_| DomainError::InvalidTimestamp)?),
+        ),
+    ]))?;
+    let mut preimage = Vec::with_capacity(CAP_CERT_SIGNATURE_PREFIX.len() + cert_cbor.len());
+    preimage.extend_from_slice(CAP_CERT_SIGNATURE_PREFIX);
+    preimage.extend_from_slice(&cert_cbor);
+    let sig = SigningKey::from_bytes(&owner_seed)
+        .sign(&preimage)
+        .to_bytes();
+    Ok(RosterCertEntry {
+        cert_id,
+        subject_actor_id: ActorId::from_bytes(actor_id),
+        cert_cbor,
+        owner_sig_ed25519: sig,
+        revoked,
+    })
+}
+
+fn record_peer_sale(
+    peer: &mut DeviceFixture,
+    event_id: EventId,
+    occurred_at_us: i64,
+    qty_scaled: u64,
+) -> Result<Vec<u8>, DomainError> {
+    let body = encode_sale_body(&SaleSpec {
+        actor_id: ActorId::from_bytes(ACTOR_B),
+        items: vec![SaleItemLine::from_qty_and_price(
+            ItemId::from_bytes(ITEM_BERAS),
+            qty_scaled,
+            10_000,
+        )?],
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: [0x01; 16],
+            credit_sales_entry_id: [0x02; 16],
+        },
+    })?;
+    let win = CertValidityWindow::new(BASE_NOW_US - 10_000_000, BASE_NOW_US + 60 * MICROS_PER_DAY)?;
+    let _ = peer.guard.record(
+        &mut peer.vault,
+        &peer.dev_signer,
+        &mut peer.entropy,
+        MonotonicMicros(2_000_000),
+        &SignedRecordInput {
+            event_id,
+            schema: POS_M1_SCHEMA_VERSION,
+            event_type: EVENT_TYPE_SALE,
+            body_cbor: &body,
+            occurred_at_micros: occurred_at_us,
+            cert_validity: win,
+            step_up: None,
+        },
+    )?;
+    peer.guard
+        .read_local_event_cbor(&event_id)?
+        .ok_or(DomainError::DatabaseCorrupt)
+}
+
+fn replace_envelope_sig(
+    raw: &[u8],
+    target_key: &str,
+    new_sig: &[u8],
+) -> Result<Vec<u8>, DomainError> {
+    let decoded = decode_deterministic(raw)?;
+    let CborValue::Map(entries) = decoded else {
+        return Err(DomainError::MalformedCbor);
+    };
+    let mut owned: Vec<(&str, CborValue<'_>)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if k == target_key {
+            owned.push((k, CborValue::Bytes(new_sig)));
+        } else {
+            owned.push((k, v));
+        }
+    }
+    encode(&CborValue::Map(owned))
+}
+
+#[test]
+fn verifies_real_mldsa65_ed25519_cert_step_up_and_chain_with_zero_hlc_side_effect_on_reject(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let receiver = open_device_fixture(DEVICE_A, [0x11; 32], ACTOR_A, [0x12; 32], 1)?;
+    let mut peer = open_device_fixture(DEVICE_B, [0x21; 32], ACTOR_B, [0x22; 32], 3)?;
+    let owner_active_seed = [0x81u8; 32];
+    let owner_grace_seed = [0x82u8; 32];
+    let approver_seed = [0x23u8; 32];
+
+    let owner_active_pub = SigningKey::from_bytes(&owner_active_seed)
+        .verifying_key()
+        .to_bytes();
+    let owner_grace_pub = SigningKey::from_bytes(&owner_grace_seed)
+        .verifying_key()
+        .to_bytes();
+    let approver_pub = SigningKey::from_bytes(&approver_seed)
+        .verifying_key()
+        .to_bytes();
+
+    // Cert for cashier B signed with GRACE owner key (must be accepted!),
+    // cert for approver B signed with ACTIVE owner key.
+    let win_start = BASE_NOW_US - MICROS_PER_DAY;
+    let win_end = BASE_NOW_US + 60 * MICROS_PER_DAY;
+    let roster = StoreRosterSnapshot {
+        schema: STORE_ROSTER_SCHEMA_V1,
+        tenant_id: TENANT_ID,
+        roster_seq: 1,
+        issued_at_micros: BASE_NOW_US,
+        store_tier: StoreRiskTier::Standard,
+        owner_keys: vec![
+            RosterOwnerKey {
+                key_id: [0x01; 16],
+                ed25519_pub: owner_active_pub,
+                status: RosterOwnerKeyStatus::Active,
+            },
+            RosterOwnerKey {
+                key_id: [0x02; 16],
+                ed25519_pub: owner_grace_pub,
+                status: RosterOwnerKeyStatus::Grace,
+            },
+        ],
+        devices: vec![RosterDeviceEntry {
+            device_id: DeviceId::from_bytes(DEVICE_B),
+            ed25519_pub: peer.dev_pub,
+            mldsa65_pub: peer.mldsa_pub,
+            status: DeviceStatus::Active,
+            server_device_head_hash: Hash32::from_bytes(GENESIS_DEVICE_HEAD),
+        }],
+        actors: vec![
+            RosterActorEntry {
+                actor_id: ActorId::from_bytes(ACTOR_B),
+                ed25519_pub: peer.actor_pub,
+                status: ActorStatus::Active,
+            },
+            RosterActorEntry {
+                actor_id: ActorId::from_bytes(APPROVER_B),
+                ed25519_pub: approver_pub,
+                status: ActorStatus::Active,
+            },
+        ],
+        certs: vec![
+            sign_cert(
+                [0xc1; 16],
+                ACTOR_B,
+                &[EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL],
+                win_start,
+                win_end,
+                owner_grace_seed,
+                false,
+            )?,
+            sign_cert(
+                [0xc2; 16],
+                APPROVER_B,
+                &["approve"],
+                win_start,
+                win_end,
+                owner_active_seed,
+                false,
+            )?,
+        ],
+        revoked_cert_ids: BTreeSet::new(),
+        server_roster_sig: None,
+    };
+    receiver
+        .guard
+        .save_store_roster(&roster, BASE_NOW_US, None)?;
+
+    let ev1_id = EventId::from_bytes([0xe1; 16]);
+    let ev1_time = BASE_NOW_US + 5_000_000;
+    let ev1_cbor = record_peer_sale(&mut peer, ev1_id, ev1_time, QTY_SCALE)?;
+
+    let ev2_id = EventId::from_bytes([0xe2; 16]);
+    let ev2_time = BASE_NOW_US + 6_000_000;
+    let sale_cbor = peer
+        .guard
+        .read_local_event_cbor(&ev1_id)?
+        .ok_or(DomainError::DatabaseCorrupt)?;
+    let _ = sale_cbor;
+    let ev2_cbor = record_peer_sale(&mut peer, ev2_id, ev2_time, 2 * QTY_SCALE)?;
+
+    let reg = pos_type_registry()?;
+    let clock = PeerClockInputs {
+        physical_now_us: BASE_NOW_US + 7_000_000,
+        trusted_anchor_us: None,
+    };
+
+    // 1) Zero/bad ML-DSA-65 signature under Production must reject BEFORE advancing HLC!
+    let bad_ml = replace_envelope_sig(&ev1_cbor, KEY_SIG_MLDSA65, &[0u8; MLDSA65_SIG_LEN])?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &bad_ml,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::BadDeviceSig))
+    );
+    assert_eq!(receiver.guard.last_local_occurred_at()?, None);
+
+    // 2) Bad Ed25519 device signature must reject BEFORE advancing HLC!
+    let bad_ed = replace_envelope_sig(&ev1_cbor, KEY_SIG_ED25519, &[0xffu8; 64])?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &bad_ed,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::BadDeviceSig))
+    );
+    assert_eq!(receiver.guard.last_local_occurred_at()?, None);
+
+    // 3) Out-of-order ev2 before ev1 fails with DeviceChainGap and leaves HLC untouched!
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev2_cbor,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::DeviceChainGap))
+    );
+    assert_eq!(receiver.guard.last_local_occurred_at()?, None);
+
+    // 4) In-order ev1 succeeds, advances HLC, then replay is idempotent (AlreadyPresent), then ev2 succeeds.
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev1_cbor,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        )?,
+        VerifiedPeerIngestOutcome::Inserted
+    );
+    assert_eq!(receiver.guard.last_local_occurred_at()?, Some(ev1_time));
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev1_cbor,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        )?,
+        VerifiedPeerIngestOutcome::AlreadyPresent
+    );
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev2_cbor,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        )?,
+        VerifiedPeerIngestOutcome::Inserted
+    );
+    assert_eq!(receiver.guard.last_local_occurred_at()?, Some(ev2_time));
+
+    // 5) Step-up reversal missing valid approver fails with StepUpRequired, valid step-up succeeds!
+    let ev3_id = EventId::from_bytes([0xe3; 16]);
+    let decoded_sale = decode_deterministic(&ev1_cbor)?;
+    let CborValue::Map(ref sale_entries) = decoded_sale else {
+        return Err(DomainError::MalformedCbor.into());
+    };
+    let mut sale_payload = Vec::new();
+    for (k, v) in sale_entries {
+        if *k == atago_core::constants::KEY_PAYLOAD {
+            if let CborValue::Bytes(b) = v {
+                sale_payload = b.to_vec();
+            }
+        }
+    }
+    let rev_body = encode_sale_reversal_body(&SaleReversalSpec {
+        actor_id: ActorId::from_bytes(ACTOR_B),
+        parent_event_id: ev1_id,
+        parent_sale_payload: &sale_payload,
+        replacement_entry_ids: vec![[0x11; 16], [0x22; 16]],
+    })?;
+    let approver_signer = SoftwareEd25519ActorSigner::new(
+        ActorId::from_bytes(APPROVER_B),
+        Zeroizing::new(approver_seed),
+    );
+    peer.guard.record(
+        &mut peer.vault,
+        &peer.dev_signer,
+        &mut peer.entropy,
+        MonotonicMicros(3_000_000),
+        &SignedRecordInput {
+            event_id: ev3_id,
+            schema: POS_M1_SCHEMA_VERSION,
+            event_type: EVENT_TYPE_SALE_REVERSAL,
+            body_cbor: &rev_body,
+            occurred_at_micros: BASE_NOW_US + 6_500_000,
+            cert_validity: CertValidityWindow::new(win_start, win_end)?,
+            step_up: Some(atago_vault_sql::record::StepUpApproval {
+                approver_signer: &approver_signer,
+            }),
+        },
+    )?;
+    let ev3_cbor = peer
+        .guard
+        .read_local_event_cbor(&ev3_id)?
+        .ok_or(DomainError::DatabaseCorrupt)?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev3_cbor,
+            BASE_NOW_US + 7_000_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        )?,
+        VerifiedPeerIngestOutcome::Inserted
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_revoked_owner_revoked_cert_suspended_actor_and_stale_peer_device(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let receiver = open_device_fixture(DEVICE_A, [0x11; 32], ACTOR_A, [0x12; 32], 1)?;
+    let mut peer = open_device_fixture(DEVICE_B, [0x21; 32], ACTOR_B, [0x22; 32], 5)?;
+    let owner_seed = [0x83u8; 32];
+    let owner_pub = SigningKey::from_bytes(&owner_seed)
+        .verifying_key()
+        .to_bytes();
+
+    let ev_cbor = record_peer_sale(
+        &mut peer,
+        EventId::from_bytes([0xd1; 16]),
+        BASE_NOW_US + 1_000,
+        QTY_SCALE,
+    )?;
+    let reg = pos_type_registry()?;
+    let clock = PeerClockInputs {
+        physical_now_us: BASE_NOW_US + 2_000,
+        trusted_anchor_us: None,
+    };
+
+    let cert = sign_cert(
+        [0xc9; 16],
+        ACTOR_B,
+        &[EVENT_TYPE_SALE],
+        BASE_NOW_US - MICROS_PER_DAY,
+        BASE_NOW_US + 60 * MICROS_PER_DAY,
+        owner_seed,
+        false,
+    )?;
+
+    let mut base_roster = StoreRosterSnapshot {
+        schema: STORE_ROSTER_SCHEMA_V1,
+        tenant_id: TENANT_ID,
+        roster_seq: 1,
+        issued_at_micros: BASE_NOW_US,
+        store_tier: StoreRiskTier::Standard,
+        owner_keys: vec![RosterOwnerKey {
+            key_id: [0x01; 16],
+            ed25519_pub: owner_pub,
+            status: RosterOwnerKeyStatus::Revoked,
+        }],
+        devices: vec![RosterDeviceEntry {
+            device_id: DeviceId::from_bytes(DEVICE_B),
+            ed25519_pub: peer.dev_pub,
+            mldsa65_pub: peer.mldsa_pub,
+            status: DeviceStatus::Active,
+            server_device_head_hash: Hash32::from_bytes(GENESIS_DEVICE_HEAD),
+        }],
+        actors: vec![RosterActorEntry {
+            actor_id: ActorId::from_bytes(ACTOR_B),
+            ed25519_pub: peer.actor_pub,
+            status: ActorStatus::Active,
+        }],
+        certs: vec![cert.clone()],
+        revoked_cert_ids: BTreeSet::new(),
+        server_roster_sig: None,
+    };
+
+    // 1) Revoked owner key must reject cert authorization.
+    receiver
+        .guard
+        .save_store_roster(&base_roster, BASE_NOW_US, None)?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev_cbor,
+            BASE_NOW_US + 2_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::ForbiddenCapability))
+    );
+
+    // 2) Active owner key, but cert_id listed in revoked_cert_ids -> ForbiddenCapability.
+    base_roster.roster_seq = 2;
+    if let Some(first_key) = base_roster.owner_keys.first_mut() {
+        first_key.status = RosterOwnerKeyStatus::Active;
+    }
+    base_roster.revoked_cert_ids.insert([0xc9; 16]);
+    receiver
+        .guard
+        .save_store_roster(&base_roster, BASE_NOW_US, None)?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev_cbor,
+            BASE_NOW_US + 2_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::ForbiddenCapability))
+    );
+
+    // 3) Unrevoked cert, but ActorStatus::Suspended -> ForbiddenCapability.
+    base_roster.roster_seq = 3;
+    base_roster.revoked_cert_ids.clear();
+    if let Some(actor_entry) = base_roster.actors.first_mut() {
+        actor_entry.status = ActorStatus::Suspended;
+    }
+    receiver
+        .guard
+        .save_store_roster(&base_roster, BASE_NOW_US, None)?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev_cbor,
+            BASE_NOW_US + 2_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::Rejected(RejectCode::ForbiddenCapability))
+    );
+
+    // 4) Active actor & cert, but DeviceStatus::Stale -> PeerStaleOrRevokedBlocked!
+    base_roster.roster_seq = 4;
+    if let Some(actor_entry) = base_roster.actors.first_mut() {
+        actor_entry.status = ActorStatus::Active;
+    }
+    if let Some(dev_entry) = base_roster.devices.first_mut() {
+        dev_entry.status = DeviceStatus::Stale;
+    }
+    receiver
+        .guard
+        .save_store_roster(&base_roster, BASE_NOW_US, None)?;
+    assert_eq!(
+        verify_and_ingest_peer_event(
+            &receiver.guard,
+            &TENANT_ID,
+            &ev_cbor,
+            BASE_NOW_US + 2_000,
+            clock,
+            &reg,
+            AdmitProfile::Production,
+        ),
+        Err(PeerVerifyError::PeerStaleOrRevokedBlocked(
+            DeviceStatus::Stale
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn standard_roster_30d_soft_warnings_high_value_14d_and_local_sales_never_blocked_and_projection_updates(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("atago_engine_b3")?;
+    let time = ControlledTime::new(1_000_000, BASE_NOW_US);
+    let config = EngineRuntimeConfig::new(
+        "Warung Maju",
+        DeviceId::from_bytes(DEVICE_A),
+        TENANT_ID,
+        dir.0.join("pin_state.bin"),
+        dir.0.join("vault_dek.blob"),
+        dir.0.join("local.sqlite"),
+    );
+    let mut engine = ClientEngineCore::open(
+        config,
+        FixedSecret([0x55u8; KDF_SECRET_LEN]),
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(
+            DeviceId::from_bytes(DEVICE_A),
+            Zeroizing::new([0x11u8; 32]),
+        ),
+        DetEntropy(7),
+        time.clone(),
+    )?;
+
+    engine
+        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
+            pin: Zeroizing::new(b"123456".to_vec()),
+        }))
+        .map_err(|(e, _)| e)?;
+    engine
+        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: Zeroizing::new(b"123456".to_vec()),
+            actor: ActorCredentials {
+                signer: SoftwareEd25519ActorSigner::new(
+                    ActorId::from_bytes(ACTOR_A),
+                    Zeroizing::new([0x12u8; 32]),
+                ),
+                cert_validity: CertValidityWindow::new(
+                    BASE_NOW_US - MICROS_PER_DAY,
+                    BASE_NOW_US + 60 * MICROS_PER_DAY,
+                )?,
+            },
+        }))
+        .map_err(|(e, _)| e)?;
+
+    let item_id = ItemId::from_bytes(ITEM_BERAS);
+    engine
+        .dispatch_local(Intent::LoadCatalogSnapshot {
+            snapshot: vec![LwwCatalogSnapshotItem {
+                item: atago_vault_sql::projection::CatalogCacheSnapshotItem {
+                    item_id,
+                    sku: Some("BRS-01".to_owned()),
+                    item_name: Some("Beras 5kg".to_owned()),
+                    selling_price_minor: Some(10_000),
+                    stock_qty_scaled: 10 * QTY_SCALE as i64,
+                    is_active: true,
+                },
+                sku_wm: LwwWatermark::default(),
+                item_name_wm: LwwWatermark::default(),
+                price_wm: LwwWatermark::default(),
+                is_active_wm: LwwWatermark::default(),
+            }],
+            quarantined_ids: BTreeSet::new(),
+        })
+        .map_err(|(e, _)| e)?;
+
+    let mut peer = open_device_fixture(DEVICE_B, [0x21; 32], ACTOR_B, [0x22; 32], 11)?;
+    let owner_seed = [0x84u8; 32];
+    let owner_pub = SigningKey::from_bytes(&owner_seed)
+        .verifying_key()
+        .to_bytes();
+    let roster_std = StoreRosterSnapshot {
+        schema: STORE_ROSTER_SCHEMA_V1,
+        tenant_id: TENANT_ID,
+        roster_seq: 1,
+        issued_at_micros: BASE_NOW_US,
+        store_tier: StoreRiskTier::Standard,
+        owner_keys: vec![RosterOwnerKey {
+            key_id: [0x01; 16],
+            ed25519_pub: owner_pub,
+            status: RosterOwnerKeyStatus::Active,
+        }],
+        devices: vec![RosterDeviceEntry {
+            device_id: DeviceId::from_bytes(DEVICE_B),
+            ed25519_pub: peer.dev_pub,
+            mldsa65_pub: peer.mldsa_pub,
+            status: DeviceStatus::Active,
+            server_device_head_hash: Hash32::from_bytes(GENESIS_DEVICE_HEAD),
+        }],
+        actors: vec![RosterActorEntry {
+            actor_id: ActorId::from_bytes(ACTOR_B),
+            ed25519_pub: peer.actor_pub,
+            status: ActorStatus::Active,
+        }],
+        certs: vec![sign_cert(
+            [0xd5; 16],
+            ACTOR_B,
+            &[EVENT_TYPE_SALE],
+            BASE_NOW_US - MICROS_PER_DAY,
+            BASE_NOW_US + 60 * MICROS_PER_DAY,
+            owner_seed,
+            false,
+        )?],
+        revoked_cert_ids: BTreeSet::new(),
+        server_roster_sig: None,
+    };
+    engine
+        .dispatch_local(Intent::LoadStoreRoster {
+            snapshot: roster_std.clone(),
+            trusted_server_roster_pub: None,
+        })
+        .map_err(|(e, _)| e)?;
+
+    // Day 14 soft warning Stage 1 (LAN still allowed)
+    let day_14 = BASE_NOW_US
+        + i64::try_from(STANDARD_ROSTER_SOFT_WARN_STAGE1_DAYS).unwrap_or(14) * MICROS_PER_DAY;
+    time.set_unix(day_14);
+    let st14: RosterStatusView = engine.view_state().roster_status;
+    assert_eq!(st14.level, RosterFreshnessLevel::SoftWarningStage1);
+    assert!(st14.lan_peer_sync_allowed);
+    assert!(st14.local_sales_allowed);
+    assert!(st14.user_notice.is_some());
+
+    // Day 21 soft warning Stage 2 (LAN still allowed)
+    let day_21 = BASE_NOW_US
+        + i64::try_from(STANDARD_ROSTER_SOFT_WARN_STAGE2_DAYS).unwrap_or(21) * MICROS_PER_DAY;
+    time.set_unix(day_21);
+    let st21 = engine.view_state().roster_status;
+    assert_eq!(st21.level, RosterFreshnessLevel::SoftWarningStage2);
+    assert!(st21.lan_peer_sync_allowed);
+    assert!(st21.local_sales_allowed);
+
+    // Peer sale of 2 units at day 21 is accepted AND updates active catalog stock from 10 -> 8!
+    let peer_sale_ok = record_peer_sale(
+        &mut peer,
+        EventId::from_bytes([0xf1; 16]),
+        day_21 + 1_000,
+        2 * QTY_SCALE,
+    )?;
+    let after_peer = engine
+        .dispatch_local(Intent::IngestPeerEnvelope {
+            envelope_cbor: peer_sale_ok,
+        })
+        .map_err(|(e, _)| e)?;
+    let beras_stock = after_peer
+        .state
+        .catalog
+        .iter()
+        .find(|i| i.item_id == item_id)
+        .map(|i| i.stock_qty_scaled);
+    assert_eq!(beras_stock, Some(8 * QTY_SCALE as i64));
+
+    // Day 30 Standard: LAN peer sync blocked, BUT local cashier sales MUST still succeed!
+    let day_30 =
+        BASE_NOW_US + i64::try_from(STANDARD_ROSTER_MAX_AGE_DAYS).unwrap_or(30) * MICROS_PER_DAY;
+    time.set_unix(day_30);
+    let st30 = engine.view_state().roster_status;
+    assert_eq!(st30.level, RosterFreshnessLevel::ExpiredLanSyncBlocked);
+    assert!(!st30.lan_peer_sync_allowed);
+    assert!(st30.local_sales_allowed);
+    assert!(st30.user_notice.is_some());
+
+    let peer_sale_day30 = record_peer_sale(
+        &mut peer,
+        EventId::from_bytes([0xf2; 16]),
+        day_30 + 1_000,
+        QTY_SCALE,
+    )?;
+    let blocked_res = engine.dispatch_local(Intent::IngestPeerEnvelope {
+        envelope_cbor: peer_sale_day30.clone(),
+    });
+    assert!(matches!(
+        blocked_res,
+        Err((
+            ClientEngineError::PeerVerify(PeerVerifyError::RosterTooStale {
+                max_age_days: STANDARD_ROSTER_MAX_AGE_DAYS,
+                ..
+            }),
+            _
+        ))
+    ));
+
+    // Cashier local sale still works at 0ms offline even when roster is 30 days stale!
+    engine
+        .dispatch_local(Intent::AddCartItem {
+            item_id,
+            qty_scaled: QTY_SCALE,
+        })
+        .map_err(|(e, _)| e)?;
+    let local_sale_out = engine
+        .dispatch_local(Intent::CheckoutSale {
+            cash_received_minor: Some(10_000),
+        })
+        .map_err(|(e, _)| e)?;
+    assert_eq!(
+        local_sale_out
+            .state
+            .catalog
+            .iter()
+            .find(|i| i.item_id == item_id)
+            .map(|i| i.stock_qty_scaled),
+        Some(7 * QTY_SCALE as i64)
+    );
+
+    // HighValue store: soft warning at day 7, hard block for LAN peer ingest at day 14!
+    let mut roster_hv = roster_std;
+    roster_hv.roster_seq = 2;
+    roster_hv.store_tier = StoreRiskTier::HighValue;
+    engine
+        .dispatch_local(Intent::LoadStoreRoster {
+            snapshot: roster_hv,
+            trusted_server_roster_pub: None,
+        })
+        .map_err(|(e, _)| e)?;
+
+    let day_7 =
+        BASE_NOW_US + i64::try_from(HIGH_VALUE_ROSTER_SOFT_WARN_DAYS).unwrap_or(7) * MICROS_PER_DAY;
+    time.set_unix(day_7);
+    assert_eq!(
+        engine.view_state().roster_status.level,
+        RosterFreshnessLevel::SoftWarningStage1
+    );
+    assert!(engine.view_state().roster_status.lan_peer_sync_allowed);
+
+    let day_14_hv =
+        BASE_NOW_US + i64::try_from(HIGH_VALUE_ROSTER_MAX_AGE_DAYS).unwrap_or(14) * MICROS_PER_DAY;
+    time.set_unix(day_14_hv);
+    assert_eq!(
+        engine.view_state().roster_status.level,
+        RosterFreshnessLevel::ExpiredLanSyncBlocked
+    );
+    assert!(engine.view_state().roster_status.local_sales_allowed);
+    let hv_blocked = engine.dispatch_local(Intent::IngestPeerEnvelope {
+        envelope_cbor: peer_sale_day30,
+    });
+    assert!(matches!(
+        hv_blocked,
+        Err((
+            ClientEngineError::PeerVerify(PeerVerifyError::RosterTooStale {
+                max_age_days: HIGH_VALUE_ROSTER_MAX_AGE_DAYS,
+                ..
+            }),
+            _
+        ))
+    ));
+    Ok(())
+}

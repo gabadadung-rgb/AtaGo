@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use atago_core::admit_profile::AdmitProfile;
 use atago_core::catalog_lww::{
     parse_catalog_item_upsert_payload, parse_catalog_price_update_payload,
     EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE, KEY_IS_ACTIVE, KEY_ITEM_ID,
@@ -46,6 +47,11 @@ use zeroize::Zeroizing;
 
 use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS};
 use crate::error::ClientEngineError;
+use crate::peer_ingest::PeerClockInputs;
+use crate::peer_roster::{evaluate_roster_freshness, StoreRosterSnapshot};
+use crate::peer_verify::{
+    pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
+};
 use crate::receipt::{
     build_receipt_view, BuildReceiptInput, ReceiptKind, ReceiptLineView, ReceiptViewState,
 };
@@ -357,6 +363,13 @@ where
             } => self.handle_resign_recovery(original_event_id, approver),
             Intent::AbandonRecoveryEvent { original_event_id } => {
                 self.handle_abandon_recovery(original_event_id)
+            }
+            Intent::LoadStoreRoster {
+                snapshot,
+                trusted_server_roster_pub,
+            } => self.handle_load_store_roster(snapshot, trusted_server_roster_pub),
+            Intent::IngestPeerEnvelope { envelope_cbor } => {
+                self.handle_ingest_peer_envelope(envelope_cbor)
             }
             Intent::SyncNow => Err(ClientEngineError::InvalidConfig(
                 "SyncNow dijalankan lewat worker asinkron".to_owned(),
@@ -1010,6 +1023,57 @@ where
         self.touch_unlocked(now)
     }
 
+    fn handle_load_store_roster(
+        &mut self,
+        snapshot: StoreRosterSnapshot,
+        trusted_server_roster_pub: Option<[u8; 32]>,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        if snapshot.tenant_id != self.config.tenant_id {
+            return Err(ClientEngineError::PeerVerify(
+                PeerVerifyError::TenantMismatch,
+            ));
+        }
+        let received_at_us = self.time_source.now_unix_micros();
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.save_store_roster(
+            &snapshot,
+            received_at_us,
+            trusted_server_roster_pub.as_ref(),
+        )?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_ingest_peer_envelope(
+        &mut self,
+        envelope_cbor: Vec<u8>,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let clock = PeerClockInputs::sample(&self.time_source, None);
+        let registry = pos_type_registry()?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let outcome = verify_and_ingest_peer_event(
+            guard,
+            &self.config.tenant_id,
+            &envelope_cbor,
+            clock.physical_now_us,
+            clock,
+            &registry,
+            AdmitProfile::Production,
+        )
+        .map_err(ClientEngineError::PeerVerify)?;
+        if matches!(
+            outcome,
+            VerifiedPeerIngestOutcome::Inserted
+                | VerifiedPeerIngestOutcome::InsertedWithClockWarning
+        ) {
+            self.rebuild_active_projection(now)?;
+        }
+        self.touch_unlocked(now)
+    }
+
     fn require_unlocked_guard(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
         if self.vault.is_wipe_required() {
             self.clear_ram_session(SessionLockReason::PinWipe);
@@ -1303,6 +1367,7 @@ where
                 .flatten(),
             outbox,
             last_sync_error: self.last_sync_error.clone(),
+            roster_status: self.build_roster_status_view(vault_status),
         }
     }
 
@@ -1317,6 +1382,22 @@ where
                 _ => VaultUiStatus::Locked,
             }
         }
+    }
+
+    fn build_roster_status_view(
+        &self,
+        vault_status: VaultUiStatus,
+    ) -> crate::peer_roster::RosterStatusView {
+        let now_us = self.time_source.now_unix_micros();
+        if vault_status != VaultUiStatus::Unlocked {
+            return evaluate_roster_freshness(None, now_us);
+        }
+        let stored = self
+            .guard
+            .as_ref()
+            .and_then(|g| g.load_store_roster(&self.config.tenant_id).ok())
+            .flatten();
+        evaluate_roster_freshness(stored.as_ref(), now_us)
     }
 
     fn build_catalog_views(&self) -> Vec<CatalogItemView> {

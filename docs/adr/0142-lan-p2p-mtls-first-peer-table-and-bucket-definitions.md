@@ -24,6 +24,12 @@ Fase 12A membuat perangkat toko saling menyinkronkan data lewat LAN saat interne
    - `event_sig_digest`: `BLAKE3-256` atas gabungan berurutan `sig_ed25519 (64) || sig_mldsa65 (3309) || sig_actor_ed25519 (64)`.
    - Hash bucket: `BLAKE3("ATAGO_LAN_BUCKET_V1:" || bucket_id || pasangan (event_id, event_sig_digest) terurut menurut event_id)`.
    - Hash ini tidak menggantikan verifikasi tanda tangan penuh saat data dipindahkan.
+7. **Batas jendela dan katup pembangun hash bucket** (konstanta di `atago-client-engine/src/lan_bucket_build.rs`):
+   - Lebar jendela maksimal: `MAX_OFFLINE_NORMAL_AGE_MICROS / LAN_BUCKET_SPAN_MICROS + 1 = 169` bucket. Event yang lebih tua dari jendela offline maksimal (7 hari) ditolak server, sehingga bucket di luar jendela itu tidak perlu dibandingkan. Tambahan satu bucket menutup jendela yang tidak jatuh tepat pada batas jam.
+   - Katup per bucket: `LAN_PEAK_EVENTS_PER_HOUR (500) x LAN_BUCKET_SAFETY_FACTOR (20) = 10_000` event per jam. Angka 500 adalah perkiraan puncak dari pemilik proyek, bukan turunan SAD. Faktor 20 menyerap event selain penjualan dan beberapa kasir sekaligus. Katup tidak berperan pada kebenaran data; bila terlampaui, hasilnya galat yang jelas dan data tidak dipotong diam-diam.
+   - Pembaca database tidak membawa angka batas. Pemanggil wajib memakai `build_lan_buckets`, yang menegakkan kedua batas, dan tidak memanggil pembaca baris langsung dari jalur jaringan.
+   - Hanya event lokal berstatus `Pending`, `Sent`, atau `Acked` yang ikut hash. `Rejected`, `Superseded`, dan `NeedsRecovery` tidak ikut. Seluruh baris `peer_replicated_events` ikut, termasuk yang bertanda `clock_warning`.
+   - Waktu kolom dan `event_id` setiap baris harus sama dengan isi amplopnya. Bila berbeda, perhitungan gagal tertutup.
 
 ## 3. Alternatif yang Ditolak
 
@@ -41,9 +47,11 @@ Fase 12A membuat perangkat toko saling menyinkronkan data lewat LAN saat interne
 
 - **Distribusi daftar perangkat toko:** cara daftar perangkat (termasuk status pencabutan) sampai ke tiap kasir dan dijaga tetap segar belum didefinisikan di SAD maupun RFC. Harus diputuskan sebelum jalur mTLS selesai di Tahap B.
 - Nama antarmuka transpor dan batas ukuran pesan LAN ditetapkan di Tahap B.
+- **`event_id` kembar lintas tabel:** pembangun hash bucket hanya mendeteksi duplikat di dalam satu bucket. Belum diperiksa apakah penyimpanan rekan menolak `event_id` yang sudah ada di `local_events` bila waktunya berbeda. Diperiksa di Tahap B3.
 
 ## 6. Bukti & Batas Bukti
 
 - Dasar keputusan adalah pembacaan SAD v0.4.7, RFC LAN P2P, `ROADMAP.md`, `CLAUDE.md`, serta pemeriksaan kode di `atago-client-engine`, `atago-vault-sql`, dan daftar dependensi pada commit `7eba88c`.
-- ADR ini belum memuat bukti implementasi. Bukti akan ditambahkan pada tahap yang menyelesaikan masing-masing butir.
+- Bukti implementasi ditambahkan per tahap. Yang sudah ada: Tahap B1 (butir 4, 5, 6, dan 7) pada commit `4683ff6`, `b541dd5`, `8b5350b`, `7a72b5c`, `acf47bd`, dan `8517f7c`; tiap commit lulus 13 gerbang `scripts/gates.sh`. Tes baru: `peer_ingest` (16 lulus), `lan_bucket_rows` (11 lulus), dan `lan_bucket_build` (20 lulus).
+- Batas bukti B1: belum ada pemeriksaan tanda tangan, rantai, dan status perangkat (Tahap B3), belum ada jaringan (Tahap B4), dan angka 500 transaksi per jam belum divalidasi di toko nyata.
 - Direktori `ai-assets/` tetap di luar commit dan tidak di-*push*.

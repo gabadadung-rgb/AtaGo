@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>AtaGO Kasir</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>AtaGO menggunakan Face ID untuk membuka sesi kasir setelah aktivasi PIN.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>AtaGO menggunakan Bluetooth untuk terhubung ke printer struk thermal dan pemindai kode batang.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AtaGO menggunakan jaringan lokal hanya untuk mencetak struk ke printer thermal kasir.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>AtaGO menggunakan kamera untuk memindai kode batang barang.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <false/>
+    </dict>
+</dict>
+</plist>

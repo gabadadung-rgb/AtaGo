@@ -211,3 +211,44 @@ pub enum FfiEngineEvent {
 pub fn wrap_zeroizing_pin(raw_pin: Vec<u8>) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(raw_pin)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiVaultPlatform {
+    Android,
+    Ios,
+    Windows,
+    Linux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDevicePasscodeStatus {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiVaultTierPolicy {
+    Standard,
+    HighValue,
+}
+
+/// Hardware security posture reported by iOS (`Secure Enclave` + OS passcode).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiIosSecurityReport {
+    pub protection_level: FfiProtectionLevel,
+    pub passcode_status: FfiDevicePasscodeStatus,
+    pub secure_enclave_supported: bool,
+    pub biometry_enrolled: bool,
+}
+
+/// Fail-closed initialization parameters for iOS clients (`SAD §2.1, §6.1`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiIosEngineConfig {
+    pub store_name: String,
+    pub device_id_hex: String,
+    pub tier_policy: FfiVaultTierPolicy,
+    pub server_base_url: String,
+    pub spki_pins_sha256: Vec<String>,
+    pub security_report: FfiIosSecurityReport,
+}

@@ -121,6 +121,9 @@ Seluruh rincian bukti historis berikut dipertahankan sebagai acuan audit (detail
   - `scripts/gates.sh`: lulus (`OK gates`), seluruh gerbang (`fmt`, `secrets`, `produksi`, `clippy`, `test`, `test workspace`, `core no getrandom`, `uji core no getrandom`, `uji check_secrets`, `uji gates`, `uji gates strict`, `uji check_deny`, `deny`) berstatus `LULUS`.
   - `scripts/test_check_deny.sh`: lulus (`68 lolos, 0 gagal` -> `OK test_check_deny`).
   - Uji *smoke* binari `target/debug/atago-agent` dengan direktori sementara di `/tmp` dan `ATAGO_AGENT_PORT=0`: mencetak `ATAGO_AGENT_LISTEN=https://127.0.0.1:35189` serta `ATAGO_AGENT_PAIRING_TOKEN` dan berhenti bersih saat menerima sinyal `INT`.
+- **Penambahan Handler Sinyal `SIGTERM` & Uji Smoke Lanjutan (`3d9f1bb`, `+24` / `-3` baris pada `crates/atago-agent/src/main.rs`):**
+  - `wait_for_shutdown_signal()` ditambahkan pada `crates/atago-agent/src/main.rs` untuk menunggu `Ctrl-C` (`SIGINT`) maupun `SIGTERM` (`#[cfg(unix)]`) dengan `tokio::select!` sebelum `server.shutdown().await`.
+  - Uji *smoke* loopback dengan direktori sementara di `/tmp` (`ATAGO_AGENT_PORT=0`) memverifikasi `ATAGO_AGENT_LISTEN=https://127.0.0.1:35587`, penolakan akses tanpa otorisasi (`CURL_HTTP_STATUS=403`), penghentian proses (`SIGTERM_EXIT_CODE=143`), serta kelulusan `cargo test -p atago-agent --locked` (`3/3` skenario di `tests/agent_security_and_pos_e2e.rs`).
 - **Batas Bukti & Kebijakan Git:**
   - Pengujian ini berjalan di lingkungan Linux; verifikasi runtime aktual pada *hardware* Windows CNG/TPM maupun perangkat periferal fisik (printer ESC/POS / *scanner*) belum menjadi bagian dari bukti sesi ini.
   - Direktori `ai-assets/` dikelompokkan terpisah di luar *commit* dan tidak di-*push* ke *remote*.

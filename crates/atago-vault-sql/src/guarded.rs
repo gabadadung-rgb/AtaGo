@@ -331,6 +331,9 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         input: &PeerEventInput<'_>,
     ) -> Result<PeerEventStoreOutcome, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        if input.device_id == self.device_id {
+            return Ok(PeerEventStoreOutcome::OwnDeviceEvent);
+        }
         store_peer_event(db, input)
     }
 
@@ -342,6 +345,9 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         effect: PeerClockEffect,
     ) -> Result<PeerEventStoreOutcome, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        if input.device_id == self.device_id {
+            return Ok(PeerEventStoreOutcome::OwnDeviceEvent);
+        }
         store_peer_event_with_clock(db, input, effect)
     }
 

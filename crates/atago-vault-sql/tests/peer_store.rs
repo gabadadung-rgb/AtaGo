@@ -27,6 +27,7 @@ use atago_core::vault_policy::{
 };
 use atago_vault_sql::guarded::GuardedDb;
 use atago_vault_sql::peer_store::{PeerClockEffect, PeerEventInput, PeerEventStoreOutcome};
+use atago_vault_sql::{inspect_execute_sql, inspect_query_text};
 use atago_vault_store::io::StdIo;
 use atago_vault_store::provision::provision_vault_with_options;
 use atago_vault_store::state_store::FilePinStateStore;
@@ -168,21 +169,6 @@ fn new_event_is_inserted_then_duplicate_is_already_present(
     assert_eq!(
         guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?,
         PeerEventStoreOutcome::AlreadyPresent
-    );
-    Ok(())
-}
-
-#[test]
-fn same_event_id_from_other_device_is_new() -> Result<(), Box<dyn std::error::Error>> {
-    open_guard!(_dir, vault, guard);
-    let env = [0xa0u8];
-    assert_eq!(
-        guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?,
-        PeerEventStoreOutcome::Inserted
-    );
-    assert_eq!(
-        guard.store_peer_event(&input(0x52, 0x61, OCC, RCV, &env))?,
-        PeerEventStoreOutcome::Inserted
     );
     Ok(())
 }
@@ -347,5 +333,97 @@ fn locked_vault_is_refused_with_clock_effect() -> Result<(), Box<dyn std::error:
         ),
         Err(DomainError::VaultLocked)
     );
+    Ok(())
+}
+
+fn peer_row_count(dir: &TempDirGuard) -> Result<String, Box<dyn std::error::Error>> {
+    let dek = [0x44u8; VAULT_DEK_LEN];
+    let got = inspect_query_text(
+        &dir.0.join("local.sqlite"),
+        &dek,
+        "SELECT CAST(count(*) AS TEXT) FROM peer_replicated_events",
+    )?;
+    Ok(got.unwrap_or_default())
+}
+
+fn insert_local_event(
+    dir: &TempDirGuard,
+    event_byte: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dek = [0x44u8; VAULT_DEK_LEN];
+    let hex = format!("{event_byte:02x}").repeat(16);
+    let sql = format!(
+        "INSERT INTO local_events(event_id, cbor, created_at) VALUES (x'{hex}', x'a0', 1);"
+    );
+    inspect_execute_sql(&dir.0.join("local.sqlite"), &dek, &sql)?;
+    Ok(())
+}
+
+#[test]
+fn own_device_event_is_refused_and_not_stored() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    assert_eq!(
+        guard.store_peer_event(&input(0x11, 0x61, OCC, RCV, &env))?,
+        PeerEventStoreOutcome::OwnDeviceEvent
+    );
+    assert_eq!(
+        guard.store_peer_event_with_clock(
+            &input(0x11, 0x62, OCC, RCV, &env),
+            PeerClockEffect::AdvanceToEventTime
+        )?,
+        PeerEventStoreOutcome::OwnDeviceEvent
+    );
+    assert_eq!(peer_row_count(&_dir)?, "0");
+    Ok(())
+}
+
+#[test]
+fn event_id_used_by_local_event_is_a_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    insert_local_event(&_dir, 0x61)?;
+    let env = [0xa0u8];
+    assert_eq!(
+        guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?,
+        PeerEventStoreOutcome::ConflictingEventId
+    );
+    assert_eq!(peer_row_count(&_dir)?, "0");
+    Ok(())
+}
+
+#[test]
+fn event_id_from_other_peer_device_is_a_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    assert_eq!(
+        guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?,
+        PeerEventStoreOutcome::Inserted
+    );
+    assert_eq!(
+        guard.store_peer_event(&input(0x52, 0x61, OCC, RCV, &env))?,
+        PeerEventStoreOutcome::ConflictingEventId
+    );
+    assert_eq!(
+        guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?,
+        PeerEventStoreOutcome::AlreadyPresent
+    );
+    assert_eq!(peer_row_count(&_dir)?, "1");
+    Ok(())
+}
+
+#[test]
+fn conflict_never_advances_the_clock() -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, vault, guard);
+    let env = [0xa0u8];
+    guard.store_peer_event(&input(0x51, 0x61, OCC, RCV, &env))?;
+    let before = guard.last_local_occurred_at()?;
+    assert_eq!(
+        guard.store_peer_event_with_clock(
+            &input(0x52, 0x61, OCC + 5_000, RCV, &env),
+            PeerClockEffect::AdvanceToEventTime
+        )?,
+        PeerEventStoreOutcome::ConflictingEventId
+    );
+    assert_eq!(guard.last_local_occurred_at()?, before);
     Ok(())
 }

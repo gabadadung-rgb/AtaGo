@@ -59,3 +59,38 @@ pub const CREATE_CATALOG_CACHE: &str = "
         is_active           INTEGER NOT NULL DEFAULT 1
     );
 ";
+
+/// Verified peer events replicated over LAN P2P (ADR-0142 decision 4). Never mixed into
+/// `local_events` and never part of this device's own `device_prev_hash` chain.
+pub const CREATE_PEER_EVENTS: &str = "
+    CREATE TABLE IF NOT EXISTS peer_replicated_events (
+        device_id     BLOB NOT NULL CHECK (length(device_id) = 16),
+        event_id      BLOB NOT NULL CHECK (length(event_id) = 16),
+        occurred_at   INTEGER NOT NULL CHECK (occurred_at >= 0),
+        envelope_cbor BLOB NOT NULL CHECK (length(envelope_cbor) > 0),
+        received_at   INTEGER NOT NULL CHECK (received_at >= 0),
+        clock_warning INTEGER NOT NULL DEFAULT 0 CHECK (clock_warning IN (0, 1)),
+        PRIMARY KEY (device_id, event_id)
+    );
+";
+
+pub const INDEX_PEER_EVENTS_OCCURRED_AT: &str = "
+    CREATE INDEX IF NOT EXISTS idx_peer_replicated_events_occurred_at
+    ON peer_replicated_events(occurred_at);
+";
+
+pub const TRIGGER_PEER_NO_UPDATE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_peer_event_update
+    BEFORE UPDATE ON peer_replicated_events
+    BEGIN
+        SELECT RAISE(ABORT, 'peer_replicated_events is append-only');
+    END;
+";
+
+pub const TRIGGER_PEER_NO_DELETE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_peer_event_delete
+    BEFORE DELETE ON peer_replicated_events
+    BEGIN
+        SELECT RAISE(ABORT, 'peer_replicated_events is append-only');
+    END;
+";

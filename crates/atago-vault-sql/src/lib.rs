@@ -122,8 +122,12 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_OUTBOX,
         schema::CREATE_CACHE,
         schema::CREATE_CATALOG_CACHE,
+        schema::CREATE_PEER_EVENTS,
+        schema::INDEX_PEER_EVENTS_OCCURRED_AT,
         schema::TRIGGER_NO_UPDATE,
         schema::TRIGGER_NO_DELETE,
+        schema::TRIGGER_PEER_NO_UPDATE,
+        schema::TRIGGER_PEER_NO_DELETE,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

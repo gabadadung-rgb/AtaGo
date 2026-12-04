@@ -109,4 +109,20 @@ Seluruh rincian bukti historis berikut dipertahankan sebagai acuan audit (detail
 
 ---
 
+---
+
+## Catatan Bukti Implementasi `ADR-0139` (Commit `8614444` — `atago-agent` & Windows CNG)
+
+- **Ruang Lingkup Terimplementasi (`8614444`, 19 berkas berubah, `5592` baris ditambah, `4` dihapus):**
+  - Crate `atago-agent` (`config.rs`, `tls_loopback.rs`, `static_ui.rs`, `pin_dialog.rs`, `peripheral_hal.rs`, `ipc_router.rs`, `lib.rs`, `main.rs`, serta `tests/agent_security_and_pos_e2e.rs`).
+  - Crate FFI `atago-win-cng-sys` serta adapter `windows_cng.rs` dan `tests/windows_cng_tests.rs` pada `atago-vault-platform`.
+  - Pendaftaran `atago-agent` dan `atago-win-cng-sys` pada `LOCAL_UNLICENSED` di `scripts/check_deny.sh`.
+- **Bukti Verifikasi Terukur:**
+  - `scripts/gates.sh`: lulus (`OK gates`), seluruh gerbang (`fmt`, `secrets`, `produksi`, `clippy`, `test`, `test workspace`, `core no getrandom`, `uji core no getrandom`, `uji check_secrets`, `uji gates`, `uji gates strict`, `uji check_deny`, `deny`) berstatus `LULUS`.
+  - `scripts/test_check_deny.sh`: lulus (`68 lolos, 0 gagal` -> `OK test_check_deny`).
+  - Uji *smoke* binari `target/debug/atago-agent` dengan direktori sementara di `/tmp` dan `ATAGO_AGENT_PORT=0`: mencetak `ATAGO_AGENT_LISTEN=https://127.0.0.1:35189` serta `ATAGO_AGENT_PAIRING_TOKEN` dan berhenti bersih saat menerima sinyal `INT`.
+- **Batas Bukti & Kebijakan Git:**
+  - Pengujian ini berjalan di lingkungan Linux; verifikasi runtime aktual pada *hardware* Windows CNG/TPM maupun perangkat periferal fisik (printer ESC/POS / *scanner*) belum menjadi bagian dari bukti sesi ini.
+  - Direktori `ai-assets/` dikelompokkan terpisah di luar *commit* dan tidak di-*push* ke *remote*.
+
 > **Langkah Aktif Berikutnya:** **Fase 11A (`ADR-0138`)** telah **Selesai**. Lanjutkan ke **Fase 11B (`ADR-0139`)**: **Desktop & Web Lokal (`Windows`/`Linux` Rust Native UI dan/atau `Web UI + atago-agent`)** — `Windows CNG/TPM`, `Linux TPM 2.0`, *Local Root CA*/PNA *loopback*, dialog PIN OS/Rust, & HAL USB/Serial/LAN. Selanjutnya menyusul **Fase 11 (`11C`–`11D`)**, **Fase 12 (`12A`–`12B`)**, dan **Fase 13 (`13A`–`13C` `atago-neuro v0`, `docs/rfc/atago-neuro-v0.md`)**. Nomor ADR bebas berikutnya adalah **`0139`**.

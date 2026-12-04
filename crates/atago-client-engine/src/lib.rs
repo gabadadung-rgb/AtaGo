@@ -19,6 +19,7 @@
 pub mod constants;
 pub mod engine_core;
 pub mod error;
+pub mod peer_hlc;
 pub mod receipt;
 pub mod spki_tls;
 pub mod types;
@@ -31,6 +32,10 @@ pub use crate::constants::{
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
+pub use crate::peer_hlc::{
+    evaluate_peer_occurred_at, PeerHlcDecision, PeerHlcError, LAN_PEER_DRIFT_BOUND_MICROS,
+    PEER_CLOCK_AHEAD_WARNING_MESSAGE,
+};
 pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
 pub use crate::types::{

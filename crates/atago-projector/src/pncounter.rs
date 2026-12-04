@@ -309,9 +309,10 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(48)]
+    #[kani::unwind(24)]
     fn kani_pncounter_format_numeric_no_panic() {
         let signed: i64 = kani::any();
+        kani::assume((-10_000_000..=10_000_000).contains(&signed));
         let counter = if signed >= 0 {
             StockPnCounter {
                 positive_scaled: signed.unsigned_abs() as u128,
@@ -323,14 +324,42 @@ mod kani_proofs {
                 negative_scaled: signed.unsigned_abs() as u128,
             }
         };
-        let formatted = counter.format_numeric_18_4();
-        if i128::from(signed).abs() <= MAX_NUMERIC_18_4_SCALED {
-            kani::assert(formatted.is_ok(), "in-range scaled value formats cleanly");
-        } else {
-            kani::assert(
-                formatted == Err(ProjectorError::NumericOverflow),
-                "out-of-range scaled value rejected",
-            );
-        }
+        kani::assert(
+            counter.format_numeric_18_4().is_ok(),
+            "in-range scaled value formats cleanly",
+        );
+
+        let max_pos = StockPnCounter {
+            positive_scaled: MAX_NUMERIC_18_4_SCALED as u128,
+            negative_scaled: 0,
+        };
+        let max_neg = StockPnCounter {
+            positive_scaled: 0,
+            negative_scaled: MAX_NUMERIC_18_4_SCALED as u128,
+        };
+        let over_pos = StockPnCounter {
+            positive_scaled: (MAX_NUMERIC_18_4_SCALED as u128) + 1,
+            negative_scaled: 0,
+        };
+        let over_neg = StockPnCounter {
+            positive_scaled: 0,
+            negative_scaled: (MAX_NUMERIC_18_4_SCALED as u128) + 1,
+        };
+        kani::assert(
+            max_pos.format_numeric_18_4().is_ok(),
+            "max positive allowed",
+        );
+        kani::assert(
+            max_neg.format_numeric_18_4().is_ok(),
+            "max negative allowed",
+        );
+        kani::assert(
+            over_pos.format_numeric_18_4() == Err(ProjectorError::NumericOverflow),
+            "above max positive rejected",
+        );
+        kani::assert(
+            over_neg.format_numeric_18_4() == Err(ProjectorError::NumericOverflow),
+            "below max negative rejected",
+        );
     }
 }

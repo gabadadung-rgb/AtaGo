@@ -11,6 +11,8 @@
 # Known limits (ADR-0046): only CI (SAD step 7) can enforce it. Needs network for the advisory database.
 set -euo pipefail
 export LC_ALL=C
+export NO_COLOR=1
+export CARGO_TERM_COLOR=never
 
 readonly REQUIRED_DENY_VERSION="0.21.0"
 readonly DENY_CONFIG="deny.toml"

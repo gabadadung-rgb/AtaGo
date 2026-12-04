@@ -12,6 +12,7 @@
 )]
 
 pub mod guarded;
+pub mod peer_store;
 pub mod projection;
 pub mod record;
 pub mod recovery;

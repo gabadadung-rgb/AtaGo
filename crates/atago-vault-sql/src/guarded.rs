@@ -20,6 +20,7 @@ use atago_core::signer::{
 use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
+use crate::peer_store::{store_peer_event, PeerEventInput, PeerEventStoreOutcome};
 use crate::projection::{
     list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
     rebuild_catalog_projection_cache_from_epoch, rebuild_catalog_projection_cache_from_epoch_lww,
@@ -319,6 +320,15 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     ) -> Result<Option<Vec<u8>>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         read_local_event_cbor(db, event_id)
+    }
+
+    /// Stores one verified LAN peer event. Answers `Inserted` or `AlreadyPresent`.
+    pub fn store_peer_event(
+        &self,
+        input: &PeerEventInput<'_>,
+    ) -> Result<PeerEventStoreOutcome, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        store_peer_event(db, input)
     }
 
     /// Lists all `sync_outbox` rows ordered by append sequence.

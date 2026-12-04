@@ -125,6 +125,7 @@ jobs:
   b-formal-kani:
     name: "[B] Formal Kani Bounded Proofs"
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: p1-core-and-fuzz
     steps:
       - uses: actions/checkout@v4

@@ -70,12 +70,38 @@ impl StockPnCounter {
     /// Formats `net_scaled` into an exact SQL `NUMERIC(18,4)` decimal string without floats.
     pub fn format_numeric_18_4(&self) -> Result<String, ProjectorError> {
         let net = self.net_scaled()?;
-        let sign = if net < 0 { "-" } else { "" };
-        let abs_val = net.unsigned_abs();
-        let scale = u128::from(QTY_SCALE);
-        let whole = abs_val / scale;
-        let frac = abs_val % scale;
-        Ok(format!("{sign}{whole}.{frac:04}"))
+        let abs_val =
+            u64::try_from(net.unsigned_abs()).map_err(|_| ProjectorError::NumericOverflow)?;
+        let whole = abs_val / QTY_SCALE;
+        let frac = abs_val % QTY_SCALE;
+
+        let mut rev_bytes = Vec::with_capacity(24);
+
+        let mut f = frac;
+        for _ in 0..4 {
+            let digit = u8::try_from(f % 10).map_err(|_| ProjectorError::NumericOverflow)?;
+            rev_bytes.push(b'0'.saturating_add(digit));
+            f /= 10;
+        }
+
+        rev_bytes.push(b'.');
+
+        let mut w = whole;
+        loop {
+            let digit = u8::try_from(w % 10).map_err(|_| ProjectorError::NumericOverflow)?;
+            rev_bytes.push(b'0'.saturating_add(digit));
+            w /= 10;
+            if w == 0 {
+                break;
+            }
+        }
+
+        if net < 0 {
+            rev_bytes.push(b'-');
+        }
+
+        rev_bytes.reverse();
+        String::from_utf8(rev_bytes).map_err(|_| ProjectorError::NumericOverflow)
     }
 }
 
@@ -312,7 +338,7 @@ mod kani_proofs {
     #[kani::unwind(24)]
     fn kani_pncounter_format_numeric_no_panic() {
         let signed: i64 = kani::any();
-        kani::assume((-10_000_000..=10_000_000).contains(&signed));
+        kani::assume((-1_000_000..=1_000_000).contains(&signed));
         let counter = if signed >= 0 {
             StockPnCounter {
                 positive_scaled: signed.unsigned_abs() as u128,

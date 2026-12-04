@@ -22,6 +22,7 @@ pub mod error;
 pub mod lan_bucket;
 pub mod peer_envelope;
 pub mod peer_hlc;
+pub mod peer_ingest;
 pub mod receipt;
 pub mod spki_tls;
 pub mod types;
@@ -42,6 +43,10 @@ pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvel
 pub use crate::peer_hlc::{
     evaluate_peer_occurred_at, PeerHlcDecision, PeerHlcError, LAN_PEER_DRIFT_BOUND_MICROS,
     PEER_CLOCK_AHEAD_WARNING_MESSAGE,
+};
+pub use crate::peer_ingest::{
+    ingest_peer_event, plan_peer_ingest, PeerClockInputs, PeerIngestError, PeerIngestOutcome,
+    PeerIngestPlan,
 };
 pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};

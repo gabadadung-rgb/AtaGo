@@ -70,14 +70,15 @@ pub fn verify_capability_cert_readonly(
     expected_tenant_id: &[u8; UUID_LEN],
     required_action: &str,
     at_occurred_us: i64,
+    is_revoked: bool,
 ) -> Result<WasmVerifyReport, WebErrorCode> {
-    if cert_cbor.is_empty() || cert_cbor.len() > MAX_CAPABILITY_CERT_BYTES {
+    if is_revoked || cert_cbor.is_empty() || cert_cbor.len() > MAX_CAPABILITY_CERT_BYTES {
         return Err(WebErrorCode::InvalidCapabilityCert);
     }
     let input = CertificateInput {
         bytes: cert_cbor,
         owner_sig: owner_sig_ed25519,
-        revoked: false,
+        revoked: is_revoked,
     };
     check_certificate(
         input,
@@ -90,6 +91,32 @@ pub fn verify_capability_cert_readonly(
     .map_err(|_| WebErrorCode::InvalidCapabilityCert)?;
 
     parse_cert_report(cert_cbor)
+}
+
+/// Verifies a capability certificate against a server-supplied list of revoked certificate
+/// BLAKE3 digests (`32` bytes each) before checking signature and validity window.
+pub fn verify_capability_cert_with_revoked_digests_readonly(
+    cert_cbor: &[u8],
+    owner_sig_ed25519: &[u8; ED25519_SIG_LEN],
+    owner_pub_ed25519: &[u8; ED25519_PUBKEY_LEN],
+    expected_tenant_id: &[u8; UUID_LEN],
+    required_action: &str,
+    at_occurred_us: i64,
+    revoked_cert_blake3_digests: &[[u8; HASH_LEN]],
+) -> Result<WasmVerifyReport, WebErrorCode> {
+    let cert_digest = *compute_event_hash(cert_cbor).as_bytes();
+    let is_revoked = revoked_cert_blake3_digests
+        .iter()
+        .any(|revoked| revoked == &cert_digest);
+    verify_capability_cert_readonly(
+        cert_cbor,
+        owner_sig_ed25519,
+        owner_pub_ed25519,
+        expected_tenant_id,
+        required_action,
+        at_occurred_us,
+        is_revoked,
+    )
 }
 
 fn extract_cert_actor_id(cert_cbor: &[u8]) -> Result<[u8; UUID_LEN], WebErrorCode> {

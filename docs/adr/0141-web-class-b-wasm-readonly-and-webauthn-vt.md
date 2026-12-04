@@ -13,7 +13,7 @@ Fase 11D melengkapi rangkaian klien multiplatform (`ADR-0122`) dengan antarmuka 
    - Autentikasi sesi menggunakan cookie `HttpOnly; Secure; SameSite=Strict` (`credentials: "include"`), sedangkan seluruh penandatanganan *event* kasir dilakukan secara daring di **server KMS** setelah memverifikasi asersi perangkat keras FIDO2/WebAuthn (`POST /v1/b/vt/events`, `ADR-0129`).
 
 2. **Crate `crates/atago-wasm` (*Read-Only* Non-Rahasia):**
-   - Menyediakan verifikasi sertifikat kapabilitas *read-only* (`verify_capability_cert_readonly`), validasi kunci publik Ed25519 (`RFC 8032`), perhitungan deterministik `BLAKE3` (`compute_device_head_readonly`, `compute_chain_hash_readonly`), proyektor struk bilangan bulat (`build_receipt_preview_readonly` dengan skala `QTY_SCALE = 10_000`, nol *floating-point*), pembangun payload POS M-1 (`encode_vt_sale_payload_readonly`, `encode_vt_sale_reversal_payload_readonly`), serta codec CBOR deterministik Jalur B (`lane_b_codec`).
+   - Menyediakan verifikasi sertifikat kapabilitas *read-only* (`verify_capability_cert_readonly` dengan status pencabutan eksplisit `is_revoked` & `verify_capability_cert_with_revoked_digests_readonly`), validasi kunci publik Ed25519 (`RFC 8032`), perhitungan deterministik `BLAKE3` (`compute_device_head_readonly`, `compute_chain_hash_readonly`), proyektor struk bilangan bulat (`build_receipt_preview_readonly` dengan skala `QTY_SCALE = 10_000`, nol *floating-point*), pembangun payload POS M-1 (`encode_vt_sale_payload_readonly`, `encode_vt_sale_reversal_payload_readonly`), serta codec CBOR deterministik Jalur B (`lane_b_codec`).
    - Mematuhi `#[deny(unsafe_code)]` (dengan `#[allow(unsafe_code)]` terbatas ketat pada delapan atribut ekspor simbol linker `#[no_mangle] pub extern "C"`), bebas `unwrap`/`expect`/`panic`/`float_arithmetic`/`indexing_slicing`, dan tidak bergantung pada `getrandom` maupun penyimpanan persisten.
 
 3. **Lapisan Antarmuka Web (`apps/web/`) & Mode *Fail-Closed*:**
@@ -25,6 +25,6 @@ Fase 11D melengkapi rangkaian klien multiplatform (`ADR-0122`) dengan antarmuka 
 ## 2. Konsekuensi & Batas Bukti
 
 - **Terverifikasi pada sesi ini (Ubuntu Linux):**
-  - Kompilasi & pengujian unit/kontrak `crates/atago-wasm` (`7/7` lulus), `cargo clippy -p atago-wasm --all-targets -- -D warnings`, `apps/web/tests/web_security_contract_test.py`, serta seluruh `13/13` gerbang workspace `scripts/gates.sh`.
+  - Kompilasi & pengujian unit/kontrak `crates/atago-wasm` (`7/7` lulus), uji integrasi lintas-*crate* `crates/atago-server/tests/wasm_lane_b_server_roundtrip.rs` (`2/2` lulus), `cargo clippy --all-targets -- -D warnings`, `apps/web/tests/web_security_contract_test.py`, serta seluruh `13/13` gerbang workspace `scripts/gates.sh`.
 - **Menyusul pada siklus integrasi WebAssembly/Browser:**
   - Kompilasi target `wasm32-unknown-unknown` dengan `wasm-bindgen`/bundling produksi serta pengujian WebAuthn/FIDO2 end-to-end pada peramban fisik akan dijalankan setelah *toolchain* target `wasm32-unknown-unknown` dipasang.

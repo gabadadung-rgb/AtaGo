@@ -261,7 +261,7 @@ export interface AtagoWasmExports {
   readonly atago_wasm_push_sig_byte: (b: number) => number;
   readonly atago_wasm_push_pub_byte: (b: number) => number;
   readonly atago_wasm_push_tenant_byte: (b: number) => number;
-  readonly atago_wasm_verify_loaded_sale_cert: (atOccurredUs: bigint) => number;
+  readonly atago_wasm_verify_loaded_sale_cert: (atOccurredUs: bigint, isRevoked: number) => number;
 }
 
 export function verifySaleCertificateViaWasm(
@@ -271,6 +271,7 @@ export function verifySaleCertificateViaWasm(
   ownerPubEd25519: Uint8Array,
   tenantId: Uint8Array,
   atOccurredUs: bigint,
+  isRevoked: boolean,
 ): boolean {
   if (wasm.atago_wasm_abi_version() !== 1) {
     return false;
@@ -298,5 +299,5 @@ export function verifySaleCertificateViaWasm(
       return false;
     }
   }
-  return wasm.atago_wasm_verify_loaded_sale_cert(atOccurredUs) === 0;
+  return wasm.atago_wasm_verify_loaded_sale_cert(atOccurredUs, isRevoked ? 1 : 0) === 0;
 }

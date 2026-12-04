@@ -373,7 +373,15 @@ fn readonly_hashes_and_wasm_abi_reject_forged_certificates() {
     ];
     let forged_sig = [0xABu8; 64];
     assert_eq!(
-        verify_capability_cert_readonly(&cert_cbor, &forged_sig, &valid_pub, &tenant, "sale", 500),
+        verify_capability_cert_readonly(
+            &cert_cbor,
+            &forged_sig,
+            &valid_pub,
+            &tenant,
+            "sale",
+            500,
+            false
+        ),
         Err(WebErrorCode::InvalidCapabilityCert)
     );
 
@@ -390,7 +398,7 @@ fn readonly_hashes_and_wasm_abi_reject_forged_certificates() {
     for b in &tenant {
         assert_eq!(atago_wasm_push_tenant_byte(*b), 0);
     }
-    let abi_res = atago_wasm_verify_loaded_sale_cert(500);
+    let abi_res = atago_wasm_verify_loaded_sale_cert(500, 0);
     assert_eq!(abi_res, -WebErrorCode::InvalidCapabilityCert.as_i32());
     assert_eq!(
         atago_wasm_last_error_code(),

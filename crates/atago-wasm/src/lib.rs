@@ -168,7 +168,7 @@ pub extern "C" fn atago_wasm_push_tenant_byte(byte: u8) -> i32 {
 /// Returns `0` when valid, or a negative `-WebErrorCode` on rejection.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn atago_wasm_verify_loaded_sale_cert(at_occurred_us: i64) -> i32 {
+pub extern "C" fn atago_wasm_verify_loaded_sale_cert(at_occurred_us: i64, is_revoked: u32) -> i32 {
     let mut guard = match WASM_SLOT.lock() {
         Ok(g) => g,
         Err(_) => return -WebErrorCode::BufferLimitExceeded.as_i32(),
@@ -202,6 +202,7 @@ pub extern "C" fn atago_wasm_verify_loaded_sale_cert(at_occurred_us: i64) -> i32
         &tenant,
         "sale",
         at_occurred_us,
+        is_revoked != 0,
     ) {
         Ok(_) => {
             guard.last_error_code = 0;

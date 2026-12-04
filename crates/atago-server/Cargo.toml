@@ -27,5 +27,6 @@ zstd = { version = "0.13.3", default-features = false }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+atago-wasm = { path = "../atago-wasm", version = "0.1.0" }
 atago-admit = { path = "../atago-admit", version = "0.1.0" }
 ed25519-dalek = "3.0.0"

@@ -146,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "atago-admit",
  "atago-core",
+ "atago-wasm",
  "axum",
  "bytes",
  "ed25519-dalek",

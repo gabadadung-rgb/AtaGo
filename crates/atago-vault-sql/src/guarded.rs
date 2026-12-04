@@ -20,6 +20,7 @@ use atago_core::signer::{
 use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
+use crate::lan_bucket_rows::{for_each_lan_bucket_row, LanBucketRow, LanBucketRowsError};
 use crate::peer_store::{
     store_peer_event, store_peer_event_with_clock, PeerClockEffect, PeerEventInput,
     PeerEventStoreOutcome,
@@ -349,6 +350,22 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
             return Ok(PeerEventStoreOutcome::OwnDeviceEvent);
         }
         store_peer_event_with_clock(db, input, effect)
+    }
+
+    /// Streams the rows that feed LAN bucket hashes for `[from_us, to_us_exclusive)`: local
+    /// events with outbox status `Pending`/`Sent`/`Acked` plus every peer row, ordered by time
+    /// then `event_id`. Rows are never accumulated; the visitor may stop with its own error.
+    pub fn for_each_lan_bucket_row<E>(
+        &self,
+        from_us: i64,
+        to_us_exclusive: i64,
+        visit: impl FnMut(LanBucketRow<'_>) -> Result<(), E>,
+    ) -> Result<(), LanBucketRowsError<E>> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or(LanBucketRowsError::Database(DomainError::VaultLocked))?;
+        for_each_lan_bucket_row(db, from_us, to_us_exclusive, visit)
     }
 
     /// Lists all `sync_outbox` rows ordered by append sequence.

@@ -12,6 +12,7 @@
 )]
 
 pub mod guarded;
+pub mod lan_bucket_rows;
 pub mod peer_store;
 pub mod projection;
 pub mod record;
@@ -125,6 +126,7 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_CATALOG_CACHE,
         schema::CREATE_PEER_EVENTS,
         schema::INDEX_PEER_EVENTS_OCCURRED_AT,
+        schema::INDEX_EVENTS_CREATED_AT,
         schema::TRIGGER_NO_UPDATE,
         schema::TRIGGER_NO_DELETE,
         schema::TRIGGER_PEER_NO_UPDATE,

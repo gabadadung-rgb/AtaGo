@@ -15,6 +15,12 @@ pub const CREATE_EVENTS: &str = "
     );
 ";
 
+/// Speeds up LAN bucket window reads (`created_at` equals the signed `occurred_at` of local events).
+pub const INDEX_EVENTS_CREATED_AT: &str = "
+    CREATE INDEX IF NOT EXISTS idx_local_events_created_at
+    ON local_events(created_at);
+";
+
 pub const CREATE_OUTBOX: &str = "
     CREATE TABLE IF NOT EXISTS sync_outbox (
         event_id BLOB PRIMARY KEY,

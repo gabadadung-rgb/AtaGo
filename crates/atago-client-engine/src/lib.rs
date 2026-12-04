@@ -20,6 +20,7 @@ pub mod constants;
 pub mod engine_core;
 pub mod error;
 pub mod lan_bucket;
+pub mod lan_bucket_build;
 pub mod peer_envelope;
 pub mod peer_hlc;
 pub mod peer_ingest;
@@ -38,6 +39,10 @@ pub use crate::error::ClientEngineError;
 pub use crate::lan_bucket::{
     bucket_hash, bucket_id_for, event_sig_digest, BucketEntry, LanBucketError, LAN_BUCKET_PREFIX,
     LAN_BUCKET_SPAN_MICROS,
+};
+pub use crate::lan_bucket_build::{
+    build_lan_buckets, window_bounds, BucketAccumulator, LanBucketBuildError, LanBucketDigest,
+    LAN_BUCKET_MAX_EVENTS, LAN_BUCKET_MAX_WINDOW_BUCKETS,
 };
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{

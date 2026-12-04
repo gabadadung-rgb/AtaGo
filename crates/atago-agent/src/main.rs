@@ -198,10 +198,31 @@ async fn run_daemon() -> Result<(), String> {
     println!("ATAGO_AGENT_LISTEN=https://{}", server.local_addr());
     println!("ATAGO_AGENT_PAIRING_TOKEN={}", server.pairing_token());
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|err| format!("Gagal menunggu sinyal terminasi OS: {err}"))?;
+    wait_for_shutdown_signal().await?;
 
     server.shutdown().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())
+            .map_err(|err| format!("Gagal mendaftarkan handler SIGTERM: {err}"))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|err| format!("Gagal menunggu sinyal SIGINT: {err}"))?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|err| format!("Gagal menunggu sinyal terminasi OS: {err}"))
+    }
 }

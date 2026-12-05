@@ -69,6 +69,9 @@ pub const LAN_FRAME_SCHEMA_V1: u64 = 1;
 /// Maximum event envelopes in one LAN batch.
 pub const LAN_MAX_BATCH_EVENTS: usize = 64;
 
+/// Per-envelope byte ceiling for LAN delta sync (owner decision 2026-12-05; the SAD payload cap is 64 KiB).
+pub const LAN_MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+
 /// Number of bytes used to encode a LAN frame length.
 pub const LAN_FRAME_LENGTH_BYTES: usize = 4;
 

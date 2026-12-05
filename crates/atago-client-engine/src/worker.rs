@@ -11,8 +11,10 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::signer::DeviceSignerPort;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::engine_core::lan_sync::CoreLanSyncStore;
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
+use crate::lan_bucket_sync::{run_lan_bucket_sync, LanSyncReport};
 use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_transport::LanSession;
 use crate::peer_roster::StoreRosterSnapshot;
@@ -30,8 +32,17 @@ enum WorkerMessage {
         session: Box<LanSession>,
         reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
     },
+    ExchangeLanBucketSync {
+        session: Box<LanSession>,
+        reply: oneshot::Sender<LanSyncReply>,
+    },
     SetLanRosterVerifier {
         verifier: Arc<DynamicRosterVerifier>,
+    },
+    ReadDeviceMldsaPublicKey {
+        reply: oneshot::Sender<
+            Result<[u8; atago_core::constants::MLDSA65_PUBKEY_LEN], ClientEngineError>,
+        >,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -153,6 +164,36 @@ impl ClientEngineHandle {
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?
     }
 
+    /// Runs one delta-sync round on a roster-exchanged session; the session comes back for reuse.
+    pub async fn sync_lan_buckets(
+        &self,
+        session: LanSession,
+    ) -> Result<(LanSession, LanSyncReport), ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::ExchangeLanBucketSync {
+                session: Box::new(session),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Reads the public ML-DSA-65 device key; `VaultLocked` while the vault is locked.
+    pub async fn device_mldsa65_public_key(
+        &self,
+    ) -> Result<[u8; atago_core::constants::MLDSA65_PUBKEY_LEN], ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::ReadDeviceMldsaPublicKey { reply: reply_tx })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
     pub fn set_lan_roster_verifier(&self, verifier: Arc<DynamicRosterVerifier>) {
         let _ = self
             .tx
@@ -200,6 +241,24 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::SetLanRosterVerifier { verifier } => {
                         core.set_lan_roster_verifier(verifier);
+                    }
+                    WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
+                        let _ = reply.send(core.device_mldsa65_public_key());
+                    }
+                    WorkerMessage::ExchangeLanBucketSync { session, reply } => {
+                        let keep_running = Box::pin(handle_lan_bucket_sync(
+                            &mut core,
+                            *session,
+                            reply,
+                            rx,
+                            &event_tx,
+                            &state_tx,
+                            &mut interval,
+                        ))
+                        .await;
+                        if !keep_running {
+                            break;
+                        }
                     }
                     WorkerMessage::ExchangeLanRosterSnapshot { session, reply } => {
                         let keep_running = handle_lan_roster_exchange(
@@ -665,6 +724,9 @@ where
                     WorkerMessage::SetLanRosterVerifier { verifier } => {
                         core.set_lan_roster_verifier(verifier);
                     }
+                    WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
+                        let _ = reply.send(core.device_mldsa65_public_key());
+                    }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>
                     {
@@ -678,11 +740,13 @@ where
                             true,
                         );
                     }
-                    WorkerMessage::ExchangeLanRosterSnapshot {
-                        mut session,
-                        reply,
-                    } => {
+                    WorkerMessage::ExchangeLanRosterSnapshot { mut session, reply } => {
                         let error = ClientEngineError::LanGossipInProgress;
+                        let error = close_session_with_error(&mut session, error).await;
+                        let _ = reply.send(Err(error));
+                    }
+                    WorkerMessage::ExchangeLanBucketSync { mut session, reply } => {
+                        let error = ClientEngineError::LanSyncInProgress;
                         let error = close_session_with_error(&mut session, error).await;
                         let _ = reply.send(Err(error));
                     }
@@ -701,6 +765,110 @@ where
                                 }
                                 let _ = event_tx.send(EngineEvent::CommandFailed {
                                     session_epoch: core.view_state().session_epoch,
+                                    command_name: cmd,
+                                    message: err.to_string(),
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Like `await_preemptible`, but the core sits in a `RefCell` so `fut` may use it as well.
+/// Borrows here are short and never held across an await.
+async fn await_preemptible_shared<TOut, S, P, D, E, T>(
+    fut: impl Future<Output = Result<TOut, ClientEngineError>>,
+    core: &std::cell::RefCell<&mut ClientEngineCore<S, P, D, E, T>>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> (Result<TOut, ClientEngineError>, bool)
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return (res, true),
+            _ = interval.tick() => {
+                let lock_event = core.borrow_mut().poll_lock_state();
+                if let Some(lock_evt) = lock_event {
+                    let reason = match &lock_evt {
+                        EngineEvent::SessionLocked { reason, .. } => *reason,
+                        _ => crate::types::SessionLockReason::IdleTimeout,
+                    };
+                    let state = core.borrow_mut().view_state();
+                    let _ = state_tx.send(state);
+                    let _ = event_tx.send(lock_evt);
+                    return (Err(ClientEngineError::SessionLocked(reason)), true);
+                }
+            }
+            msg_opt = rx.recv() => {
+                let Some(msg) = msg_opt else {
+                    return (Err(ClientEngineError::WorkerChannelClosed), false);
+                };
+                match msg {
+                    WorkerMessage::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        return (Err(ClientEngineError::WorkerChannelClosed), false);
+                    }
+                    WorkerMessage::SetLanRosterVerifier { verifier } => {
+                        core.borrow_mut().set_lan_roster_verifier(verifier);
+                    }
+                    WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
+                        let key = core.borrow_mut().device_mldsa65_public_key();
+                        let _ = reply.send(key);
+                    }
+                    WorkerMessage::Dispatch { intent, reply }
+                        if matches!(*intent, Intent::LockShiftChange) =>
+                    {
+                        let out = core.borrow_mut().lock_shift_change();
+                        publish_output(&out, event_tx, state_tx);
+                        let _ = reply.send(Ok(out.state));
+                        return (
+                            Err(ClientEngineError::SessionLocked(
+                                crate::types::SessionLockReason::ShiftChange,
+                            )),
+                            true,
+                        );
+                    }
+                    WorkerMessage::ExchangeLanRosterSnapshot { mut session, reply } => {
+                        let error = ClientEngineError::LanGossipInProgress;
+                        let error = close_session_with_error(&mut session, error).await;
+                        let _ = reply.send(Err(error));
+                    }
+                    WorkerMessage::ExchangeLanBucketSync { mut session, reply } => {
+                        let error = ClientEngineError::LanSyncInProgress;
+                        let error = close_session_with_error(&mut session, error).await;
+                        let _ = reply.send(Err(error));
+                    }
+                    WorkerMessage::Dispatch { intent, reply } => {
+                        let intent = *intent;
+                        let cmd = intent_label(&intent);
+                        let result = core.borrow_mut().dispatch_local(intent);
+                        match result {
+                            Ok(out) => {
+                                publish_output(&out, event_tx, state_tx);
+                                let _ = reply.send(Ok(out.state));
+                            }
+                            Err((err, evts)) => {
+                                let state = core.borrow_mut().view_state();
+                                let epoch = state.session_epoch;
+                                let _ = state_tx.send(state);
+                                for e in evts {
+                                    let _ = event_tx.send(e);
+                                }
+                                let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    session_epoch: epoch,
                                     command_name: cmd,
                                     message: err.to_string(),
                                 });
@@ -749,4 +917,79 @@ const fn intent_label(intent: &Intent) -> &'static str {
         Intent::LoadStoreRoster { .. } => "load_store_roster",
         Intent::IngestPeerEnvelope { .. } => "ingest_peer_envelope",
     }
+}
+
+type LanSyncReply = Result<(LanSession, LanSyncReport), ClientEngineError>;
+
+async fn handle_lan_bucket_sync<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    mut session: LanSession,
+    reply: oneshot::Sender<LanSyncReply>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let start = match core.begin_lan_bucket_sync() {
+        Ok(start) => start,
+        Err(err) => {
+            return report_lan_sync_failure(core, session, reply, err, event_tx, state_tx).await
+        }
+    };
+    let cell = std::cell::RefCell::new(&mut *core);
+    let mut store = CoreLanSyncStore::new(&cell, start.epoch);
+    let sync = Box::pin(async {
+        run_lan_bucket_sync(&mut session, &mut store, start.local_device, start.now_us)
+            .await
+            .map_err(ClientEngineError::from)
+    });
+    let (outcome, keep_running) =
+        await_preemptible_shared(sync, &cell, rx, event_tx, state_tx, interval).await;
+    let inserted_any = store.inserted_any();
+    let core = cell.into_inner();
+    if !keep_running {
+        let error =
+            close_session_with_error(&mut session, ClientEngineError::WorkerChannelClosed).await;
+        let _ = reply.send(Err(error));
+        return false;
+    }
+    let finished = core.finish_lan_bucket_sync(inserted_any);
+    match (outcome, finished) {
+        (Ok(report), Ok(())) => {
+            let _ = state_tx.send(core.view_state());
+            let _ = reply.send(Ok((session, report)));
+            true
+        }
+        (Err(err), _) | (Ok(_), Err(err)) => {
+            report_lan_sync_failure(core, session, reply, err, event_tx, state_tx).await
+        }
+    }
+}
+
+async fn report_lan_sync_failure<S, P, D, E, T>(
+    core: &ClientEngineCore<S, P, D, E, T>,
+    mut session: LanSession,
+    reply: oneshot::Sender<LanSyncReply>,
+    error: ClientEngineError,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let error = close_session_with_error(&mut session, error).await;
+    publish_command_error(core, "lan_bucket_sync", &error, event_tx, state_tx);
+    let _ = reply.send(Err(error));
+    true
 }

@@ -515,3 +515,62 @@ fn locked_vault_is_refused() -> TestResult {
     );
     Ok(())
 }
+
+// ---- real-row valve (ADR-0142 decision 7) ----
+
+fn numbered_id(n: u32) -> [u8; 16] {
+    let [b0, b1, b2, b3] = n.to_be_bytes();
+    [
+        b0, b1, b2, b3, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+    ]
+}
+
+fn envelope_n(n: u32, occurred: i64) -> Result<Vec<u8>, DomainError> {
+    let occurred = u64::try_from(occurred).map_err(|_| DomainError::InvalidTimestamp)?;
+    let event = numbered_id(n);
+    let device = [PEER_DEVICE_BYTE; 16];
+    let sig_ed = [0x01u8; ED25519_SIG_LEN];
+    let sig_ml = [0x02u8; MLDSA65_SIG_LEN];
+    let sig_actor = [0x03u8; ED25519_SIG_LEN];
+    encode(&CborValue::Map(vec![
+        (KEY_EVENT_ID, CborValue::Bytes(&event)),
+        (KEY_DEVICE_ID, CborValue::Bytes(&device)),
+        (KEY_DEVICE_PREV_HASH, CborValue::Bytes(&[0u8; 32])),
+        (KEY_OCCURRED_AT, CborValue::Uint(occurred)),
+        (KEY_PAYLOAD, CborValue::Bytes(&[0xa0])),
+        (KEY_SIG_ED25519, CborValue::Bytes(&sig_ed)),
+        (KEY_SIG_MLDSA65, CborValue::Bytes(&sig_ml)),
+        (KEY_SIG_ACTOR_ED25519, CborValue::Bytes(&sig_actor)),
+    ]))
+}
+
+fn put_numbered(guard: &Guard, n: u32) -> TestResult {
+    let at = T0 + i64::from(n);
+    let env = envelope_n(n, at)?;
+    let outcome = guard.store_peer_event(&PeerEventInput {
+        device_id: DeviceId::from_bytes([PEER_DEVICE_BYTE; 16]),
+        event_id: EventId::from_bytes(numbered_id(n)),
+        occurred_at_micros: at,
+        envelope_cbor: &env,
+        received_at_micros: at,
+        clock_warning: false,
+    })?;
+    assert_eq!(outcome, PeerEventStoreOutcome::Inserted);
+    Ok(())
+}
+
+#[test]
+fn bucket_of_exactly_the_limit_passes_and_one_more_is_refused_on_real_rows() -> TestResult {
+    open_guard!(_dir, _vault, guard, _signer, _entropy);
+    let limit = u32::try_from(LAN_BUCKET_MAX_EVENTS)?;
+    for n in 0..limit {
+        put_numbered(&guard, n)?;
+    }
+    assert_eq!(build_lan_buckets(&guard, B0, B0)?.len(), 1);
+    put_numbered(&guard, limit)?;
+    assert_eq!(
+        build_lan_buckets(&guard, B0, B0),
+        Err(LanBucketBuildError::BucketTooLarge)
+    );
+    Ok(())
+}

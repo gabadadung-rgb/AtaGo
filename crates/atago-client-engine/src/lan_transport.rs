@@ -38,6 +38,7 @@ use crate::lan_certificate::{
     LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
 };
 use crate::peer_roster::{StoreRosterSnapshot, StoredStoreRoster};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanFrameKind {
@@ -405,6 +406,8 @@ pub struct LanSession {
     aborted: bool,
     authorization_invalidated: Arc<AtomicBool>,
     sent_hello: bool,
+    close_notify: Arc<Notify>,
+    roster_exchanged: bool,
 }
 
 impl LanSession {
@@ -480,7 +483,9 @@ impl LanSession {
 
     pub async fn receive(&mut self) -> Result<LanFrame, LanTransportError> {
         self.ensure_open()?;
-        let frame = read_lan_frame(&mut self.tls).await?;
+        let frame = read_lan_frame_or_close(&mut self.tls, &self.close_notify).await?;
+        // The peer may have lost authorization while this read was waiting; drop its frame.
+        self.ensure_open()?;
         self.validate_peer_frame_identity(&frame)?;
         validate_received_sequence(self, &frame)?;
         Ok(frame)
@@ -491,7 +496,10 @@ impl LanSession {
         snapshot: &StoreRosterSnapshot,
     ) -> Result<StoreRosterSnapshot, LanTransportError> {
         match self.exchange_roster_snapshot_inner(snapshot).await {
-            Ok(peer_snapshot) => Ok(peer_snapshot),
+            Ok(peer_snapshot) => {
+                self.roster_exchanged = true;
+                Ok(peer_snapshot)
+            }
             Err(error) => {
                 self.abort().await?;
                 Err(error)
@@ -538,7 +546,7 @@ impl LanSession {
             let (mut reader, mut writer) = tokio::io::split(&mut self.tls);
             tokio::join!(
                 write_lan_wire(&mut writer, &wire),
-                read_lan_frame(&mut reader)
+                read_lan_frame_or_close(&mut reader, &self.close_notify)
             )
         };
         send_result?;
@@ -892,6 +900,8 @@ fn new_lan_session(
         aborted: false,
         authorization_invalidated: Arc::new(AtomicBool::new(false)),
         sent_hello: false,
+        close_notify: Arc::new(Notify::new()),
+        roster_exchanged: false,
     })
 }
 
@@ -926,4 +936,81 @@ fn verify_lan_post_handshake(tls: &TokioSslStream<TcpStream>) -> Result<(), LanT
     ssl.peer_certificate()
         .ok_or(LanTransportError::PeerCertificateRequired)?;
     Ok(())
+}
+
+async fn read_lan_frame_or_close<R>(
+    reader: &mut R,
+    close: &Notify,
+) -> Result<LanFrame, LanTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    tokio::select! {
+        frame = read_lan_frame(reader) => frame,
+        () = close.notified() => Err(LanTransportError::SessionClosed),
+    }
+}
+
+/// Cloneable handle that closes one session from outside (registry, shift lock, revocation).
+#[derive(Clone)]
+pub struct LanSessionCloseHandle {
+    invalidated: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl LanSessionCloseHandle {
+    /// Marks the session closed and wakes a pending read.
+    pub fn close(&self) {
+        self.invalidated.store(true, AtomicOrdering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.invalidated.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl LanSession {
+    pub fn close_handle(&self) -> LanSessionCloseHandle {
+        LanSessionCloseHandle {
+            invalidated: Arc::clone(&self.authorization_invalidated),
+            wake: Arc::clone(&self.close_notify),
+        }
+    }
+
+    /// True once one roster gossip round succeeded; stays true while the session lives.
+    pub fn roster_exchange_completed(&self) -> bool {
+        self.roster_exchanged
+    }
+
+    /// Sends `body_cbor` as the next frame of `kind` with the next sequence number.
+    pub async fn send_body(
+        &mut self,
+        kind: LanFrameKind,
+        body_cbor: Vec<u8>,
+    ) -> Result<(), LanTransportError> {
+        let frame = self.next_outgoing_frame(kind, body_cbor);
+        self.send(frame).await
+    }
+
+    /// Sends the next frame and receives the peer's next frame at the same time.
+    pub async fn exchange_body(
+        &mut self,
+        kind: LanFrameKind,
+        body_cbor: Vec<u8>,
+    ) -> Result<LanFrame, LanTransportError> {
+        let frame = self.next_outgoing_frame(kind, body_cbor);
+        self.exchange_frame(frame).await
+    }
+
+    fn next_outgoing_frame(&self, kind: LanFrameKind, body_cbor: Vec<u8>) -> LanFrame {
+        LanFrame {
+            schema: LAN_FRAME_SCHEMA_V1,
+            protocol_version: LAN_PROTOCOL_VERSION,
+            session_id: self.local_session_id,
+            sequence: self.next_send,
+            kind,
+            body_cbor,
+        }
+    }
 }

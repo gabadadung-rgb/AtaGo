@@ -1,5 +1,6 @@
 //! Single-source-of-truth unidirectional client state engine (`ADR-0122`, `ADR-0137`).
 
+pub(crate) mod lan_sync;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -202,6 +203,18 @@ where
 
     pub fn set_lan_roster_verifier(&mut self, verifier: Arc<DynamicRosterVerifier>) {
         self.lan_roster_verifier = Some(verifier);
+    }
+
+    /// Public ML-DSA-65 device key (public half only). Fails closed while the vault is locked.
+    pub fn device_mldsa65_public_key(
+        &mut self,
+    ) -> Result<[u8; atago_core::constants::MLDSA65_PUBKEY_LEN], ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.guard
+            .as_ref()
+            .and_then(|guard| guard.mldsa_public_key())
+            .ok_or(ClientEngineError::VaultLocked)
     }
 
     pub fn view_state(&self) -> AppViewState {

@@ -514,6 +514,20 @@ Irisan B4.6 tidak menambah registry koneksi fisik lintas sesi, migrasi SQL, peru
 `atago_core::admit()`, atau implementasi frame batch/ACK Merkle-bucket; batas tersebut menunggu
 B4.7. Bukti agregat B4.1–B4.7 tetap menunggu irisan B4.7.
 
+Status per B4.7 (2026-12-06): `run_lan_bucket_sync` menjalankan satu putaran anti-entropy dua arah
+di atas sesi yang sudah bertukar roster: pertukaran `LanBucketSummary` dan `LanBucketRequest`,
+lalu perangkat ber-`device_id` lebih kecil melayani lebih dulu dan peran bertukar. Setiap batch
+(maksimal 64 amplop, masing-masing maksimal 256 KiB) dijawab satu `LanAck`, disusul satu
+`LanError{EnvelopeRejected}` per amplop yang ditolak. Peer hanya melihat kode tertutup dan
+`event_id`, tidak pernah alasan penolakan. Penegakan penutupan sesi (`ADR-0144` 2.5) terbukti di
+batas frame lewat `ensure_open` pada `send`, `receive`, dan `exchange_frame`; satu jendela pada
+`receive` (frame yang tiba setelah pemeriksaan awal) ditutup dengan pemeriksaan kedua sesudah
+pembacaan. Bukti: `tests/lan_bucket_sync.rs` (22), `tests/lan_bucket_sync_engine.rs` (5, event
+bertanda tangan Ed25519 + ML-DSA-65 nyata, termasuk `CheckoutSale`), `tests/lan_frames.rs`,
+`tests/lan_error_bytes.rs`, `tests/lan_sync_store_error.rs`, `tests/device_mldsa_key.rs`; gerbang
+13/13 lulus. Irisan ini belum memasang `LanSessionRegistry` ke jalur accept produksi dan belum
+membuktikan perangkat keras nyata. Rincian dan batas bukti: `ADR-0146`.
+
 ## 6. Batas Bukti
 
 ADR ini menetapkan kontrak tanpa menjamin:

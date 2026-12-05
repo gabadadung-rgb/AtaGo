@@ -4,6 +4,7 @@ use std::fmt;
 
 use atago_core::error::DomainError;
 
+use crate::lan_bucket_sync::LanSyncError;
 use crate::lan_transport::LanTransportError;
 use crate::peer_verify::PeerVerifyError;
 use crate::types::SessionLockReason;
@@ -54,6 +55,8 @@ pub enum ClientEngineError {
     },
     LanTransport(LanTransportError),
     LanGossipInProgress,
+    LanSync(LanSyncError),
+    LanSyncInProgress,
     PeerVerify(PeerVerifyError),
     WorkerChannelClosed,
 }
@@ -151,6 +154,10 @@ impl fmt::Display for ClientEngineError {
                 message,
             } => write!(f, "Server menolak permintaan ({status} {code}): {message}"),
             Self::LanTransport(err) => err.fmt(f),
+            Self::LanSync(err) => write!(f, "{err}"),
+            Self::LanSyncInProgress => f.write_str(
+                "Sinkronisasi LAN sedang berjalan. Tunggu sampai selesai, lalu coba lagi.",
+            ),
             Self::LanGossipInProgress => {
                 write!(f, "Pertukaran roster LAN lain sedang berlangsung.")
             }
@@ -165,5 +172,14 @@ impl std::error::Error for ClientEngineError {}
 impl From<LanTransportError> for ClientEngineError {
     fn from(value: LanTransportError) -> Self {
         Self::LanTransport(value)
+    }
+}
+
+impl From<LanSyncError> for ClientEngineError {
+    fn from(value: LanSyncError) -> Self {
+        match value {
+            LanSyncError::Transport(error) => Self::LanTransport(error),
+            other => Self::LanSync(other),
+        }
     }
 }

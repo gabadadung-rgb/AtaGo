@@ -1,0 +1,564 @@
+//! B4.3 roster-bound mTLS 1.3 LAN transport contract and loopback E2E tests.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+use atago_client_engine::constants::{
+    LAN_DEFAULT_TCP_PORT, LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_SESSION_ID_LEN,
+};
+use atago_client_engine::lan_certificate::{
+    issue_lan_device_certificate, LanCertificateIdentity, LanCertificateIssueInput,
+    StaticRosterVerifier,
+};
+use atago_client_engine::lan_transport::{
+    decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,
+    LanAddressMode, LanFrame, LanFrameKind, LanListener, LanPeerAddress, LanSession,
+    LanTlsMaterials, LanTransportConfig, LanTransportError, LanTransportPort, OpenSslLanTransport,
+    SoftwareEd25519LanTlsKey,
+};
+use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SEED_LEN, MLDSA65_PUBKEY_LEN, UUID_LEN};
+use atago_core::device_record::DeviceStatus;
+use atago_core::ids::{DeviceId, Hash32};
+use atago_vault_sql::peer_roster::{
+    RosterDeviceEntry, StoreRiskTier, StoreRosterSnapshot, StoredStoreRoster,
+    STORE_ROSTER_SCHEMA_V1,
+};
+use openssl::pkey::{Id, PKey};
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const TEST_ROSTER_SEQ: u64 = 7;
+const TEST_NOT_BEFORE_US: i64 = 1_800_000_000 * MICROS_PER_SECOND;
+const TEST_MINUTE_US: i64 = 60 * MICROS_PER_SECOND;
+
+const TEST_TENANT: [u8; UUID_LEN] = [0x71u8; UUID_LEN];
+const DEVICE_A: [u8; UUID_LEN] = [0xA1u8; UUID_LEN];
+const DEVICE_B: [u8; UUID_LEN] = [0xB2u8; UUID_LEN];
+const SEED_A: u8 = 0x5A;
+const SEED_B: u8 = 0x5B;
+
+type SessionOutcome = Result<LanSession, LanTransportError>;
+
+struct DeviceMaterial {
+    device_id: DeviceId,
+    cert_pem: Vec<u8>,
+    seed: Zeroizing<[u8; ED25519_SEED_LEN]>,
+    identity: LanCertificateIdentity,
+}
+
+fn device_material(device_bytes: [u8; UUID_LEN], seed_byte: u8) -> Result<DeviceMaterial, String> {
+    let device_id = DeviceId::from_bytes(device_bytes);
+    let seed = Zeroizing::new([seed_byte; ED25519_SEED_LEN]);
+    let key = PKey::private_key_from_raw_bytes(seed.as_slice(), Id::ED25519)
+        .map_err(|e| e.to_string())?;
+    let input = LanCertificateIssueInput {
+        tenant_id: TEST_TENANT,
+        device_id,
+        roster_seq: TEST_ROSTER_SEQ,
+        store_tier: StoreRiskTier::Standard,
+        not_before_us: TEST_NOT_BEFORE_US,
+    };
+    let (cert_pem, identity) =
+        issue_lan_device_certificate(&key, &input).map_err(|e| e.to_string())?;
+    Ok(DeviceMaterial {
+        device_id,
+        cert_pem,
+        seed,
+        identity,
+    })
+}
+
+fn tls_materials(material: &DeviceMaterial) -> LanTlsMaterials {
+    LanTlsMaterials {
+        certificate_pem: material.cert_pem.clone(),
+        device_key: Arc::new(SoftwareEd25519LanTlsKey::new(
+            material.device_id,
+            material.seed.clone(),
+        )),
+    }
+}
+
+fn roster_device(
+    device_id: DeviceId,
+    ed25519_pub: [u8; ED25519_PUBKEY_LEN],
+    status: DeviceStatus,
+) -> RosterDeviceEntry {
+    RosterDeviceEntry {
+        device_id,
+        ed25519_pub,
+        mldsa65_pub: [0u8; MLDSA65_PUBKEY_LEN],
+        status,
+        server_device_head_hash: Hash32::ZERO,
+    }
+}
+
+fn active_entry(material: &DeviceMaterial) -> RosterDeviceEntry {
+    roster_device(
+        material.device_id,
+        material.identity.ed25519_pub,
+        DeviceStatus::Active,
+    )
+}
+
+fn both_devices(a: &DeviceMaterial, b: &DeviceMaterial) -> Vec<RosterDeviceEntry> {
+    vec![active_entry(a), active_entry(b)]
+}
+
+fn verifier_for(
+    tenant: [u8; UUID_LEN],
+    devices: Vec<RosterDeviceEntry>,
+) -> Arc<StaticRosterVerifier> {
+    let stored = StoredStoreRoster {
+        snapshot: StoreRosterSnapshot {
+            schema: STORE_ROSTER_SCHEMA_V1,
+            tenant_id: tenant,
+            roster_seq: TEST_ROSTER_SEQ,
+            issued_at_micros: TEST_NOT_BEFORE_US,
+            store_tier: StoreRiskTier::Standard,
+            owner_keys: Vec::new(),
+            devices,
+            actors: Vec::new(),
+            certs: Vec::new(),
+            revoked_cert_ids: BTreeSet::new(),
+            server_roster_sig: None,
+        },
+        received_at_micros: TEST_NOT_BEFORE_US,
+    };
+    Arc::new(StaticRosterVerifier::new(
+        stored,
+        TEST_NOT_BEFORE_US + TEST_MINUTE_US,
+    ))
+}
+
+fn frame(
+    session_id: [u8; LAN_SESSION_ID_LEN],
+    protocol_version: u32,
+    sequence: u64,
+    kind: LanFrameKind,
+) -> LanFrame {
+    LanFrame {
+        schema: 1,
+        protocol_version,
+        session_id,
+        sequence,
+        kind,
+        body_cbor: vec![0xa0],
+    }
+}
+
+async fn reserve_loopback_port() -> Result<u16, String> {
+    let reservation = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = reservation.local_addr().map_err(|e| e.to_string())?.port();
+    drop(reservation);
+    Ok(port)
+}
+
+fn spawn_listener(
+    port: u16,
+    a: &DeviceMaterial,
+    verifier_a: Arc<StaticRosterVerifier>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::task::JoinHandle<Result<LanListener, LanTransportError>>,
+) {
+    let server_tls = tls_materials(a);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let listener = OpenSslLanTransport
+            .listen(
+                LanTransportConfig {
+                    listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    mode: LanAddressMode::TestLoopback,
+                },
+                server_tls,
+                verifier_a,
+            )
+            .await?;
+        ready_tx.send(()).map_err(|_| LanTransportError::Io)?;
+        Ok(listener)
+    });
+    (ready_rx, task)
+}
+
+async fn connect_pair(
+    a: &DeviceMaterial,
+    b: &DeviceMaterial,
+    verifier_a: Arc<StaticRosterVerifier>,
+    verifier_b: Arc<StaticRosterVerifier>,
+) -> Result<(LanSession, LanSession), String> {
+    let port = reserve_loopback_port().await?;
+    let (ready_rx, listener_task) = spawn_listener(port, a, verifier_a);
+    ready_rx.await.map_err(|e| e.to_string())?;
+    let listener = listener_task
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let server_result = listener.accept();
+    let client_result = OpenSslLanTransport.connect(
+        LanPeerAddress {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        },
+        LanAddressMode::TestLoopback,
+        tls_materials(b),
+        verifier_b,
+    );
+    let (server, client) = tokio::join!(server_result, client_result);
+    Ok((
+        server.map_err(|e| e.to_string())?,
+        client.map_err(|e| e.to_string())?,
+    ))
+}
+
+async fn rejection_pair(
+    a: &DeviceMaterial,
+    b: &DeviceMaterial,
+    verifier_a: Arc<StaticRosterVerifier>,
+    verifier_b: Arc<StaticRosterVerifier>,
+) -> Result<(SessionOutcome, SessionOutcome), String> {
+    let port = reserve_loopback_port().await?;
+    let (ready_rx, listener_task) = spawn_listener(port, a, verifier_a);
+    ready_rx.await.map_err(|e| e.to_string())?;
+    let listener = listener_task
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let server_result = listener.accept();
+    let client_result = OpenSslLanTransport.connect(
+        LanPeerAddress {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        },
+        LanAddressMode::TestLoopback,
+        tls_materials(b),
+        verifier_b,
+    );
+    let (server_result, client_result) = tokio::join!(server_result, client_result);
+    Ok((server_result, client_result))
+}
+
+#[test]
+fn frame_round_trip_is_deterministic() {
+    let original = frame(
+        [0x31u8; LAN_SESSION_ID_LEN],
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    let encoded = encode_lan_frame(&original).expect("frame encoding");
+    let decoded = decode_lan_frame(&encoded).expect("frame decoding");
+    assert_eq!(original, decoded);
+}
+
+#[test]
+fn frame_rejects_schema_zero() {
+    let mut bad = frame(
+        [0x31u8; LAN_SESSION_ID_LEN],
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    bad.schema = 0;
+    assert_eq!(encode_lan_frame(&bad), Err(LanTransportError::InvalidFrame));
+}
+
+#[test]
+fn frame_rejects_oversized_body() {
+    let bad = LanFrame {
+        body_cbor: vec![0xa0; LAN_MAX_FRAME_BYTES],
+        ..frame(
+            [0x31u8; LAN_SESSION_ID_LEN],
+            LAN_PROTOCOL_VERSION,
+            0,
+            LanFrameKind::LanHello,
+        )
+    };
+    assert_eq!(
+        encode_lan_frame(&bad),
+        Err(LanTransportError::FrameTooLarge)
+    );
+}
+
+#[test]
+fn decode_rejects_truncated_and_trailing_wire() {
+    let good = frame(
+        [0x31u8; LAN_SESSION_ID_LEN],
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    let encoded = encode_lan_frame(&good).expect("frame encoding");
+    assert_eq!(
+        decode_lan_frame(&[]),
+        Err(LanTransportError::FrameLengthInvalid)
+    );
+    let truncated = encoded
+        .get(..encoded.len().saturating_sub(1))
+        .expect("truncated slice");
+    assert_eq!(
+        decode_lan_frame(truncated),
+        Err(LanTransportError::FrameLengthInvalid)
+    );
+    let mut trailing = encoded;
+    trailing.push(0x00);
+    assert_eq!(
+        decode_lan_frame(&trailing),
+        Err(LanTransportError::FrameLengthInvalid)
+    );
+}
+
+#[test]
+fn address_validation_rejects_wildcard_and_production_loopback() {
+    assert_eq!(
+        validate_lan_listener_address(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), LAN_DEFAULT_TCP_PORT),
+            LanAddressMode::Production,
+        ),
+        Err(LanTransportError::WildcardListenerForbidden)
+    );
+    assert_eq!(
+        validate_lan_listener_address(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), LAN_DEFAULT_TCP_PORT),
+            LanAddressMode::TestLoopback,
+        ),
+        Err(LanTransportError::WildcardListenerForbidden)
+    );
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), LAN_DEFAULT_TCP_PORT);
+    assert_eq!(
+        validate_lan_listener_address(loopback, LanAddressMode::Production),
+        Err(LanTransportError::LoopbackForbidden)
+    );
+    assert_eq!(
+        validate_lan_listener_address(loopback, LanAddressMode::TestLoopback),
+        Ok(())
+    );
+    assert_eq!(
+        validate_lan_peer_address(IpAddr::V4(Ipv4Addr::LOCALHOST), LanAddressMode::Production),
+        Err(LanTransportError::LoopbackForbidden)
+    );
+    assert_eq!(
+        validate_lan_peer_address(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            LanAddressMode::TestLoopback
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_lan_peer_address(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            LanAddressMode::TestLoopback,
+        ),
+        Err(LanTransportError::WildcardListenerForbidden)
+    );
+}
+
+#[tokio::test]
+async fn loopback_roster_bound_sessions_exchange_hello_both_directions() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let verifier_b = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    assert_eq!(client.identity().tenant_id, TEST_TENANT);
+    assert_eq!(client.identity().device_id, a.device_id);
+    assert_eq!(client.identity().roster_seq, TEST_ROSTER_SEQ);
+    assert_eq!(server.identity().device_id, b.device_id);
+    assert!(client.peer_still_authorized());
+    assert!(server.peer_still_authorized());
+
+    let client_hello = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    client.send(client_hello).await.map_err(|e| e.to_string())?;
+    let received = server.receive().await.map_err(|e| e.to_string())?;
+    assert_eq!(received.kind, LanFrameKind::LanHello);
+    assert_eq!(received.session_id, client.local_session_id());
+
+    let server_hello = frame(
+        server.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    server.send(server_hello).await.map_err(|e| e.to_string())?;
+    let received = client.receive().await.map_err(|e| e.to_string())?;
+    assert_eq!(received.kind, LanFrameKind::LanHello);
+    assert_eq!(received.session_id, server.local_session_id());
+    Ok(())
+}
+
+#[tokio::test]
+async fn roster_mismatch_fails_closed_on_both_sides() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, vec![active_entry(&a)]);
+    let verifier_b = verifier_for(TEST_TENANT, vec![active_entry(&b)]);
+    let (server_result, client_result) = rejection_pair(&a, &b, verifier_a, verifier_b).await?;
+    assert!(matches!(
+        server_result,
+        Err(LanTransportError::RosterVerificationFailed)
+    ));
+    assert!(matches!(
+        client_result,
+        Err(LanTransportError::RosterVerificationFailed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_or_wrong_key_peer_is_rejected_by_server() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_b = verifier_for(TEST_TENANT, both_devices(&a, &b));
+
+    let revoked_a = verifier_for(
+        TEST_TENANT,
+        vec![
+            active_entry(&a),
+            roster_device(b.device_id, b.identity.ed25519_pub, DeviceStatus::Revoked),
+        ],
+    );
+    let (server_result, client_result) =
+        rejection_pair(&a, &b, revoked_a, verifier_b.clone()).await?;
+    assert!(matches!(
+        server_result,
+        Err(LanTransportError::RosterVerificationFailed)
+    ));
+    assert!(client_result.is_ok());
+
+    let wrong_key_a = verifier_for(
+        TEST_TENANT,
+        vec![
+            active_entry(&a),
+            roster_device(
+                b.device_id,
+                [0x66u8; ED25519_PUBKEY_LEN],
+                DeviceStatus::Active,
+            ),
+        ],
+    );
+    let (server_result, _client_result) = rejection_pair(&a, &b, wrong_key_a, verifier_b).await?;
+    assert!(matches!(
+        server_result,
+        Err(LanTransportError::RosterVerificationFailed)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_enforces_hello_first_protocol_and_identity() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let verifier_b = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    let ack = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanAck,
+    );
+    client.send(ack).await.map_err(|e| e.to_string())?;
+    assert_eq!(server.receive().await, Err(LanTransportError::InvalidFrame));
+
+    let bad_version = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION + 1,
+        1,
+        LanFrameKind::LanHello,
+    );
+    client.send(bad_version).await.map_err(|e| e.to_string())?;
+    assert_eq!(
+        server.receive().await,
+        Err(LanTransportError::ProtocolVersionRejected)
+    );
+
+    let wrong_session = frame(
+        [0x99u8; LAN_SESSION_ID_LEN],
+        LAN_PROTOCOL_VERSION,
+        2,
+        LanFrameKind::LanAck,
+    );
+    assert_eq!(
+        client.send(wrong_session).await,
+        Err(LanTransportError::SessionIdentityMismatch)
+    );
+
+    let bad_sequence = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        9,
+        LanFrameKind::LanAck,
+    );
+    assert_eq!(
+        client.send(bad_sequence).await,
+        Err(LanTransportError::InvalidFrame)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn abort_closes_session_and_authorization_tracks_clock() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let verifier_b = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let (mut server, mut client) =
+        connect_pair(&a, &b, verifier_a.clone(), verifier_b.clone()).await?;
+
+    assert!(client.peer_still_authorized());
+    assert!(server.peer_still_authorized());
+    let past_expiry = a.identity.not_after_us + MICROS_PER_SECOND;
+    verifier_a.set_now(past_expiry);
+    verifier_b.set_now(past_expiry);
+    assert!(!client.peer_still_authorized());
+    assert!(!server.peer_still_authorized());
+    verifier_a.set_now(TEST_NOT_BEFORE_US + TEST_MINUTE_US);
+    verifier_b.set_now(TEST_NOT_BEFORE_US + TEST_MINUTE_US);
+    assert!(client.peer_still_authorized());
+
+    client.abort().await.map_err(|e| e.to_string())?;
+    assert_eq!(
+        client
+            .send(frame(
+                client.local_session_id(),
+                LAN_PROTOCOL_VERSION,
+                0,
+                LanFrameKind::LanHello,
+            ))
+            .await,
+        Err(LanTransportError::SessionClosed)
+    );
+    assert_eq!(server.receive().await, Err(LanTransportError::Io));
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_mode_rejects_loopback_listener() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let verifier = verifier_for(TEST_TENANT, vec![active_entry(&a)]);
+    let listen = OpenSslLanTransport
+        .listen(
+            LanTransportConfig {
+                listen_address: SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    LAN_DEFAULT_TCP_PORT,
+                ),
+                mode: LanAddressMode::Production,
+            },
+            tls_materials(&a),
+            verifier,
+        )
+        .await;
+    assert!(matches!(listen, Err(LanTransportError::LoopbackForbidden)));
+    Ok(())
+}

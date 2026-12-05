@@ -53,6 +53,57 @@ pub const DEFAULT_WORKER_TICK_MILLIS: u64 = 250;
 /// Microseconds in one 24-hour calendar day.
 pub const MICROS_PER_DAY: i64 = 24 * 60 * 60 * 1_000_000;
 
+/// Default LAN P2P TCP listener and peer port (`ADR-0144`).
+pub const LAN_DEFAULT_TCP_PORT: u16 = 30771;
+
+/// Maximum encoded LAN frame size before allocation and parsing.
+pub const LAN_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum event envelopes in one LAN batch.
+pub const LAN_MAX_BATCH_EVENTS: usize = 64;
+
+/// Number of bytes used to encode a LAN frame length.
+pub const LAN_FRAME_LENGTH_BYTES: usize = 4;
+
+/// Maximum LAN TLS handshake duration.
+pub const LAN_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum LAN socket read duration.
+pub const LAN_READ_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum LAN socket write duration.
+pub const LAN_WRITE_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum LAN session idle duration.
+pub const LAN_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// LAN P2P wire protocol version carried by every frame (`ADR-0144` §2.7).
+pub const LAN_PROTOCOL_VERSION: u32 = 1;
+
+/// Byte length of a LAN session nonce (`ADR-0144` §2.7).
+pub const LAN_SESSION_ID_LEN: usize = 16;
+
+/// X.667 private-arc OID of the LAN device identity extension (`ADR-0144` §2.3.3).
+pub const ATAGO_LAN_IDENTITY_EXT_OID: &str = "2.25.304017474454746061777341186030221089901.1";
+
+/// Schema version of the CBOR body inside the LAN device identity extension.
+pub const LAN_IDENTITY_EXT_SCHEMA: u64 = 1;
+
+/// Required number of top-level keys in the identity extension CBOR map.
+pub const LAN_IDENTITY_EXT_FIELD_COUNT: usize = 6;
+
+/// Exact X.509 serial number bit length of a LAN device certificate.
+pub const LAN_CERT_SERIAL_BITS: i32 = 128;
+
+/// Canonical subject common name prefix of a LAN device certificate.
+pub const LAN_CERT_CN_PREFIX: &str = "atago-device:";
+
+/// Canonical SAN URI prefix of a LAN device certificate.
+pub const LAN_CERT_SAN_URI_PREFIX: &str = "urn:atago:tenant:";
+
+/// Canonical SAN URI separator between tenant and device UUID text.
+pub const LAN_CERT_SAN_DEVICE_SEPARATOR: &str = ":device:";
+
 /// Standard store roster freshness thresholds (`ADR-0143`).
 pub const STANDARD_ROSTER_SOFT_WARN_STAGE1_DAYS: u64 = 14;
 pub const STANDARD_ROSTER_SOFT_WARN_STAGE2_DAYS: u64 = 21;

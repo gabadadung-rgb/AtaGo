@@ -1,0 +1,803 @@
+//! Strict TLS 1.3 LAN transport with roster-bound peer identity (`ADR-0144`, B4.1/B4.3).
+//!
+//! TLS proves channel security and private-key possession; peer identity is proven at the
+//! application layer against the local store roster via [`LanRosterVerifier`]. No X.509 CA
+//! trust list asserts peer identity on its own (`ADR-0144` §2.3.2).
+
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use atago_core::cbor::{decode_deterministic, encode, CborValue};
+use atago_core::constants::ED25519_SEED_LEN;
+use atago_core::error::DomainError;
+use atago_core::ids::DeviceId;
+use openssl::pkey::{Id, PKey, Private};
+use openssl::rand::rand_bytes;
+use openssl::ssl::{
+    Ssl, SslAcceptor, SslAcceptorBuilder, SslConnector, SslConnectorBuilder, SslMethod,
+    SslVerifyMode, SslVersion,
+};
+use openssl::x509::X509;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_openssl::SslStream as TokioSslStream;
+use zeroize::Zeroizing;
+
+use crate::constants::{
+    LAN_FRAME_LENGTH_BYTES, LAN_HANDSHAKE_TIMEOUT_SECS, LAN_IDLE_TIMEOUT_SECS, LAN_MAX_FRAME_BYTES,
+    LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN, LAN_WRITE_TIMEOUT_SECS,
+    STRICT_TLS13_CIPHERSUITES,
+};
+use crate::lan_certificate::{
+    parse_lan_certificate, LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanFrameKind {
+    LanHello,
+    LanRosterSnapshot,
+    LanBucketSummary,
+    LanBucketRequest,
+    LanEnvelopeBatch,
+    LanAck,
+    LanError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanFrame {
+    pub schema: u64,
+    pub protocol_version: u32,
+    pub session_id: [u8; LAN_SESSION_ID_LEN],
+    pub sequence: u64,
+    pub kind: LanFrameKind,
+    pub body_cbor: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanPeerAddress {
+    pub host: IpAddr,
+    pub port: u16,
+}
+
+/// Loopback policy for listeners and peer endpoints (`ADR-0144` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanAddressMode {
+    Production,
+    TestLoopback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanTransportConfig {
+    pub listen_address: SocketAddr,
+    pub mode: LanAddressMode,
+}
+
+/// Identity materials for the local side of a LAN mTLS session.
+///
+/// The private key is never carried as PEM; it stays behind [`LanDeviceTlsKeyPort`].
+#[derive(Clone)]
+pub struct LanTlsMaterials {
+    pub certificate_pem: Vec<u8>,
+    pub device_key: Arc<dyn LanDeviceTlsKeyPort>,
+}
+
+/// Keystore-bounded device TLS key port (`ADR-0144` §2.3.4).
+pub trait LanDeviceTlsKeyPort: Send + Sync {
+    fn device_id(&self) -> DeviceId;
+    fn build_tls_pkey(&self) -> Result<PKey<Private>, LanTransportError>;
+}
+
+/// Software adapter holding the Ed25519 seed in `Zeroizing` RAM (tests and software clients).
+pub struct SoftwareEd25519LanTlsKey {
+    device_id: DeviceId,
+    seed: Zeroizing<[u8; ED25519_SEED_LEN]>,
+}
+
+impl SoftwareEd25519LanTlsKey {
+    pub fn new(device_id: DeviceId, seed: Zeroizing<[u8; ED25519_SEED_LEN]>) -> Self {
+        Self { device_id, seed }
+    }
+}
+
+impl LanDeviceTlsKeyPort for SoftwareEd25519LanTlsKey {
+    fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    fn build_tls_pkey(&self) -> Result<PKey<Private>, LanTransportError> {
+        PKey::private_key_from_raw_bytes(self.seed.as_slice(), Id::ED25519)
+            .map_err(|_| LanTransportError::TlsSetupFailed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanTransportError {
+    InvalidFrame,
+    FrameTooLarge,
+    FrameLengthInvalid,
+    FrameKindInvalid,
+    TlsSetupFailed,
+    TlsHandshakeFailed,
+    TlsVersionRejected,
+    TlsCipherRejected,
+    PeerCertificateRequired,
+    RosterVerificationFailed,
+    WildcardListenerForbidden,
+    LoopbackForbidden,
+    EntropyFailed,
+    SessionIdentityMismatch,
+    ProtocolVersionRejected,
+    Io,
+    Timeout,
+    SessionClosed,
+}
+
+impl fmt::Display for LanTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFrame => write!(f, "Frame LAN tidak sesuai kontrak."),
+            Self::FrameTooLarge => write!(f, "Ukuran frame LAN melebihi batas."),
+            Self::FrameLengthInvalid => write!(f, "Panjang frame LAN tidak valid."),
+            Self::FrameKindInvalid => write!(f, "Jenis frame LAN tidak dikenal."),
+            Self::TlsSetupFailed => write!(f, "Konfigurasi TLS LAN gagal."),
+            Self::TlsHandshakeFailed => write!(f, "Jabat tangan mTLS LAN gagal."),
+            Self::TlsVersionRejected => write!(f, "Versi TLS LAN tidak memenuhi TLS 1.3."),
+            Self::TlsCipherRejected => write!(f, "Cipher TLS LAN tidak memenuhi izin."),
+            Self::PeerCertificateRequired => {
+                write!(f, "Sertifikat perangkat peer wajib diberikan.")
+            }
+            Self::RosterVerificationFailed => {
+                write!(f, "Identitas peer LAN tidak lulus pemeriksaan roster.")
+            }
+            Self::WildcardListenerForbidden => {
+                write!(f, "Listener LAN tidak boleh memakai wildcard.")
+            }
+            Self::LoopbackForbidden => {
+                write!(f, "Alamat loopback LAN hanya diizinkan pada pengujian.")
+            }
+            Self::EntropyFailed => write!(f, "Sumber keacakan LAN tidak tersedia."),
+            Self::SessionIdentityMismatch => {
+                write!(f, "Identitas sesi peer LAN tidak konsisten.")
+            }
+            Self::ProtocolVersionRejected => {
+                write!(f, "Versi protokol LAN peer tidak didukung.")
+            }
+            Self::Io => write!(f, "Sambungan LAN terputus."),
+            Self::Timeout => write!(f, "Sambungan LAN melewati batas waktu."),
+            Self::SessionClosed => write!(f, "Sesi LAN sudah ditutup."),
+        }
+    }
+}
+
+impl std::error::Error for LanTransportError {}
+
+pub fn validate_lan_listener_address(
+    address: SocketAddr,
+    mode: LanAddressMode,
+) -> Result<(), LanTransportError> {
+    if address.ip().is_unspecified() || address.ip().is_multicast() {
+        return Err(LanTransportError::WildcardListenerForbidden);
+    }
+    if let IpAddr::V4(ip) = address.ip() {
+        if ip.is_broadcast() {
+            return Err(LanTransportError::WildcardListenerForbidden);
+        }
+    }
+    if mode == LanAddressMode::Production && address.ip().is_loopback() {
+        return Err(LanTransportError::LoopbackForbidden);
+    }
+    Ok(())
+}
+
+pub fn validate_lan_peer_address(
+    host: IpAddr,
+    mode: LanAddressMode,
+) -> Result<(), LanTransportError> {
+    if host.is_multicast() || host.is_unspecified() {
+        return Err(LanTransportError::WildcardListenerForbidden);
+    }
+    if let IpAddr::V4(ip) = host {
+        if ip.is_broadcast() {
+            return Err(LanTransportError::WildcardListenerForbidden);
+        }
+    }
+    if mode == LanAddressMode::Production && host.is_loopback() {
+        return Err(LanTransportError::LoopbackForbidden);
+    }
+    Ok(())
+}
+
+pub fn encode_lan_frame(frame: &LanFrame) -> Result<Vec<u8>, LanTransportError> {
+    validate_frame(frame)?;
+    let cbor = encode_lan_frame_cbor(frame).map_err(|_| LanTransportError::InvalidFrame)?;
+    if cbor.len() > LAN_MAX_FRAME_BYTES {
+        return Err(LanTransportError::FrameTooLarge);
+    }
+    let length = u32::try_from(cbor.len()).map_err(|_| LanTransportError::FrameTooLarge)?;
+    let mut wire = Vec::with_capacity(LAN_FRAME_LENGTH_BYTES.saturating_add(cbor.len()));
+    wire.extend_from_slice(&length.to_be_bytes());
+    wire.extend_from_slice(&cbor);
+    Ok(wire)
+}
+
+pub fn decode_lan_frame(wire: &[u8]) -> Result<LanFrame, LanTransportError> {
+    if wire.len() < LAN_FRAME_LENGTH_BYTES {
+        return Err(LanTransportError::FrameLengthInvalid);
+    }
+    let length_bytes: [u8; LAN_FRAME_LENGTH_BYTES] = wire
+        .get(..LAN_FRAME_LENGTH_BYTES)
+        .ok_or(LanTransportError::FrameLengthInvalid)?
+        .try_into()
+        .map_err(|_| LanTransportError::FrameLengthInvalid)?;
+    let length = u32::from_be_bytes(length_bytes) as usize;
+    if length > LAN_MAX_FRAME_BYTES {
+        return Err(LanTransportError::FrameTooLarge);
+    }
+    let body = wire
+        .get(LAN_FRAME_LENGTH_BYTES..LAN_FRAME_LENGTH_BYTES.saturating_add(length))
+        .ok_or(LanTransportError::FrameLengthInvalid)?;
+    if LAN_FRAME_LENGTH_BYTES.saturating_add(length) != wire.len() {
+        return Err(LanTransportError::FrameLengthInvalid);
+    }
+    decode_lan_frame_cbor(body)
+}
+
+fn validate_frame(frame: &LanFrame) -> Result<(), LanTransportError> {
+    if frame.schema < 1 || frame.protocol_version < 1 {
+        return Err(LanTransportError::InvalidFrame);
+    }
+    if frame.body_cbor.len() >= LAN_MAX_FRAME_BYTES {
+        return Err(LanTransportError::FrameTooLarge);
+    }
+    let decoded =
+        decode_deterministic(&frame.body_cbor).map_err(|_| LanTransportError::InvalidFrame)?;
+    let canonical = encode(&decoded).map_err(|_| LanTransportError::InvalidFrame)?;
+    if canonical != frame.body_cbor {
+        return Err(LanTransportError::InvalidFrame);
+    }
+    Ok(())
+}
+
+fn encode_lan_frame_cbor(frame: &LanFrame) -> Result<Vec<u8>, DomainError> {
+    let kind = lan_frame_kind_text(frame.kind.clone());
+    let root = CborValue::Map(vec![
+        ("schema", CborValue::Uint(frame.schema)),
+        (
+            "protocol_version",
+            CborValue::Uint(u64::from(frame.protocol_version)),
+        ),
+        ("session_id", CborValue::Bytes(frame.session_id.as_slice())),
+        ("sequence", CborValue::Uint(frame.sequence)),
+        ("kind", CborValue::Text(kind)),
+        ("body", CborValue::Bytes(frame.body_cbor.as_slice())),
+    ]);
+    encode(&root)
+}
+
+fn lan_frame_kind_text(kind: LanFrameKind) -> &'static str {
+    match kind {
+        LanFrameKind::LanHello => "lan_hello",
+        LanFrameKind::LanRosterSnapshot => "lan_roster_snapshot",
+        LanFrameKind::LanBucketSummary => "lan_bucket_summary",
+        LanFrameKind::LanBucketRequest => "lan_bucket_request",
+        LanFrameKind::LanEnvelopeBatch => "lan_envelope_batch",
+        LanFrameKind::LanAck => "lan_ack",
+        LanFrameKind::LanError => "lan_error",
+    }
+}
+
+fn decode_lan_frame_cbor(body: &[u8]) -> Result<LanFrame, LanTransportError> {
+    let root = decode_deterministic(body).map_err(|_| LanTransportError::InvalidFrame)?;
+    let CborValue::Map(entries) = root else {
+        return Err(LanTransportError::InvalidFrame);
+    };
+    if entries.len() != 6 {
+        return Err(LanTransportError::InvalidFrame);
+    }
+    let schema = cbor_u64(entries.as_slice(), "schema").ok_or(LanTransportError::InvalidFrame)?;
+    let protocol_version =
+        cbor_u64(entries.as_slice(), "protocol_version").ok_or(LanTransportError::InvalidFrame)?;
+    let protocol_version =
+        u32::try_from(protocol_version).map_err(|_| LanTransportError::InvalidFrame)?;
+    let session_id =
+        cbor_bytes(entries.as_slice(), "session_id").ok_or(LanTransportError::InvalidFrame)?;
+    let session_id: [u8; LAN_SESSION_ID_LEN] = session_id
+        .try_into()
+        .map_err(|_| LanTransportError::InvalidFrame)?;
+    let sequence =
+        cbor_u64(entries.as_slice(), "sequence").ok_or(LanTransportError::InvalidFrame)?;
+    let kind = cbor_kind(entries.as_slice()).ok_or(LanTransportError::FrameKindInvalid)?;
+    let body_cbor = cbor_bytes(entries.as_slice(), "body")
+        .ok_or(LanTransportError::InvalidFrame)?
+        .to_vec();
+    let frame = LanFrame {
+        schema,
+        protocol_version,
+        session_id,
+        sequence,
+        kind,
+        body_cbor,
+    };
+    validate_frame(&frame)?;
+    Ok(frame)
+}
+
+fn cbor_u64(entries: &[(&str, CborValue<'_>)], key: &str) -> Option<u64> {
+    entries.iter().find_map(|(candidate, value)| {
+        if *candidate == key {
+            if let CborValue::Uint(raw) = value {
+                return Some(*raw);
+            }
+        }
+        None
+    })
+}
+
+fn cbor_bytes<'a>(entries: &'a [(&str, CborValue<'a>)], key: &str) -> Option<&'a [u8]> {
+    entries.iter().find_map(|(candidate, value)| {
+        if *candidate == key {
+            if let CborValue::Bytes(raw) = value {
+                return Some(*raw);
+            }
+        }
+        None
+    })
+}
+
+fn cbor_kind(entries: &[(&str, CborValue<'_>)]) -> Option<LanFrameKind> {
+    let kind = entries.iter().find_map(|(candidate, value)| {
+        if *candidate == "kind" {
+            if let CborValue::Text(raw) = value {
+                return Some(*raw);
+            }
+        }
+        None
+    })?;
+    match kind {
+        "lan_hello" => Some(LanFrameKind::LanHello),
+        "lan_roster_snapshot" => Some(LanFrameKind::LanRosterSnapshot),
+        "lan_bucket_summary" => Some(LanFrameKind::LanBucketSummary),
+        "lan_bucket_request" => Some(LanFrameKind::LanBucketRequest),
+        "lan_envelope_batch" => Some(LanFrameKind::LanEnvelopeBatch),
+        "lan_ack" => Some(LanFrameKind::LanAck),
+        "lan_error" => Some(LanFrameKind::LanError),
+        _ => None,
+    }
+}
+
+pub struct LanListener {
+    tcp: TcpListener,
+    acceptor: Arc<SslAcceptor>,
+    verifier: Arc<dyn LanRosterVerifier>,
+}
+
+impl LanListener {
+    pub async fn accept(&self) -> Result<LanSession, LanTransportError> {
+        let (tcp, _) = tokio::time::timeout(
+            Duration::from_secs(LAN_IDLE_TIMEOUT_SECS),
+            self.tcp.accept(),
+        )
+        .await
+        .map_err(|_| LanTransportError::Timeout)?
+        .map_err(|_| LanTransportError::Io)?;
+        accept_lan_session(self.acceptor.as_ref(), &self.verifier, tcp).await
+    }
+}
+
+/// A roster-verified LAN peer session (`ADR-0144` §2.6).
+pub struct LanSession {
+    tls: TokioSslStream<TcpStream>,
+    verifier: Arc<dyn LanRosterVerifier>,
+    peer_identity: LanCertificateIdentity,
+    identity: LanVerifiedSessionIdentity,
+    local_session_id: [u8; LAN_SESSION_ID_LEN],
+    peer_session_id: Option<[u8; LAN_SESSION_ID_LEN]>,
+    next_send: u64,
+    next_receive: u64,
+    received_first: bool,
+    aborted: bool,
+}
+
+impl LanSession {
+    pub fn identity(&self) -> &LanVerifiedSessionIdentity {
+        &self.identity
+    }
+
+    pub fn local_session_id(&self) -> [u8; LAN_SESSION_ID_LEN] {
+        self.local_session_id
+    }
+
+    /// True while the peer identity still matches the current roster (freshness, key, status).
+    pub fn peer_still_authorized(&self) -> bool {
+        self.verifier.still_valid(&self.peer_identity)
+    }
+
+    /// Closes the session immediately (roster revocation, rotation, or shift lock).
+    pub async fn abort(&mut self) -> Result<(), LanTransportError> {
+        self.aborted = true;
+        self.tls
+            .get_mut()
+            .shutdown()
+            .await
+            .map_err(|_| LanTransportError::Io)
+    }
+
+    pub async fn send(&mut self, frame: LanFrame) -> Result<(), LanTransportError> {
+        self.ensure_open()?;
+        if frame.session_id != self.local_session_id {
+            return Err(LanTransportError::SessionIdentityMismatch);
+        }
+        if frame.sequence != self.next_send {
+            return Err(LanTransportError::InvalidFrame);
+        }
+        let wire = encode_lan_frame(&frame)?;
+        tokio::time::timeout(Duration::from_secs(LAN_WRITE_TIMEOUT_SECS), async {
+            self.tls.write_all(&wire).await?;
+            self.tls.flush().await
+        })
+        .await
+        .map_err(|_| LanTransportError::Timeout)?
+        .map_err(|_| LanTransportError::Io)?;
+        self.next_send = self
+            .next_send
+            .checked_add(1)
+            .ok_or(LanTransportError::InvalidFrame)?;
+        Ok(())
+    }
+
+    pub async fn receive(&mut self) -> Result<LanFrame, LanTransportError> {
+        self.ensure_open()?;
+        let mut prefix = [0u8; LAN_FRAME_LENGTH_BYTES];
+        read_lan_bytes(&mut self.tls, &mut prefix).await?;
+        let length = usize::try_from(u32::from_be_bytes(prefix))
+            .map_err(|_| LanTransportError::FrameLengthInvalid)?;
+        validate_lan_frame_length(length)?;
+        let mut body = vec![0u8; length];
+        read_lan_bytes(&mut self.tls, &mut body).await?;
+        let mut wire = Vec::with_capacity(LAN_FRAME_LENGTH_BYTES.saturating_add(length));
+        wire.extend_from_slice(&prefix);
+        wire.extend_from_slice(&body);
+        let frame = decode_lan_frame(&wire)?;
+        self.validate_peer_frame_identity(&frame)?;
+        validate_received_sequence(self, &frame)?;
+        Ok(frame)
+    }
+
+    fn ensure_open(&self) -> Result<(), LanTransportError> {
+        if self.aborted {
+            Err(LanTransportError::SessionClosed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_peer_frame_identity(&mut self, frame: &LanFrame) -> Result<(), LanTransportError> {
+        if frame.protocol_version != LAN_PROTOCOL_VERSION {
+            return Err(LanTransportError::ProtocolVersionRejected);
+        }
+        match self.peer_session_id {
+            None => {
+                self.peer_session_id = Some(frame.session_id);
+            }
+            Some(expected) => {
+                if frame.session_id != expected {
+                    return Err(LanTransportError::SessionIdentityMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn read_lan_bytes(
+    tls: &mut TokioSslStream<TcpStream>,
+    target: &mut [u8],
+) -> Result<(), LanTransportError> {
+    tokio::time::timeout(Duration::from_secs(LAN_READ_TIMEOUT_SECS), async {
+        tls.read_exact(target).await
+    })
+    .await
+    .map_err(|_| LanTransportError::Timeout)?
+    .map_err(|_| LanTransportError::Io)?;
+    Ok(())
+}
+
+fn validate_lan_frame_length(length: usize) -> Result<(), LanTransportError> {
+    if length == 0 {
+        return Err(LanTransportError::FrameLengthInvalid);
+    }
+    if length > LAN_MAX_FRAME_BYTES {
+        return Err(LanTransportError::FrameTooLarge);
+    }
+    Ok(())
+}
+
+fn validate_received_sequence(
+    session: &mut LanSession,
+    frame: &LanFrame,
+) -> Result<(), LanTransportError> {
+    if frame.sequence != session.next_receive {
+        return Err(LanTransportError::InvalidFrame);
+    }
+    if !session.received_first {
+        if frame.kind != LanFrameKind::LanHello || frame.sequence != 0 {
+            return Err(LanTransportError::InvalidFrame);
+        }
+        session.received_first = true;
+    }
+    session.next_receive = session
+        .next_receive
+        .checked_add(1)
+        .ok_or(LanTransportError::InvalidFrame)?;
+    Ok(())
+}
+
+/// Thin LAN transport port (`ADR-0144` §2.2). A `Noise_XX` adapter can be added later without
+/// touching the sync logic.
+pub trait LanTransportPort: Send + Sync {
+    fn listen(
+        &self,
+        config: LanTransportConfig,
+        tls: LanTlsMaterials,
+        verifier: Arc<dyn LanRosterVerifier>,
+    ) -> Pin<Box<dyn Future<Output = Result<LanListener, LanTransportError>> + Send + '_>>;
+
+    fn connect(
+        &self,
+        peer: LanPeerAddress,
+        mode: LanAddressMode,
+        tls: LanTlsMaterials,
+        verifier: Arc<dyn LanRosterVerifier>,
+    ) -> Pin<Box<dyn Future<Output = Result<LanSession, LanTransportError>> + Send + '_>>;
+}
+
+pub struct OpenSslLanTransport;
+
+impl LanTransportPort for OpenSslLanTransport {
+    fn listen(
+        &self,
+        config: LanTransportConfig,
+        tls: LanTlsMaterials,
+        verifier: Arc<dyn LanRosterVerifier>,
+    ) -> Pin<Box<dyn Future<Output = Result<LanListener, LanTransportError>> + Send + '_>> {
+        Box::pin(async move {
+            validate_lan_listener_address(config.listen_address, config.mode)?;
+            let acceptor = build_lan_tls_acceptor(&tls)?;
+            let tcp = TcpListener::bind(config.listen_address)
+                .await
+                .map_err(|_| LanTransportError::Io)?;
+            Ok(LanListener {
+                tcp,
+                acceptor: Arc::new(acceptor),
+                verifier,
+            })
+        })
+    }
+
+    fn connect(
+        &self,
+        peer: LanPeerAddress,
+        mode: LanAddressMode,
+        tls: LanTlsMaterials,
+        verifier: Arc<dyn LanRosterVerifier>,
+    ) -> Pin<Box<dyn Future<Output = Result<LanSession, LanTransportError>> + Send + '_>> {
+        Box::pin(async move {
+            validate_lan_peer_address(peer.host, mode)?;
+            let connector = build_lan_tls_connector(&tls)?;
+            let address = SocketAddr::new(peer.host, peer.port);
+            let tcp = tokio::time::timeout(
+                Duration::from_secs(LAN_HANDSHAKE_TIMEOUT_SECS),
+                TcpStream::connect(address),
+            )
+            .await
+            .map_err(|_| LanTransportError::Timeout)?
+            .map_err(|_| LanTransportError::Io)?;
+            connect_lan_session(&connector, &verifier, tcp, peer.host).await
+        })
+    }
+}
+
+fn build_lan_tls_acceptor(materials: &LanTlsMaterials) -> Result<SslAcceptor, LanTransportError> {
+    let mut builder = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server())
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    configure_lan_tls_builder(&mut builder)?;
+    set_lan_server_identity(&mut builder, materials)?;
+    // TLS proves possession only; identity is proven against the store roster after the
+    // handshake (`ADR-0144` §2.3.2), so every leaf certificate is accepted here.
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        |_, _| true,
+    );
+    Ok(builder.build())
+}
+
+fn build_lan_tls_connector(materials: &LanTlsMaterials) -> Result<SslConnector, LanTransportError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    configure_lan_connector_builder(&mut builder)?;
+    set_lan_client_identity(&mut builder, materials)?;
+    // TLS proves possession only; identity is proven against the store roster after the
+    // handshake (`ADR-0144` §2.3.2), so every leaf certificate is accepted here.
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        |_, _| true,
+    );
+    Ok(builder.build())
+}
+
+fn configure_lan_tls_builder(builder: &mut SslAcceptorBuilder) -> Result<(), LanTransportError> {
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    Ok(())
+}
+
+fn configure_lan_connector_builder(
+    builder: &mut SslConnectorBuilder,
+) -> Result<(), LanTransportError> {
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    Ok(())
+}
+
+fn set_lan_server_identity(
+    builder: &mut SslAcceptorBuilder,
+    materials: &LanTlsMaterials,
+) -> Result<(), LanTransportError> {
+    let cert = X509::from_pem(&materials.certificate_pem)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    let key = materials.device_key.build_tls_pkey()?;
+    builder
+        .set_certificate(&cert)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_private_key(&key)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .check_private_key()
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    Ok(())
+}
+
+fn set_lan_client_identity(
+    builder: &mut SslConnectorBuilder,
+    materials: &LanTlsMaterials,
+) -> Result<(), LanTransportError> {
+    let cert = X509::from_pem(&materials.certificate_pem)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    let key = materials.device_key.build_tls_pkey()?;
+    builder
+        .set_certificate(&cert)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_private_key(&key)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .check_private_key()
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    Ok(())
+}
+
+async fn accept_lan_session(
+    acceptor: &SslAcceptor,
+    verifier: &Arc<dyn LanRosterVerifier>,
+    tcp: TcpStream,
+) -> Result<LanSession, LanTransportError> {
+    let ssl = Ssl::new(acceptor.context()).map_err(|_| LanTransportError::TlsSetupFailed)?;
+    let mut tls = TokioSslStream::new(ssl, tcp).map_err(|_| LanTransportError::TlsSetupFailed)?;
+    tokio::time::timeout(
+        Duration::from_secs(LAN_HANDSHAKE_TIMEOUT_SECS),
+        Pin::new(&mut tls).accept(),
+    )
+    .await
+    .map_err(|_| LanTransportError::Timeout)?
+    .map_err(|_| LanTransportError::TlsHandshakeFailed)?;
+    verify_lan_post_handshake(&tls)?;
+    let peer_identity = parse_peer_lan_identity(&tls)?;
+    new_lan_session(tls, verifier.clone(), peer_identity)
+}
+
+async fn connect_lan_session(
+    connector: &SslConnector,
+    verifier: &Arc<dyn LanRosterVerifier>,
+    tcp: TcpStream,
+    host: IpAddr,
+) -> Result<LanSession, LanTransportError> {
+    let mut configured = connector
+        .configure()
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    configured.set_use_server_name_indication(false);
+    configured.set_verify_hostname(false);
+    configured
+        .param_mut()
+        .set_ip(host)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    let ssl = configured
+        .into_ssl("lan-peer")
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    let mut tls = TokioSslStream::new(ssl, tcp).map_err(|_| LanTransportError::TlsSetupFailed)?;
+    tokio::time::timeout(
+        Duration::from_secs(LAN_HANDSHAKE_TIMEOUT_SECS),
+        Pin::new(&mut tls).connect(),
+    )
+    .await
+    .map_err(|_| LanTransportError::Timeout)?
+    .map_err(|_| LanTransportError::TlsHandshakeFailed)?;
+    verify_lan_post_handshake(&tls)?;
+    let peer_identity = parse_peer_lan_identity(&tls)?;
+    new_lan_session(tls, verifier.clone(), peer_identity)
+}
+
+fn new_lan_session(
+    tls: TokioSslStream<TcpStream>,
+    verifier: Arc<dyn LanRosterVerifier>,
+    peer_identity: LanCertificateIdentity,
+) -> Result<LanSession, LanTransportError> {
+    let identity = verifier
+        .verify_peer(&peer_identity)
+        .map_err(|_| LanTransportError::RosterVerificationFailed)?;
+    let mut local_session_id = [0u8; LAN_SESSION_ID_LEN];
+    rand_bytes(&mut local_session_id).map_err(|_| LanTransportError::EntropyFailed)?;
+    Ok(LanSession {
+        tls,
+        verifier,
+        peer_identity,
+        identity,
+        local_session_id,
+        peer_session_id: None,
+        next_send: 0,
+        next_receive: 0,
+        received_first: false,
+        aborted: false,
+    })
+}
+
+fn parse_peer_lan_identity(
+    tls: &TokioSslStream<TcpStream>,
+) -> Result<LanCertificateIdentity, LanTransportError> {
+    let cert = tls
+        .ssl()
+        .peer_certificate()
+        .ok_or(LanTransportError::PeerCertificateRequired)?;
+    let der = cert
+        .to_der()
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    parse_lan_certificate(&der).map_err(|_| LanTransportError::RosterVerificationFailed)
+}
+
+fn verify_lan_post_handshake(tls: &TokioSslStream<TcpStream>) -> Result<(), LanTransportError> {
+    let ssl = tls.ssl();
+    if ssl.version2() != Some(SslVersion::TLS1_3) {
+        return Err(LanTransportError::TlsVersionRejected);
+    }
+    let cipher = ssl
+        .current_cipher()
+        .map(|value| value.name())
+        .ok_or(LanTransportError::TlsCipherRejected)?;
+    if !matches!(
+        cipher,
+        "TLS_AES_256_GCM_SHA384" | "TLS_CHACHA20_POLY1305_SHA256"
+    ) {
+        return Err(LanTransportError::TlsCipherRejected);
+    }
+    ssl.peer_certificate()
+        .ok_or(LanTransportError::PeerCertificateRequired)?;
+    Ok(())
+}

@@ -77,3 +77,46 @@ Saat Perangkat `A` menerima amplop event terverifikasi milik Perangkat `B` (`pee
 
 - **Pada `Fase 11A` (`ADR-0138`):** Tidak membangun protokol jaringan LAN penuh; cukup menjaga kontrak `TimeSource` di `atago-client-engine` mendukung jangkar monotonik sesi (`SessionServerAnchor`) dan tidak memodifikasi HLC di luar `resolve_local_occurred_at`.
 - **Pada `Fase 12A`:** Mengimplementasikan transpor `mTLS 1.3`/`Noise_XX`, *Merkle-bucket* `ATAGO_LAN_BUCKET_V1:`, `peer_replicated_events`, dan algoritma *Bounded Peer HLC* sesuai RFC ini tanpa menyentuh `atago_core::admit()`.
+
+---
+
+## 7. Kontrak Discovery, Identitas LAN, dan Frame
+
+Kontrak ini diratifikasi oleh `docs/adr/0144-lan-mtls-discovery-and-device-certificate-contract.md`.
+
+### 7.1 Discovery
+
+- Tahap B4 memakai daftar endpoint peer manual, berpasangan `(IPv4/IPv6, port TCP)`.
+- Port bawaan adalah `30771/tcp`, dapat dikonfigurasi hanya melalui konfigurasi toko yang disimpan lokal.
+- mDNS, UDP broadcast, multicast, dan pencarian subnet tidak digunakan pada B4.
+- Alamat peer tidak membuktikan identitas. Identitas harus dibuktikan lewat mTLS certificate dan Store Roster.
+- Discovery tidak membawa PIN, DEK, private key, token, roster, atau payload transaksi.
+
+### 7.2 Sertifikat Perangkat LAN
+
+- Sertifikat adalah X.509 Ed25519 dengan subject/SAN `tenant_id`/`device_id`, field masa berlaku mikrodetik, `roster_seq`, serial acak 128-bit, `keyUsage`, `extendedKeyUsage`, dan `basicConstraints=CA:false`.
+- Public key certificate harus persis cocok dengan public key Ed25519 perangkat pada roster yang ditandatangani server.
+- Certificate X.509 tidak memiliki trust authority LAN baru. Validitas chain tidak cukup; identity peer wajib dibuktikan terhadap roster.
+- Private key possession dibuktikan lewat mTLS, dan certificate self-signed harus ditandatangani oleh public key Ed25519 yang sama.
+- Device status harus `ACTIVE`; status `STALE` atau `REVOKED` ditolak.
+- Tenant dan device certificate harus persis sama dengan tenant/device peer yang dicari.
+- Roster lama mengikuti batas freshness ADR-0143 dan tidak memperpanjang masa berlaku certificate secara diam-diam.
+- Certificate tidak menjadi root CA baru, tidak memakai OCSP/CRL real-time, dan private key tidak meninggalkan keystore perangkat.
+- Subject, SAN, dan field mikrodetik yang bertentangan ditolak.
+- Session lama wajib ditutup jika public key device berubah, status menjadi stale/revoked, roster kedaluwarsa, atau shift/vault terkunci.
+- Field identitas (`tenant_id`, `device_id`, `roster_seq`, `not_before_us`, `not_after_us`) dibawa oleh satu extension non-critical `2.25.304017474454746061777341186030221089901.1` berisi CBOR deterministic map 6 kunci (`schema: 1`) yang wajib konsisten dengan subject/SAN dan masa berlaku ASN.1; detail diratifikasi di `ADR-0144` §2.3.3.
+- Private key perangkat tidak pernah menjadi material transpor PEM; lapisan transpor memakai port `LanDeviceTlsKeyPort` (`ADR-0144` §2.3.4).
+
+### 7.3 Transpor dan Frame
+
+- Transpor antar-device memakai mTLS 1.3 dengan mutual authentication.
+- Cipher suite dibatasi `TLS_AES_256_GCM_SHA384` dan `TLS_CHACHA20_POLY1305_SHA256`.
+- TLS 1.2 atau lebih rendah, plaintext `http://`/`ws://`, dan autentikasi satu arah ditolak.
+- Data frame memakai panjang 4-byte big-endian dan CBOR deterministic.
+- Batas utama adalah frame 8 MiB, batch 64 event, handshake 10 detik, read/write 30 detik, dan idle 300 detik.
+- Setiap frame membawa `schema >= 1`; float, indefinite-length CBOR, dan field unknown pada jalur fail-closed ditolak.
+- Envelope frame membawa `protocol_version`, `session_id`, `sequence`, dan `kind`; frame pertama peer harus `LanHello`.
+- Frame aplikasi tidak boleh dikirim sebelum peer lulus mutual TLS dan pemeriksaan tenant/device/roster.
+- Prefix 4-byte dibaca dengan batas panjang dan dicek sebelum alokasi; sequence replay/nonmonotonik ditolak.
+
+Frame minimum adalah `LanHello`, `LanRosterSnapshot`, `LanBucketSummary`, `LanBucketRequest`, `LanEnvelopeBatch`, `LanAck`, dan `LanError`.

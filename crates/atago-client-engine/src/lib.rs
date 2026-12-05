@@ -21,6 +21,8 @@ pub mod engine_core;
 pub mod error;
 pub mod lan_bucket;
 pub mod lan_bucket_build;
+pub mod lan_certificate;
+pub mod lan_transport;
 pub mod peer_envelope;
 pub mod peer_hlc;
 pub mod peer_ingest;
@@ -45,6 +47,17 @@ pub use crate::lan_bucket::{
 pub use crate::lan_bucket_build::{
     build_lan_buckets, window_bounds, BucketAccumulator, LanBucketBuildError, LanBucketDigest,
     LAN_BUCKET_MAX_EVENTS, LAN_BUCKET_MAX_WINDOW_BUCKETS,
+};
+pub use crate::lan_certificate::{
+    issue_lan_device_certificate, parse_lan_certificate, verify_lan_certificate,
+    verify_stored_lan_certificate, LanCertificateError, LanCertificateIdentity,
+    LanCertificateIssueInput, LanRosterVerifier, LanVerifiedSessionIdentity, StaticRosterVerifier,
+};
+pub use crate::lan_transport::{
+    decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,
+    LanAddressMode, LanDeviceTlsKeyPort, LanFrame, LanFrameKind, LanListener, LanPeerAddress,
+    LanSession, LanTlsMaterials, LanTransportConfig, LanTransportError, LanTransportPort,
+    OpenSslLanTransport, SoftwareEd25519LanTlsKey,
 };
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{

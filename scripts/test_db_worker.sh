@@ -239,7 +239,7 @@ SQL
 printf '\n=== RUN EXPLICIT WORKER ROLE TEST ===\n'
 # ATAGO_DB_TESTS (opsional, dipisah spasi) membatasi berkas uji, misalnya untuk mutasi
 # (ADR-0089). Tanpa nilai, seluruh daftar berjalan dengan urutan yang sama seperti biasa.
-DEFAULT_DB_TESTS="db_worker db_apply db_lookup db_material db_process db_pending_causal db_pending_sweep db_pending_alarm db_pending_cap_and_stale_horizon db_quarantine_release db_quarantine_collision_empty db_journal_policy db_binary db_server lane_b_enrollment lane_b_sessions lane_b_quarantine_release lane_b_vt_policy lane_b_vt_events fase10a_server"
+DEFAULT_DB_TESTS="db_worker db_apply db_lookup db_material db_process db_pending_causal db_pending_sweep db_pending_alarm db_pending_cap_and_stale_horizon db_quarantine_release db_quarantine_collision_empty db_journal_policy db_binary db_server lane_b_enrollment lane_b_sessions lane_b_quarantine_release lane_b_vt_policy lane_b_vt_events fase10a_server db_roster"
 
 run_db_test() {
     case "$1" in
@@ -255,7 +255,7 @@ run_db_test() {
         db_server)
             cargo test -p atago-server --test db_server -- --ignored --nocapture --test-threads=1
             ;;
-        lane_b_enrollment|lane_b_sessions|lane_b_quarantine_release|lane_b_vt_policy|lane_b_vt_events|fase10a_server)
+        lane_b_enrollment|lane_b_sessions|lane_b_quarantine_release|lane_b_vt_policy|lane_b_vt_events|fase10a_server|db_roster)
             cargo test -p atago-server --test "$1" --locked -- --ignored --nocapture --test-threads=1
             ;;
         *)

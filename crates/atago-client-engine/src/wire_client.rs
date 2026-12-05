@@ -10,6 +10,7 @@ use atago_core::constants::{
 };
 use atago_core::decision::RejectCode;
 use atago_core::ids::{DeviceId, EventId, Hash32};
+use atago_vault_sql::peer_roster::StoreRosterSnapshot;
 use atago_vault_sql::recovery::{
     DeviceHorizon, StoredOutboxEnvelope, SyncEventStatus, SyncStatusEntry, SyncStatusReply,
 };
@@ -22,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::constants::{
     CONTENT_ENCODING_ZSTD, DEFAULT_ZSTD_LEVEL, HEADER_DEVICE_ID, HEADER_TENANT_ID,
     MAX_HTTP_RESPONSE_BYTES, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES, MEDIA_TYPE_CBOR,
-    ROUTE_SYNC_INGEST, ROUTE_SYNC_STATUS,
+    ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
 };
 use crate::error::ClientEngineError;
 use crate::spki_tls::{
@@ -57,6 +58,13 @@ pub struct ClientIngestOutcome {
     pub accepted_ids: Vec<EventId>,
     pub newly_inserted_count: usize,
     pub server_now_micros: i64,
+}
+
+/// Outcome of fetching the signed store roster from `POST /v1/sync/roster`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterFetchOutcome {
+    Received(Box<StoreRosterSnapshot>),
+    Unavailable,
 }
 
 /// Validated TLS 1.3 + SPKI-pinned Jalur A HTTPS sync client.
@@ -132,6 +140,24 @@ impl JalurASyncClient {
         ]))?;
         let resp_bytes = self.post_zstd_cbor(ROUTE_SYNC_STATUS, &body_cbor).await?;
         decode_status_response(&resp_bytes)
+    }
+
+    /// Fetches `/v1/sync/roster`, treating transport or HTTP rejections as soft unavailability.
+    pub async fn post_roster(&self) -> Result<RosterFetchOutcome, ClientEngineError> {
+        let body_cbor = encode(&CborValue::Map(vec![(
+            KEY_SCHEMA,
+            CborValue::Uint(WIRE_SCHEMA_V1),
+        )]))?;
+        match self.post_zstd_cbor(ROUTE_SYNC_ROSTER, &body_cbor).await {
+            Ok(resp_bytes) => StoreRosterSnapshot::from_wire_cbor(&resp_bytes)
+                .map(|snap| RosterFetchOutcome::Received(Box::new(snap)))
+                .map_err(|_| ClientEngineError::InvalidServerResponse),
+            Err(
+                ClientEngineError::HttpTransportFailed
+                | ClientEngineError::ServerRejectedHttp { .. },
+            ) => Ok(RosterFetchOutcome::Unavailable),
+            Err(err) => Err(err),
+        }
     }
 
     async fn post_zstd_cbor(

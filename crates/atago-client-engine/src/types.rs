@@ -126,6 +126,7 @@ pub struct EngineRuntimeConfig {
     pub allow_oversell: bool,
     pub policy_options: VaultPolicyOptions,
     pub jalur_a: Option<JalurASyncConfig>,
+    pub trusted_server_roster_pub: Option<[u8; 32]>,
 }
 
 impl EngineRuntimeConfig {
@@ -149,7 +150,18 @@ impl EngineRuntimeConfig {
             allow_oversell: true,
             policy_options: VaultPolicyOptions::default(),
             jalur_a: None,
+            trusted_server_roster_pub: None,
         }
+    }
+
+    pub fn with_jalur_a(mut self, cfg: JalurASyncConfig) -> Self {
+        self.jalur_a = Some(cfg);
+        self
+    }
+
+    pub fn with_trusted_server_roster_pub(mut self, pk: [u8; 32]) -> Self {
+        self.trusted_server_roster_pub = Some(pk);
+        self
     }
 }
 

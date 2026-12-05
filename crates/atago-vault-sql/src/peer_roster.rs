@@ -21,6 +21,8 @@ use crate::{map_statement_error, LocalDb};
 pub const STORE_ROSTER_SCHEMA_V1: u64 = 1;
 /// Domain-separated Ed25519 signature prefix for store roster distribution (`ADR-0143`).
 pub const STORE_ROSTER_SIG_PREFIX: &[u8] = b"ATAGO_STORE_ROSTER_V1:";
+/// Lowest valid roster sequence number issued by the server (first roster is seq 1).
+const ROSTER_SEQ_MIN: u64 = 1;
 
 const TIER_STANDARD_LABEL: &str = "STANDARD";
 const TIER_HIGH_VALUE_LABEL: &str = "HIGH_VALUE";
@@ -184,6 +186,20 @@ impl StoreRosterSnapshot {
         out.extend_from_slice(STORE_ROSTER_SIG_PREFIX);
         out.extend_from_slice(&body);
         Ok(out)
+    }
+
+    /// Encodes the snapshot as deterministic CBOR, including `server_roster_sig` when present.
+    pub fn to_wire_cbor(&self) -> Result<Vec<u8>, DomainError> {
+        encode_roster_cbor(self, true)
+    }
+
+    /// Strictly decodes a roster received over the wire (known schema, `roster_seq >= 1`).
+    pub fn from_wire_cbor(bytes: &[u8]) -> Result<Self, DomainError> {
+        let snapshot = decode_roster_fields(bytes)?;
+        if snapshot.roster_seq < ROSTER_SEQ_MIN {
+            return Err(DomainError::MalformedCbor);
+        }
+        Ok(snapshot)
     }
 
     /// Verifies `server_roster_sig` against `trusted_server_roster_pub` in strict Ed25519 mode.
@@ -491,43 +507,44 @@ fn decode_revoked_cert_ids(
     Ok(out)
 }
 
-fn decode_roster_cbor(bytes: &[u8]) -> Result<StoreRosterSnapshot, DomainError> {
-    let root = decode_deterministic(bytes).map_err(|_| DomainError::DatabaseCorrupt)?;
+fn decode_roster_fields(bytes: &[u8]) -> Result<StoreRosterSnapshot, DomainError> {
+    let root = decode_deterministic(bytes).map_err(|_| DomainError::MalformedCbor)?;
     let CborValue::Map(ref entries) = root else {
-        return Err(DomainError::DatabaseCorrupt);
+        return Err(DomainError::MalformedCbor);
     };
-    let schema = read_uint(entries, KEY_SCHEMA).map_err(|_| DomainError::DatabaseCorrupt)?;
+    let schema = read_uint(entries, KEY_SCHEMA)?;
     if schema != STORE_ROSTER_SCHEMA_V1 {
-        return Err(DomainError::DatabaseCorrupt);
+        return Err(DomainError::InvalidSchemaVersion);
     }
-    let issued_u64 =
-        read_uint(entries, KEY_ISSUED_AT_MICROS).map_err(|_| DomainError::DatabaseCorrupt)?;
-    let issued_at_micros = i64::try_from(issued_u64).map_err(|_| DomainError::DatabaseCorrupt)?;
+    let issued_u64 = read_uint(entries, KEY_ISSUED_AT_MICROS)?;
+    let issued_at_micros = i64::try_from(issued_u64).map_err(|_| DomainError::InvalidTimestamp)?;
     let server_roster_sig = match field(entries, KEY_SERVER_ROSTER_SIG) {
-        Some(CborValue::Bytes(raw)) => Some(
-            <[u8; ED25519_SIG_LEN]>::try_from(*raw).map_err(|_| DomainError::DatabaseCorrupt)?,
-        ),
-        Some(_) => return Err(DomainError::DatabaseCorrupt),
+        Some(CborValue::Bytes(raw)) => {
+            Some(<[u8; ED25519_SIG_LEN]>::try_from(*raw).map_err(|_| DomainError::MalformedCbor)?)
+        }
+        Some(_) => return Err(DomainError::MalformedCbor),
         None => None,
     };
     Ok(StoreRosterSnapshot {
         schema,
-        tenant_id: read_bytes_fixed::<UUID_LEN>(entries, KEY_TENANT_ID)
-            .map_err(|_| DomainError::DatabaseCorrupt)?,
-        roster_seq: read_uint(entries, KEY_ROSTER_SEQ).map_err(|_| DomainError::DatabaseCorrupt)?,
+        tenant_id: read_bytes_fixed::<UUID_LEN>(entries, KEY_TENANT_ID)?,
+        roster_seq: read_uint(entries, KEY_ROSTER_SEQ)?,
         issued_at_micros,
-        store_tier: StoreRiskTier::parse(
-            read_text(entries, KEY_STORE_TIER).map_err(|_| DomainError::DatabaseCorrupt)?,
-        )
-        .map_err(|_| DomainError::DatabaseCorrupt)?,
-        owner_keys: decode_owner_keys(entries).map_err(|_| DomainError::DatabaseCorrupt)?,
-        devices: decode_devices(entries).map_err(|_| DomainError::DatabaseCorrupt)?,
-        actors: decode_actors(entries).map_err(|_| DomainError::DatabaseCorrupt)?,
-        certs: decode_certs(entries).map_err(|_| DomainError::DatabaseCorrupt)?,
+        store_tier: StoreRiskTier::parse(read_text(entries, KEY_STORE_TIER)?)
+            .map_err(|_| DomainError::MalformedCbor)?,
+        owner_keys: decode_owner_keys(entries)?,
+        devices: decode_devices(entries)?,
+        actors: decode_actors(entries)?,
+        certs: decode_certs(entries)?,
         revoked_cert_ids: decode_revoked_cert_ids(entries)
-            .map_err(|_| DomainError::DatabaseCorrupt)?,
+            .map_err(|_| DomainError::MalformedCbor)?,
         server_roster_sig,
     })
+}
+
+/// Decodes the local SQLCipher copy; any defect is reported as database corruption.
+fn decode_roster_cbor(bytes: &[u8]) -> Result<StoreRosterSnapshot, DomainError> {
+    decode_roster_fields(bytes).map_err(|_| DomainError::DatabaseCorrupt)
 }
 
 fn update_peer_heads_from_roster(
@@ -590,6 +607,11 @@ fn update_peer_heads_from_roster(
     Ok(())
 }
 
+/// A roster is a rollback when its sequence is lower, or equal with an older issue time (ADR-0143).
+const fn is_roster_rollback(seq: i64, issued: i64, prev_seq: i64, prev_issued: i64) -> bool {
+    seq < prev_seq || (seq == prev_seq && issued < prev_issued)
+}
+
 pub(crate) fn save_store_roster(
     db: &LocalDb,
     snapshot: &StoreRosterSnapshot,
@@ -607,16 +629,16 @@ pub(crate) fn save_store_roster(
         i64::try_from(snapshot.roster_seq).map_err(|_| DomainError::CborLengthOverflow)?;
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
         .map_err(map_statement_error)?;
-    let existing_seq: Option<i64> = tx
+    let existing: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT roster_seq FROM store_roster_cache WHERE tenant_id = ?1",
+            "SELECT roster_seq, issued_at_micros FROM store_roster_cache WHERE tenant_id = ?1",
             params![snapshot.tenant_id.as_slice()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(map_statement_error)?;
-    if let Some(prev) = existing_seq {
-        if seq_i64 < prev {
+    if let Some((prev_seq, prev_issued)) = existing {
+        if is_roster_rollback(seq_i64, snapshot.issued_at_micros, prev_seq, prev_issued) {
             return Ok(RosterSaveOutcome::RollbackRejected);
         }
     }

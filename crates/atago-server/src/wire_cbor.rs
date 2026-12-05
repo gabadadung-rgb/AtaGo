@@ -166,6 +166,13 @@ pub fn decode_status_request(bytes: &[u8]) -> Result<Vec<[u8; UUID_LEN]>, Server
     Ok(chunks.to_vec())
 }
 
+/// Decodes a deterministic CBOR `POST /v1/sync/roster` request body (only `{ schema: 1 }`).
+pub fn decode_roster_request(bytes: &[u8]) -> Result<(), ServerError> {
+    let root = decode_deterministic(bytes).map_err(|_| ServerError::MalformedWirePayload)?;
+    expect_root_map(&root, &[KEY_SCHEMA])?;
+    Ok(())
+}
+
 fn pack_uuid_list(ids: &[[u8; UUID_LEN]]) -> Vec<u8> {
     let mut packed = Vec::with_capacity(ids.len().saturating_mul(UUID_LEN));
     for id in ids {

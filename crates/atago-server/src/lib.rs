@@ -15,6 +15,7 @@
 
 pub mod api_error;
 pub mod cli;
+pub mod cli_roster;
 pub mod http_transport;
 mod lane_b_http;
 pub mod lane_b_ops;
@@ -25,7 +26,9 @@ pub mod lane_b_vt_policy;
 pub mod lane_b_wire;
 pub mod owner_keys;
 pub mod protocol;
+pub mod roster_signer;
 pub mod session;
+pub mod store_roster;
 pub mod sync_ingest;
 pub mod sync_status;
 pub mod tls_server;

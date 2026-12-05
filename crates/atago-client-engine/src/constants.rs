@@ -30,6 +30,10 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Jalur A endpoint routes (`atago-server::http_transport`).
 pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
 pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";
+pub const ROUTE_SYNC_ROSTER: &str = "/v1/sync/roster";
+
+/// Minimum interval between automatic store roster fetches (24 hours).
+pub const ROSTER_REFRESH_MIN_INTERVAL_MICROS: i64 = MICROS_PER_DAY;
 
 /// Required Jalur A headers.
 pub const HEADER_TENANT_ID: &str = "x-tenant-id";

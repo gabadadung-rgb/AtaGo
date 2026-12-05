@@ -73,4 +73,5 @@ pub use crate::types::{
     StepUpReason, SyncReport, SystemTimeSource, TimeSource, UnlockVaultRequest, UomOptionView,
     VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
 };
+pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;

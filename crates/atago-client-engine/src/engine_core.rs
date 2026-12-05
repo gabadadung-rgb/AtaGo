@@ -25,6 +25,7 @@ use atago_core::pos_m1::{
     SaleJournalIds, SaleReversalSpec, SaleSpec, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
     POS_M1_SCHEMA_VERSION,
 };
+use atago_core::signature::validate_ed25519_enrollment_key;
 use atago_core::signer::{
     ActorSignerPort, DeviceSignerPort, SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner,
 };
@@ -45,7 +46,7 @@ use atago_vault_store::state_store::FilePinStateStore;
 use atago_vault_store::DiskVault;
 use zeroize::Zeroizing;
 
-use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS};
+use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, ROSTER_REFRESH_MIN_INTERVAL_MICROS};
 use crate::error::ClientEngineError;
 use crate::peer_ingest::PeerClockInputs;
 use crate::peer_roster::{evaluate_roster_freshness, StoreRosterSnapshot};
@@ -60,7 +61,7 @@ use crate::types::{
     EngineRuntimeConfig, Intent, OutboxSummaryView, RecoverableEventView, SessionLockReason,
     SyncReport, TimeSource, VaultUiStatus,
 };
-use crate::wire_client::{ClientIngestOutcome, JalurASyncClient};
+use crate::wire_client::{ClientIngestOutcome, JalurASyncClient, RosterFetchOutcome};
 
 #[derive(Clone)]
 enum CatalogBase {
@@ -145,6 +146,13 @@ where
             return Err(ClientEngineError::InvalidConfig(
                 "device_signer.device_id tidak cocok dengan config.device_id".to_owned(),
             ));
+        }
+        if let Some(roster_pub) = config.trusted_server_roster_pub.as_ref() {
+            validate_ed25519_enrollment_key(roster_pub).map_err(|_| {
+                ClientEngineError::InvalidConfig(
+                    "trusted_server_roster_pub tidak valid atau lemah".to_owned(),
+                )
+            })?;
         }
         let sync_client = match config.jalur_a.as_ref() {
             Some(cfg) => Some(JalurASyncClient::from_config(
@@ -447,6 +455,7 @@ where
                 }
             };
         }
+        self.sync_roster_step(&prep).await?;
         self.apply_status_reconcile(
             prep.epoch,
             reply,
@@ -454,6 +463,70 @@ where
             newly_inserted_count,
             reuploaded_missing_count,
         )
+    }
+
+    async fn sync_roster_step(&mut self, prep: &PreparedSyncStep) -> Result<(), ClientEngineError> {
+        if !self.roster_fetch_due(prep.epoch)? {
+            return Ok(());
+        }
+        let res = prep.client.post_roster().await;
+        self.apply_roster_fetch(prep.epoch, res)
+    }
+
+    pub(crate) fn roster_fetch_due(
+        &mut self,
+        expected_epoch: u64,
+    ) -> Result<bool, ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        if self.config.trusted_server_roster_pub.is_none() {
+            return Ok(false);
+        }
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let Some(stored) = guard.load_store_roster(&self.config.tenant_id)? else {
+            return Ok(true);
+        };
+        let elapsed = self
+            .time_source
+            .now_unix_micros()
+            .saturating_sub(stored.received_at_micros);
+        Ok(!(0..ROSTER_REFRESH_MIN_INTERVAL_MICROS).contains(&elapsed))
+    }
+
+    pub(crate) fn apply_roster_fetch(
+        &mut self,
+        expected_epoch: u64,
+        res: Result<RosterFetchOutcome, ClientEngineError>,
+    ) -> Result<(), ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        let outcome = match res {
+            Ok(out) => out,
+            Err(err) => {
+                self.record_sync_error(&err);
+                return Err(err);
+            }
+        };
+        let RosterFetchOutcome::Received(snapshot) = outcome else {
+            return Ok(());
+        };
+        let Some(trusted_pub) = self.config.trusted_server_roster_pub else {
+            return Err(ClientEngineError::InvalidConfig(
+                "trusted_server_roster_pub wajib tersedia untuk memverifikasi roster".to_owned(),
+            ));
+        };
+        if snapshot.tenant_id != self.config.tenant_id {
+            let err = ClientEngineError::PeerVerify(PeerVerifyError::TenantMismatch);
+            self.record_sync_error(&err);
+            return Err(err);
+        }
+        let received_at_us = self.time_source.now_unix_micros();
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        if let Err(dom_err) = guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub))
+        {
+            let err = ClientEngineError::from(dom_err);
+            self.record_sync_error(&err);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare_sync_step(&mut self) -> Result<PreparedSyncStep, ClientEngineError> {

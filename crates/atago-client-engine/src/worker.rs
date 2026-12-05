@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
+use crate::wire_client::JalurASyncClient;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
@@ -380,6 +381,23 @@ where
         }
     }
 
+    let (roster_res, keep_roster) = run_cancellable_roster_sync(
+        core,
+        prep.epoch,
+        &prep.client,
+        rx,
+        event_tx,
+        state_tx,
+        interval,
+    )
+    .await;
+    if !keep_roster {
+        return (Err(ClientEngineError::WorkerChannelClosed), false);
+    }
+    if let Err(err) = roster_res {
+        return (Err(err), true);
+    }
+
     let out = core.apply_status_reconcile(
         prep.epoch,
         status_reply,
@@ -388,6 +406,35 @@ where
         reuploaded_missing_count,
     );
     (out, true)
+}
+
+async fn run_cancellable_roster_sync<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    epoch: u64,
+    client: &JalurASyncClient,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> (Result<(), ClientEngineError>, bool)
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    match core.roster_fetch_due(epoch) {
+        Ok(true) => {}
+        Ok(false) => return (Ok(()), true),
+        Err(err) => return (Err(err), true),
+    }
+    let (res, keep) =
+        await_preemptible(client.post_roster(), core, rx, event_tx, state_tx, interval).await;
+    if !keep {
+        return (Err(ClientEngineError::WorkerChannelClosed), false);
+    }
+    (core.apply_roster_fetch(epoch, res), true)
 }
 
 async fn await_preemptible<TOut, S, P, D, E, T>(

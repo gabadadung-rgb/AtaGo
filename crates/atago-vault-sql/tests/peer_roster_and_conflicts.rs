@@ -414,3 +414,68 @@ fn equivocating_peer_event_and_local_insert_colliding_with_peer_are_rejected(
     assert_eq!(res, Err(DomainError::DatabaseFailed));
     Ok(())
 }
+
+#[test]
+fn wire_cbor_round_trip_and_strict_decode_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let genesis = Hash32::from_bytes(GENESIS_DEVICE_HEAD);
+    let server_signing_key = SigningKey::from_bytes(&[0x78u8; 32]);
+    let mut snap = sample_roster(3, NOW_US, genesis, StoreRiskTier::HighValue);
+    let preimage = snap.signature_preimage()?;
+    snap.server_roster_sig = Some(server_signing_key.sign(&preimage).to_bytes());
+
+    let encoded = snap.to_wire_cbor()?;
+    let decoded = StoreRosterSnapshot::from_wire_cbor(&encoded)?;
+    assert_eq!(decoded, snap);
+
+    let bad_cbor = atago_core::cbor::encode(&atago_core::cbor::CborValue::Map(vec![(
+        "schema",
+        atago_core::cbor::CborValue::Uint(99),
+    )]))?;
+    assert_eq!(
+        StoreRosterSnapshot::from_wire_cbor(&bad_cbor),
+        Err(DomainError::InvalidSchemaVersion)
+    );
+    assert_eq!(
+        StoreRosterSnapshot::from_wire_cbor(&[0xff, 0x00]),
+        Err(DomainError::MalformedCbor)
+    );
+    Ok(())
+}
+
+#[test]
+fn save_store_roster_rejects_same_seq_older_timestamp_and_weak_server_key(
+) -> Result<(), Box<dyn std::error::Error>> {
+    open_guard!(_dir, _vault, guard, OWN_DEV, 0x33);
+    let genesis = Hash32::from_bytes(GENESIS_DEVICE_HEAD);
+    let server_signing_key = SigningKey::from_bytes(&[0x79u8; 32]);
+    let server_pub = server_signing_key.verifying_key().to_bytes();
+
+    let mut r2 = sample_roster(2, NOW_US, genesis, StoreRiskTier::Standard);
+    r2.server_roster_sig = Some(
+        server_signing_key
+            .sign(&r2.signature_preimage()?)
+            .to_bytes(),
+    );
+    assert_eq!(
+        guard.save_store_roster(&r2, NOW_US, Some(&server_pub))?,
+        RosterSaveOutcome::Saved
+    );
+
+    let mut r2_older_ts = sample_roster(2, NOW_US - 1_000, genesis, StoreRiskTier::Standard);
+    r2_older_ts.server_roster_sig = Some(
+        server_signing_key
+            .sign(&r2_older_ts.signature_preimage()?)
+            .to_bytes(),
+    );
+    assert_eq!(
+        guard.save_store_roster(&r2_older_ts, NOW_US + 50, Some(&server_pub))?,
+        RosterSaveOutcome::RollbackRejected
+    );
+
+    // Weak / all-zero server public key must fail closed
+    let weak_pub = [0u8; 32];
+    assert!(guard
+        .save_store_roster(&r2, NOW_US + 100, Some(&weak_pub))
+        .is_err());
+    Ok(())
+}

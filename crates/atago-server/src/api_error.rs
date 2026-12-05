@@ -46,6 +46,7 @@ pub enum ServerError {
     InvalidFido2Assertion,
     WebVirtualTerminalDisabled,
     VtKmsSignerUnavailable,
+    RosterSignerUnavailable,
     InternalServerError,
 }
 
@@ -90,6 +91,7 @@ impl ServerError {
             Self::InvalidFido2Assertion => "INVALID_FIDO2_ASSERTION",
             Self::WebVirtualTerminalDisabled => "WEB_VIRTUAL_TERMINAL_DISABLED",
             Self::VtKmsSignerUnavailable => "VT_KMS_SIGNER_UNAVAILABLE",
+            Self::RosterSignerUnavailable => "ROSTER_SIGNER_UNAVAILABLE",
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -129,7 +131,8 @@ impl ServerError {
             | Self::InvalidFido2Assertion => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DatabaseUnavailable
             | Self::LaneBAuthConnectorUnavailable
-            | Self::VtKmsSignerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::VtKmsSignerUnavailable
+            | Self::RosterSignerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -237,6 +240,10 @@ impl fmt::Display for ServerError {
             | Self::InvalidFido2Assertion
             | Self::WebVirtualTerminalDisabled
             | Self::VtKmsSignerUnavailable => fmt_lane_b_error(self, f),
+            Self::RosterSignerUnavailable => write!(
+                f,
+                "Layanan penandatanganan daftar perangkat toko belum tersedia. Silakan coba lagi beberapa saat lagi."
+            ),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."

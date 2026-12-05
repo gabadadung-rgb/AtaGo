@@ -6,6 +6,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::cli_roster::{
+    attach_roster_signer, finish_roster_kms, take_roster_flag, RosterKmsCliConfig, RosterKmsRaw,
+    FLAG_ROSTER_KMS_PREFIX,
+};
 use crate::http_transport::{build_jalur_a_router, ServerAppState};
 use crate::lane_b_session::AuthDbConnector;
 use crate::owner_keys::{EmptyOwnerPubResolver, FileOwnerPubMap, OwnerPubResolver};
@@ -99,6 +103,18 @@ Opsi Jalur B (opsional, wajib TLS 1.3):
   --vt-kms-device-mldsa65-prefix <P> Awalan key ID ML-DSA-65 perangkat VT
   --vt-kms-actor-ed25519-prefix <P>  Awalan key ID Ed25519 aktor VT
   --vt-webauthn-origin <ORIGIN>      Origin WebAuthn sah untuk assertion FIDO2 VT
+
+Opsi penandatangan roster toko (opsional, wajib TLS; kunci KMS terpisah dari VT):
+  --roster-kms-url <URL>             Alamat OpenBao Transit KMS untuk daftar perangkat toko
+  --roster-kms-token-file <PATH>     Berkas satu baris token KMS roster
+  --roster-kms-ca-cert <PATH>        Berkas CA root untuk --roster-kms-url https://
+  --roster-kms-crl <PATH>            Berkas CRL PEM opsional untuk koneksi OpenBao roster
+  --roster-kms-client-cert <PATH>    Berkas sertifikat klien mTLS PEM untuk OpenBao roster
+  --roster-kms-client-key <PATH>     Berkas kunci privat klien mTLS PEM untuk OpenBao roster
+  --roster-kms-mount <NAMA>          Nama mount Transit KMS roster (bawaan: transit)
+  --roster-kms-key <NAMA>            Nama kunci Transit roster (bawaan: atago-store-roster-ed25519)
+
+Opsi umum:
   -h, --help                         Tampilkan bantuan ini
 ";
 
@@ -125,6 +141,7 @@ pub struct ServerCliArgs {
     pub auth_db: Option<ServerDbConfig>,
     pub owner_keys_path: Option<PathBuf>,
     pub vt_kms: Option<VtKmsCliConfig>,
+    pub roster_kms: Option<RosterKmsCliConfig>,
 }
 
 /// Outcome of CLI argument parsing.
@@ -145,6 +162,7 @@ pub enum ServerCliParseError {
     UnknownFlag { flag: String },
     UnexpectedPositional { value: String },
     Startup(StartupConfigError),
+    RosterKmsConfigInvalid { message: String },
 }
 
 impl fmt::Display for ServerCliParseError {
@@ -187,6 +205,10 @@ impl fmt::Display for ServerCliParseError {
                 )
             }
             Self::Startup(err) => write!(f, "{err}"),
+            Self::RosterKmsConfigInvalid { message } => write!(
+                f,
+                "Konfigurasi KMS roster toko tidak valid: {message}. Proses belum dimulai."
+            ),
         }
     }
 }
@@ -223,9 +245,10 @@ struct RawServerCliBuilder {
     vt_kms_dev_mldsa_prefix: Option<String>,
     vt_kms_actor_ed_prefix: Option<String>,
     vt_webauthn_origin: Option<String>,
+    roster: RosterKmsRaw,
 }
 
-fn set_unique_string(
+pub(crate) fn set_unique_string(
     slot: &mut Option<String>,
     flag: &'static str,
     val: String,
@@ -240,7 +263,7 @@ fn set_unique_string(
     Ok(())
 }
 
-fn set_unique_path(
+pub(crate) fn set_unique_path(
     slot: &mut Option<PathBuf>,
     flag: &'static str,
     val: String,
@@ -274,7 +297,10 @@ fn set_unique_port(
     Ok(())
 }
 
-fn next_arg_value<I>(iter: &mut I, flag: &'static str) -> Result<String, ServerCliParseError>
+pub(crate) fn next_arg_value<I>(
+    iter: &mut I,
+    flag: &'static str,
+) -> Result<String, ServerCliParseError>
 where
     I: Iterator<Item = String>,
 {
@@ -430,6 +456,9 @@ where
                 let v = next_arg_value(&mut iter, FLAG_VT_WEBAUTHN_ORIGIN)?;
                 set_unique_string(&mut builder.vt_webauthn_origin, FLAG_VT_WEBAUTHN_ORIGIN, v)?;
             }
+            other if other.starts_with(FLAG_ROSTER_KMS_PREFIX) => {
+                take_roster_flag(&mut builder.roster, other, &mut iter)?;
+            }
             other if other.starts_with('-') => {
                 return Err(ServerCliParseError::UnknownFlag {
                     flag: other.to_owned(),
@@ -581,6 +610,10 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
     } else {
         None
     };
+    let roster_kms = finish_roster_kms(
+        b.roster,
+        matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp),
+    )?;
     Ok(ServerCliOutcome::Run(Box::new(ServerCliArgs {
         bind_addr,
         tls_mode,
@@ -589,6 +622,7 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         auth_db,
         owner_keys_path: b.owner_keys,
         vt_kms,
+        roster_kms,
     })))
 }
 
@@ -649,7 +683,8 @@ where
     }
 }
 
-fn build_app_state_from_args(
+/// Builds the shared server state (connectors, owner keys, optional KMS signers).
+pub fn build_app_state_from_args(
     parsed: &ServerCliArgs,
 ) -> Result<ServerAppState<PostgresApiConnector>, StartupConfigError> {
     let connector = Arc::new(PostgresApiConnector::from_config(parsed.db.clone())?);
@@ -673,6 +708,7 @@ fn build_app_state_from_args(
         None => Arc::new(EmptyOwnerPubResolver),
     };
     let state = state.with_owner_keys(owner_keys);
+    let state = attach_roster_signer(state, parsed.roster_kms.as_ref())?;
     if let Some(vt_cfg) = parsed.vt_kms.as_ref() {
         let signer: Arc<dyn VirtualTerminalSigner> = Arc::new(
             OpenBaoVirtualTerminalSigner::from_paths_with_mtls(

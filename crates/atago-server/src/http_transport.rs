@@ -32,13 +32,15 @@ use crate::lane_b_vt_events::MAX_VT_EVENT_BODY_BYTES;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
 use crate::protocol::default_step_up_types;
+use crate::roster_signer::StoreRosterSigner;
 use crate::session::{ApiSession, VerifiedApiTx};
+use crate::store_roster::issue_and_sign_store_roster;
 use crate::sync_ingest::ingest_sync_batch_with_step_up_types;
 use crate::sync_status::query_sync_recovery_reply;
 use crate::vt_signer::VirtualTerminalSigner;
 use crate::wire_cbor::{
-    decode_ingest_request, decode_status_request, encode_error_response, encode_ingest_response,
-    encode_status_response,
+    decode_ingest_request, decode_roster_request, decode_status_request, encode_error_response,
+    encode_ingest_response, encode_status_response,
 };
 use crate::zstd_codec::{
     decompress_zstd_bounded, MAX_ZSTD_COMPRESSED_BYTES, MAX_ZSTD_DECOMPRESSED_BYTES,
@@ -50,6 +52,8 @@ pub const ROUTE_HEALTHZ: &str = "/healthz";
 pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
 /// HTTP route for Jalur A device horizon and event status recovery queries.
 pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";
+/// HTTP route for the signed store roster (Fase 12A B3-Server).
+pub const ROUTE_SYNC_ROSTER: &str = "/v1/sync/roster";
 /// HTTP route for Jalur B device enrollment.
 pub const ROUTE_LANE_B_DEVICE_ENROLL: &str = "/v1/b/devices/enroll";
 /// HTTP route for Jalur B device revocation.
@@ -117,6 +121,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub auth_connector: Option<Arc<dyn AuthDbConnector>>,
     pub owner_keys: Arc<dyn OwnerPubResolver>,
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
+    pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
     pub vt_webauthn_origin: Option<String>,
     pub step_up_types: Arc<BTreeSet<String>>,
     pub tls_enabled: bool,
@@ -133,6 +138,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             auth_connector: self.auth_connector.as_ref().map(Arc::clone),
             owner_keys: Arc::clone(&self.owner_keys),
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
+            roster_signer: self.roster_signer.as_ref().map(Arc::clone),
             vt_webauthn_origin: self.vt_webauthn_origin.clone(),
             step_up_types: Arc::clone(&self.step_up_types),
             tls_enabled: self.tls_enabled,
@@ -152,6 +158,7 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             auth_connector: None,
             owner_keys: Arc::new(EmptyOwnerPubResolver),
             vt_signer: None,
+            roster_signer: None,
             vt_webauthn_origin: None,
             step_up_types: Arc::new(default_step_up_types()),
             tls_enabled: false,
@@ -186,6 +193,12 @@ impl<C: ApiDbConnector> ServerAppState<C> {
         self
     }
 
+    /// Attaches the KMS-backed store roster signer (Fase 12A B3-Server).
+    pub fn with_roster_signer(mut self, signer: Arc<dyn StoreRosterSigner>) -> Self {
+        self.roster_signer = Some(signer);
+        self
+    }
+
     /// Attaches the KMS-backed `WEB_VIRTUAL_TERMINAL` signer and strict WebAuthn origin.
     pub fn with_vt_signer(
         mut self,
@@ -205,6 +218,7 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(ROUTE_HEALTHZ, get(handle_healthz))
         .route(ROUTE_SYNC_INGEST, post(handle_sync_ingest::<C>))
         .route(ROUTE_SYNC_STATUS, post(handle_sync_status::<C>))
+        .route(ROUTE_SYNC_ROSTER, post(handle_sync_roster::<C>))
         .route(
             ROUTE_LANE_B_DEVICE_ENROLL,
             post(handle_lane_b_device_enroll::<C>),
@@ -439,6 +453,46 @@ async fn handle_sync_status<C: ApiDbConnector>(
     match encode_status_response(&reply) {
         Ok(encoded) => cbor_response(StatusCode::OK, encoded),
         Err(err) => error_response(&err),
+    }
+}
+
+async fn handle_sync_roster<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = validate_wire_headers(&headers) {
+        return error_response(&err);
+    }
+    let session = match extract_api_session(&headers) {
+        Ok(s) => s,
+        Err(err) => return error_response(&err),
+    };
+    let Some(signer) = state.roster_signer.as_ref().map(Arc::clone) else {
+        return error_response(&ServerError::RosterSignerUnavailable);
+    };
+    let decompressed = match decompress_zstd_bounded(
+        &body,
+        state.max_compressed_bytes,
+        state.max_decompressed_bytes,
+    ) {
+        Ok(raw) => raw,
+        Err(err) => return error_response(&err),
+    };
+    if let Err(err) = decode_roster_request(&decompressed) {
+        return error_response(&err);
+    }
+    let connector = Arc::clone(&state.connector);
+    let db_result = tokio::task::spawn_blocking(move || {
+        connector.run_in_session(&session, |tx| {
+            issue_and_sign_store_roster(tx, signer.as_ref())
+        })
+    })
+    .await;
+    match db_result {
+        Ok(Ok(encoded)) => cbor_response(StatusCode::OK, encoded),
+        Ok(Err(err)) => error_response(&err),
+        Err(_) => error_response(&ServerError::InternalServerError),
     }
 }
 

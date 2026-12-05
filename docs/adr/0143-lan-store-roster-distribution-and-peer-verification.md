@@ -71,8 +71,40 @@ Sebelum `last_local_occurred_at` dimajukan atau baris masuk ke `peer_replicated_
 ## Bukti
 - Berkas uji `crates/atago-vault-sql/tests/peer_roster_and_conflicts.rs`
 - Berkas uji `crates/atago-client-engine/tests/peer_verify_and_ingest.rs`
-- Gerbang mesin penuh `./scripts/gates.sh` (13/13 lulus).
+- Berkas uji sisi server & DB: `crates/atago-server/tests/{store_roster_server,roster_signer_pure,cli_roster_pure,db_roster}.rs`
+- Berkas uji kontrak wire & klien: `crates/atago-client-engine/tests/{store_roster_wire_contract,store_roster_sync,store_roster_fetch_policy}.rs`
+- Gerbang mesin penuh `./scripts/gates.sh` (13/13 lulus) dan `ATAGO_DB_TESTS=db_roster ./scripts/test_db_worker.sh` (`=== WORKER DATABASE TEST PASSED ===`).
+- Uji role migrasi `0029` (`./scripts/test_db_roles.sh`): lulus setelah migrasi `0029` dibuat (tidak ada perubahan SQL setelahnya; memerlukan konfirmasi `sudo`).
 
 ## Batas Bukti
-- Jalur jaringan HTTPS `GET/POST /v1/sync/roster` pada `atago-server` dan migrasi PostgreSQL terkait berada di irisan B3-Server terpisah.
 - Transport `mTLS 1.3` antarperangkat di LAN toko berada di Tahap B4.
+- Pembatasan laju (*rate limiting*) server untuk `POST /v1/sync/roster` berada di keputusan terpisah pasca-B3-Server.
+
+---
+
+## Adendum B3-Server (2026-12-05): Distribusi Roster Terpusat Server & Sinkronisasi Klien
+
+### Konteks Tambahan
+Irisan B3-Server menutup kesenjangan jaringan yang sebelumnya dicatat pada Batas Bukti: `atago-server` menerbitkan `StoreRosterSnapshot` bertanda tangan Ed25519 dari PostgreSQL melalui endpoint Jalur A `POST /v1/sync/roster`, dan `atago-client-engine` mengambil serta memverifikasinya secara berkala dalam siklus `SyncNow`.
+
+### Keputusan Pemilik & Arsitektur B3-Server
+1. **Sumber Kunci Pemilik Tunggal (`tenant_owner_keys`):** Cadangan `key_id` dari `BLAKE3("ATAGO_OWNER_KEY_ID_V1:"...)` dihapus; seluruh kunci publik pemilik dibaca eksklusif dari tabel `tenant_owner_keys` (migrasi `0026`), dan `build_signed_store_roster` tidak lagi menerima `OwnerPubResolver`. Tenant tanpa kunci pemilik tetap menerima roster dengan `owner_keys` kosong sehingga klien menolak seluruh sertifikat secara *fail-closed*.
+2. **Retensi Sertifikat 90 Hari (`CERT_RETENTION_DAYS`):** Sertifikat kedaluwarsa lebih dari 90 hari hanya dipangkas apabila jumlah sertifikat melampaui `MAX_CBOR_COLLECTION_ELEMENTS`. Daftar `revoked_cert_ids` tetap mempertahankan seluruh ID sertifikat yang dicabut termasuk yang dipangkas. Jika setelah pemangkasan jumlah sertifikat masih melampaui batas, server mengembalikan galat internal 500 (*fail-closed*).
+3. **Penandatanganan di Dalam Transaksi Database:** `issue_and_sign_store_roster` memanggil KMS OpenBao (`--roster-kms-*`, terpisah penuh dari `--vt-kms-*` tanpa ikatan WebAuthn) di dalam transaksi database setelah `atago.issue_store_roster_snapshot`. Bila KMS gagal, transaksi dibatalkan sehingga `roster_seq` tetap berurutan tanpa lubang.
+4. **Penolakan Perangkat `REVOKED` & ML-DSA-65 NULL:** Fungsi SQL `atago.issue_store_roster_snapshot` (migrasi `0029_store_roster_distribution.sql`, `SECURITY DEFINER`, RLS aktif+dipaksa pada `atago.tenant_roster_sequences`) menolak perangkat berstatus `REVOKED` (`42501`), tetap mengizinkan `STALE` agar dapat pulih lewat sinkronisasi, dan kode Rust menolak perangkat dengan kunci `ML-DSA-65` `NULL` secara *fail-closed*.
+5. **Throttling Klien 24 Jam & Penolakan Kunci Lemah:** Klien hanya meminta `/v1/sync/roster` bila `trusted_server_roster_pub` terpasang dan usia `received_at_micros` tersimpan >= 24 jam (`ROSTER_REFRESH_MIN_INTERVAL_MICROS`, atau selisih waktu negatif). `ClientEngineCore::open` memvalidasi `trusted_server_roster_pub` lewat `validate_ed25519_enrollment_key` dan menolak kunci lemah/all-zero.
+6. **Aturan Lunak vs Keras Klien:**
+   - Tanpa `trusted_server_roster_pub`: pengambilan roster dilewati (*fail-closed*), sinkronisasi transaksi tetap berjalan normal.
+   - Galat transport (`HttpTransportFailed`) atau penolakan HTTP (mis. `503 ROSTER_SIGNER_UNAVAILABLE`): diperlakukan lunak (`RosterFetchOutcome::Unavailable`), tidak menggagalkan `SyncNow`, `last_sync_error` tetap kosong.
+   - Respons CBOR rusak (`InvalidServerResponse`), tanda tangan tidak sah (`BadSignature`), atau `tenant_id` tidak cocok (`TenantMismatch`): gagal keras dengan `record_sync_error`, tanpa memancarkan `SyncCompleted`, dan salinan roster lama tetap utuh.
+   - `RosterSaveOutcome::RollbackRejected` (nomor `seq` lebih rendah atau timestamp lebih lama): bukan galat, salinan yang lebih tinggi tetap dipertahankan.
+   - Pengambilan roster latar belakang tidak memanggil `touch_unlocked` agar tidak memperpanjang timer *idle lock* secara diam-diam.
+
+### Alternatif yang Ditolak (B3-Server)
+- **Menghasilkan `seq` di luar transaksi KMS:** Ditolak karena kegagalan jaringan/KMS akan menciptakan celah nomor `seq` dan menyulitkan deteksi rollback/hilangnya snapshot.
+- **Menjadikan HTTP 503 sebagai gagal keras `SyncNow`:** Ditolak karena penandatangan roster yang sementara tidak tersedia tidak boleh menghalangi pengunggahan transaksi penjualan (`post_ingest` / `post_status`).
+
+### Kompromi & Risiko yang Diterima
+- **Kunci Baris Tenant Selama Panggilan KMS:** Karena penandatanganan berlangsung di dalam transaksi SQL, kunci baris toko pada `tenant_roster_sequences` ditahan selama panggilan KMS.
+- **Kenaikan `seq` di Setiap Permintaan:** `seq` dinaikkan setiap `POST /v1/sync/roster` dipanggil, bukan hanya saat isi berubah. Klien terautentikasi yang mengabaikan batas 24 jam dapat menaikkan `seq` atau mengantrekan kunci baris; pembatasan laju di sisi server dicatat sebagai keputusan terpisah setelah B3-Server.
+- **Penamaan Varian Galat Startup:** Galat konfigurasi signer roster saat startup masih memakai `StartupConfigError::VtKmsConfigInvalid` dengan awalan `roster:`.

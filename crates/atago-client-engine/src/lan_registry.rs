@@ -72,6 +72,14 @@ impl LanSessionRegistry {
     pub fn active_count(&self) -> usize {
         lock(&self.slots).by_key.len()
     }
+
+    /// Closes every registered session and frees every slot (vault lock, shift change).
+    pub fn close_all(&self) {
+        let drained = std::mem::take(&mut lock(&self.slots).by_key);
+        for slot in drained.into_values() {
+            slot.handle.close();
+        }
+    }
 }
 
 impl LanSessionRegistration {

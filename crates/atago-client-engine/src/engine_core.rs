@@ -4,6 +4,7 @@ pub(crate) mod lan_sync;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::lan_registry::LanSessionRegistry;
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::catalog_lww::{
     parse_catalog_item_upsert_payload, parse_catalog_price_update_payload,
@@ -131,6 +132,7 @@ where
     last_sync_error: Option<String>,
     sync_client: Option<JalurASyncClient>,
     lan_roster_verifier: Option<Arc<DynamicRosterVerifier>>,
+    lan_registry: LanSessionRegistry,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -198,11 +200,17 @@ where
             last_sync_error: None,
             sync_client,
             lan_roster_verifier: None,
+            lan_registry: LanSessionRegistry::new(),
         })
     }
 
     pub fn set_lan_roster_verifier(&mut self, verifier: Arc<DynamicRosterVerifier>) {
         self.lan_roster_verifier = Some(verifier);
+    }
+
+    /// Shares the registry the handle registers LAN sessions in, so a vault lock can close them.
+    pub fn set_lan_session_registry(&mut self, registry: LanSessionRegistry) {
+        self.lan_registry = registry;
     }
 
     /// Public ML-DSA-65 device key (public half only). Fails closed while the vault is locked.
@@ -1489,6 +1497,7 @@ where
         self.cart.clear();
         self.last_receipt = None;
         self.last_lock_reason = Some(reason);
+        self.lan_registry.close_all();
     }
 
     fn build_cart_view(&self) -> Result<CartViewState, ClientEngineError> {

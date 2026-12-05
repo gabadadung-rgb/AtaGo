@@ -842,3 +842,36 @@ async fn tampered_envelope_is_rejected_alone_and_the_session_survives() -> TestR
     pair.engine_b.shutdown().await;
     Ok(())
 }
+
+// ---- B4.8a: locking the vault closes registered LAN sessions (ADR-0144 section 2.6) ----
+
+#[tokio::test]
+async fn shift_change_closes_registered_lan_sessions_and_unlock_does_not_reopen() -> TestResult {
+    let pair = setup(false, false, false).await?;
+    let mut session_a = pair.session_a;
+    let registration = pair.engine_a.register_lan_session(&session_a);
+    assert!(!registration.is_closed(), "a fresh session starts open");
+    pair.engine_a.dispatch(Intent::LockShiftChange).await?;
+    assert!(
+        registration.is_closed(),
+        "a shift change must close the registered session"
+    );
+    unlock(&pair.engine_a, ACTOR_A1).await?;
+    assert!(
+        registration.is_closed(),
+        "unlocking must not reopen a closed session"
+    );
+    let sent = session_a
+        .send_body(LanFrameKind::LanBucketRequest, vec![0xA0])
+        .await;
+    assert!(
+        matches!(
+            sent,
+            Err(atago_client_engine::lan_transport::LanTransportError::SessionClosed)
+        ),
+        "a closed session must refuse frames"
+    );
+    pair.engine_a.shutdown().await;
+    pair.engine_b.shutdown().await;
+    Ok(())
+}

@@ -1114,3 +1114,18 @@ async fn receiving_more_than_the_bucket_cap_is_refused_with_batch_too_large() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn close_all_closes_registered_sessions_and_frees_the_slot() -> TestResult {
+    let fx = Fixture::new()?;
+    let (mut a1, _b1) = fx.connect().await?;
+    let registry = LanSessionRegistry::new();
+    let registration = registry.register(&a1);
+    assert!(!registration.is_closed());
+    registry.close_all();
+    assert!(registration.is_closed());
+    assert_eq!(registry.active_count(), 0);
+    let sent = a1.send(hello_frame(&a1)).await;
+    assert_eq!(sent, Err(LanTransportError::SessionClosed));
+    Ok(())
+}

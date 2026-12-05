@@ -16,6 +16,7 @@ use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
 use crate::lan_bucket_sync::{run_lan_bucket_sync, LanSyncReport};
 use crate::lan_certificate::DynamicRosterVerifier;
+use crate::lan_registry::{LanSessionRegistration, LanSessionRegistry};
 use crate::lan_transport::LanSession;
 use crate::peer_roster::StoreRosterSnapshot;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
@@ -55,6 +56,7 @@ pub struct ClientEngineHandle {
     tx: mpsc::UnboundedSender<WorkerMessage>,
     state_rx: watch::Receiver<AppViewState>,
     event_tx: broadcast::Sender<EngineEvent>,
+    lan_registry: LanSessionRegistry,
 }
 
 impl ClientEngineHandle {
@@ -78,13 +80,15 @@ impl ClientEngineHandle {
         let (tx, mut rx) = mpsc::unbounded_channel::<WorkerMessage>();
         let (event_tx, _) = broadcast::channel::<EngineEvent>(EVENT_CHANNEL_CAPACITY);
         let event_tx_worker = event_tx.clone();
+        let lan_registry = LanSessionRegistry::new();
+        let lan_registry_worker = lan_registry.clone();
         let (init_tx, init_rx) =
             std::sync::mpsc::channel::<Result<watch::Receiver<AppViewState>, ClientEngineError>>();
 
         std::thread::Builder::new()
             .name("atago-client-engine".to_owned())
             .spawn(move || {
-                let core = match ClientEngineCore::open(
+                let mut core = match ClientEngineCore::open(
                     config,
                     secret_port,
                     security_port,
@@ -98,6 +102,7 @@ impl ClientEngineHandle {
                         return;
                     }
                 };
+                core.set_lan_session_registry(lan_registry_worker);
                 let (state_tx, state_rx) = watch::channel(core.view_state());
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -123,6 +128,7 @@ impl ClientEngineHandle {
             tx,
             state_rx,
             event_tx,
+            lan_registry,
         })
     }
 
@@ -198,6 +204,12 @@ impl ClientEngineHandle {
         let _ = self
             .tx
             .send(WorkerMessage::SetLanRosterVerifier { verifier });
+    }
+
+    /// Registers a LAN session so locking the vault or changing shift closes it (`ADR-0144` 2.6).
+    /// A newer session of the same peer closes the older one.
+    pub fn register_lan_session(&self, session: &LanSession) -> LanSessionRegistration {
+        self.lan_registry.register(session)
     }
 
     /// Gracefully stops the worker thread and drops all held RAM secrets.

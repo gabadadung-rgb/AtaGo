@@ -19,7 +19,7 @@ B4.1 sampai B4.6 menyediakan transpor mTLS 1.3 + hybrid, sertifikat perangkat, p
 7. **Pembaca kunci publik ML-DSA** (`ClientEngineHandle::device_mldsa65_public_key`, keputusan pemilik): hanya kunci publik yang keluar; dipakai untuk menyusun roster pada tes dengan tanda tangan nyata.
 8. **Penutupan sesi (hasil investigasi).** `session_blocker` hanya dipanggil di awal putaran. Di tengah putaran, penegakan dilakukan `ensure_open` (memeriksa ulang `peer_still_authorized`) pada `send`, `receive`, dan `exchange_frame`. Ditemukan satu jendela: frame yang tiba setelah pemeriksaan awal `receive` tetap diterima. Ditutup dengan pemeriksaan kedua setelah pembacaan di `receive`. Antara pemeriksaan itu dan `ingest_envelope` tidak ada `await`. Lapis kedua adalah `ingest_envelope` produksi (ADR-0143: status perangkat terhadap roster tersimpan).
 9. **Semantik `LanSyncReport.sent`:** jumlah event yang DITERIMA peer; yang ditolak ada di `rejected_by_peer`; jumlah ditawarkan = `sent + rejected_by_peer`. Nama `sent` menyesatkan; penggantian nama menunggu keputusan pemilik dan belum dilakukan.
-10. **`LanSessionRegistry`** ada dan teruji, tetapi belum dipasang ke jalur accept produksi karena jalur itu belum ada.
+10. **`LanSessionRegistry`** ada dan teruji. Pada B4.7 belum terpasang ke mana pun; pemasangannya ke jalur kunci mesin dilakukan di B4.8a (`ADR-0147`). Pemasangan ke jalur accept produksi menunggu listener (B4.8b).
 
 ## 3. Alternatif yang Ditolak
 
@@ -49,4 +49,4 @@ B4.1 sampai B4.6 menyediakan transpor mTLS 1.3 + hybrid, sertifikat perangkat, p
 - `exchange_frame` (summary dan request) tidak mendapat pemeriksaan sesudah-baca; frame itu tidak mengarah ke `ingest`.
 - `collect_page` memindai seluruh bucket sejam pada setiap halaman, tanpa batas waktu pindai sendiri; memori per halaman terbatas, biaya total belum diukur dan dilindungi tak langsung oleh katup 10.000.
 - Pemeriksaan wajib pada tes `silent_peer_...` memakai waktu nyata 30 detik.
-- Jalur accept produksi, pemasangan registry, bukti perangkat keras nyata (Android/iOS/Desktop/agent), OpenSSL >= 3.5 di semua target, dan angka 500 transaksi per jam belum ada.
+- Jalur accept produksi, pemasangan registry ke jalur accept itu, bukti perangkat keras nyata (Android/iOS/Desktop/agent; dilacak di `ADR-0148`), OpenSSL >= 3.5 di semua target, dan angka 500 transaksi per jam belum ada.

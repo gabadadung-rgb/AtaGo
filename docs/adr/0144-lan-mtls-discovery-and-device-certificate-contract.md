@@ -68,6 +68,7 @@ Transpor harus:
 
 - memakai mTLS 1.3;
 - hanya menerima cipher suite `TLS_AES_256_GCM_SHA384` atau `TLS_CHACHA20_POLY1305_SHA256`;
+- menegosiasikan grup hybrid `X25519MLKEM768` dan menutup sesi bila grup ternegosiasi bukan hybrid (`ADR-0145`);
 - menolak TLS 1.2 dan lebih rendah;
 - menolak autentikasi satu arah;
 - memverifikasi chain, masa berlaku, tenant, `device_id`, dan key peer;
@@ -328,7 +329,7 @@ Ditolak. LAPisan ini tidak memerlukan layanan HTTP dan `http://` atau `ws://` po
 
 ### 3.5 Noise Sekarang
 
-Tetap ditunda. mTLS menjadi jalur produksi Tahap B4. Keputusan C menentukan apakah adaptor `Noise_XX` ditambahkan.
+Ditutup oleh `ADR-0145` (2026-12-05). mTLS 1.3 + hybrid `X25519MLKEM768` menjadi satu-satunya jalur produksi Tahap B4; adaptor `Noise_XX` tidak dibangun dan opsi hanya dapat dibuka kembali lewat ADR baru.
 
 ## 4. Konsekuensi
 
@@ -481,7 +482,7 @@ Status per B4.3 (2026-12-05): semua butir di atas terbukti lewat `tests/lan_cert
 `tests/lan_transport.rs` (loopback mTLS 1.3 Ed25519 roster-bound), kecuali "TLS ≤1.2 gagal dan cipher
 suite di luar allowlist gagal" yang ditegakkan oleh konfigurasi `SslAcceptor`/`SslConnector`
 (`TLS1_3`-only + `STRICT_TLS13_CIPHERSUITES` + pemeriksaan pasca-handshake) tanpa uji negosiasi lawan
-protokol lama — dibuktikan lebih lanjut pada irisan B4.4+. Item "discovery manual tidak memunculkan
+protokol lama — dibuktikan lebih lanjut pada irisan B4.4+, bersama penegakan grup hybrid `X25519MLKEM768` (`ADR-0145`). Item "discovery manual tidak memunculkan
 pesan sensitif" dibuktikan oleh struktur frame B4.1 (tidak ada bidang rahasia) dan akan diperkuat
 saat gosip roster B4.5.
 
@@ -492,7 +493,7 @@ ADR ini menetapkan kontrak tanpa menjamin:
 - interoperabilitas hardware LAN fisik;
 - verifikasi certificate pada hardware target Android/iOS/Desktop;
 - discovery mDNS;
-- dukungan Noise_XX;
+- dukungan Noise_XX: opsi ditutup oleh `ADR-0145`;
 - penetapan form UI untuk daftar peer;
 - validasi IP di jaringan produksi tanpa konfigurasi pemilik.
 

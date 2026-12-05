@@ -39,7 +39,7 @@ Didefinisikan konstanta baku eksplisit:
 - `LAN_PEER_DRIFT_BOUND_MICROS: i64 = 300_000_000` (`5 menit` — memberi ruang aman `10 menit` di bawah batas `15 menit` milik `admit()` `#9`).
 - `LAN_MAX_EVENT_AGE_WARNING_MICROS`: mengacu pada `OfflinePolicy` tenant (`24 jam` baku) untuk membedakan delta segar vs delta lama.
 
-Saat Perangkat `A` menerima amplop event terverifikasi milik Perangkat `B` (`peer_occurred_at`) lewat saluran terenkripsi `mTLS 1.3` atau `Noise_XX` (`SAD §2.1`):
+Saat Perangkat `A` menerima amplop event terverifikasi milik Perangkat `B` (`peer_occurred_at`) lewat saluran terenkripsi `mTLS 1.3` dengan grup hybrid `X25519MLKEM768` (`SAD §2.1`, `ADR-0145`; opsi `Noise_XX` ditutup):
 
 1. **Verifikasi Pra-HLC Wajib:**
    - Periksa tanda tangan perangkat `B` (`Ed25519` + `ML-DSA-65`), sertifikat kapabilitas `B`, kontinuitas `device_prev_hash` pada rantai `B`, dan pastikan `device_status(B) == ACTIVE` (`horizon` `ADR 002`: perangkat `STALE`/`REVOKED` ditolak dari proyeksi aktif dengan status `PeerStaleOrRevokedBlocked`).
@@ -76,7 +76,7 @@ Saat Perangkat `A` menerima amplop event terverifikasi milik Perangkat `B` (`pee
 ## 6. Batas Eksekusi Bertahap (`Fase 11A` vs `Fase 12A`)
 
 - **Pada `Fase 11A` (`ADR-0138`):** Tidak membangun protokol jaringan LAN penuh; cukup menjaga kontrak `TimeSource` di `atago-client-engine` mendukung jangkar monotonik sesi (`SessionServerAnchor`) dan tidak memodifikasi HLC di luar `resolve_local_occurred_at`.
-- **Pada `Fase 12A`:** Mengimplementasikan transpor `mTLS 1.3`/`Noise_XX`, *Merkle-bucket* `ATAGO_LAN_BUCKET_V1:`, `peer_replicated_events`, dan algoritma *Bounded Peer HLC* sesuai RFC ini tanpa menyentuh `atago_core::admit()`.
+- **Pada `Fase 12A`:** Mengimplementasikan transpor `mTLS 1.3` (hybrid `X25519MLKEM768`, `ADR-0145`), *Merkle-bucket* `ATAGO_LAN_BUCKET_V1:`, `peer_replicated_events`, dan algoritma *Bounded Peer HLC* sesuai RFC ini tanpa menyentuh `atago_core::admit()`.
 
 ---
 

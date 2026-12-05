@@ -1,6 +1,7 @@
 //! Single-source-of-truth unidirectional client state engine (`ADR-0122`, `ADR-0137`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use atago_core::admit_profile::AdmitProfile;
 use atago_core::catalog_lww::{
@@ -48,9 +49,12 @@ use zeroize::Zeroizing;
 
 use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, ROSTER_REFRESH_MIN_INTERVAL_MICROS};
 use crate::error::ClientEngineError;
+use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_transport::{LanSession, LanTransportError};
 use crate::peer_ingest::PeerClockInputs;
-use crate::peer_roster::{evaluate_roster_freshness, StoreRosterSnapshot, StoredStoreRoster};
+use crate::peer_roster::{
+    evaluate_roster_freshness, RosterSaveOutcome, StoreRosterSnapshot, StoredStoreRoster,
+};
 use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
 };
@@ -125,6 +129,7 @@ where
     last_receipt: Option<ReceiptViewState>,
     last_sync_error: Option<String>,
     sync_client: Option<JalurASyncClient>,
+    lan_roster_verifier: Option<Arc<DynamicRosterVerifier>>,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -191,7 +196,12 @@ where
             last_receipt: None,
             last_sync_error: None,
             sync_client,
+            lan_roster_verifier: None,
         })
+    }
+
+    pub fn set_lan_roster_verifier(&mut self, verifier: Arc<DynamicRosterVerifier>) {
+        self.lan_roster_verifier = Some(verifier);
     }
 
     pub fn view_state(&self) -> AppViewState {
@@ -521,11 +531,22 @@ where
         }
         let received_at_us = self.time_source.now_unix_micros();
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        if let Err(dom_err) = guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub))
-        {
-            let err = ClientEngineError::from(dom_err);
-            self.record_sync_error(&err);
-            return Err(err);
+        let save_outcome =
+            match guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub)) {
+                Ok(outcome) => outcome,
+                Err(dom_err) => {
+                    let err = ClientEngineError::from(dom_err);
+                    self.record_sync_error(&err);
+                    return Err(err);
+                }
+            };
+        if save_outcome == RosterSaveOutcome::Saved {
+            if let (Some(verifier), Ok(Some(stored))) = (
+                self.lan_roster_verifier.as_ref(),
+                guard.load_store_roster(&self.config.tenant_id),
+            ) {
+                let _ = verifier.replace_stored(stored);
+            }
         }
         Ok(())
     }
@@ -1111,11 +1132,19 @@ where
         }
         let received_at_us = self.time_source.now_unix_micros();
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.save_store_roster(
+        let save_outcome = guard.save_store_roster(
             &snapshot,
             received_at_us,
             trusted_server_roster_pub.as_ref(),
         )?;
+        if save_outcome == RosterSaveOutcome::Saved {
+            if let (Some(verifier), Ok(Some(stored))) = (
+                self.lan_roster_verifier.as_ref(),
+                guard.load_store_roster(&self.config.tenant_id),
+            ) {
+                let _ = verifier.replace_stored(stored);
+            }
+        }
         self.touch_unlocked(now)
     }
 
@@ -1162,7 +1191,21 @@ where
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         let received_at_us = self.time_source.now_unix_micros();
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub))?;
+        let save_outcome =
+            guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub))?;
+        if save_outcome == RosterSaveOutcome::RollbackRejected {
+            let stored = guard.load_store_roster(&self.config.tenant_id)?.ok_or(
+                ClientEngineError::PeerVerify(PeerVerifyError::RosterNotLoaded),
+            )?;
+            if let Some(verifier) = self.lan_roster_verifier.as_ref() {
+                let _ = verifier.replace_stored(stored);
+            }
+        } else if let (Some(verifier), Ok(Some(stored))) = (
+            self.lan_roster_verifier.as_ref(),
+            guard.load_store_roster(&self.config.tenant_id),
+        ) {
+            let _ = verifier.replace_stored(stored);
+        }
         let stored = guard.load_store_roster(&self.config.tenant_id)?.ok_or(
             ClientEngineError::PeerVerify(PeerVerifyError::RosterNotLoaded),
         )?;

@@ -503,6 +503,17 @@ juga lulus. `./scripts/gates.sh` lulus seluruh gerbang hingga `OK gates`; uji di
 override Git `safe.bareRepository=all` khusus proses untuk fixture bare repository, tanpa mengubah
 konfigurasi global. Bukti agregat B4.1–B4.7 tetap menunggu B4.7.
 
+Status per B4.6 (2026-12-05): pembaruan roster dinamis kini menyatukan snapshot server, gosip LAN,
+dan `LoadStoreRoster` pada satu `DynamicRosterVerifier`. Snapshot yang lolos penyimpanan
+`RosterSaveOutcome::Saved` mengganti state verifier bersama semua `LanSession` yang memakai verifier
+tersebut; `RollbackRejected` tidak menggantikan verifier atau snapshot yang lebih baru.
+`LanSession::revalidate_peer_authorization` dan pemeriksaan `ensure_open` menolak frame lanjutan
+setelah rotasi key, revokasi, status stale, atau kedaluwarsa roster. Pengujian terarah mencakup
+revokasi aktif, kedaluwarsa clock, wrong-key/stale, shift-lock, serta anti-rollback gosip.
+Irisan B4.6 tidak menambah registry koneksi fisik lintas sesi, migrasi SQL, perubahan
+`atago_core::admit()`, atau implementasi frame batch/ACK Merkle-bucket; batas tersebut menunggu
+B4.7. Bukti agregat B4.1–B4.7 tetap menunggu irisan B4.7.
+
 ## 6. Batas Bukti
 
 ADR ini menetapkan kontrak tanpa menjamin:

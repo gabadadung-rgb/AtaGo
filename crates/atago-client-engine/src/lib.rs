@@ -50,8 +50,9 @@ pub use crate::lan_bucket_build::{
 };
 pub use crate::lan_certificate::{
     issue_lan_device_certificate, parse_lan_certificate, verify_lan_certificate,
-    verify_stored_lan_certificate, LanCertificateError, LanCertificateIdentity,
-    LanCertificateIssueInput, LanRosterVerifier, LanVerifiedSessionIdentity, StaticRosterVerifier,
+    verify_stored_lan_certificate, DynamicRosterVerifier, LanCertificateError,
+    LanCertificateIdentity, LanCertificateIssueInput, LanRosterVerifier,
+    LanVerifiedSessionIdentity, StaticRosterVerifier,
 };
 pub use crate::lan_transport::{
     decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,

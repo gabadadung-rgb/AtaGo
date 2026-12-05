@@ -8,6 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -402,6 +403,7 @@ pub struct LanSession {
     next_receive: u64,
     received_first: bool,
     aborted: bool,
+    authorization_invalidated: Arc<AtomicBool>,
     sent_hello: bool,
 }
 
@@ -419,6 +421,20 @@ impl LanSession {
         self.verifier.still_valid(&self.peer_identity)
     }
 
+    pub fn revalidate_peer_authorization(
+        &mut self,
+        _now_unix_micros: i64,
+    ) -> Result<(), LanTransportError> {
+        if self.authorization_invalidated.load(AtomicOrdering::SeqCst)
+            || !self.peer_still_authorized()
+        {
+            self.authorization_invalidated
+                .store(true, AtomicOrdering::SeqCst);
+            return Err(LanTransportError::RosterVerificationFailed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_peer_against(
         &self,
         stored_roster: &StoredStoreRoster,
@@ -434,6 +450,8 @@ impl LanSession {
             return Ok(());
         }
         self.aborted = true;
+        self.authorization_invalidated
+            .store(true, AtomicOrdering::SeqCst);
         self.tls
             .get_mut()
             .shutdown()
@@ -535,7 +553,13 @@ impl LanSession {
     }
 
     fn ensure_open(&self) -> Result<(), LanTransportError> {
-        if self.aborted {
+        let authorization_invalid = self.authorization_invalidated.load(AtomicOrdering::SeqCst)
+            || !self.peer_still_authorized();
+        if authorization_invalid {
+            self.authorization_invalidated
+                .store(true, AtomicOrdering::SeqCst);
+        }
+        if self.aborted || authorization_invalid {
             Err(LanTransportError::SessionClosed)
         } else {
             Ok(())
@@ -866,6 +890,7 @@ fn new_lan_session(
         next_receive: 0,
         received_first: false,
         aborted: false,
+        authorization_invalidated: Arc::new(AtomicBool::new(false)),
         sent_hello: false,
     })
 }

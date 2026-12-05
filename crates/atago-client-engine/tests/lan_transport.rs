@@ -11,8 +11,8 @@ use atago_client_engine::constants::{
     LAN_TLS13_GROUPS, STRICT_TLS13_CIPHERSUITES,
 };
 use atago_client_engine::lan_certificate::{
-    issue_lan_device_certificate, LanCertificateIdentity, LanCertificateIssueInput,
-    StaticRosterVerifier,
+    issue_lan_device_certificate, DynamicRosterVerifier, LanCertificateIdentity,
+    LanCertificateIssueInput, LanRosterVerifier, StaticRosterVerifier,
 };
 use atago_client_engine::lan_transport::{
     decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,
@@ -198,7 +198,7 @@ async fn reserve_loopback_port() -> Result<u16, String> {
 fn spawn_listener(
     port: u16,
     a: &DeviceMaterial,
-    verifier_a: Arc<StaticRosterVerifier>,
+    verifier_a: Arc<dyn LanRosterVerifier>,
 ) -> (
     tokio::sync::oneshot::Receiver<()>,
     tokio::task::JoinHandle<Result<LanListener, LanTransportError>>,
@@ -225,8 +225,8 @@ fn spawn_listener(
 async fn connect_pair(
     a: &DeviceMaterial,
     b: &DeviceMaterial,
-    verifier_a: Arc<StaticRosterVerifier>,
-    verifier_b: Arc<StaticRosterVerifier>,
+    verifier_a: Arc<dyn LanRosterVerifier>,
+    verifier_b: Arc<dyn LanRosterVerifier>,
 ) -> Result<(LanSession, LanSession), String> {
     let port = reserve_loopback_port().await?;
     let (ready_rx, listener_task) = spawn_listener(port, a, verifier_a);
@@ -768,6 +768,92 @@ async fn session_enforces_hello_first_protocol_and_identity() -> Result<(), Stri
     assert_eq!(
         client.send(bad_sequence).await,
         Err(LanTransportError::InvalidFrame)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_roster_revocation_revalidates_and_closes_active_session() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let initial = StoredStoreRoster {
+        snapshot: roster_snapshot(
+            TEST_TENANT,
+            TEST_ROSTER_SEQ,
+            vec![active_entry(&a), active_entry(&b)],
+        ),
+        received_at_micros: TEST_NOT_BEFORE_US,
+    };
+    let verifier_a = Arc::new(DynamicRosterVerifier::new(
+        initial.clone(),
+        TEST_NOT_BEFORE_US + TEST_MINUTE_US,
+    ));
+    let verifier_b = Arc::new(DynamicRosterVerifier::new(
+        initial,
+        TEST_NOT_BEFORE_US + TEST_MINUTE_US,
+    ));
+    let (mut server, mut client) =
+        connect_pair(&a, &b, verifier_a.clone(), verifier_b.clone()).await?;
+    exchange_hello(&mut server, &mut client).await?;
+
+    let revoked = StoredStoreRoster {
+        snapshot: roster_snapshot(
+            TEST_TENANT,
+            TEST_ROSTER_SEQ + 1,
+            vec![
+                roster_device(a.device_id, a.identity.ed25519_pub, DeviceStatus::Revoked),
+                active_entry(&b),
+            ],
+        ),
+        received_at_micros: TEST_NOT_BEFORE_US,
+    };
+    assert!(verifier_a.replace_stored(revoked.clone()));
+    assert!(verifier_b.replace_stored(revoked));
+    assert_eq!(
+        client.revalidate_peer_authorization(TEST_NOT_BEFORE_US + TEST_MINUTE_US),
+        Err(LanTransportError::RosterVerificationFailed)
+    );
+    assert_eq!(
+        client
+            .send(frame(
+                client.local_session_id(),
+                LAN_PROTOCOL_VERSION,
+                1,
+                LanFrameKind::LanAck,
+            ))
+            .await,
+        Err(LanTransportError::SessionClosed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roster_clock_expiry_revalidates_and_closes_active_session() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, vec![active_entry(&a), active_entry(&b)]);
+    let verifier_b = verifier_for(TEST_TENANT, vec![active_entry(&a), active_entry(&b)]);
+    let (mut server, mut client) =
+        connect_pair(&a, &b, verifier_a.clone(), verifier_b.clone()).await?;
+    exchange_hello(&mut server, &mut client).await?;
+
+    let past_expiry = a.identity.not_after_us + MICROS_PER_SECOND;
+    verifier_a.set_now(past_expiry);
+    verifier_b.set_now(past_expiry);
+    assert_eq!(
+        client.revalidate_peer_authorization(past_expiry),
+        Err(LanTransportError::RosterVerificationFailed)
+    );
+    assert_eq!(
+        client
+            .send(frame(
+                client.local_session_id(),
+                LAN_PROTOCOL_VERSION,
+                1,
+                LanFrameKind::LanAck,
+            ))
+            .await,
+        Err(LanTransportError::SessionClosed)
     );
     Ok(())
 }

@@ -128,7 +128,7 @@ Seluruh rincian bukti historis berikut dipertahankan sebagai acuan audit (detail
   - Pengujian ini berjalan di lingkungan Linux; verifikasi runtime aktual pada *hardware* Windows CNG/TPM maupun perangkat periferal fisik (printer ESC/POS / *scanner*) belum menjadi bagian dari bukti sesi ini.
   - Direktori `ai-assets/` dikelompokkan terpisah di luar *commit* dan tidak di-*push* ke *remote*.
 
-> **Langkah Aktif Berikutnya:** **Fase 11 (`11A`–`11D`, `ADR-0138`–`ADR-0141`)** telah **Selesai**. Lanjutkan ke **Fase 12A** (Sinkronisasi **LAN P2P & *Merkle-bucket*** di atas `mTLS 1.3` / `Noise_XX` & *Bounded Peer HLC*, `docs/rfc/lan-p2p-bounded-hlc-contract.md`), diikuti **Fase 12B** dan **Fase 13 (`13A`–`13C` `atago-neuro v0`, `docs/rfc/atago-neuro-v0.md`)**.
+> **Langkah Aktif Berikutnya:** **Fase 11 (`11A`–`11D`, `ADR-0138`–`ADR-0141`)** telah **Selesai**. Pada **Fase 12A**, fondasi B1–B6 dan **B4.6 Reconciler Rotasi/Revokasi/Expiry Roster** telah memiliki bukti workspace hijau. Irisan berikutnya adalah **B4.7** (sinkronisasi delta Merkle-bucket, batch, ACK, dan anti-entropy end-to-end) sebelum penutup lengkap Fase 12A, diikuti **Fase 12B** dan **Fase 13 (`13A`–`13C` `atago-neuro v0`, `docs/rfc/atago-neuro-v0.md`)**.
 ---
 
 ## Catatan Bukti Implementasi `ADR-0140` (Fase 11C — iOS SwiftUI, `Secure Enclave`, `LocalAuthentication`, & HAL)

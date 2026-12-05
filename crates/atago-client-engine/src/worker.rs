@@ -4,6 +4,7 @@
 //! UI main thread, while allowing idle lock & shift-change lock to preempt in-flight network I/O.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
@@ -12,6 +13,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
+use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_transport::LanSession;
 use crate::peer_roster::StoreRosterSnapshot;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
@@ -27,6 +29,9 @@ enum WorkerMessage {
     ExchangeLanRosterSnapshot {
         session: Box<LanSession>,
         reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
+    },
+    SetLanRosterVerifier {
+        verifier: Arc<DynamicRosterVerifier>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -148,6 +153,12 @@ impl ClientEngineHandle {
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?
     }
 
+    pub fn set_lan_roster_verifier(&self, verifier: Arc<DynamicRosterVerifier>) {
+        let _ = self
+            .tx
+            .send(WorkerMessage::SetLanRosterVerifier { verifier });
+    }
+
     /// Gracefully stops the worker thread and drops all held RAM secrets.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -186,6 +197,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                     WorkerMessage::Shutdown { reply } => {
                         let _ = reply.send(());
                         break;
+                    }
+                    WorkerMessage::SetLanRosterVerifier { verifier } => {
+                        core.set_lan_roster_verifier(verifier);
                     }
                     WorkerMessage::ExchangeLanRosterSnapshot { session, reply } => {
                         let keep_running = handle_lan_roster_exchange(
@@ -647,6 +661,9 @@ where
                     WorkerMessage::Shutdown { reply } => {
                         let _ = reply.send(());
                         return (Err(ClientEngineError::WorkerChannelClosed), false);
+                    }
+                    WorkerMessage::SetLanRosterVerifier { verifier } => {
+                        core.set_lan_roster_verifier(verifier);
                     }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>

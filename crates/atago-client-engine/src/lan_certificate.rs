@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+use std::sync::RwLock;
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
@@ -344,6 +345,40 @@ impl StaticRosterVerifier {
     }
 }
 
+/// Mutable roster verifier shared by every active LAN session.
+pub struct DynamicRosterVerifier {
+    stored: RwLock<StoredStoreRoster>,
+    now_unix_micros: AtomicI64,
+}
+
+impl DynamicRosterVerifier {
+    pub fn new(stored: StoredStoreRoster, now_unix_micros: i64) -> Self {
+        Self {
+            stored: RwLock::new(stored),
+            now_unix_micros: AtomicI64::new(now_unix_micros),
+        }
+    }
+
+    pub fn set_now(&self, now_unix_micros: i64) {
+        self.now_unix_micros
+            .store(now_unix_micros, AtomicOrdering::SeqCst);
+    }
+
+    pub fn replace_stored(&self, stored: StoredStoreRoster) -> bool {
+        match self.stored.write() {
+            Ok(mut current) => {
+                *current = stored;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn stored(&self) -> Option<StoredStoreRoster> {
+        self.stored.read().ok().map(|stored| stored.clone())
+    }
+}
+
 impl LanRosterVerifier for StaticRosterVerifier {
     fn verify_peer(
         &self,
@@ -364,6 +399,36 @@ impl LanRosterVerifier for StaticRosterVerifier {
             self.now_unix_micros.load(AtomicOrdering::SeqCst),
         )
         .is_ok()
+    }
+}
+
+impl LanRosterVerifier for DynamicRosterVerifier {
+    fn verify_peer(
+        &self,
+        identity: &LanCertificateIdentity,
+    ) -> Result<LanVerifiedSessionIdentity, LanCertificateError> {
+        let stored = self
+            .stored
+            .read()
+            .map_err(|_| LanCertificateError::MalformedCertificate)?;
+        let verified = verify_stored_lan_certificate(
+            identity,
+            &stored,
+            self.now_unix_micros.load(AtomicOrdering::SeqCst),
+        )?;
+        Ok(verified_session_identity(&verified))
+    }
+
+    fn still_valid(&self, identity: &LanCertificateIdentity) -> bool {
+        match self.stored.read() {
+            Ok(stored) => verify_stored_lan_certificate(
+                identity,
+                &stored,
+                self.now_unix_micros.load(AtomicOrdering::SeqCst),
+            )
+            .is_ok(),
+            Err(_) => false,
+        }
     }
 }
 

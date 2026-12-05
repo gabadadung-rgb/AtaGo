@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 
 use crate::constants::{
     LAN_FRAME_LENGTH_BYTES, LAN_HANDSHAKE_TIMEOUT_SECS, LAN_IDLE_TIMEOUT_SECS, LAN_MAX_FRAME_BYTES,
-    LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN, LAN_WRITE_TIMEOUT_SECS,
-    STRICT_TLS13_CIPHERSUITES,
+    LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN, LAN_TLS13_GROUPS,
+    LAN_WRITE_TIMEOUT_SECS, STRICT_TLS13_CIPHERSUITES,
 };
 use crate::lan_certificate::{
     parse_lan_certificate, LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
@@ -639,6 +639,9 @@ fn configure_lan_tls_builder(builder: &mut SslAcceptorBuilder) -> Result<(), Lan
     builder
         .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
         .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_groups_list(LAN_TLS13_GROUPS)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
     Ok(())
 }
 
@@ -653,6 +656,9 @@ fn configure_lan_connector_builder(
         .map_err(|_| LanTransportError::TlsSetupFailed)?;
     builder
         .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+        .map_err(|_| LanTransportError::TlsSetupFailed)?;
+    builder
+        .set_groups_list(LAN_TLS13_GROUPS)
         .map_err(|_| LanTransportError::TlsSetupFailed)?;
     Ok(())
 }

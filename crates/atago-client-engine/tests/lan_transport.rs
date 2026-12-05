@@ -2,10 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::DerefMut;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use atago_client_engine::constants::{
     LAN_DEFAULT_TCP_PORT, LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_SESSION_ID_LEN,
+    LAN_TLS13_GROUPS, STRICT_TLS13_CIPHERSUITES,
 };
 use atago_client_engine::lan_certificate::{
     issue_lan_device_certificate, LanCertificateIdentity, LanCertificateIssueInput,
@@ -25,7 +28,12 @@ use atago_vault_sql::peer_roster::{
     STORE_ROSTER_SCHEMA_V1,
 };
 use openssl::pkey::{Id, PKey};
+use openssl::ssl::{
+    Ssl, SslAcceptor, SslConnector, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion,
+};
+use openssl::x509::X509;
 use tokio::net::TcpListener;
+use tokio_openssl::SslStream as TokioSslStream;
 use zeroize::Zeroizing;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -38,6 +46,16 @@ const DEVICE_A: [u8; UUID_LEN] = [0xA1u8; UUID_LEN];
 const DEVICE_B: [u8; UUID_LEN] = [0xB2u8; UUID_LEN];
 const SEED_A: u8 = 0x5A;
 const SEED_B: u8 = 0x5B;
+const TLS12_CIPHER_LIST: &str = "ALL:@SECLEVEL=0";
+const WEAK_TLS13_CIPHERSUITE: &str = "TLS_AES_128_GCM_SHA256";
+const CLASSIC_TLS13_GROUP: &str = "X25519";
+
+#[derive(Clone, Copy)]
+enum HostileTlsProfile {
+    ClassicX25519,
+    Tls12Only,
+    Aes128GcmOnly,
+}
 
 type SessionOutcome = Result<LanSession, LanTransportError>;
 
@@ -239,6 +257,188 @@ async fn rejection_pair(
     );
     let (server_result, client_result) = tokio::join!(server_result, client_result);
     Ok((server_result, client_result))
+}
+
+fn set_tls13_bounds(builder: &mut SslContextBuilder) -> Result<(), String> {
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| e.to_string())?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn apply_hostile_tls_profile(
+    builder: &mut SslContextBuilder,
+    profile: HostileTlsProfile,
+) -> Result<(), String> {
+    match profile {
+        HostileTlsProfile::ClassicX25519 => {
+            set_tls13_bounds(builder)?;
+            builder
+                .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+                .map_err(|e| e.to_string())?;
+            builder
+                .set_groups_list(CLASSIC_TLS13_GROUP)
+                .map_err(|e| e.to_string())?;
+        }
+        HostileTlsProfile::Tls12Only => {
+            builder
+                .set_min_proto_version(Some(SslVersion::TLS1_2))
+                .map_err(|e| e.to_string())?;
+            builder
+                .set_max_proto_version(Some(SslVersion::TLS1_2))
+                .map_err(|e| e.to_string())?;
+            builder
+                .set_cipher_list(TLS12_CIPHER_LIST)
+                .map_err(|e| e.to_string())?;
+        }
+        HostileTlsProfile::Aes128GcmOnly => {
+            set_tls13_bounds(builder)?;
+            builder
+                .set_ciphersuites(WEAK_TLS13_CIPHERSUITE)
+                .map_err(|e| e.to_string())?;
+            builder
+                .set_groups_list(LAN_TLS13_GROUPS)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn set_test_tls_identity(
+    builder: &mut SslContextBuilder,
+    material: &DeviceMaterial,
+) -> Result<(), String> {
+    let cert = X509::from_pem(&material.cert_pem).map_err(|e| e.to_string())?;
+    let key = PKey::private_key_from_raw_bytes(material.seed.as_slice(), Id::ED25519)
+        .map_err(|e| e.to_string())?;
+    builder.set_certificate(&cert).map_err(|e| e.to_string())?;
+    builder.set_private_key(&key).map_err(|e| e.to_string())?;
+    builder.check_private_key().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn hostile_server_acceptor(
+    material: &DeviceMaterial,
+    profile: HostileTlsProfile,
+) -> Result<SslAcceptor, String> {
+    let mut builder = match profile {
+        HostileTlsProfile::Tls12Only => {
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())
+        }
+        _ => SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()),
+    }
+    .map_err(|e| e.to_string())?;
+    apply_hostile_tls_profile(builder.deref_mut(), profile)?;
+    set_test_tls_identity(builder.deref_mut(), material)?;
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        |_, _| true,
+    );
+    Ok(builder.build())
+}
+
+fn hostile_client_connector(
+    material: &DeviceMaterial,
+    profile: HostileTlsProfile,
+) -> Result<SslConnector, String> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(|e| e.to_string())?;
+    apply_hostile_tls_profile(builder.deref_mut(), profile)?;
+    set_test_tls_identity(builder.deref_mut(), material)?;
+    builder.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        |_, _| true,
+    );
+    Ok(builder.build())
+}
+
+fn expect_handshake_reject(result: SessionOutcome) -> Result<(), String> {
+    match result {
+        Err(LanTransportError::TlsHandshakeFailed)
+        | Err(LanTransportError::TlsVersionRejected)
+        | Err(LanTransportError::TlsCipherRejected) => Ok(()),
+        Err(other) => Err(format!("galat LAN tidak terduga: {other:?}")),
+        Ok(_) => Err("jabat tangan lemah tidak boleh berhasil".to_string()),
+    }
+}
+
+async fn connect_production_client_to_hostile(
+    profile: HostileTlsProfile,
+) -> Result<SessionOutcome, String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_b = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let acceptor = hostile_server_acceptor(&a, profile)?;
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let server = async move {
+        let (tcp, _) = listener.accept().await.map_err(|_| LanTransportError::Io)?;
+        let ssl = Ssl::new(acceptor.context()).map_err(|_| LanTransportError::TlsSetupFailed)?;
+        let mut tls =
+            TokioSslStream::new(ssl, tcp).map_err(|_| LanTransportError::TlsSetupFailed)?;
+        Pin::new(&mut tls)
+            .accept()
+            .await
+            .map_err(|_| LanTransportError::TlsHandshakeFailed)
+    };
+    let client = OpenSslLanTransport.connect(
+        LanPeerAddress {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        },
+        LanAddressMode::TestLoopback,
+        tls_materials(&b),
+        verifier_b,
+    );
+    let (_server, client_result) = tokio::join!(server, client);
+    Ok(client_result)
+}
+
+async fn connect_hostile_client_to_production(
+    profile: HostileTlsProfile,
+) -> Result<SessionOutcome, String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let verifier_a = verifier_for(TEST_TENANT, both_devices(&a, &b));
+    let port = reserve_loopback_port().await?;
+    let (ready_rx, listener_task) = spawn_listener(port, &a, verifier_a);
+    ready_rx.await.map_err(|e| e.to_string())?;
+    let listener = listener_task
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let connector = hostile_client_connector(&b, profile)?;
+    let server_result = listener.accept();
+    let client = async move {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let tcp = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(|_| LanTransportError::Io)?;
+        let mut configured = connector
+            .configure()
+            .map_err(|_| LanTransportError::TlsSetupFailed)?;
+        configured.set_use_server_name_indication(false);
+        configured.set_verify_hostname(false);
+        configured
+            .param_mut()
+            .set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .map_err(|_| LanTransportError::TlsSetupFailed)?;
+        let ssl = configured
+            .into_ssl("lan-peer")
+            .map_err(|_| LanTransportError::TlsSetupFailed)?;
+        let mut tls =
+            TokioSslStream::new(ssl, tcp).map_err(|_| LanTransportError::TlsSetupFailed)?;
+        Pin::new(&mut tls)
+            .connect()
+            .await
+            .map_err(|_| LanTransportError::TlsHandshakeFailed)
+    };
+    let (server_result, _client) = tokio::join!(server_result, client);
+    Ok(server_result)
 }
 
 #[test]
@@ -560,5 +760,29 @@ async fn production_mode_rejects_loopback_listener() -> Result<(), String> {
         )
         .await;
     assert!(matches!(listen, Err(LanTransportError::LoopbackForbidden)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_client_rejects_tls12_weak_cipher_and_classic_group() -> Result<(), String> {
+    for profile in [
+        HostileTlsProfile::ClassicX25519,
+        HostileTlsProfile::Tls12Only,
+        HostileTlsProfile::Aes128GcmOnly,
+    ] {
+        expect_handshake_reject(connect_production_client_to_hostile(profile).await?)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_server_rejects_tls12_weak_cipher_and_classic_group() -> Result<(), String> {
+    for profile in [
+        HostileTlsProfile::ClassicX25519,
+        HostileTlsProfile::Tls12Only,
+        HostileTlsProfile::Aes128GcmOnly,
+    ] {
+        expect_handshake_reject(connect_hostile_client_to_production(profile).await?)?;
+    }
     Ok(())
 }

@@ -40,6 +40,8 @@ pub const DEFAULT_DB_PORT: u16 = 5432;
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Strict AEAD ciphersuites allowed on TLS 1.3 client connections (SAD 2.1, ADR-0125).
 pub const STRICT_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+/// Jalur A group offer: hybrid preferred, classical fallback allowed (`ADR-0145` §2.4).
+pub const OPPORTUNISTIC_TLS13_GROUPS: &str = "X25519MLKEM768:X25519";
 
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 const UNIX_SOCKET_PREFIX: char = '/';
@@ -370,6 +372,9 @@ fn build_ssl_acceptor_with_mtls(
         .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
     builder
         .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+        .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
+    builder
+        .set_groups_list(OPPORTUNISTIC_TLS13_GROUPS)
         .map_err(|_| StartupConfigError::TlsAcceptorInitFailed)?;
     builder.set_certificate_chain_file(cert_path).map_err(|_| {
         StartupConfigError::TlsAssetLoadFailed {

@@ -478,13 +478,14 @@ Irisan ini dianggap terbukti apabila:
 - semua test lintas platform memakai konstanta yang sama;
 - `./scripts/gates.sh` lulus setelah implementasi B4.1–B4.7.
 
-Status per B4.3 (2026-12-05): semua butir di atas terbukti lewat `tests/lan_certificate.rs` dan
-`tests/lan_transport.rs` (loopback mTLS 1.3 Ed25519 roster-bound), kecuali "TLS ≤1.2 gagal dan cipher
-suite di luar allowlist gagal" yang ditegakkan oleh konfigurasi `SslAcceptor`/`SslConnector`
-(`TLS1_3`-only + `STRICT_TLS13_CIPHERSUITES` + pemeriksaan pasca-handshake) tanpa uji negosiasi lawan
-protokol lama — dibuktikan lebih lanjut pada irisan B4.4+, bersama penegakan grup hybrid `X25519MLKEM768` (`ADR-0145`). Item "discovery manual tidak memunculkan
+Status per B4.4 (2026-12-05): semua butir di atas terbukti lewat `tests/lan_certificate.rs` dan
+`tests/lan_transport.rs` (loopback mTLS 1.3 Ed25519 roster-bound, termasuk uji lawan TLS ≤1.2,
+cipher `TLS_AES_128_GCM_SHA256`, dan grup `X25519` murni → handshake gagal; hybrid `X25519MLKEM768`
+lolos pada jalur produksi). Grup LAN wajib hybrid-only (`LAN_TLS13_GROUPS`); krate `openssl 0.10.82`
+tidak mengekspos `SSL_get_negotiated_group`, sehingga fail-closed ditegakkan lewat daftar grup tanpa
+cadangan `X25519` plus uji integrasi (`ADR-0145`). Item "discovery manual tidak memunculkan
 pesan sensitif" dibuktikan oleh struktur frame B4.1 (tidak ada bidang rahasia) dan akan diperkuat
-saat gosip roster B4.5.
+saat gosip roster B4.5. Penutupan bukti gerbang B4.1–B4.7 tetap menunggu irisan B4.7.
 
 ## 6. Batas Bukti
 

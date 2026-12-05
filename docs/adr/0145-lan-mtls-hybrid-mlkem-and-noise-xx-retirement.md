@@ -18,8 +18,8 @@ Fakta lingkungan pada tanggal keputusan ini:
 
 ## 2. Keputusan
 
-1. **Grup hybrid wajib di LAN.** Seluruh sesi mTLS 1.3 LAN menegosiasikan grup `X25519MLKEM768`. Konfigurasi memakai `set_groups_list("X25519MLKEM768:X25519")` pada *acceptor* dan *connector*, dan pemeriksaan pasca-handshake menegaskan grup ternegosiasi memang hybrid. Sesi yang gagal menegosiasikan grup hybrid ditutup — tidak ada fallback diam ke `X25519` murni di produksi.
-2. **Versi minimum OpenSSL 3.5** pada seluruh target LAN (ML-KEM ada di *default provider*). Build yang lebih lama gagal tertutup saat handshake dan dicatat sebagai batas bukti perangkat keras.
+1. **Grup hybrid wajib di LAN.** Seluruh sesi mTLS 1.3 LAN hanya mengizinkan grup `X25519MLKEM768`: `set_groups_list("X25519MLKEM768")` pada *acceptor* dan *connector*. Tidak ada fallback ke `X25519` murni. Karena krate `openssl 0.10.82` tidak mengekspos grup hasil negosiasi dan crate melarang `unsafe`, kebijakan ini ditegakkan dengan daftar grup eksklusif serta uji integrasi: peer yang hanya menawarkan `X25519` harus gagal, sementara sesi hybrid harus berhasil.
+2. **Versi minimum OpenSSL 3.5** pada seluruh target LAN (ML-KEM ada di *default provider*). Jika grup hybrid tidak tersedia, konfigurasi TLS atau handshake gagal tertutup; tidak ada downgrade ke `X25519` murni. Dukungan pada perangkat keras nyata tetap menjadi batas bukti.
 3. **`Noise_XX` ditutup.** Titik keputusan `ADR-0142` butir 2 ditutup: Fase 12A memakai mTLS 1.3 + hybrid saja dan adaptor `Noise_XX` tidak dibangun. Opsi ini hanya dapat dibuka kembali lewat ADR baru dengan kebutuhan konkret (misalnya penghematan jejak perangkat tertentu).
 4. **Jalur klien ↔ server** menambahkan `X25519MLKEM768` pada daftar grup klien secara oportunistik (negosiasi jatuh ke `X25519` bila *edge* belum mendukung, sesuai SAD Bagian 2.1). Penegakan pada jalur itu adalah irisan tersendiri di luar B4.
 5. **Batas keputusan.** Hybrid melindungi kerahasiaan sesi saja. Autentikasi tetap sertifikat `Ed25519` (plus SPKI *pinning* pada jalur server); sertifikat `ML-DSA` adalah ADR tersendiri bila kelak diperlukan. Model trust *roster-first* `ADR-0144`, allowlist cipher `STRICT_TLS13_CIPHERSUITES`, `atago_core::admit()`, kontrak byte, dan skema PostgreSQL tidak berubah.
@@ -36,6 +36,7 @@ Fakta lingkungan pada tanggal keputusan ini:
 - Handshake LAN bertambah sekitar 1 KB (ciphertext ML-KEM-768); pada jaringan LAN biaya ini tidak berarti.
 - Syarat versi OpenSSL minimum 3.5 masuk kontrak build target Android, iOS, Desktop, dan `atago-agent`.
 - Irisan B4.4 memuat tiga penegakan negosiasi: TLS ≤1.2 ditolak, cipher di luar allowlist ditolak, dan grup wajib hybrid (uji integrasi memakai server yang hanya menawarkan `X25519` murni → handshake wajib gagal; hybrid → lolos).
+- Karena `openssl 0.10.82` tidak mengekspos `SSL_get_negotiated_group` dan `atago-client-engine` melarang `unsafe`, daftar grup LAN produksi adalah `X25519MLKEM768` saja (bukan `X25519MLKEM768:X25519`). Daftar dua-nilai tetap pada jalur klien ↔ server yang oportunistik.
 - Tidak ada dependensi baru; 13 gerbang `scripts/gates.sh` tidak berubah.
 - `ADR-0142` butir 2 ditandai tersupersesi oleh ADR ini; `ADR-0144` Bagian 2.2 diperbarui dengan syarat grup.
 
@@ -43,7 +44,8 @@ Fakta lingkungan pada tanggal keputusan ini:
 
 - `openssl version` pada lingkungan: `OpenSSL 3.5.5`; `openssl list -kem-algorithms` memuat `X25519MLKEM768 @ default` (juga `ML-KEM-512/768/1024`, `X448MLKEM1024`, dan `SecP*MLKEM*`).
 - RFC 9808 menstandarkan pemakaian ML-KEM pada TLS 1.3; ML-KEM-768 adalah FIPS 203, sejajar ML-DSA-65 (FIPS 204) yang sudah dipakai untuk tanda tangan data.
-- Krate `openssl 0.10.82` menyediakan `SslContextBuilder::set_groups_list` (sumber di registry lokal).
+- Krate `openssl 0.10.82` menyediakan `SslContextBuilder::set_groups_list` (sumber di registry lokal) dan tidak mengekspos `SSL_get_negotiated_group`.
+- B4.4: `LAN_TLS13_GROUPS` pada `build_lan_tls_acceptor`/`build_lan_tls_connector`; `OPPORTUNISTIC_TLS13_GROUPS` pada `build_strict_tls13_connector` dan `build_ssl_acceptor_with_mtls`; uji di `tests/lan_transport.rs`.
 - SAD v0.4.7 Bagian 2.1 dan 4.11 sudah menyebut `X25519MLKEM768` untuk jalur server dan `ML-DSA-65` untuk otentikasi data.
 
 ## 6. Batas Bukti

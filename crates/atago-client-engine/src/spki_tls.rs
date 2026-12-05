@@ -18,7 +18,8 @@ use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 
 use crate::constants::{
-    ALLOWED_TLS13_CIPHERS, MAX_SPKI_PIN_COUNT, MIN_SPKI_PIN_COUNT, STRICT_TLS13_CIPHERSUITES,
+    ALLOWED_TLS13_CIPHERS, MAX_SPKI_PIN_COUNT, MIN_SPKI_PIN_COUNT, OPPORTUNISTIC_TLS13_GROUPS,
+    STRICT_TLS13_CIPHERSUITES,
 };
 use crate::error::ClientEngineError;
 
@@ -212,6 +213,9 @@ pub fn build_strict_tls13_connector(
         .map_err(|_| ClientEngineError::TlsSetupFailed)?;
     builder
         .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
+        .map_err(|_| ClientEngineError::TlsSetupFailed)?;
+    builder
+        .set_groups_list(OPPORTUNISTIC_TLS13_GROUPS)
         .map_err(|_| ClientEngineError::TlsSetupFailed)?;
     builder.set_verify(SslVerifyMode::PEER);
 

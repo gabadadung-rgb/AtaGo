@@ -4,6 +4,7 @@ use std::fmt;
 
 use atago_core::error::DomainError;
 
+use crate::lan_transport::LanTransportError;
 use crate::peer_verify::PeerVerifyError;
 use crate::types::SessionLockReason;
 
@@ -51,6 +52,8 @@ pub enum ClientEngineError {
         code: String,
         message: String,
     },
+    LanTransport(LanTransportError),
+    LanGossipInProgress,
     PeerVerify(PeerVerifyError),
     WorkerChannelClosed,
 }
@@ -147,6 +150,10 @@ impl fmt::Display for ClientEngineError {
                 code,
                 message,
             } => write!(f, "Server menolak permintaan ({status} {code}): {message}"),
+            Self::LanTransport(err) => err.fmt(f),
+            Self::LanGossipInProgress => {
+                write!(f, "Pertukaran roster LAN lain sedang berlangsung.")
+            }
             Self::PeerVerify(err) => write!(f, "{err}"),
             Self::WorkerChannelClosed => write!(f, "Utas pekerja mesin klien sudah berhenti."),
         }
@@ -154,3 +161,9 @@ impl fmt::Display for ClientEngineError {
 }
 
 impl std::error::Error for ClientEngineError {}
+
+impl From<LanTransportError> for ClientEngineError {
+    fn from(value: LanTransportError) -> Self {
+        Self::LanTransport(value)
+    }
+}

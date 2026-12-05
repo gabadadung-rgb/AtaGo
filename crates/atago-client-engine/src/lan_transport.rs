@@ -22,19 +22,21 @@ use openssl::ssl::{
     SslVerifyMode, SslVersion,
 };
 use openssl::x509::X509;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_openssl::SslStream as TokioSslStream;
 use zeroize::Zeroizing;
 
 use crate::constants::{
-    LAN_FRAME_LENGTH_BYTES, LAN_HANDSHAKE_TIMEOUT_SECS, LAN_IDLE_TIMEOUT_SECS, LAN_MAX_FRAME_BYTES,
-    LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN, LAN_TLS13_GROUPS,
-    LAN_WRITE_TIMEOUT_SECS, STRICT_TLS13_CIPHERSUITES,
+    LAN_FRAME_LENGTH_BYTES, LAN_FRAME_SCHEMA_V1, LAN_HANDSHAKE_TIMEOUT_SECS, LAN_IDLE_TIMEOUT_SECS,
+    LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN,
+    LAN_TLS13_GROUPS, LAN_WRITE_TIMEOUT_SECS, STRICT_TLS13_CIPHERSUITES,
 };
 use crate::lan_certificate::{
-    parse_lan_certificate, LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
+    parse_lan_certificate, verify_stored_lan_certificate, LanCertificateError,
+    LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
 };
+use crate::peer_roster::{StoreRosterSnapshot, StoredStoreRoster};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanFrameKind {
@@ -400,6 +402,7 @@ pub struct LanSession {
     next_receive: u64,
     received_first: bool,
     aborted: bool,
+    sent_hello: bool,
 }
 
 impl LanSession {
@@ -416,8 +419,20 @@ impl LanSession {
         self.verifier.still_valid(&self.peer_identity)
     }
 
+    pub(crate) fn verify_peer_against(
+        &self,
+        stored_roster: &StoredStoreRoster,
+        now_unix_micros: i64,
+    ) -> Result<(), LanCertificateError> {
+        verify_stored_lan_certificate(&self.peer_identity, stored_roster, now_unix_micros)
+            .map(|_| ())
+    }
+
     /// Closes the session immediately (roster revocation, rotation, or shift lock).
     pub async fn abort(&mut self) -> Result<(), LanTransportError> {
+        if self.aborted {
+            return Ok(());
+        }
         self.aborted = true;
         self.tls
             .get_mut()
@@ -434,37 +449,89 @@ impl LanSession {
         if frame.sequence != self.next_send {
             return Err(LanTransportError::InvalidFrame);
         }
+        let is_initial_hello = frame.kind == LanFrameKind::LanHello && frame.sequence == 0;
         let wire = encode_lan_frame(&frame)?;
-        tokio::time::timeout(Duration::from_secs(LAN_WRITE_TIMEOUT_SECS), async {
-            self.tls.write_all(&wire).await?;
-            self.tls.flush().await
-        })
-        .await
-        .map_err(|_| LanTransportError::Timeout)?
-        .map_err(|_| LanTransportError::Io)?;
+        write_lan_wire(&mut self.tls, &wire).await?;
         self.next_send = self
             .next_send
             .checked_add(1)
             .ok_or(LanTransportError::InvalidFrame)?;
+        self.sent_hello |= is_initial_hello;
         Ok(())
     }
 
     pub async fn receive(&mut self) -> Result<LanFrame, LanTransportError> {
         self.ensure_open()?;
-        let mut prefix = [0u8; LAN_FRAME_LENGTH_BYTES];
-        read_lan_bytes(&mut self.tls, &mut prefix).await?;
-        let length = usize::try_from(u32::from_be_bytes(prefix))
-            .map_err(|_| LanTransportError::FrameLengthInvalid)?;
-        validate_lan_frame_length(length)?;
-        let mut body = vec![0u8; length];
-        read_lan_bytes(&mut self.tls, &mut body).await?;
-        let mut wire = Vec::with_capacity(LAN_FRAME_LENGTH_BYTES.saturating_add(length));
-        wire.extend_from_slice(&prefix);
-        wire.extend_from_slice(&body);
-        let frame = decode_lan_frame(&wire)?;
+        let frame = read_lan_frame(&mut self.tls).await?;
         self.validate_peer_frame_identity(&frame)?;
         validate_received_sequence(self, &frame)?;
         Ok(frame)
+    }
+
+    pub async fn exchange_roster_snapshot(
+        &mut self,
+        snapshot: &StoreRosterSnapshot,
+    ) -> Result<StoreRosterSnapshot, LanTransportError> {
+        match self.exchange_roster_snapshot_inner(snapshot).await {
+            Ok(peer_snapshot) => Ok(peer_snapshot),
+            Err(error) => {
+                self.abort().await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn exchange_roster_snapshot_inner(
+        &mut self,
+        snapshot: &StoreRosterSnapshot,
+    ) -> Result<StoreRosterSnapshot, LanTransportError> {
+        if !self.sent_hello || !self.received_first || self.peer_session_id.is_none() {
+            return Err(LanTransportError::InvalidFrame);
+        }
+        if !self.peer_still_authorized() {
+            return Err(LanTransportError::RosterVerificationFailed);
+        }
+        let body_cbor = snapshot
+            .to_wire_cbor()
+            .map_err(|_| LanTransportError::InvalidFrame)?;
+        let frame = LanFrame {
+            schema: LAN_FRAME_SCHEMA_V1,
+            protocol_version: LAN_PROTOCOL_VERSION,
+            session_id: self.local_session_id,
+            sequence: self.next_send,
+            kind: LanFrameKind::LanRosterSnapshot,
+            body_cbor,
+        };
+        let peer_frame = self.exchange_frame(frame).await?;
+        if peer_frame.kind != LanFrameKind::LanRosterSnapshot {
+            return Err(LanTransportError::FrameKindInvalid);
+        }
+        StoreRosterSnapshot::from_wire_cbor(&peer_frame.body_cbor)
+            .map_err(|_| LanTransportError::InvalidFrame)
+    }
+
+    async fn exchange_frame(&mut self, frame: LanFrame) -> Result<LanFrame, LanTransportError> {
+        self.ensure_open()?;
+        if frame.session_id != self.local_session_id || frame.sequence != self.next_send {
+            return Err(LanTransportError::SessionIdentityMismatch);
+        }
+        let wire = encode_lan_frame(&frame)?;
+        let (send_result, receive_result) = {
+            let (mut reader, mut writer) = tokio::io::split(&mut self.tls);
+            tokio::join!(
+                write_lan_wire(&mut writer, &wire),
+                read_lan_frame(&mut reader)
+            )
+        };
+        send_result?;
+        self.next_send = self
+            .next_send
+            .checked_add(1)
+            .ok_or(LanTransportError::InvalidFrame)?;
+        let peer_frame = receive_result?;
+        self.validate_peer_frame_identity(&peer_frame)?;
+        validate_received_sequence(self, &peer_frame)?;
+        Ok(peer_frame)
     }
 
     fn ensure_open(&self) -> Result<(), LanTransportError> {
@@ -493,12 +560,39 @@ impl LanSession {
     }
 }
 
-async fn read_lan_bytes(
-    tls: &mut TokioSslStream<TcpStream>,
-    target: &mut [u8],
-) -> Result<(), LanTransportError> {
+async fn write_lan_wire<W>(writer: &mut W, wire: &[u8]) -> Result<(), LanTransportError>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(LAN_WRITE_TIMEOUT_SECS), async {
+        writer.write_all(wire).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| LanTransportError::Timeout)?
+    .map_err(|_| LanTransportError::Io)
+}
+
+async fn read_lan_frame<R>(reader: &mut R) -> Result<LanFrame, LanTransportError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut prefix = [0u8; LAN_FRAME_LENGTH_BYTES];
+    read_lan_bytes(reader, &mut prefix).await?;
+    let length = usize::try_from(u32::from_be_bytes(prefix))
+        .map_err(|_| LanTransportError::FrameLengthInvalid)?;
+    validate_lan_frame_length(length)?;
+    let mut body = vec![0u8; length];
+    read_lan_bytes(reader, &mut body).await?;
+    decode_lan_frame_cbor(&body)
+}
+
+async fn read_lan_bytes<R>(reader: &mut R, target: &mut [u8]) -> Result<(), LanTransportError>
+where
+    R: AsyncRead + Unpin,
+{
     tokio::time::timeout(Duration::from_secs(LAN_READ_TIMEOUT_SECS), async {
-        tls.read_exact(target).await
+        reader.read_exact(target).await
     })
     .await
     .map_err(|_| LanTransportError::Timeout)?
@@ -772,6 +866,7 @@ fn new_lan_session(
         next_receive: 0,
         received_first: false,
         aborted: false,
+        sent_hello: false,
     })
 }
 

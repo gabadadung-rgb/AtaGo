@@ -63,6 +63,9 @@ pub const LAN_DEFAULT_TCP_PORT: u16 = 30771;
 /// Maximum encoded LAN frame size before allocation and parsing.
 pub const LAN_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Canonical CBOR frame schema for the LAN session envelope.
+pub const LAN_FRAME_SCHEMA_V1: u64 = 1;
+
 /// Maximum event envelopes in one LAN batch.
 pub const LAN_MAX_BATCH_EVENTS: usize = 64;
 

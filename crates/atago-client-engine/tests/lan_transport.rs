@@ -150,6 +150,26 @@ fn verifier_for(
     ))
 }
 
+fn roster_snapshot(
+    tenant: [u8; UUID_LEN],
+    roster_seq: u64,
+    devices: Vec<RosterDeviceEntry>,
+) -> StoreRosterSnapshot {
+    StoreRosterSnapshot {
+        schema: STORE_ROSTER_SCHEMA_V1,
+        tenant_id: tenant,
+        roster_seq,
+        issued_at_micros: TEST_NOT_BEFORE_US,
+        store_tier: StoreRiskTier::Standard,
+        owner_keys: Vec::new(),
+        devices,
+        actors: Vec::new(),
+        certs: Vec::new(),
+        revoked_cert_ids: BTreeSet::new(),
+        server_roster_sig: None,
+    }
+}
+
 fn frame(
     session_id: [u8; LAN_SESSION_ID_LEN],
     protocol_version: u32,
@@ -592,6 +612,52 @@ async fn loopback_roster_bound_sessions_exchange_hello_both_directions() -> Resu
     let received = client.receive().await.map_err(|e| e.to_string())?;
     assert_eq!(received.kind, LanFrameKind::LanHello);
     assert_eq!(received.session_id, server.local_session_id());
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_sessions_exchange_typed_roster_snapshots_bilaterally() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices.clone());
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+    let snapshot_a = roster_snapshot(TEST_TENANT, TEST_ROSTER_SEQ, devices.clone());
+    let snapshot_b = roster_snapshot(TEST_TENANT, TEST_ROSTER_SEQ + 1, devices);
+
+    exchange_hello(&mut server, &mut client).await?;
+    let (server_received, client_received) = tokio::join!(
+        server.exchange_roster_snapshot(&snapshot_a),
+        client.exchange_roster_snapshot(&snapshot_b)
+    );
+
+    assert_eq!(server_received.map_err(|e| e.to_string())?, snapshot_b);
+    assert_eq!(client_received.map_err(|e| e.to_string())?, snapshot_a);
+    Ok(())
+}
+
+async fn exchange_hello(server: &mut LanSession, client: &mut LanSession) -> Result<(), String> {
+    client
+        .send(frame(
+            client.local_session_id(),
+            LAN_PROTOCOL_VERSION,
+            0,
+            LanFrameKind::LanHello,
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    server.receive().await.map_err(|e| e.to_string())?;
+    server
+        .send(frame(
+            server.local_session_id(),
+            LAN_PROTOCOL_VERSION,
+            0,
+            LanFrameKind::LanHello,
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    client.receive().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 

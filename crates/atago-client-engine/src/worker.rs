@@ -12,6 +12,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
+use crate::lan_transport::LanSession;
+use crate::peer_roster::StoreRosterSnapshot;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
 use crate::wire_client::JalurASyncClient;
 
@@ -21,6 +23,10 @@ enum WorkerMessage {
     Dispatch {
         intent: Box<Intent>,
         reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    },
+    ExchangeLanRosterSnapshot {
+        session: Box<LanSession>,
+        reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -126,6 +132,22 @@ impl ClientEngineHandle {
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?
     }
 
+    pub async fn exchange_lan_roster_snapshot(
+        &self,
+        session: LanSession,
+    ) -> Result<LanSession, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::ExchangeLanRosterSnapshot {
+                session: Box::new(session),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
     /// Gracefully stops the worker thread and drops all held RAM secrets.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -164,6 +186,21 @@ async fn run_worker_loop<S, P, D, E, T>(
                     WorkerMessage::Shutdown { reply } => {
                         let _ = reply.send(());
                         break;
+                    }
+                    WorkerMessage::ExchangeLanRosterSnapshot { session, reply } => {
+                        let keep_running = handle_lan_roster_exchange(
+                            &mut core,
+                            *session,
+                            reply,
+                            rx,
+                            &event_tx,
+                            &state_tx,
+                            &mut interval,
+                        )
+                        .await;
+                        if !keep_running {
+                            break;
+                        }
                     }
                     WorkerMessage::Dispatch { intent, reply } => {
                         let keep_running = handle_message(
@@ -265,6 +302,141 @@ where
         }
     }
     keep_running
+}
+
+async fn handle_lan_roster_exchange<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    mut session: LanSession,
+    reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let (epoch, local_snapshot) = match core.prepare_lan_roster_exchange() {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            return report_lan_roster_failure(core, session, reply, err, event_tx, state_tx).await
+        }
+    };
+    let exchange = async {
+        session
+            .exchange_roster_snapshot(&local_snapshot)
+            .await
+            .map_err(ClientEngineError::from)
+    };
+    let (exchange, keep_running) =
+        await_preemptible(exchange, core, rx, event_tx, state_tx, interval).await;
+    if !keep_running {
+        let error = match session.abort().await {
+            Ok(()) => ClientEngineError::WorkerChannelClosed,
+            Err(error) => ClientEngineError::from(error),
+        };
+        let _ = reply.send(Err(error));
+        return false;
+    }
+    let peer_snapshot = match exchange {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            return report_lan_roster_failure(core, session, reply, err, event_tx, state_tx).await
+        }
+    };
+    finish_lan_roster_exchange(
+        core,
+        epoch,
+        peer_snapshot,
+        session,
+        reply,
+        event_tx,
+        state_tx,
+    )
+    .await
+}
+
+async fn finish_lan_roster_exchange<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    epoch: u64,
+    peer_snapshot: StoreRosterSnapshot,
+    session: LanSession,
+    reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    match core.apply_lan_roster_snapshot(epoch, peer_snapshot, &session) {
+        Ok(_) => {
+            let _ = state_tx.send(core.view_state());
+            let _ = reply.send(Ok(session));
+            true
+        }
+        Err(err) => report_lan_roster_failure(core, session, reply, err, event_tx, state_tx).await,
+    }
+}
+
+async fn report_lan_roster_failure<S, P, D, E, T>(
+    core: &ClientEngineCore<S, P, D, E, T>,
+    mut session: LanSession,
+    reply: oneshot::Sender<Result<LanSession, ClientEngineError>>,
+    error: ClientEngineError,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let error = close_session_with_error(&mut session, error).await;
+    publish_command_error(core, "lan_roster_exchange", &error, event_tx, state_tx);
+    let _ = reply.send(Err(error));
+    true
+}
+
+async fn close_session_with_error(
+    session: &mut LanSession,
+    error: ClientEngineError,
+) -> ClientEngineError {
+    match session.abort().await {
+        Ok(()) => error,
+        Err(close_error) => ClientEngineError::from(close_error),
+    }
+}
+
+fn publish_command_error<S, P, D, E, T>(
+    core: &ClientEngineCore<S, P, D, E, T>,
+    command_name: &'static str,
+    error: &ClientEngineError,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+) where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let state = core.view_state();
+    let _ = state_tx.send(state.clone());
+    let _ = event_tx.send(EngineEvent::CommandFailed {
+        session_epoch: state.session_epoch,
+        command_name,
+        message: error.to_string(),
+    });
 }
 
 async fn run_cancellable_sync<S, P, D, E, T>(
@@ -488,6 +660,14 @@ where
                             )),
                             true,
                         );
+                    }
+                    WorkerMessage::ExchangeLanRosterSnapshot {
+                        mut session,
+                        reply,
+                    } => {
+                        let error = ClientEngineError::LanGossipInProgress;
+                        let error = close_session_with_error(&mut session, error).await;
+                        let _ = reply.send(Err(error));
                     }
                     WorkerMessage::Dispatch { intent, reply } => {
                         let intent = *intent;

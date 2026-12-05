@@ -217,10 +217,11 @@ Jumlah sesi aktif untuk satu `(tenant_id, device_id)` dibatasi satu pada satu wa
 
 - roster baru menandai device peer `STALE` atau `REVOKED`;
 - public key Ed25519 peer berubah;
-- `roster_seq` sesi tidak lagi menjadi snapshot yang disetujui;
 - certificate kedaluwarsa atau key dibatalkan;
 - idle timeout tercapai;
 - shift berubah atau vault masuk `SessionLocked`.
+
+Nilai `roster_seq` pada certificate bersifat advisory; perubahan sequence roster tidak dengan sendirinya menutup sesi. Sesudah pertukaran snapshot, certificate peer wajib divalidasi ulang terhadap roster server-signed terbaru. Sesi ditutup jika identity, status, key, masa berlaku, atau freshness tidak lagi sah.
 
 `LanSession` membawa identitas immutabel:
 
@@ -302,12 +303,15 @@ Urutan sesi dasar:
 
 1. `LanHello` mengumumkan tenant, device, certificate fingerprint, dan protocol version.
 2. Server menolak tenant/device/certificate yang tidak cocok.
-3. Peer bertukar ringkasan bucket untuk rentang offline.
-4. Peer meminta batch envelope yang berbeda.
-5. Receiver mengirim `LanAck` hanya untuk envelope yang berhasil divalidasi atau sudah hadir secara identik.
-6. Envelope ditolak dikembalikan sebagai `LanError` terstruktur tanpa payload sensitif.
+3. Kedua peer bertukar `LanRosterSnapshot` secara dua arah setelah `LanHello`; kirim dan terima dilakukan serentak agar snapshot besar tidak menyebabkan deadlock.
+4. Setiap snapshot diverifikasi dengan trusted server roster key dan tenant sesi, lalu dimuat melalui jalur penyimpanan roster yang memberlakukan anti-rollback. Bila snapshot masuk merupakan rollback, roster lokal yang lebih baru tetap menjadi acuan.
+5. Setiap peer memvalidasi ulang certificate lawan terhadap roster terbaru yang tersimpan. Peer yang tidak lagi sah menyebabkan sesi ditutup.
+6. Setelah gossip roster berhasil, peer bertukar ringkasan bucket untuk rentang offline.
+7. Peer meminta batch envelope yang berbeda.
+8. Receiver mengirim `LanAck` hanya untuk envelope yang berhasil divalidasi atau sudah hadir secara identik.
+9. Envelope ditolak dikembalikan sebagai `LanError` terstruktur tanpa payload sensitif.
 
-Peer tidak boleh mengirim batch tanpa bucket summary yang sah. Peer tidak boleh meminta event di luar window 169 bucket atau melewati `build_lan_buckets`.
+Pertukaran roster memakai frame bertipe `LanRosterSnapshot` dengan batas ukuran frame yang sama, maksimal `LAN_MAX_FRAME_BYTES`. Peer tidak boleh mengirim batch tanpa bucket summary yang sah. Peer tidak boleh meminta event di luar window 169 bucket atau melewati `build_lan_buckets`.
 
 ## 3. Alternatif yang Ditolak
 
@@ -484,8 +488,20 @@ cipher `TLS_AES_128_GCM_SHA256`, dan grup `X25519` murni → handshake gagal; hy
 lolos pada jalur produksi). Grup LAN wajib hybrid-only (`LAN_TLS13_GROUPS`); krate `openssl 0.10.82`
 tidak mengekspos `SSL_get_negotiated_group`, sehingga fail-closed ditegakkan lewat daftar grup tanpa
 cadangan `X25519` plus uji integrasi (`ADR-0145`). Item "discovery manual tidak memunculkan
-pesan sensitif" dibuktikan oleh struktur frame B4.1 (tidak ada bidang rahasia) dan akan diperkuat
-saat gosip roster B4.5. Penutupan bukti gerbang B4.1–B4.7 tetap menunggu irisan B4.7.
+pesan sensitif" dibuktikan oleh struktur frame (tidak ada bidang rahasia); gossip roster tidak
+menambahkan field rahasia pada envelope frame. Penutupan bukti gerbang B4.1–B4.7 tetap menunggu
+irisan B4.7.
+
+Status per B4.5: `LanSession::exchange_roster_snapshot` bertukar snapshot bertipe setelah kedua
+arah `LanHello` secara full-duplex, membatasi frame dengan `LAN_MAX_FRAME_BYTES`, dan menutup sesi
+pada kegagalan. `ClientEngineHandle::exchange_lan_roster_snapshot` mewajibkan trusted server roster
+key, menyimpan snapshot melalui jalur anti-rollback yang ada, mempertahankan roster lokal yang lebih
+baru, dan memvalidasi ulang certificate peer terhadap roster tersimpan terbaru. Pencabutan peer
+menutup sesi; shift lock membatalkan I/O yang tertunda dan menutup sesi. Bukti terarah: empat test
+`tests/lan_roster_gossip.rs` dan empat belas test `tests/lan_transport.rs` lulus; strict Clippy crate
+juga lulus. `./scripts/gates.sh` lulus seluruh gerbang hingga `OK gates`; uji dijalankan dengan
+override Git `safe.bareRepository=all` khusus proses untuk fixture bare repository, tanpa mengubah
+konfigurasi global. Bukti agregat B4.1–B4.7 tetap menunggu B4.7.
 
 ## 6. Batas Bukti
 

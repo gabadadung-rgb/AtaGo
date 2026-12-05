@@ -48,8 +48,9 @@ use zeroize::Zeroizing;
 
 use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, ROSTER_REFRESH_MIN_INTERVAL_MICROS};
 use crate::error::ClientEngineError;
+use crate::lan_transport::{LanSession, LanTransportError};
 use crate::peer_ingest::PeerClockInputs;
-use crate::peer_roster::{evaluate_roster_freshness, StoreRosterSnapshot};
+use crate::peer_roster::{evaluate_roster_freshness, StoreRosterSnapshot, StoredStoreRoster};
 use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
 };
@@ -1116,6 +1117,68 @@ where
             trusted_server_roster_pub.as_ref(),
         )?;
         self.touch_unlocked(now)
+    }
+
+    pub(crate) fn prepare_lan_roster_exchange(
+        &mut self,
+    ) -> Result<(u64, StoreRosterSnapshot), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let trusted_pub = self.config.trusted_server_roster_pub.ok_or_else(|| {
+            ClientEngineError::InvalidConfig(
+                "trusted_server_roster_pub wajib tersedia untuk pertukaran roster LAN".to_owned(),
+            )
+        })?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let stored = guard.load_store_roster(&self.config.tenant_id)?.ok_or(
+            ClientEngineError::PeerVerify(PeerVerifyError::RosterNotLoaded),
+        )?;
+        if stored.snapshot.tenant_id != self.config.tenant_id {
+            return Err(ClientEngineError::PeerVerify(
+                PeerVerifyError::TenantMismatch,
+            ));
+        }
+        stored.snapshot.verify_server_signature(&trusted_pub)?;
+        Ok((self.view_state().session_epoch, stored.snapshot))
+    }
+
+    pub(crate) fn apply_lan_roster_snapshot(
+        &mut self,
+        expected_epoch: u64,
+        snapshot: StoreRosterSnapshot,
+        session: &LanSession,
+    ) -> Result<StoredStoreRoster, ClientEngineError> {
+        self.ensure_same_unlocked_epoch(expected_epoch)?;
+        if snapshot.tenant_id != self.config.tenant_id {
+            return Err(ClientEngineError::PeerVerify(
+                PeerVerifyError::TenantMismatch,
+            ));
+        }
+        let trusted_pub = self.config.trusted_server_roster_pub.ok_or_else(|| {
+            ClientEngineError::InvalidConfig(
+                "trusted_server_roster_pub wajib tersedia untuk memverifikasi roster".to_owned(),
+            )
+        })?;
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        let received_at_us = self.time_source.now_unix_micros();
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        let _ = guard.save_store_roster(&snapshot, received_at_us, Some(&trusted_pub))?;
+        let stored = guard.load_store_roster(&self.config.tenant_id)?.ok_or(
+            ClientEngineError::PeerVerify(PeerVerifyError::RosterNotLoaded),
+        )?;
+        if stored.snapshot.tenant_id != self.config.tenant_id {
+            return Err(ClientEngineError::PeerVerify(
+                PeerVerifyError::TenantMismatch,
+            ));
+        }
+        stored.snapshot.verify_server_signature(&trusted_pub)?;
+        self.touch_unlocked(now)?;
+        session
+            .verify_peer_against(&stored, self.time_source.now_unix_micros())
+            .map_err(|_| {
+                ClientEngineError::LanTransport(LanTransportError::RosterVerificationFailed)
+            })?;
+        Ok(stored)
     }
 
     fn handle_ingest_peer_envelope(

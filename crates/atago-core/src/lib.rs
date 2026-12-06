@@ -74,6 +74,7 @@ pub mod stock_in;
 pub mod stock_in_bonus;
 pub mod stock_journal_match;
 pub mod stock_movement_common;
+pub mod stock_transfer;
 pub mod type_registry;
 pub mod vault_blob;
 pub mod vault_gate;

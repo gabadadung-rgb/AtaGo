@@ -52,3 +52,12 @@ Status E-028 s.d. E-036: **Diratifikasi pemilik 2026-12-06.** Penanda `TODO(spec
 | E-034 | `stock_adjustment`: alasan kosong ditolak. `DAMAGED_EXPIRED` dan `INTERNAL_USE_PROMO` wajib `OUT`; `OPNAME_VARIANCE` boleh `IN` atau `OUT`. Akun lawan: `OPERATING_EXPENSE` untuk `INTERNAL_USE_PROMO`, `INVENTORY_ADJUSTMENT` untuk dua alasan lainnya. |
 | E-035 | `supplier_id` wajib pada `purchase_return`, dan pada `stock_in` bila jurnal memakai `AP_SUPPLIER`. `supplier_id` dan `supplier_ref` ditolak pada `initial_stock` dan `stock_adjustment`. |
 | E-036 | Tambahan teknis di `ext_common.rs`: `open_ext_with_body_keys` dan `encode_inventory_payload_with_entries`, karena kontrak menaruh `entries` di dalam `body` sedangkan `open_ext` lama menolaknya. Fungsi lama tidak berubah, dan byte payload tanpa `entries` identik dengan sebelumnya. Persetujuan: opsi A. |
+## Irisan C — transfer stok antar-cabang (`stock_transfer`)
+
+Status E-037 s.d. E-039: **Disetujui pemilik 2026-12-06.**
+
+| ID | Aturan |
+|---|---|
+| E-037 | Satu dokumen `stock_transfer` tidak boleh memuat dua baris dengan kombinasi (`item_id`, `batch_code`) yang sama (termasuk jika keduanya ber-`batch_code` kosong `""`). |
+| E-038 | `batch_code` pada `stock_transfer` boleh kosong `""` (untuk barang non-batch/FEFO otomatis), dan bila diisi mengikuti batas `E-023` (maks. 32 byte tanpa karakter kontrol) serta aturan nomor seri `E-024`. |
+| E-039 | `stock_transfer` wajib menyertakan `body.ext.step_up` dengan `reason_code = "STOCK_TRANSFER"`. |

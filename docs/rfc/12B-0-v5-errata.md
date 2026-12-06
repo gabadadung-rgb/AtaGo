@@ -36,3 +36,19 @@ Status semua baris: **Disetujui 2026-12-06, menunggu ratifikasi**.
 | E-025 | `stock_in_bonus` dan `consignment_stock_in`: `unit_cost_minor` dan `line_cost_minor` wajib 0. |
 | E-026 | `stock_in_bonus` dan `consignment_stock_in`: `freight_minor` wajib 0, karena tidak ada jurnal yang mencatat uangnya. |
 | E-027 | Satu dokumen mutasi stok tidak boleh memuat dua baris dengan kombinasi (`item_id`, `batch_code`, `expiry_date_utc`) yang sama. |
+
+## Irisan B — mutasi stok berjurnal (`initial_stock`, `stock_in`, `stock_adjustment`, `purchase_return`)
+
+Status E-028 s.d. E-036: **Diratifikasi pemilik 2026-12-06.** Penanda `TODO(spec)` `SPEC-12B1A-022` s.d. `-025` sudah dihapus dari kode.
+
+| ID | Aturan |
+|---|---|
+| E-028 | `line_cost_minor` adalah angka resmi sebuah baris. `unit_cost_minor` wajib sama dengan `line_cost_minor × QTY_SCALE ÷ base_qty_scaled`, dibulatkan ke terdekat (setengah ke atas) dengan perhitungan 128-bit. Hasil di atas `MAX_AMOUNT_MINOR` ditolak, dan `base_qty_scaled = 0` ditolak. Alasannya, faktur "3 pcs Rp10.000" tidak habis dibagi. |
+| E-029 | `stock_in`: biaya tiap baris lebih dari 0 (barang gratis memakai `stock_in_bonus`). `initial_stock`, `stock_adjustment`, `purchase_return`: sebuah baris boleh 0, tetapi total biaya baris wajib lebih dari 0 karena baris jurnal tidak boleh bernilai 0. |
+| E-030 | `freight_minor` lebih dari 0 hanya boleh pada `stock_in`; tipe lain wajib 0. Total dokumen (jumlah biaya baris ditambah ongkir) paling besar `MAX_AMOUNT_MINOR`, supaya jumlah jurnal bertipe `i64` tidak meluap. |
+| E-031 | Sisi persediaan jurnal wajib tepat satu baris `INVENTORY` bernilai total dokumen (pada `stock_in` termasuk ongkir). Sisinya debit untuk barang masuk dan kredit untuk barang keluar. `initial_stock` mengkredit satu baris `OPENING_EQUITY`. Akun di luar template ditolak. |
+| E-032 | Sisi lawan boleh dipecah: `stock_in` mengkredit `CASH_VAULT` dan/atau `AP_SUPPLIER`; `purchase_return` mendebit `AP_SUPPLIER` dan/atau `CASH_VAULT`. Paling banyak satu baris per akun, bernilai lebih dari 0, dan jumlahnya sama dengan nilai `INVENTORY`. Kontrak menulis "atau"; ini perluasan kecil untuk DP, cicilan, dan ongkir tunai. |
+| E-033 | `initial_stock` dan `stock_in` wajib `direction = "IN"`; `purchase_return` wajib `"OUT"`. `adjustment_reason` wajib `""` di luar `stock_adjustment` (perpanjangan E-021). Aturan E-022 s.d. E-024 dan E-027 berlaku juga untuk keempat tipe. |
+| E-034 | `stock_adjustment`: alasan kosong ditolak. `DAMAGED_EXPIRED` dan `INTERNAL_USE_PROMO` wajib `OUT`; `OPNAME_VARIANCE` boleh `IN` atau `OUT`. Akun lawan: `OPERATING_EXPENSE` untuk `INTERNAL_USE_PROMO`, `INVENTORY_ADJUSTMENT` untuk dua alasan lainnya. |
+| E-035 | `supplier_id` wajib pada `purchase_return`, dan pada `stock_in` bila jurnal memakai `AP_SUPPLIER`. `supplier_id` dan `supplier_ref` ditolak pada `initial_stock` dan `stock_adjustment`. |
+| E-036 | Tambahan teknis di `ext_common.rs`: `open_ext_with_body_keys` dan `encode_inventory_payload_with_entries`, karena kontrak menaruh `entries` di dalam `body` sedangkan `open_ext` lama menolaknya. Fungsi lama tidak berubah, dan byte payload tanpa `entries` identik dengan sebelumnya. Persetujuan: opsi A. |

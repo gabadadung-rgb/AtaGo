@@ -347,7 +347,7 @@ fn encode_line(line: &StockLineSpec) -> Vec<(&'static str, CborValue<'_>)> {
     ]
 }
 
-fn build_inventory_fields(spec: &StockMovementSpec) -> Vec<(&str, CborValue<'_>)> {
+pub(crate) fn build_inventory_fields(spec: &StockMovementSpec) -> Vec<(&str, CborValue<'_>)> {
     let rows = spec.lines.iter().map(encode_line).collect();
     let mut fields: Vec<(&str, CborValue<'_>)> = vec![
         (
@@ -415,10 +415,17 @@ pub fn parse_movement(
 ) -> Result<StockMovementSpec, DomainError> {
     let root = decode_deterministic(payload_bytes)?;
     let view = open_ext(&root, event_type, false)?;
-    let inv = view.inventory;
+    read_movement_spec(view.actor_id, view.inventory)
+}
+
+/// Reads and validates the stock data of `body.ext.inventory` (shared with journaled types).
+pub(crate) fn read_movement_spec(
+    actor_id: ActorId,
+    inv: MapView<'_, '_>,
+) -> Result<StockMovementSpec, DomainError> {
     require_closed_keys(inv, &ALLOWED_INVENTORY_KEYS)?;
     let spec = StockMovementSpec {
-        actor_id: view.actor_id,
+        actor_id,
         movement_id: read_bytes16(inv, KEY_MOVEMENT_ID)?,
         location_id: LocationId::from_bytes(read_bytes16(inv, KEY_LOCATION_ID)?),
         direction: MovementDirection::parse(read_choice(inv, KEY_DIRECTION, &ALLOWED_DIRECTIONS)?)?,

@@ -5,8 +5,8 @@
 
 use crate::cbor::{encode, CborValue};
 use crate::constants::{
-    EXT_NS_INVENTORY, EXT_NS_STEP_UP, INVENTORY_SCHEMA_VERSION, KEY_ACTOR_ID, KEY_BODY, KEY_EXT,
-    KEY_SCHEMA, KEY_TYPE, MAX_AMOUNT_MINOR, REQUIRED_ROOT_KEYS, UUID_LEN,
+    EXT_NS_INVENTORY, EXT_NS_STEP_UP, INVENTORY_SCHEMA_VERSION, KEY_ACTOR_ID, KEY_BODY,
+    KEY_ENTRIES, KEY_EXT, KEY_SCHEMA, KEY_TYPE, MAX_AMOUNT_MINOR, REQUIRED_ROOT_KEYS, UUID_LEN,
 };
 use crate::error::DomainError;
 use crate::ids::ActorId;
@@ -216,10 +216,23 @@ pub fn open_ext<'v, 'a>(
     expected_type: &str,
     allow_step_up: bool,
 ) -> Result<ExtView<'v, 'a>, DomainError> {
+    open_ext_with_body_keys(root, expected_type, allow_step_up, &[])
+}
+
+/// Like [`open_ext`], but `body` may also carry the keys listed in `extra_body_keys` (for
+/// example `entries` on journaled types). Every other body key is still rejected.
+pub fn open_ext_with_body_keys<'v, 'a>(
+    root: &'v CborValue<'a>,
+    expected_type: &str,
+    allow_step_up: bool,
+    extra_body_keys: &[&str],
+) -> Result<ExtView<'v, 'a>, DomainError> {
     let root_map = as_map(root).map_err(|_| DomainError::MalformedCbor)?;
     check_header(root_map, expected_type)?;
     let body = nested_map(root_map, KEY_BODY)?;
-    require_closed_keys(body, &[KEY_ACTOR_ID, KEY_EXT])?;
+    let mut allowed_body: Vec<&str> = vec![KEY_ACTOR_ID, KEY_EXT];
+    allowed_body.extend_from_slice(extra_body_keys);
+    require_closed_keys(body, &allowed_body)?;
     let actor_id = ActorId::from_bytes(read_bytes16(body, KEY_ACTOR_ID)?);
     let ext = nested_map(body, KEY_EXT)?;
     let allowed: &[&str] = if allow_step_up {
@@ -252,6 +265,29 @@ pub fn encode_inventory_payload(
         (KEY_EXT, CborValue::Map(ext)),
     ]);
     let body_cbor = encode(&body)?;
+    encode_validated_payload(INVENTORY_SCHEMA_VERSION, event_type, &body_cbor, actor_id)
+}
+
+/// Like [`encode_inventory_payload`], with an optional `body.entries` journal list.
+///
+/// Body keys are written in alphabetical order (`actor_id`, `entries`, `ext`).
+pub fn encode_inventory_payload_with_entries(
+    event_type: &str,
+    actor_id: &ActorId,
+    inventory: CborValue<'_>,
+    step_up: Option<CborValue<'_>>,
+    entries: Option<CborValue<'_>>,
+) -> Result<Vec<u8>, DomainError> {
+    let mut ext = vec![(EXT_NS_INVENTORY, inventory)];
+    if let Some(value) = step_up {
+        ext.push((EXT_NS_STEP_UP, value));
+    }
+    let mut body = vec![(KEY_ACTOR_ID, CborValue::Bytes(actor_id.as_bytes()))];
+    if let Some(rows) = entries {
+        body.push((KEY_ENTRIES, rows));
+    }
+    body.push((KEY_EXT, CborValue::Map(ext)));
+    let body_cbor = encode(&CborValue::Map(body))?;
     encode_validated_payload(INVENTORY_SCHEMA_VERSION, event_type, &body_cbor, actor_id)
 }
 
@@ -355,5 +391,93 @@ mod tests {
         let map = vec![("a", CborValue::Uint(1)), ("zzz", CborValue::Uint(2))];
         assert!(require_closed_keys(&map, &["a", "zzz"]).is_ok());
         assert!(require_closed_keys(&map, &["a"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod journal_body_tests {
+    use super::*;
+    use crate::cbor::decode_deterministic;
+    use crate::journal_rows::{extract_journal_rows, JournalSide};
+
+    const ACTOR: [u8; UUID_LEN] = [0x11; UUID_LEN];
+    const TYPE_NAME: &str = "stock_in";
+    const ENTRIES_KEY: &str = "entries";
+    const DEBIT_ENTRY_ID: [u8; UUID_LEN] = [0xe1; UUID_LEN];
+    const CREDIT_ENTRY_ID: [u8; UUID_LEN] = [0xe2; UUID_LEN];
+    const AMOUNT: u64 = 1_000;
+    const AMOUNT_I64: i64 = 1_000;
+    const EXPECTED_ROWS: usize = 2;
+
+    fn inventory() -> CborValue<'static> {
+        CborValue::Map(vec![("note", CborValue::Text("x"))])
+    }
+
+    fn journal_rows() -> CborValue<'static> {
+        CborValue::MapList(vec![
+            vec![
+                ("entry_id", CborValue::Bytes(&DEBIT_ENTRY_ID)),
+                ("account_code", CborValue::Text("INVENTORY")),
+                ("direction", CborValue::Text("DEBIT")),
+                ("amount_minor", CborValue::Uint(AMOUNT)),
+            ],
+            vec![
+                ("entry_id", CborValue::Bytes(&CREDIT_ENTRY_ID)),
+                ("account_code", CborValue::Text("CASH_VAULT")),
+                ("direction", CborValue::Text("CREDIT")),
+                ("amount_minor", CborValue::Uint(AMOUNT)),
+            ],
+        ])
+    }
+
+    fn payload_with_entries() -> Result<Vec<u8>, DomainError> {
+        let actor = ActorId::from_bytes(ACTOR);
+        encode_inventory_payload_with_entries(
+            TYPE_NAME,
+            &actor,
+            inventory(),
+            None,
+            Some(journal_rows()),
+        )
+    }
+
+    #[test]
+    fn entries_roundtrip_through_body_keys() -> Result<(), DomainError> {
+        let bytes = payload_with_entries()?;
+        let root = decode_deterministic(&bytes)?;
+        let view = open_ext_with_body_keys(&root, TYPE_NAME, false, &[ENTRIES_KEY])?;
+        assert_eq!(view.actor_id, ActorId::from_bytes(ACTOR));
+        let rows = extract_journal_rows(&root).map_err(|_| invalid())?;
+        assert_eq!(rows.len(), EXPECTED_ROWS);
+        assert_eq!(rows.first().map(|row| row.side), Some(JournalSide::Debit));
+        assert_eq!(rows.first().map(|row| row.amount_minor), Some(AMOUNT_I64));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_open_ext_still_rejects_entries() -> Result<(), DomainError> {
+        let bytes = payload_with_entries()?;
+        let root = decode_deterministic(&bytes)?;
+        assert!(open_ext(&root, TYPE_NAME, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unlisted_body_keys_are_rejected() -> Result<(), DomainError> {
+        let bytes = payload_with_entries()?;
+        let root = decode_deterministic(&bytes)?;
+        assert!(open_ext_with_body_keys(&root, TYPE_NAME, false, &[]).is_err());
+        assert!(open_ext_with_body_keys(&root, TYPE_NAME, false, &["other"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn payload_without_entries_is_byte_identical() -> Result<(), DomainError> {
+        let actor = ActorId::from_bytes(ACTOR);
+        let legacy = encode_inventory_payload(TYPE_NAME, &actor, inventory(), None)?;
+        let extended =
+            encode_inventory_payload_with_entries(TYPE_NAME, &actor, inventory(), None, None)?;
+        assert_eq!(legacy, extended);
+        Ok(())
     }
 }

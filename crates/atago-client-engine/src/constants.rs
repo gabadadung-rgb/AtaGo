@@ -87,6 +87,18 @@ pub const LAN_WRITE_TIMEOUT_SECS: u64 = 30;
 /// Maximum LAN session idle duration.
 pub const LAN_IDLE_TIMEOUT_SECS: u64 = 300;
 
+/// Interval for scheduled LAN anti-entropy rounds (`ADR-0149`, B4.8b).
+pub const LAN_SYNC_ROUND_INTERVAL_SECS: u64 = 30;
+
+/// Idle duration after the most recent frame activity that closes a LAN session.
+pub const LAN_SESSION_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Bounded queue between the LAN accept task and its caller-owned runtime.
+pub const LAN_ACCEPT_CHANNEL_CAPACITY: usize = 16;
+
+/// Delay before retrying an accept after a failed peer handshake.
+pub const LAN_ACCEPT_RETRY_DELAY_MILLIS: u64 = 100;
+
 /// LAN P2P wire protocol version carried by every frame (`ADR-0144` §2.7).
 pub const LAN_PROTOCOL_VERSION: u32 = 1;
 

@@ -17,7 +17,7 @@ use crate::error::ClientEngineError;
 use crate::lan_bucket_sync::{run_lan_bucket_sync, LanSyncReport};
 use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_registry::{LanSessionRegistration, LanSessionRegistry};
-use crate::lan_transport::LanSession;
+use crate::lan_transport::{LanRuntimeConfig, LanSession};
 use crate::peer_roster::StoreRosterSnapshot;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
 use crate::wire_client::JalurASyncClient;
@@ -57,6 +57,9 @@ pub struct ClientEngineHandle {
     state_rx: watch::Receiver<AppViewState>,
     event_tx: broadcast::Sender<EngineEvent>,
     lan_registry: LanSessionRegistry,
+    device_id: atago_core::ids::DeviceId,
+    tenant_id: [u8; 16],
+    lan_config: LanRuntimeConfig,
 }
 
 impl ClientEngineHandle {
@@ -77,6 +80,9 @@ impl ClientEngineHandle {
         T: TimeSource,
     {
         let tick_millis = config.worker_tick_millis.max(5);
+        let device_id = config.device_id;
+        let tenant_id = config.tenant_id;
+        let lan_config = config.lan.clone();
         let (tx, mut rx) = mpsc::unbounded_channel::<WorkerMessage>();
         let (event_tx, _) = broadcast::channel::<EngineEvent>(EVENT_CHANNEL_CAPACITY);
         let event_tx_worker = event_tx.clone();
@@ -129,7 +135,22 @@ impl ClientEngineHandle {
             state_rx,
             event_tx,
             lan_registry,
+            device_id,
+            tenant_id,
+            lan_config,
         })
+    }
+
+    pub fn device_id(&self) -> atago_core::ids::DeviceId {
+        self.device_id
+    }
+
+    pub(crate) fn tenant_id(&self) -> [u8; 16] {
+        self.tenant_id
+    }
+
+    pub fn lan_runtime_config(&self) -> &LanRuntimeConfig {
+        &self.lan_config
     }
 
     pub fn current_state(&self) -> AppViewState {

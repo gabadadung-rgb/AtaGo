@@ -16,18 +16,19 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use atago_client_engine::constants::{LAN_FRAME_SCHEMA_V1, LAN_PROTOCOL_VERSION};
 use atago_client_engine::lan_certificate::{
-    issue_lan_device_certificate, LanCertificateIssueInput, StaticRosterVerifier,
+    issue_lan_device_certificate, LanCertificateIssueInput, LanRosterVerifier, StaticRosterVerifier,
 };
 use atago_client_engine::lan_transport::{
-    LanAddressMode, LanFrame, LanFrameKind, LanPeerAddress, LanSession, LanTlsMaterials,
-    LanTransportConfig, OpenSslLanTransport, SoftwareEd25519LanTlsKey,
+    LanAddressMode, LanFrame, LanFrameKind, LanPeerAddress, LanPeerEndpoint, LanRuntimeConfig,
+    LanSession, LanTlsMaterials, LanTransportConfig, OpenSslLanTransport, SoftwareEd25519LanTlsKey,
 };
 use atago_client_engine::{
-    ActorCredentials, ClientEngineHandle, EngineRuntimeConfig, Intent, LanTransportPort,
-    ProvisionVaultRequest, TimeSource, UnlockVaultRequest,
+    ActorCredentials, ClientEngineHandle, EngineRuntimeConfig, Intent, LanRuntime, LanRuntimeError,
+    LanTransportPort, ProvisionVaultRequest, TimeSource, UnlockVaultRequest,
 };
 use atago_core::actor_record::ActorStatus;
 use atago_core::catalog_lww::EVENT_TYPE_CATALOG_ITEM_UPSERT;
@@ -59,7 +60,9 @@ use zeroize::Zeroizing;
 const NOW_US: i64 = 1_800_000_000_000_000;
 const MICROS_PER_MINUTE: i64 = 60_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
+const LAN_RUNTIME_REPORT_TIMEOUT_SECS: u64 = 5;
 const TENANT_ID: [u8; UUID_LEN] = [0x71; UUID_LEN];
+const OTHER_TENANT_ID: [u8; UUID_LEN] = [0x72; UUID_LEN];
 const DEVICE_A: [u8; UUID_LEN] = [0xA1; UUID_LEN];
 const DEVICE_B: [u8; UUID_LEN] = [0xB2; UUID_LEN];
 const DEVICE_A_SEED: [u8; ED25519_SEED_LEN] = [0x5A; ED25519_SEED_LEN];
@@ -161,11 +164,19 @@ fn device_material(
     device_bytes: [u8; UUID_LEN],
     seed_bytes: [u8; ED25519_SEED_LEN],
 ) -> Result<DeviceMaterial, Box<dyn std::error::Error>> {
+    device_material_for_tenant(TENANT_ID, device_bytes, seed_bytes)
+}
+
+fn device_material_for_tenant(
+    tenant_id: [u8; UUID_LEN],
+    device_bytes: [u8; UUID_LEN],
+    seed_bytes: [u8; ED25519_SEED_LEN],
+) -> Result<DeviceMaterial, Box<dyn std::error::Error>> {
     let device_id = DeviceId::from_bytes(device_bytes);
     let seed = Zeroizing::new(seed_bytes);
     let key = PKey::private_key_from_raw_bytes(seed.as_slice(), Id::ED25519)?;
     let input = LanCertificateIssueInput {
-        tenant_id: TENANT_ID,
+        tenant_id,
         device_id,
         roster_seq: 1,
         store_tier: StoreRiskTier::Standard,
@@ -196,7 +207,23 @@ fn spawn_engine(
     entropy_seed: u8,
     server_roster_pub: [u8; 32],
 ) -> Result<ClientEngineHandle, Box<dyn std::error::Error>> {
-    let config = EngineRuntimeConfig::new(
+    spawn_engine_with_lan(
+        dir,
+        material,
+        entropy_seed,
+        server_roster_pub,
+        LanRuntimeConfig::disabled(),
+    )
+}
+
+fn spawn_engine_with_lan(
+    dir: &TempDirGuard,
+    material: &DeviceMaterial,
+    entropy_seed: u8,
+    server_roster_pub: [u8; 32],
+    lan: LanRuntimeConfig,
+) -> Result<ClientEngineHandle, Box<dyn std::error::Error>> {
+    let mut config = EngineRuntimeConfig::new(
         "LAN bucket sync engine test",
         material.device_id,
         TENANT_ID,
@@ -205,6 +232,7 @@ fn spawn_engine(
         dir.0.join("vault.db"),
     )
     .with_trusted_server_roster_pub(server_roster_pub);
+    config.lan = lan;
     Ok(ClientEngineHandle::spawn(
         config,
         TestSecret,
@@ -873,5 +901,284 @@ async fn shift_change_closes_registered_lan_sessions_and_unlock_does_not_reopen(
     );
     pair.engine_a.shutdown().await;
     pair.engine_b.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lan_runtime_dials_accepts_syncs_and_registers_sessions_for_shift_lock() -> TestResult {
+    let material_a = device_material(DEVICE_A, DEVICE_A_SEED)?;
+    let material_b = device_material(DEVICE_B, DEVICE_B_SEED)?;
+    let server_pub = SigningKey::from_bytes(&SERVER_ROSTER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let dir_a = TempDirGuard::new()?;
+    let dir_b = TempDirGuard::new()?;
+    let port = reserve_loopback_port().await?;
+    let peer_a_port = reserve_loopback_port().await?;
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let peer_a = LanPeerEndpoint {
+        device_id: material_a.device_id,
+        address: LanPeerAddress {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: peer_a_port,
+        },
+    };
+    let peer_b = LanPeerEndpoint {
+        device_id: material_b.device_id,
+        address: LanPeerAddress {
+            host: address.ip(),
+            port,
+        },
+    };
+    let mut config_a = EngineRuntimeConfig::new(
+        "LAN runtime test A",
+        material_a.device_id,
+        TENANT_ID,
+        dir_a.0.join("pin.bin"),
+        dir_a.0.join("dek.blob"),
+        dir_a.0.join("vault.db"),
+    )
+    .with_trusted_server_roster_pub(server_pub);
+    config_a.lan = LanRuntimeConfig {
+        listen_address: None,
+        mode: LanAddressMode::TestLoopback,
+        peers: vec![peer_b],
+    };
+    let mut config_b = EngineRuntimeConfig::new(
+        "LAN runtime test B",
+        material_b.device_id,
+        TENANT_ID,
+        dir_b.0.join("pin.bin"),
+        dir_b.0.join("dek.blob"),
+        dir_b.0.join("vault.db"),
+    )
+    .with_trusted_server_roster_pub(server_pub);
+    config_b.lan = LanRuntimeConfig {
+        listen_address: Some(address),
+        mode: LanAddressMode::TestLoopback,
+        peers: vec![peer_a],
+    };
+    let engine_a = ClientEngineHandle::spawn(
+        config_a,
+        TestSecret,
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(material_a.device_id, material_a.seed.clone()),
+        TestEntropy(7),
+        FixedTime,
+    )?;
+    let engine_b = ClientEngineHandle::spawn(
+        config_b,
+        TestSecret,
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(material_b.device_id, material_b.seed.clone()),
+        TestEntropy(11),
+        FixedTime,
+    )?;
+    provision(&engine_a).await?;
+    provision(&engine_b).await?;
+    unlock(&engine_a, ACTOR_A1).await?;
+    unlock(&engine_b, ACTOR_B1).await?;
+    let roster = build_roster(
+        &material_a,
+        &material_b,
+        engine_a.device_mldsa65_public_key().await?,
+        engine_b.device_mldsa65_public_key().await?,
+        false,
+    )?;
+    for engine in [&engine_a, &engine_b] {
+        engine
+            .dispatch(Intent::LoadStoreRoster {
+                snapshot: roster.clone(),
+                trusted_server_roster_pub: Some(server_pub),
+            })
+            .await?;
+    }
+
+    let verifier_a: Arc<dyn LanRosterVerifier> = roster_verifier(roster.clone());
+    let verifier_b = roster_verifier(roster);
+    let transport: Arc<dyn LanTransportPort> = Arc::new(OpenSslLanTransport);
+    let other_tenant_material =
+        device_material_for_tenant(OTHER_TENANT_ID, DEVICE_A, DEVICE_A_SEED)?;
+    let local_tls = tls_materials(&material_a);
+    let wrong_key_tls = LanTlsMaterials {
+        certificate_pem: material_a.certificate_pem.clone(),
+        device_key: tls_materials(&material_b).device_key,
+    };
+    let wrong_device_certificate_tls = LanTlsMaterials {
+        certificate_pem: material_b.certificate_pem.clone(),
+        device_key: tls_materials(&material_a).device_key.clone(),
+    };
+    let wrong_tenant_certificate_tls = LanTlsMaterials {
+        certificate_pem: other_tenant_material.certificate_pem,
+        device_key: tls_materials(&material_a).device_key,
+    };
+    assert!(
+        LanRuntime::start(
+            LanRuntimeConfig::disabled(),
+            material_a.device_id,
+            local_tls.clone(),
+            Arc::clone(&verifier_a),
+            Arc::clone(&transport),
+            engine_a.clone(),
+        )
+        .await
+        .is_err_and(|error| error == LanRuntimeError::EngineIdentityMismatch),
+        "runtime config must match the engine config"
+    );
+    assert!(
+        LanRuntime::start(
+            engine_a.lan_runtime_config().clone(),
+            material_b.device_id,
+            local_tls.clone(),
+            Arc::clone(&verifier_a),
+            Arc::clone(&transport),
+            engine_a.clone(),
+        )
+        .await
+        .is_err_and(|error| error == LanRuntimeError::EngineIdentityMismatch),
+        "local device identity must match the engine"
+    );
+    for (tls, message) in [
+        (wrong_key_tls, "TLS key device ID must match the engine"),
+        (
+            wrong_device_certificate_tls,
+            "TLS certificate device ID must match the engine",
+        ),
+        (
+            wrong_tenant_certificate_tls,
+            "TLS certificate tenant ID must match the engine",
+        ),
+    ] {
+        assert!(
+            LanRuntime::start(
+                engine_a.lan_runtime_config().clone(),
+                engine_a.device_id(),
+                tls,
+                Arc::clone(&verifier_a),
+                Arc::clone(&transport),
+                engine_a.clone(),
+            )
+            .await
+            .is_err_and(|error| error == LanRuntimeError::LocalTlsIdentityMismatch),
+            "{message}"
+        );
+    }
+    let runtime_a = LanRuntime::start_for_engine(
+        local_tls,
+        verifier_a,
+        Arc::clone(&transport),
+        engine_a.clone(),
+    )
+    .await?;
+    let runtime_b = LanRuntime::start_for_engine(
+        tls_materials(&material_b),
+        verifier_b,
+        transport,
+        engine_b.clone(),
+    )
+    .await?;
+    let (shutdown_a_tx, shutdown_a_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_b_tx, shutdown_b_rx) = tokio::sync::oneshot::channel();
+    let (reports_a_tx, mut reports_a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reports_b_tx, mut reports_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let task_a = tokio::spawn(runtime_a.run_until(
+        async move {
+            let _ = shutdown_a_rx.await;
+        },
+        move |report| {
+            let _ = reports_a_tx.send(report);
+        },
+    ));
+    let task_b = tokio::spawn(runtime_b.run_until(
+        async move {
+            let _ = shutdown_b_rx.await;
+        },
+        move |report| {
+            let _ = reports_b_tx.send(report);
+        },
+    ));
+
+    let active_a = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(report) = reports_a_rx.recv().await {
+                if report.active_peer_ids.contains(&material_b.device_id) {
+                    break report;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("LAN runtime A did not establish its peer session"))?;
+    assert!(active_a.synced_peers.is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let synced_a = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(report) = reports_a_rx.recv().await {
+                if !report.synced_peers.is_empty() {
+                    break report;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("LAN runtime A did not complete a sync round"))?;
+    let synced_b = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(report) = reports_b_rx.recv().await {
+                if !report.synced_peers.is_empty() {
+                    break report;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("LAN runtime B did not complete a sync round"))?;
+    assert_eq!(synced_a.synced_peers.len(), 1);
+    assert_eq!(synced_b.synced_peers.len(), 1);
+    assert!(synced_a.failures.is_empty());
+    assert!(synced_b.failures.is_empty());
+
+    tokio::time::pause();
+    engine_a.dispatch(Intent::LockShiftChange).await?;
+    tokio::time::advance(Duration::from_secs(
+        atago_client_engine::constants::LAN_SYNC_ROUND_INTERVAL_SECS,
+    ))
+    .await;
+    let report_deadline =
+        std::time::Instant::now() + Duration::from_secs(LAN_RUNTIME_REPORT_TIMEOUT_SECS);
+    let closed_a = loop {
+        if let Ok(report) = reports_a_rx.try_recv() {
+            if report.active_peer_ids.is_empty() {
+                break report;
+            }
+        }
+        if std::time::Instant::now() >= report_deadline {
+            return Err(std::io::Error::other(
+                "LAN runtime A retained its session after shift lock",
+            )
+            .into());
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(closed_a.synced_peers.is_empty());
+    assert!(
+        closed_a.failures.iter().all(|failure| matches!(
+            failure,
+            atago_client_engine::LanRuntimeFailure::Engine {
+                stage: atago_client_engine::LanRuntimeStage::BucketSync,
+                error: atago_client_engine::ClientEngineError::VaultLocked,
+                ..
+            }
+        )),
+        "shift lock may interrupt an in-flight sync, but no other failure is expected: {:?}",
+        closed_a.failures
+    );
+
+    let _ = shutdown_a_tx.send(());
+    let _ = shutdown_b_tx.send(());
+    task_a.await??;
+    task_b.await??;
+    engine_a.shutdown().await;
+    engine_b.shutdown().await;
     Ok(())
 }

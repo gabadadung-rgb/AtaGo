@@ -19,6 +19,7 @@ use atago_vault_sql::recovery::{OutboxStatus, ReconcileReport};
 use zeroize::Zeroizing;
 
 use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
+use crate::lan_transport::LanRuntimeConfig;
 use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
 use crate::receipt::ReceiptViewState;
 use crate::spki_tls::SpkiPinSet;
@@ -118,6 +119,7 @@ pub struct EngineRuntimeConfig {
     pub store_name: String,
     pub device_id: DeviceId,
     pub tenant_id: [u8; 16],
+    pub lan: LanRuntimeConfig,
     pub pin_state_path: PathBuf,
     pub dek_blob_path: PathBuf,
     pub db_path: PathBuf,
@@ -142,6 +144,7 @@ impl EngineRuntimeConfig {
             store_name: store_name.into(),
             device_id,
             tenant_id,
+            lan: LanRuntimeConfig::disabled(),
             pin_state_path,
             dek_blob_path,
             db_path,

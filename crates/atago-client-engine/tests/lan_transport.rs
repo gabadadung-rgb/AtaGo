@@ -5,20 +5,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use atago_client_engine::constants::{
-    LAN_DEFAULT_TCP_PORT, LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_SESSION_ID_LEN,
-    LAN_TLS13_GROUPS, STRICT_TLS13_CIPHERSUITES,
+    LAN_DEFAULT_TCP_PORT, LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_SESSION_IDLE_TIMEOUT_SECS,
+    LAN_SESSION_ID_LEN, LAN_SYNC_ROUND_INTERVAL_SECS, LAN_TLS13_GROUPS, STRICT_TLS13_CIPHERSUITES,
 };
 use atago_client_engine::lan_certificate::{
     issue_lan_device_certificate, DynamicRosterVerifier, LanCertificateIdentity,
     LanCertificateIssueInput, LanRosterVerifier, StaticRosterVerifier,
 };
 use atago_client_engine::lan_transport::{
-    decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,
-    LanAddressMode, LanFrame, LanFrameKind, LanListener, LanPeerAddress, LanSession,
-    LanTlsMaterials, LanTransportConfig, LanTransportError, LanTransportPort, OpenSslLanTransport,
-    SoftwareEd25519LanTlsKey,
+    decode_lan_frame, encode_lan_frame, lan_session_is_idle, lan_should_dial,
+    lan_should_dial_device_ids, validate_lan_listener_address, validate_lan_peer_address,
+    LanAddressMode, LanFrame, LanFrameKind, LanListener, LanPeerAddress, LanPeerEndpoint,
+    LanRuntimeConfig, LanRuntimeConfigError, LanSession, LanTlsMaterials, LanTransportConfig,
+    LanTransportError, LanTransportPort, OpenSslLanTransport, SoftwareEd25519LanTlsKey,
 };
 use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SEED_LEN, MLDSA65_PUBKEY_LEN, UUID_LEN};
 use atago_core::device_record::DeviceStatus;
@@ -936,5 +938,103 @@ async fn production_server_rejects_tls12_weak_cipher_and_classic_group() -> Resu
     ] {
         expect_handshake_reject(connect_hostile_client_to_production(profile).await?)?;
     }
+    Ok(())
+}
+
+#[test]
+fn lan_b48b_named_limits_and_default_peer_port() {
+    assert_eq!(LAN_SYNC_ROUND_INTERVAL_SECS, 30);
+    assert_eq!(LAN_SESSION_IDLE_TIMEOUT_SECS, 300);
+    assert_eq!(
+        LanPeerAddress::with_default_port(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))).port,
+        LAN_DEFAULT_TCP_PORT
+    );
+}
+
+#[test]
+fn lan_b48b_dial_rule_is_deterministic_and_rejects_same_id() {
+    assert!(lan_should_dial(DEVICE_A, DEVICE_B));
+    assert!(!lan_should_dial(DEVICE_B, DEVICE_A));
+    assert!(!lan_should_dial(DEVICE_A, DEVICE_A));
+    assert!(lan_should_dial_device_ids(
+        DeviceId::from_bytes(DEVICE_A),
+        DeviceId::from_bytes(DEVICE_B),
+    ));
+}
+
+#[test]
+fn lan_b48b_idle_window_uses_named_limit() {
+    let last_activity = Instant::now();
+    assert!(!lan_session_is_idle(
+        last_activity,
+        last_activity + Duration::from_secs(LAN_SESSION_IDLE_TIMEOUT_SECS - 1),
+    ));
+    assert!(lan_session_is_idle(
+        last_activity,
+        last_activity + Duration::from_secs(LAN_SESSION_IDLE_TIMEOUT_SECS),
+    ));
+}
+
+#[test]
+fn lan_runtime_config_rejects_wildcard_listener_and_self_peers() {
+    let local_device = DeviceId::from_bytes(DEVICE_A);
+    let wildcard = LanRuntimeConfig {
+        listen_address: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            LAN_DEFAULT_TCP_PORT,
+        )),
+        mode: LanAddressMode::Production,
+        peers: Vec::new(),
+    };
+    assert!(matches!(
+        wildcard.validate(local_device),
+        Err(LanRuntimeConfigError::InvalidListenAddress(
+            LanTransportError::WildcardListenerForbidden
+        ))
+    ));
+
+    let self_peer = LanRuntimeConfig {
+        listen_address: None,
+        mode: LanAddressMode::Production,
+        peers: vec![LanPeerEndpoint {
+            device_id: local_device,
+            address: LanPeerAddress::with_default_port(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        }],
+    };
+    assert_eq!(
+        self_peer.validate(local_device),
+        Err(LanRuntimeConfigError::LocalDeviceIsPeer)
+    );
+}
+
+#[test]
+fn lan_runtime_config_requires_listener_for_inbound_peers() {
+    let local_device = DeviceId::from_bytes(DEVICE_B);
+    let config = LanRuntimeConfig {
+        listen_address: None,
+        mode: LanAddressMode::Production,
+        peers: vec![LanPeerEndpoint {
+            device_id: DeviceId::from_bytes(DEVICE_A),
+            address: LanPeerAddress::with_default_port(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        }],
+    };
+    assert_eq!(
+        config.validate(local_device),
+        Err(LanRuntimeConfigError::ListenerRequiredForInboundPeer)
+    );
+}
+
+#[tokio::test]
+async fn lan_session_exchanges_hello_bilaterally() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut session_a, mut session_b) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    let (a_result, b_result) = tokio::join!(session_a.exchange_hello(), session_b.exchange_hello());
+    a_result.map_err(|error| error.to_string())?;
+    b_result.map_err(|error| error.to_string())?;
     Ok(())
 }

@@ -25,6 +25,7 @@ pub mod lan_bucket_sync;
 pub mod lan_certificate;
 pub mod lan_frames;
 pub mod lan_registry;
+pub mod lan_runtime;
 pub mod lan_transport;
 pub mod peer_envelope;
 pub mod peer_hlc;
@@ -57,11 +58,16 @@ pub use crate::lan_certificate::{
     LanCertificateIdentity, LanCertificateIssueInput, LanRosterVerifier,
     LanVerifiedSessionIdentity, StaticRosterVerifier,
 };
+pub use crate::lan_runtime::{
+    LanRuntime, LanRuntimeError, LanRuntimeFailure, LanRuntimeRoundReport, LanRuntimeStage,
+};
 pub use crate::lan_transport::{
-    decode_lan_frame, encode_lan_frame, validate_lan_listener_address, validate_lan_peer_address,
+    decode_lan_frame, encode_lan_frame, lan_session_is_idle, lan_should_dial,
+    lan_should_dial_device_ids, validate_lan_listener_address, validate_lan_peer_address,
     LanAddressMode, LanDeviceTlsKeyPort, LanFrame, LanFrameKind, LanListener, LanPeerAddress,
-    LanSession, LanTlsMaterials, LanTransportConfig, LanTransportError, LanTransportPort,
-    OpenSslLanTransport, SoftwareEd25519LanTlsKey,
+    LanPeerEndpoint, LanRuntimeConfig, LanRuntimeConfigError, LanSession, LanTlsMaterials,
+    LanTransportConfig, LanTransportError, LanTransportPort, OpenSslLanTransport,
+    SoftwareEd25519LanTlsKey,
 };
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{

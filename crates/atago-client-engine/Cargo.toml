@@ -23,4 +23,4 @@ http = "1.5.0"
 atago-server = { path = "../atago-server", version = "0.1.0" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 ed25519-dalek = "3.0.0"
-tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "test-util", "time"] }

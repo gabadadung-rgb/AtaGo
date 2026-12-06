@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::ED25519_SEED_LEN;
@@ -65,6 +65,125 @@ pub struct LanFrame {
 pub struct LanPeerAddress {
     pub host: IpAddr,
     pub port: u16,
+}
+
+impl LanPeerAddress {
+    pub fn with_default_port(host: IpAddr) -> Self {
+        Self {
+            host,
+            port: crate::constants::LAN_DEFAULT_TCP_PORT,
+        }
+    }
+}
+
+/// One manually configured peer and the tenant device identity it must prove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanPeerEndpoint {
+    pub device_id: DeviceId,
+    pub address: LanPeerAddress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanRuntimeConfigError {
+    InvalidListenAddress(LanTransportError),
+    InvalidPeerAddress(LanTransportError),
+    LocalDeviceIsPeer,
+    DuplicatePeerDevice,
+    DuplicatePeerAddress,
+    PeerPortInvalid,
+    ListenerRequiredForInboundPeer,
+}
+
+impl fmt::Display for LanRuntimeConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidListenAddress(error) => {
+                write!(f, "Alamat listener LAN tidak valid: {error}")
+            }
+            Self::InvalidPeerAddress(error) => write!(f, "Alamat peer LAN tidak valid: {error}"),
+            Self::LocalDeviceIsPeer => {
+                write!(f, "Perangkat lokal tidak boleh terdaftar sebagai peer LAN.")
+            }
+            Self::DuplicatePeerDevice => write!(f, "Daftar peer LAN memuat device_id ganda."),
+            Self::DuplicatePeerAddress => write!(f, "Daftar peer LAN memuat alamat ganda."),
+            Self::PeerPortInvalid => write!(f, "Port peer LAN tidak valid."),
+            Self::ListenerRequiredForInboundPeer => {
+                write!(
+                    f,
+                    "Listener LAN wajib aktif untuk peer yang akan melakukan dial."
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LanRuntimeConfigError {}
+
+/// In-memory LAN runtime configuration (`ADR-0149`, B4.8b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanRuntimeConfig {
+    pub listen_address: Option<SocketAddr>,
+    pub mode: LanAddressMode,
+    pub peers: Vec<LanPeerEndpoint>,
+}
+
+impl LanRuntimeConfig {
+    pub fn disabled() -> Self {
+        Self {
+            listen_address: None,
+            mode: LanAddressMode::Production,
+            peers: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self, local_device_id: DeviceId) -> Result<(), LanRuntimeConfigError> {
+        if let Some(address) = self.listen_address {
+            validate_lan_listener_address(address, self.mode)
+                .map_err(LanRuntimeConfigError::InvalidListenAddress)?;
+        }
+        validate_lan_peers(
+            &self.peers,
+            local_device_id,
+            self.listen_address.is_some(),
+            self.mode,
+        )
+    }
+}
+
+fn validate_lan_peers(
+    peers: &[LanPeerEndpoint],
+    local_device_id: DeviceId,
+    listener_enabled: bool,
+    mode: LanAddressMode,
+) -> Result<(), LanRuntimeConfigError> {
+    for (index, peer) in peers.iter().enumerate() {
+        validate_lan_peer_address(peer.address.host, mode)
+            .map_err(LanRuntimeConfigError::InvalidPeerAddress)?;
+        if peer.address.port == 0 {
+            return Err(LanRuntimeConfigError::PeerPortInvalid);
+        }
+        if peer.device_id == local_device_id {
+            return Err(LanRuntimeConfigError::LocalDeviceIsPeer);
+        }
+        if !listener_enabled && !lan_should_dial_device_ids(local_device_id, peer.device_id) {
+            return Err(LanRuntimeConfigError::ListenerRequiredForInboundPeer);
+        }
+        if peers
+            .iter()
+            .take(index)
+            .any(|previous| previous.device_id == peer.device_id)
+        {
+            return Err(LanRuntimeConfigError::DuplicatePeerDevice);
+        }
+        if peers
+            .iter()
+            .take(index)
+            .any(|previous| previous.address == peer.address)
+        {
+            return Err(LanRuntimeConfigError::DuplicatePeerAddress);
+        }
+    }
+    Ok(())
 }
 
 /// Loopback policy for listeners and peer endpoints (`ADR-0144` §2.1).
@@ -213,6 +332,25 @@ pub fn validate_lan_peer_address(
         return Err(LanTransportError::LoopbackForbidden);
     }
     Ok(())
+}
+
+/// Deterministically chooses the dialing side for a manual LAN peer pair.
+///
+/// The smaller raw 16-byte network-order `device_id` dials; equal IDs cannot form a peer pair.
+pub fn lan_should_dial(
+    local_device_id: [u8; atago_core::constants::UUID_LEN],
+    peer_device_id: [u8; atago_core::constants::UUID_LEN],
+) -> bool {
+    local_device_id != peer_device_id && local_device_id < peer_device_id
+}
+
+pub fn lan_should_dial_device_ids(local_device_id: DeviceId, peer_device_id: DeviceId) -> bool {
+    lan_should_dial(*local_device_id.as_bytes(), *peer_device_id.as_bytes())
+}
+
+pub fn lan_session_is_idle(last_activity: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_activity).as_secs()
+        >= crate::constants::LAN_SESSION_IDLE_TIMEOUT_SECS
 }
 
 pub fn encode_lan_frame(frame: &LanFrame) -> Result<Vec<u8>, LanTransportError> {
@@ -397,6 +535,7 @@ pub struct LanSession {
     tls: TokioSslStream<TcpStream>,
     verifier: Arc<dyn LanRosterVerifier>,
     peer_identity: LanCertificateIdentity,
+    peer_address: IpAddr,
     identity: LanVerifiedSessionIdentity,
     local_session_id: [u8; LAN_SESSION_ID_LEN],
     peer_session_id: Option<[u8; LAN_SESSION_ID_LEN]>,
@@ -408,11 +547,35 @@ pub struct LanSession {
     sent_hello: bool,
     close_notify: Arc<Notify>,
     roster_exchanged: bool,
+    last_activity: Instant,
 }
 
 impl LanSession {
     pub fn identity(&self) -> &LanVerifiedSessionIdentity {
         &self.identity
+    }
+
+    pub fn peer_address(&self) -> IpAddr {
+        self.peer_address
+    }
+
+    fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    /// Closes the session when no frame activity occurred for the LAN idle window.
+    pub fn close_if_idle(&mut self, now: Instant) -> bool {
+        if lan_session_is_idle(self.last_activity, now) {
+            self.authorization_invalidated
+                .store(true, AtomicOrdering::SeqCst);
+            self.close_notify.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    pub fn idle_deadline(&self) -> Instant {
+        self.last_activity + Duration::from_secs(crate::constants::LAN_SESSION_IDLE_TIMEOUT_SECS)
     }
 
     pub fn local_session_id(&self) -> [u8; LAN_SESSION_ID_LEN] {
@@ -478,6 +641,36 @@ impl LanSession {
             .checked_add(1)
             .ok_or(LanTransportError::InvalidFrame)?;
         self.sent_hello |= is_initial_hello;
+        self.touch_activity();
+        Ok(())
+    }
+
+    pub async fn exchange_hello(&mut self) -> Result<(), LanTransportError> {
+        let body_cbor =
+            encode(&CborValue::Map(Vec::new())).map_err(|_| LanTransportError::InvalidFrame)?;
+        let frame = LanFrame {
+            schema: LAN_FRAME_SCHEMA_V1,
+            protocol_version: LAN_PROTOCOL_VERSION,
+            session_id: self.local_session_id,
+            sequence: 0,
+            kind: LanFrameKind::LanHello,
+            body_cbor,
+        };
+        match self.exchange_hello_inner(frame).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.abort().await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn exchange_hello_inner(&mut self, frame: LanFrame) -> Result<(), LanTransportError> {
+        self.send(frame).await?;
+        let peer_frame = self.receive().await?;
+        if peer_frame.kind != LanFrameKind::LanHello {
+            return Err(LanTransportError::FrameKindInvalid);
+        }
         Ok(())
     }
 
@@ -488,6 +681,7 @@ impl LanSession {
         self.ensure_open()?;
         self.validate_peer_frame_identity(&frame)?;
         validate_received_sequence(self, &frame)?;
+        self.touch_activity();
         Ok(frame)
     }
 
@@ -557,6 +751,7 @@ impl LanSession {
         let peer_frame = receive_result?;
         self.validate_peer_frame_identity(&peer_frame)?;
         validate_received_sequence(self, &peer_frame)?;
+        self.touch_activity();
         Ok(peer_frame)
     }
 
@@ -832,6 +1027,7 @@ async fn accept_lan_session(
     verifier: &Arc<dyn LanRosterVerifier>,
     tcp: TcpStream,
 ) -> Result<LanSession, LanTransportError> {
+    let peer_address = tcp.peer_addr().map_err(|_| LanTransportError::Io)?.ip();
     let ssl = Ssl::new(acceptor.context()).map_err(|_| LanTransportError::TlsSetupFailed)?;
     let mut tls = TokioSslStream::new(ssl, tcp).map_err(|_| LanTransportError::TlsSetupFailed)?;
     tokio::time::timeout(
@@ -843,7 +1039,7 @@ async fn accept_lan_session(
     .map_err(|_| LanTransportError::TlsHandshakeFailed)?;
     verify_lan_post_handshake(&tls)?;
     let peer_identity = parse_peer_lan_identity(&tls)?;
-    new_lan_session(tls, verifier.clone(), peer_identity)
+    new_lan_session(tls, verifier.clone(), peer_identity, peer_address)
 }
 
 async fn connect_lan_session(
@@ -852,6 +1048,7 @@ async fn connect_lan_session(
     tcp: TcpStream,
     host: IpAddr,
 ) -> Result<LanSession, LanTransportError> {
+    let peer_address = tcp.peer_addr().map_err(|_| LanTransportError::Io)?.ip();
     let mut configured = connector
         .configure()
         .map_err(|_| LanTransportError::TlsSetupFailed)?;
@@ -874,13 +1071,14 @@ async fn connect_lan_session(
     .map_err(|_| LanTransportError::TlsHandshakeFailed)?;
     verify_lan_post_handshake(&tls)?;
     let peer_identity = parse_peer_lan_identity(&tls)?;
-    new_lan_session(tls, verifier.clone(), peer_identity)
+    new_lan_session(tls, verifier.clone(), peer_identity, peer_address)
 }
 
 fn new_lan_session(
     tls: TokioSslStream<TcpStream>,
     verifier: Arc<dyn LanRosterVerifier>,
     peer_identity: LanCertificateIdentity,
+    peer_address: IpAddr,
 ) -> Result<LanSession, LanTransportError> {
     let identity = verifier
         .verify_peer(&peer_identity)
@@ -891,6 +1089,7 @@ fn new_lan_session(
         tls,
         verifier,
         peer_identity,
+        peer_address,
         identity,
         local_session_id,
         peer_session_id: None,
@@ -902,6 +1101,7 @@ fn new_lan_session(
         sent_hello: false,
         close_notify: Arc::new(Notify::new()),
         roster_exchanged: false,
+        last_activity: Instant::now(),
     })
 }
 

@@ -1,6 +1,6 @@
 # RFC: Kontrak Kernel Bisnis Lintas-Industri & Paket *Sembako Advance*
 
-- **Status:** Spesifikasi Kontrak Terkunci (`12B-0` — Acuan Resmi `Fase 12B`)
+- **Status:** Spesifikasi Kontrak Final Terkunci (`12B-0 v4` — Universal Multi-Industry Kernel, Multi-Price Variant & Paket Sembako)
 - **Komponen Terkait:** `atago-client-engine`, `atago-ffi` (`Fase 11A`), modul bisnis `atago-core` & `atago-projector` (`Fase 12B`)
 - **Prinsip Mutlak:** Kontrak byte Bagian 4, fungsi murni `atago_core::admit()`, enum `Decision`/`RejectCode`, pemeriksaan `#1`–`#15`, Vektor Emas `001`–`004`, serta tanda tangan approver `"ATAGO_APPROVE_V1:" || preimage` (`docs/SAD-v0.4.7.md`) **tetap beku 100%** dan tidak diubah satu byte pun.
 
@@ -140,133 +140,222 @@ Seluruh kuantitas memakai `QTY_SCALE = 10_000` (tanpa *float*) dan mutasi tercat
 
 Seluruh struktur di dalam `body` dan `body.ext.<namespace>` wajib mematuhi pembaca CBOR deterministik ketat `atago-core`:
 1. **Hanya 6 Tipe Nilai CBOR Sah:** integer tak bertanda (`u64`, batas maksimum `i64::MAX` untuk nilai waktu/uang), `bstr` (byte string), `text` (UTF-8), `TextList` (array string), `MapList` (array map berpanjang definit), dan `Map` (kunci teks terurut bytewise).
-2. **Larangan Integer Negatif & Boolean CBOR:** Karena integer negatif dan nilai sederhana (`true`/`false`) ditolak sebagai `MALFORMED` oleh `admit()`, setiap besaran bertanda wajib dipecah menjadi `u64` + teks arah (misalnya `rounding_direction: "GAIN" | "LOSS"` dan `rounding_minor: u64`), serta setiap bendera biner dikodekan sebagai `u64` (`0` = nonaktif, `1` = aktif).
-3. **Daftar Item/Faktur sebagai `MapList`:** Array primitif selain teks tidak didukung; daftar barang, satuan, atau alokasi faktur wajib dikodekan sebagai `MapList` (`[{...}, {...}]`).
-4. **Pemisahan `JournalPolicy`:** Event yang membawa mutasi uang (`JournalPolicy::Required`) wajib menyertakan `2..=128` baris `body.entries` dengan `amount_minor > 0`. Event master data atau mutasi fisik murni tanpa uang (`JournalPolicy::Forbidden`) dilarang keras menyertakan kunci `entries`.
+2. **Larangan Integer Negatif & Boolean CBOR:** Karena integer negatif dan nilai sederhana (`true`/`false`) ditolak sebagai `MALFORMED` oleh `admit()`, setiap besaran bertanda wajib dipecah menjadi `u64` + teks arah (mis. `rounding_direction: "GAIN" | "LOSS"` dan `rounding_minor: u64`), serta setiap bendera biner dikodekan sebagai `u64` (`0` = nonaktif, `1` = aktif).
+3. **Daftar Item/Faktur sebagai `MapList`:** Array primitif selain teks tidak didukung; daftar barang, satuan, tangga harga, komponen BOM, atau alokasi faktur wajib dikodekan sebagai `MapList` (`[{...}, {...}]`).
+4. **Pemisahan `JournalPolicy`:** Event bermutasi uang (`JournalPolicy::Required`) wajib menyertakan `2..=128` baris `body.entries` dengan `amount_minor > 0`. Event master data atau mutasi fisik internal tanpa arus uang (`JournalPolicy::Forbidden`) dilarang keras menyertakan kunci `entries`.
+5. **Keranjang Tahan Lokal (*Parked Cart / Open Bill*):** Disimpan eksklusif di tabel lokal SQLCipher `parked_carts` pada `atago-client-engine` dan tidak pernah dikirim ke buku besar sebelum dieksekusi menjadi `sale` / `sale_authorized`.
 
 ---
 
-## 9. Tabel Registri Event Resmi Fase 12B (`TypeRegistry`, `schema = 1`)
+## 9. Tabel Registri Event Resmi Fase 12B (`TypeRegistry`, `schema = 1`, Total 30 Tipe)
 
-Seluruh tipe berikut didaftarkan di `TypeRegistry` tanpa mengubah `atago-core::admit()`:
+Seluruh 30 tipe berikut didaftarkan di `TypeRegistry` tanpa mengubah `atago-core::admit()`:
 
 | Kelompok | `event_type` | `JournalPolicy` | `TimePolicy` | `StepUpPolicy` | Template Jurnal (`DEBIT` / `CREDIT`) |
 |---|---|---|---|---|---|
-| **Master Katalog & Pelanggan** | `catalog_uom_upsert` | `Forbidden` | `StrictLww` | `NotRequired` | *(Tanpa jurnal; LWW per atribut UoM & tangga harga)* |
+| **Master Lokasi, Katalog, Harga, BOM, & Pelanggan (6)** | `location_upsert` | `Forbidden` | `StrictLww` | `Required` | *(Tanpa jurnal; cabang toko/gudang `location_id` + default mode pajak)* |
+| | `catalog_uom_upsert` | `Forbidden` | `StrictLww` | `NotRequired` | *(Tanpa jurnal; LWW UoM, harga pusat/per-cabang, varian, open price, pajak, jasa/konsinyasi/serial)* |
+| | `price_book_upsert` | `Forbidden` | `StrictLww` | `NotRequired` | *(Tanpa jurnal; daftar harga per saluran jual `WALK_IN`/`GOFOOD`/`GRABFOOD` & kontrak khusus pelanggan)* |
+| | `promo_upsert` | `Forbidden` | `StrictLww` | `NotRequired` | *(Tanpa jurnal; promo berwaktu `start_at_utc`–`end_at_utc` & aturan `stackable`)* |
+| | `item_bom_upsert` | `Forbidden` | `StrictLww` | `NotRequired` | *(Tanpa jurnal; komposisi paket bundling atau resep BOM saat jual)* |
 | | `customer_credit_policy_upsert` | `Forbidden` | `StrictLww` | `Required` | *(Tanpa jurnal; atur plafon `credit_limit_minor` & batas pinjam wadah)* |
-| **Inventori & HPP MAC** | `initial_stock` | `Required` | `OfflinePos` | `Required` | `DEBIT INVENTORY` / `CREDIT OPENING_EQUITY` |
-| | `stock_in` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT INVENTORY` / `CREDIT CASH` atau `AP_SUPPLIER` |
-| | `stock_adjustment` | `Required` | `OfflinePos` | `Required` | Susut/Rusak: `DEBIT INVENTORY_ADJUSTMENT` / `CREDIT INVENTORY`<br>Lebih Opname: `DEBIT INVENTORY` / `CREDIT INVENTORY_ADJUSTMENT` |
-| **Siklus Laci & Tutup Buku** | `shift_open` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT CASH_DRAWER` / `CREDIT CASH_VAULT` *(modal awal laci)* |
-| | `shift_close` | `Required` | `OfflinePos` | `Required` | Setor laci: `DEBIT CASH_VAULT` / `CREDIT CASH_DRAWER` (`counted_cash_minor`)<br>Jika selisih: `DEBIT CASH_OVER_SHORT` / `CREDIT CASH_DRAWER` *(kurang)* atau `DEBIT CASH_DRAWER` / `CREDIT CASH_OVER_SHORT` *(lebih)* |
+| **Inventori, FEFO, Produksi, & Transfer (8)** | `initial_stock` | `Required` | `OfflinePos` | `Required` | `DEBIT INVENTORY` / `CREDIT OPENING_EQUITY` |
+| | `stock_in` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT INVENTORY` / `CREDIT CASH_VAULT` atau `AP_SUPPLIER` *(total faktur `> 0`)* |
+| | `stock_in_bonus` | `Forbidden` | `OfflinePos` | `NotRequired` | *(Tanpa jurnal; penerimaan 100% barang bonus pemasok Rp0, menurunkan HPP MAC)* |
+| | `consignment_stock_in` | `Forbidden` | `OfflinePos` | `NotRequired` | *(Tanpa jurnal; penerimaan barang titip jual per `location_id`)* |
+| | `stock_assembly` | `Forbidden` | `OfflinePos` | `NotRequired` | *(Tanpa jurnal; produksi/repacking bahan baku menjadi barang siap jual + HPP MAC)* |
+| | `stock_transfer` | `Forbidden` | `OfflinePos` | `Required` | *(Tanpa jurnal; mutasi stok & HPP MAC antar-cabang `from_location_id -> to_location_id`)* |
+| | `stock_adjustment` | `Required` | `OfflinePos` | `Required` | Opname/Rusak: `DEBIT/CREDIT INVENTORY_ADJUSTMENT` vs `INVENTORY`<br>Tester/Promo Internal: `DEBIT OPERATING_EXPENSE` / `CREDIT INVENTORY` |
+| | `purchase_return` | `Required` | `OfflinePos` | `Required` | `DEBIT AP_SUPPLIER` atau `CASH_VAULT` / `CREDIT INVENTORY` *(retur ke pemasok)* |
+| **Siklus Laci, Treasury, & Tutup Buku (5)** | `shift_open` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT CASH_DRAWER` / `CREDIT CASH_VAULT` *(modal awal laci cabang)* |
+| | `shift_close` | `Required` | `OfflinePos` | `Required` | Setor laci: `DEBIT CASH_VAULT` / `CREDIT CASH_DRAWER` (`counted_cash_minor`)<br>Selisih: `DEBIT/CREDIT CASH_OVER_SHORT` vs `CASH_DRAWER` |
 | | `cash_payout` | `Required` | `OfflinePos` | `Required` | `DEBIT OPERATING_EXPENSE` / `CREDIT CASH_DRAWER` |
-| | `daily_close` | `Forbidden` | `StrictLww` | `Required` | *(Jalur B ACID; mengunci ringkasan periode harian & pemicu jangkar audit)* |
-| **Penjualan & Reversal** | `sale` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT` (`CASH_DRAWER` / `BANK_QRIS` / `BANK_TRANSFER` / `AR_RECEIVABLE` / `SALES_DISCOUNT` / `ROUNDING_LOSS`)<br>`CREDIT` (`SALES` / `CONTAINER_SALES` / `CONTAINER_DEPOSIT` / `TAX_PAYABLE` / `ROUNDING_GAIN`) |
-| | `sale_authorized` | `Required` | `OfflinePos` | `Required` | Sama dengan `sale` *(untuk diskon/rounding/plafon/stok minus/pinjam wadah di atas ambang)* |
-| | `sale_reversal` | `Required` | `OfflinePos` | `Required` | Pembalikan 1:1 `DEBIT <-> CREDIT` dari event induk (`body.reversal_of`, tanpa kuantitas independen) |
-| **Piutang & Wadah Tukar** | `debt_settlement` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT CASH_DRAWER` atau `BANK_QRIS` / `CREDIT AR_RECEIVABLE` *(opsional `CUSTOMER_ADVANCE_LIABILITY`)* |
+| | `treasury_transfer` | `Required` | `OfflinePos` | `Required` | Setor/Tarik Brankas <-> Bank: `DEBIT BANK_TRANSFER` vs `CREDIT CASH_VAULT` |
+| | `daily_close` | `Forbidden` | `StrictLww` | `Required` | *(Jalur B ACID; mengunci ringkasan periode harian cabang & pemicu jangkar audit)* |
+| **Penjualan, Void, & Retur Parsial (4)** | `sale` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT` (`CASH_DRAWER` / `BANK_QRIS` / `BANK_TRANSFER` / `AR_RECEIVABLE` / `CUSTOMER_ADVANCE_LIABILITY` / `SALES_DISCOUNT` / `ROUNDING_LOSS`)<br>`CREDIT` (`SALES` / `CONTAINER_SALES` / `CONTAINER_DEPOSIT` / `SERVICE_CHARGE_PAYABLE` / `TAX_PAYABLE` / `ROUNDING_GAIN`)<br>*(Jika item konsinyasi: `DEBIT CONSIGNMENT_COST` / `CREDIT AP_CONSIGNMENT`)* |
+| | `sale_authorized` | `Required` | `OfflinePos` | `Required` | Sama dengan `sale` *(diskon/open-price/rounding/plafon/stok minus/pinjam wadah di atas ambang)* |
+| | `sale_reversal` | `Required` | `OfflinePos` | `Required` | Void penuh 1:1 `DEBIT <-> CREDIT` dari event induk (`body.reversal_of`) |
+| | `sales_return` | `Required` | `OfflinePos` | `Required` | `DEBIT SALES_RETURN` (+ `TAX_PAYABLE` proporsional) / `CREDIT CASH_DRAWER` atau `AR_RECEIVABLE` atau `CUSTOMER_ADVANCE_LIABILITY` |
+| **Piutang, Utang Pemasok, & Wadah (7)** | `customer_deposit_in` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT CASH_DRAWER` atau `BANK_QRIS` / `CREDIT CUSTOMER_ADVANCE_LIABILITY` *(DP pelanggan)* |
+| | `debt_settlement` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT CASH_DRAWER` atau `BANK_QRIS` / `CREDIT AR_RECEIVABLE` *(opsional `CUSTOMER_ADVANCE_LIABILITY`)* |
+| | `ap_settlement` | `Required` | `OfflinePos` | `Required` | `DEBIT AP_SUPPLIER` atau `AP_CONSIGNMENT` / `CREDIT CASH_VAULT` atau `BANK_TRANSFER` |
 | | `container_loan_return` | `Forbidden` | `OfflinePos` | `NotRequired` | *(Tanpa jurnal; pengembalian wadah pinjaman murni tanpa uang jaminan)* |
 | | `container_deposit_refund` | `Required` | `OfflinePos` | `Required` | `DEBIT CONTAINER_DEPOSIT` / `CREDIT CASH_DRAWER` |
-| | `supplier_container_exchange` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT INVENTORY` / `CREDIT CASH_DRAWER` atau `AP_SUPPLIER` *(kulakan isi + tukar wadah kosong)* |
-| **Pembayaran Digital** | `digital_payment_settled` | `Required` | `StrictLww` | `NotRequired` | `DEBIT BANK_QRIS` atau `BANK_TRANSFER` / `CREDIT CLEARING_DIGITAL_PAYMENT` *(konfirmasi Jalur B)* |
+| | `supplier_container_exchange` | `Required` | `OfflinePos` | `NotRequired` | `DEBIT INVENTORY` / `CREDIT CASH_DRAWER` atau `AP_SUPPLIER` |
+| | `digital_payment_settled` | `Required` | `StrictLww` | `NotRequired` | `DEBIT BANK_QRIS` (`net_settled_minor`) + opsional `DEBIT PAYMENT_GATEWAY_FEE` (`mdr_fee_minor`) / `CREDIT CLEARING_DIGITAL_PAYMENT` (`gross_minor`) |
 
 ---
 
 ## 10. Spesifikasi Skema CBOR Eksplisit (`body.ext.*`)
 
-Setiap payload tetap memiliki akar tertutup `{ "schema": 1, "type": "<event_type>", "body": { "actor_id": bstr(16), "ext": { ... }, ... } }`.
+Setiap payload memiliki akar tertutup `{ "schema": 1, "type": "<event_type>", "body": { "actor_id": bstr(16), "ext": { ... }, ... } }`.
 
 ### 10.1 `body.ext.sembako_pack` (untuk `sale`, `sale_authorized`)
 - `client_intent_id`: `bstr(16)` (wajib; kunci idempotensi lokal)
-- `policy_epoch`: `u64` (wajib; referensi versi kebijakan `StrictLww` saat transaksi dibuat)
-- `customer_id`: `bstr(16)` (opsional; wajib jika ada leg `AR_RECEIVABLE` atau `loan_qty > 0`)
-- `lines`: `MapList` (wajib, `>= 1` baris), tiap elemen:
+- `location_id`: `bstr(16)` (wajib; identitas cabang/toko tempat transaksi terjadi)
+- `policy_epoch`: `u64` (wajib; versi kebijakan `StrictLww` aktif)
+- `price_book_code`: `text` (wajib; bawaan `"WALK_IN"`, atau `"GOFOOD"` / `"GRABFOOD"` / `"RESELLER"`)
+- `customer_id`: `bstr(16)` (opsional; wajib jika memakai `AR_CREDIT`, `CUSTOMER_ADVANCE`, atau `loan_qty > 0`)
+- `tax_mode`: `text` (`"NONE"` | `"EXCLUSIVE"` | `"INCLUSIVE"`)
+- `service_charge_bps`: `u64` (`0` jika non-F&B; dihitung sebelum pajak)
+- `service_charge_minor`: `u64`
+- `tax_bps`: `u64` (`0` jika mode `"NONE"`)
+- `tax_minor`: `u64`
+- `lines`: `MapList` (`>= 1` baris), tiap elemen:
   - `item_id`: `bstr(16)`
-  - `uom_code`: `text` (mis. `"DUS"`, `"RCG"`, `"PCS"`, `"KG"`)
+  - `uom_code`: `text`
   - `qty_scaled`: `u64` (`> 0`, skala `10_000`)
-  - `base_qty_scaled`: `u64` (`> 0`, hasil konversi ke satuan atomik inventori)
-  - `unit_price_minor`: `u64`
-  - `line_gross_minor`: `u64`
-- `manual_discount_minor`: `u64` (`0` jika tidak ada)
-- `tax_minor`: `u64` (`0` jika tidak ada)
+  - `base_qty_scaled`: `u64` (`> 0`)
+  - `unit_price_minor`: `u64` (harga satuan efektif setelah evaluasi kontrak/price book/tier/promo atau open price)
+  - `line_subtotal_minor`: `u64` (nilai baris sebelum diskon per item)
+  - `line_discount_minor`: `u64` (`0` jika tidak ada diskon per baris item)
+  - `line_net_minor`: `u64` (`line_subtotal_minor - line_discount_minor`; jumlah seluruh `line_net_minor` membentuk `gross_items_minor`)
+  - `serial_numbers`: `TextList` (opsional; wajib diisi jika item ber-`require_serial = 1`)
+- `manual_discount_minor`: `u64` (`0` jika tidak ada diskon tambahan level struk)
 - `rounding_direction`: `text` (`"NONE"` | `"GAIN"` | `"LOSS"`)
 - `rounding_minor`: `u64` (`0` jika `"NONE"`)
-- `payment_legs`: `MapList` (wajib, `>= 1` baris), tiap elemen:
-  - `method_code`: `text` (`"CASH"` | `"BANK_QRIS"` | `"BANK_TRANSFER"` | `"AR_CREDIT"`)
+- `payment_legs`: `MapList` (`>= 1` baris), tiap elemen:
+  - `method_code`: `text` (`"CASH"` | `"BANK_QRIS"` | `"BANK_TRANSFER"` | `"AR_CREDIT"` | `"CUSTOMER_ADVANCE"`)
   - `amount_minor`: `u64` (`> 0`)
   - `external_ref`: `text` (opsional; ID referensi QRIS/VA)
 
 ### 10.2 `body.ext.step_up` (wajib pada semua event `StepUpPolicy::Required`)
-- `reason_code`: `text` (`"DISCOUNT_OVER_THRESHOLD"` | `"ROUNDING_OVER_THRESHOLD"` | `"CREDIT_LIMIT_EXCEEDED"` | `"OVERDUE_OVERRIDE"` | `"NEGATIVE_STOCK_OVERRIDE"` | `"CONTAINER_LOAN_OVER_THRESHOLD"` | `"STOCK_ADJUSTMENT"` | `"INITIAL_STOCK"` | `"SHIFT_VARIANCE"` | `"CASH_PAYOUT"` | `"DEPOSIT_REFUND"` | `"SALE_REVERSAL"` | `"CUSTOMER_POLICY"` | `"DAILY_CLOSE"`)
+- `reason_code`: `text` (`"DISCOUNT_OVER_THRESHOLD"` | `"OPEN_PRICE_BELOW_MIN"` | `"ROUNDING_OVER_THRESHOLD"` | `"CREDIT_LIMIT_EXCEEDED"` | `"OVERDUE_OVERRIDE"` | `"NEGATIVE_STOCK_OVERRIDE"` | `"CONTAINER_LOAN_OVER_THRESHOLD"` | `"STOCK_ADJUSTMENT"` | `"INITIAL_STOCK"` | `"STOCK_TRANSFER"` | `"PURCHASE_RETURN"` | `"SALES_RETURN"` | `"AP_SETTLEMENT"` | `"TREASURY_TRANSFER"` | `"SHIFT_VARIANCE"` | `"CASH_PAYOUT"` | `"DEPOSIT_REFUND"` | `"SALE_REVERSAL"` | `"LOCATION_POLICY"` | `"CUSTOMER_POLICY"` | `"DAILY_CLOSE"`)
 - `threshold_value`: `u64`
 - `observed_value`: `u64`
 
-### 10.3 `body.ext.inventory` (untuk `catalog_uom_upsert`, `initial_stock`, `stock_in`, `stock_adjustment`)
+### 10.3 `body.ext.inventory` (Lokasi, Katalog, Varian, Harga, BOM, Mutasi Stok, Produksi, & Transfer)
+- **Pada `location_upsert`:**
+  - `location_id`: `bstr(16)`, `location_code`: `text`, `location_name`: `text`
+  - `location_type`: `text` (`"STORE"` | `"WAREHOUSE"`), `is_active`: `u64` (`0` | `1`)
+  - `default_tax_mode`: `text` (`"NONE"` | `"EXCLUSIVE"` | `"INCLUSIVE"`), `default_tax_bps`: `u64`
 - **Pada `catalog_uom_upsert`:**
-  - `item_id`: `bstr(16)`
-  - `base_uom_code`: `text` (mis. `"PCS"`, `"GRAM"`)
-  - `uom_options`: `MapList`, tiap elemen: `{ "uom_code": text, "barcode": text, "base_units_per_unit_scaled": u64, "is_fractional": u64 (0|1), "min_step_scaled": u64, "unit_price_minor": u64, "auto_unpack": u64 (0|1), "price_tiers": MapList }`
+  - `item_id`: `bstr(16)`, `base_uom_code`: `text`
+  - `location_id`: `bstr(16)` (opsional; kosong = harga pusat seluruh cabang, terisi = menimpa harga khusus cabang tersebut)
+  - `parent_product_id`: `bstr(16)` (opsional; pengelompok matriks varian ukuran/warna)
+  - `variant_attributes`: `Map` (opsional; mis. `{ "size": "L", "color": "HITAM" }`)
+  - `allow_open_price`: `u64` (`0` = harga terkunci katalog, `1` = kasir dapat mengubah harga saat transaksi)
+  - `min_unit_price_minor`: `u64` (`0` jika tanpa batas; batas bawah sebelum memicu *step-up* `"OPEN_PRICE_BELOW_MIN"`)
+  - `track_inventory`: `u64` (`0` = jasa/non-stok, `1` = barang stok)
+  - `is_consignment`: `u64` (`0` = beli putus, `1` = konsinyasi/titip jual)
+  - `require_serial`: `u64` (`0` | `1`)
+  - `tax_mode`: `text` (`"NONE"` | `"EXCLUSIVE"` | `"INCLUSIVE"`), `tax_bps`: `u64`
+  - `uom_options`: `MapList`, tiap elemen:
+    - `{ "uom_code": text, "barcode": text, "base_units_per_unit_scaled": u64, "is_fractional": u64 (0|1), "min_step_scaled": u64, "unit_price_minor": u64, "auto_unpack": u64 (0|1), "price_tiers": MapList }`
+    - Skema tiap elemen `price_tiers`: `{ "customer_tier_code": text, "min_qty_scaled": u64, "unit_price_minor": u64 }`
   - `container_policy`: `Map` (opsional: `{ "is_returnable": u64 (0|1), "deposit_minor": u64, "sale_price_minor": u64 }`)
-- **Pada `initial_stock`, `stock_in`, `stock_adjustment`:**
-  - `movement_id`: `bstr(16)` (wajib; idempotensi dokumen penerimaan/opname)
-  - `direction`: `text` (`"IN"` untuk `initial_stock`/`stock_in`, atau `"IN"` | `"OUT"` untuk `stock_adjustment`)
-  - `supplier_ref`: `text` (opsional; nomor nota kulakan pada `stock_in`)
+- **Pada `price_book_upsert`:**
+  - `price_book_id`: `bstr(16)`
+  - `price_book_code`: `text` (`"WALK_IN"` | `"GOFOOD"` | `"GRABFOOD"` | `"RESELLER"` | `"CONTRACT"`)
+  - `location_id`: `bstr(16)` (opsional; kosong = berlaku semua cabang)
+  - `customer_id`: `bstr(16)` (opsional; wajib diisi jika `price_book_code == "CONTRACT"`)
+  - `is_active`: `u64` (`0` | `1`)
+  - `entries`: `MapList` (`>= 1` baris), tiap elemen: `{ "item_id": bstr(16), "uom_code": text, "unit_price_minor": u64 }`
+- **Pada `promo_upsert`:**
+  - `promo_id`: `bstr(16)`, `promo_code`: `text`
+  - `location_id`: `bstr(16)` (opsional; kosong = berlaku semua cabang)
+  - `start_at_utc`: `u64` (epoch ms), `end_at_utc`: `u64` (epoch ms)
+  - `discount_type`: `text` (`"PERCENT_BPS"` | `"FIXED_MINOR"`), `discount_value`: `u64`
+  - `stackable`: `u64` (`0` = `BestPriceWins`, `1` = dapat digabung dengan harga tier/channel), `is_active`: `u64` (`0` | `1`)
+  - `target_items`: `MapList` (`>= 1` baris), tiap elemen: `{ "item_id": bstr(16), "uom_code": text, "min_qty_scaled": u64 }`
+- **Pada `item_bom_upsert`:**
+  - `parent_item_id`: `bstr(16)`
+  - `components`: `MapList` (`>= 1` baris), tiap elemen: `{ "component_item_id": bstr(16), "component_base_qty_scaled": u64 }`
+- **Pada `initial_stock`, `stock_in`, `stock_in_bonus`, `consignment_stock_in`, `stock_adjustment`, `purchase_return`:**
+  - `movement_id`: `bstr(16)` (wajib; idempotensi dokumen)
+  - `location_id`: `bstr(16)` (wajib; cabang/gudang tujuan atau asal)
+  - `direction`: `text` (`"IN"` | `"OUT"`)
+  - `adjustment_reason`: `text` (wajib pada `stock_adjustment`: `"OPNAME_VARIANCE"` | `"DAMAGED_EXPIRED"` | `"INTERNAL_USE_PROMO"`; kosong `""` pada tipe lain)
+  - `supplier_id`: `bstr(16)` (opsional), `supplier_ref`: `text` (opsional)
   - `lines`: `MapList` (`>= 1` baris), tiap elemen:
     - `item_id`: `bstr(16)`
     - `base_qty_scaled`: `u64` (`> 0`)
-    - `unit_cost_minor`: `u64` (`>= 0`; wajib `> 0` pada `initial_stock` & `stock_in` untuk pembaruan *HPP Moving Average Cost* di `atago.item_cost_projections`)
+    - `unit_cost_minor`: `u64` (`>= 0`; wajib `0` pada `stock_in_bonus`)
     - `line_cost_minor`: `u64`
+    - `batch_code`: `text` (opsional; `""` jika tanpa batch)
+    - `expiry_date_utc`: `text` (opsional; `"YYYY-MM-DD"` atau `""` jika non-kedaluwarsa)
+    - `serial_numbers`: `TextList` (opsional; wajib jika `require_serial = 1`)
+- **Pada `stock_assembly`:**
+  - `assembly_id`: `bstr(16)`, `location_id`: `bstr(16)`
+  - `output_item_id`: `bstr(16)`, `output_base_qty_scaled`: `u64` (`> 0`)
+  - `output_batch_code`: `text` (opsional), `output_expiry_date_utc`: `text` (opsional)
+  - `inputs`: `MapList` (`>= 1` baris), tiap elemen: `{ "item_id": bstr(16), "used_base_qty_scaled": u64, "waste_base_qty_scaled": u64, "batch_code": text }`
+- **Pada `stock_transfer`:**
+  - `transfer_id`: `bstr(16)`
+  - `from_location_id`: `bstr(16)`, `to_location_id`: `bstr(16)` (wajib `!= from_location_id`)
+  - `lines`: `MapList` (`>= 1` baris), tiap elemen: `{ "item_id": bstr(16), "base_qty_scaled": u64, "batch_code": text, "serial_numbers": TextList }`
 
-### 10.4 `body.ext.shift_cash` (untuk `shift_open`, `shift_close`, `cash_payout`, `daily_close`)
-- **Pada `shift_open`:** `{ "shift_id": bstr(16), "opening_cash_minor": u64 }` (`> 0` jika jurnal `Required`, atau `1` minimal)
-- **Pada `shift_close`:** `{ "shift_id": bstr(16), "expected_cash_minor": u64, "counted_cash_minor": u64, "variance_direction": text ("NONE"|"OVER"|"SHORT"), "variance_minor": u64 }`
-- **Pada `cash_payout`:** `{ "shift_id": bstr(16), "expense_category": text, "amount_minor": u64, "note": text }`
-- **Pada `daily_close`:** `{ "business_date_utc": text ("YYYY-MM-DD"), "closed_shift_ids": MapList ([{ "shift_id": bstr(16) }]), "total_net_sales_minor": u64 }`
+### 10.4 `body.ext.returns` (untuk `sales_return` — Retur Parsial)
+- `return_id`: `bstr(16)`, `location_id`: `bstr(16)`, `original_sale_event_id`: `bstr(16)`
+- `refund_method_code`: `text` (`"CASH"` | `"BANK_TRANSFER"` | `"AR_CREDIT"` | `"CUSTOMER_ADVANCE"`)
+- `customer_id`: `bstr(16)` (opsional; wajib jika refund memotong `AR_CREDIT` atau masuk `CUSTOMER_ADVANCE`)
+- `lines`: `MapList` (`>= 1` baris), tiap elemen:
+  - `item_id`: `bstr(16)`, `uom_code`: `text`, `qty_scaled`: `u64` (`> 0`), `base_qty_scaled`: `u64` (`> 0`)
+  - `refund_minor`: `u64` (`> 0`), `restock`: `u64` (`1` = kembalikan ke stok cabang, `0` = rusak/susut)
+  - `serial_numbers`: `TextList` (opsional)
 
-### 10.5 `body.ext.ar_credit` (untuk `customer_credit_policy_upsert`, `debt_settlement`)
+### 10.5 `body.ext.shift_cash` (untuk `shift_open`, `shift_close`, `cash_payout`, `treasury_transfer`, `daily_close`)
+- **Pada `shift_open`:** `{ "shift_id": bstr(16), "location_id": bstr(16), "opening_cash_minor": u64 }`
+- **Pada `shift_close`:** `{ "shift_id": bstr(16), "location_id": bstr(16), "expected_cash_minor": u64, "counted_cash_minor": u64, "variance_direction": text ("NONE"|"OVER"|"SHORT"), "variance_minor": u64 }`
+- **Pada `cash_payout`:** `{ "shift_id": bstr(16), "location_id": bstr(16), "expense_category": text, "amount_minor": u64, "note": text }`
+- **Pada `treasury_transfer`:** `{ "transfer_id": bstr(16), "location_id": bstr(16), "from_account": text ("CASH_VAULT"|"BANK_TRANSFER"), "to_account": text ("CASH_VAULT"|"BANK_TRANSFER"), "amount_minor": u64, "external_ref": text }`
+- **Pada `daily_close`:** `{ "location_id": bstr(16), "business_date_utc": text ("YYYY-MM-DD"), "closed_shift_ids": MapList ([{ "shift_id": bstr(16) }]), "total_net_sales_minor": u64 }`
+
+### 10.6 `body.ext.ar_credit` (Pelanggan, DP, Piutang, Utang Pemasok, & Settlement Digital)
 - **Pada `customer_credit_policy_upsert`:** `{ "customer_id": bstr(16), "price_tier_code": text, "credit_limit_minor": u64, "warning_threshold_bps": u64, "max_container_loan_scaled": u64, "credit_status": text ("ACTIVE"|"BLOCKED") }`
+- **Pada `customer_deposit_in`:** `{ "customer_id": bstr(16), "location_id": bstr(16), "amount_minor": u64, "method_code": text ("CASH"|"BANK_QRIS"|"BANK_TRANSFER"), "note": text }`
 - **Pada `debt_settlement`:**
-  - `customer_id`: `bstr(16)`
+  - `customer_id`: `bstr(16)`, `location_id`: `bstr(16)`
   - `allocation_mode`: `text` (`"FIFO_OLDEST_FIRST"` | `"SPECIFIC_INVOICES"`)
-  - `allow_advance_credit`: `u64` (`0` | `1`)
-  - `paid_minor`: `u64` (`> 0`)
-  - `method_code`: `text` (`"CASH"` | `"BANK_QRIS"` | `"BANK_TRANSFER"`)
+  - `allow_advance_credit`: `u64` (`0` | `1`), `paid_minor`: `u64` (`> 0`), `method_code`: `text` (`"CASH"` | `"BANK_QRIS"` | `"BANK_TRANSFER"`)
   - `specific_invoices`: `MapList` (opsional; `[{ "sale_event_id": bstr(16), "allocated_minor": u64 }]`)
+- **Pada `ap_settlement`:**
+  - `settlement_id`: `bstr(16)`, `location_id`: `bstr(16)`, `supplier_id`: `bstr(16)`
+  - `liability_type`: `text` (`"AP_SUPPLIER"` | `"AP_CONSIGNMENT"`)
+  - `paid_minor`: `u64` (`> 0`), `method_code`: `text` (`"CASH_VAULT"` | `"BANK_TRANSFER"`), `external_ref`: `text` (opsional)
+- **Pada `digital_payment_settled`:**
+  - `settlement_id`: `bstr(16)`, `location_id`: `bstr(16)`
+  - `method_code`: `text` (`"BANK_QRIS"` | `"BANK_TRANSFER"`), `external_ref`: `text`
+  - `gross_minor`: `u64`, `mdr_fee_minor`: `u64`, `net_settled_minor`: `u64` (wajib `gross_minor == net_settled_minor + mdr_fee_minor`)
 
-### 10.6 `body.ext.container` (untuk `sale`, `sale_authorized`, `container_loan_return`, `container_deposit_refund`, `supplier_container_exchange`)
+### 10.7 `body.ext.container` (untuk `sale`, `sale_authorized`, `container_loan_return`, `container_deposit_refund`, `supplier_container_exchange`)
+- `location_id`: `bstr(16)`
 - `containers`: `MapList` (`>= 1` baris), tiap elemen:
   - `container_item_id`: `bstr(16)`
-  - `sold_full_qty_scaled`: `u64` (pada penjualan)
-  - `empty_returned_qty_scaled`: `u64` (pada penjualan / `container_loan_return` / `container_deposit_refund`)
-  - `bought_or_deposit_qty_scaled`: `u64` (pada penjualan tanpa tukar kosong)
-  - `loan_qty_scaled`: `u64` (pada penjualan pinjam wadah; wajib `customer_id`)
-  - `sent_empty_qty_scaled`: `u64` & `received_full_qty_scaled`: `u64` (pada `supplier_container_exchange`)
+  - `sold_full_qty_scaled`: `u64`
+  - `empty_returned_qty_scaled`: `u64`
+  - `bought_or_deposit_qty_scaled`: `u64`
+  - `loan_qty_scaled`: `u64`
+  - `sent_empty_qty_scaled`: `u64` & `received_full_qty_scaled`: `u64`
 
 ---
 
-## 11. Bagan Akun Baku Fase 12B (`account_code`) & Isolasi Peran
+## 11. Bagan Akun Baku Fase 12B (`account_code`, Total 23 Akun) & Isolasi Peran
 
 Seluruh kode akun mematuhi pola `[A-Z0-9_]{1,32}` (`SAD §5.3`) dan diproyeksikan oleh `atago_projector` di bawah `FORCE ROW LEVEL SECURITY`:
 
 | `account_code` | Kelompok Akun | Saldo Normal | Akses Baca (`RLS`) |
 |---|---|---|---|
-| `CASH_DRAWER` | Kas Laci Kasir Aktif | `DEBIT` | Kasir (shift aktif) & Owner |
+| `CASH_DRAWER` | Kas Laci Kasir Aktif (per Cabang) | `DEBIT` | Kasir (shift aktif) & Owner |
 | `CASH_VAULT` | Kas Utama / Brankas Toko | `DEBIT` | Owner & Auditor |
 | `BANK_QRIS` / `BANK_TRANSFER` | Rekening / Settlement Digital | `DEBIT` | Owner & Auditor |
 | `CLEARING_DIGITAL_PAYMENT` | Akun Perantara QRIS/VA | `CREDIT` | Owner & Auditor |
 | `AR_RECEIVABLE` | Piutang Pelanggan (*Kasbon*) | `DEBIT` | Kasir (plafon pelanggan) & Owner |
 | `INVENTORY` | Persediaan Barang Dagang (Nilai Modal) | `DEBIT` | **Hanya Owner & Auditor** (`Zero-HPP`) |
 | `CONTAINER_DEPOSIT` | Titipan Jaminan Wadah Pelanggan | `CREDIT` | Kasir & Owner |
-| `CUSTOMER_ADVANCE_LIABILITY` | Uang Muka / Kelebihan Bayar Pelanggan | `CREDIT` | Kasir & Owner |
-| `AP_SUPPLIER` | Utang Dagang ke Pemasok | `CREDIT` | Owner & Auditor |
+| `CUSTOMER_ADVANCE_LIABILITY` | Uang Muka / DP & Kelebihan Bayar Pelanggan | `CREDIT` | Kasir & Owner |
+| `AP_SUPPLIER` / `AP_CONSIGNMENT` | Utang Pemasok Putus & Utang Konsinyasi | `CREDIT` | Owner & Auditor |
 | `OPENING_EQUITY` | Modal Saldo Awal Sistem | `CREDIT` | Owner & Auditor |
 | `SALES` / `CONTAINER_SALES` | Pendapatan Penjualan Barang & Wadah | `CREDIT` | Owner & Auditor |
-| `SALES_DISCOUNT` | Potongan Penjualan | `DEBIT` | Owner & Auditor |
-| `TAX_PAYABLE` | Utang PPN / Pajak Penjualan | `CREDIT` | Owner & Auditor |
+| `SALES_DISCOUNT` / `SALES_RETURN` | Potongan Penjualan & Retur Parsial | `DEBIT` | Owner & Auditor |
+| `SERVICE_CHARGE_PAYABLE` | Titipan / Pendapatan *Service Charge* | `CREDIT` | Owner & Auditor |
+| `TAX_PAYABLE` | Utang PPN / PB1 Penjualan | `CREDIT` | Owner & Auditor |
 | `ROUNDING_GAIN` / `ROUNDING_LOSS` | Selisih Pembulatan Kasir | `CREDIT` / `DEBIT` | Owner & Auditor |
 | `CASH_OVER_SHORT` | Selisih Kas Laci (*Shift Close*) | `DEBIT` | Owner & Auditor |
 | `INVENTORY_ADJUSTMENT` | Selisih Opname / Susut Persediaan | `DEBIT` | **Hanya Owner & Auditor** |
-| `OPERATING_EXPENSE` | Biaya Operasional Kas Kecil (*Payout*) | `DEBIT` | Owner & Auditor |
+| `CONSIGNMENT_COST` | Beban Bagi Hasil Barang Konsinyasi | `DEBIT` | **Hanya Owner & Auditor** |
+| `OPERATING_EXPENSE` | Biaya Operasional Kas Kecil / Promo / Tester | `DEBIT` | Owner & Auditor |
+| `PAYMENT_GATEWAY_FEE` | Biaya MDR / Administrasi QRIS & VA | `DEBIT` | Owner & Auditor |
 
 ---
 
@@ -274,8 +363,10 @@ Seluruh kode akun mematuhi pola `[A-Z0-9_]{1,32}` (`SAD §5.3`) dan diproyeksika
 
 | Sub-Irisan | Fokus Pekerjaan | Kriteria Selesai (*Done*) |
 |---|---|---|
-| **`12B-0`** | Pengesahan tabel kontrak ini ke `docs/rfc/multi-industry-kernel-and-sembako-contract.md` & sinkronisasi `SAD-v0.4.7.md` -> `SAD-v0.5.0.md`. | Seluruh `event_type`, CBOR `body.ext.*`, dan kode akun dikunci tanpa ambiguitas. |
-| **`12B-1`** | **Inventory, Multi-UoM, Saldo Awal, & HPP MAC:** `catalog_uom_upsert`, `initial_stock`, `stock_in`, `stock_adjustment`, proyeksi `item_cost_projections` (MAC), & migrasi RLS `0029`. | Siklus barang masuk -> konversi UoM -> penjualan `M-1` -> HPP MAC terhitung otomatis tanpa bocor ke kasir. |
-| **`12B-2`** | **Shift Kasir, Payout, & Tutup Buku:** `shift_open`, `shift_close` (`CASH_OVER_SHORT`), `cash_payout`, & `daily_close` (Jalur B ACID). | Laci kasir terikat *shift*, pergantian kasir memicu `SessionLocked`, & selisih kas tercatat. |
-| **`12B-3`** | **POS Lanjutan (`ArCredit`, `ContainerSwap`, Diskon Bertingkat):** `sale_authorized`, `debt_settlement` (`FIFO`), `container_loan_return`, `container_deposit_refund`, & `supplier_container_exchange`. | Piutang, tukar tabung/galon, & tangga harga grosir lulus `atago-sim` deterministik. |
-| **`12B-4`** | **QRIS/VA Jalur B & Laporan Owner:** `digital_payment_settled` + tampilan laporan laba rugi / HPP MAC di `atago_owner_reader`. | Pembayaran digital ACID & laporan margin owner berjalan di atas `13/13` gerbang `gates.sh`. |
+| **`12B-0`** | Pengesahan kontrak final (`12B-0 v4`) di RFC & sinkronisasi `SAD-v0.4.7.md` -> `SAD-v0.5.0.md`. | Seluruh 30 `event_type`, multivarian harga, CBOR `body.ext.*`, dan 23 bagan akun dikunci tanpa celah. |
+| **`12B-1A`** | **Multi-Cabang, Multi-UoM, Varian, Price Book, Saldo Awal, Batch FEFO, & HPP MAC:** `location_upsert`, `catalog_uom_upsert`, `price_book_upsert`, `promo_upsert`, `initial_stock`, `stock_in`, `stock_in_bonus`, `consignment_stock_in`, `stock_transfer`, `stock_adjustment`, `purchase_return`, & migrasi RLS `0029`. | Stok, harga per cabang/saluran, & HPP MAC terhitung otomatis dengan pemotongan FEFO dan isolasi HPP 100%. |
+| **`12B-1B`** | **Bundling / Resep (`BOM`), Produksi (`stock_assembly`), & Serial/IMEI:** `item_bom_upsert`, `stock_assembly`, serta pelacakan `serial_numbers` 1:1. | Produksi bahan baku dan penjualan paket/menu otomatis memotong komponen stok & mencatat nomor seri unit. |
+| **`12B-2`** | **Shift Kasir, Payout, Treasury, & Tutup Buku Cabang:** `shift_open`, `shift_close` (`CASH_OVER_SHORT`), `cash_payout`, `treasury_transfer`, & `daily_close` (Jalur B ACID). | Laci kasir terikat *shift* & `location_id`, transfer brankas <-> bank tercatat, & selisih kas terkunci. |
+| **`12B-3`** | **POS Lanjutan, Retur Parsial, Pajak, DP, Piutang, AP, & Wadah:** `sale_authorized`, `sales_return`, `customer_deposit_in`, `debt_settlement` (`FIFO`), `ap_settlement`, `container_*`, evaluasi `price_book`/`promo`/`open_price`/diskon baris, mode pajak `"NONE"\|"INCLUSIVE"\|"EXCLUSIVE"` + *service charge*, & *parked cart* lokal. | Seluruh transaksi kompleks, utang pemasok, & retur sebagian lulus `atago-sim` deterministik. |
+| **`12B-4`** | **QRIS/VA Jalur B (MDR) & Laporan Owner Multi-Cabang:** `digital_payment_settled` + laporan laba rugi / HPP MAC / peringatan kedaluwarsa di `atago_owner_reader`. | Pembayaran digital ACID (termasuk potongan MDR) & laporan owner per cabang/konsolidasi lulus `13/13` gerbang `gates.sh`. |
+| **`12B-5`** | **Operasional Lapangan & *Onboarding*:** *Self-Service Tenant Sign-Up*, QR *Invite Pairing* kasir, impor katalog massal, ekspor *backup* SQLCipher terenkripsi, & UI *recovery* karantina. | Siap uji coba pengguna nyata di lapangan tanpa konfigurasi manual sysadmin. |

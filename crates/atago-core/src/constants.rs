@@ -262,3 +262,21 @@ pub const KEY_REASON: &str = "reason";
 pub const DISMISS_QUARANTINE_ACTION: &str = "dismiss_quarantine";
 /// Domain-separation prefix for V2 epoch checkpoint snapshot digests (ADR-0135).
 pub const EPOCH_CHECKPOINT_V2_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V2:";
+
+// --- Fase 12B-1A: inventory master data (RFC 12B-0 v5, chapters 8 to 10) ---
+/// Body key that holds the namespaced extensions (`body.ext.<namespace>`).
+pub const KEY_EXT: &str = "ext";
+/// Extension namespace of inventory, catalog, price and promo events.
+pub const EXT_NS_INVENTORY: &str = "inventory";
+/// Extension namespace of the second-approver evidence on step-up events.
+pub const EXT_NS_STEP_UP: &str = "step_up";
+/// Payload `schema` of every Fase 12B event type.
+pub const INVENTORY_SCHEMA_VERSION: u64 = 1;
+/// Fixed-point scale of quantities: 1 whole unit = 10_000.
+pub const INVENTORY_QTY_SCALE: u64 = 10_000;
+/// Upper bound of a rate in basis points: 10_000 bps = 100%.
+pub const MAX_RATE_BPS: u64 = 10_000;
+/// Keys of `body.ext.step_up` (RFC 12B-0 v5 chapter 10.2).
+pub const KEY_REASON_CODE: &str = "reason_code";
+pub const KEY_THRESHOLD_VALUE: &str = "threshold_value";
+pub const KEY_OBSERVED_VALUE: &str = "observed_value";

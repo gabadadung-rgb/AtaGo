@@ -62,3 +62,24 @@ impl Hash32 {
     /// Also used as device genesis `device_prev_hash` by Vektor Emas 001 (K8).
     pub const ZERO: Self = Self([0u8; HASH_LEN]);
 }
+
+define_fixed_bytes!(
+    /// Branch or warehouse identifier (`location_id`), 16 raw bytes in network order.
+    LocationId,
+    UUID_LEN
+);
+define_fixed_bytes!(
+    /// Price book identifier, 16 raw bytes in network order.
+    PriceBookId,
+    UUID_LEN
+);
+define_fixed_bytes!(
+    /// Promo identifier, 16 raw bytes in network order.
+    PromoId,
+    UUID_LEN
+);
+define_fixed_bytes!(
+    /// Pseudonymous customer identifier, 16 raw bytes (no PII in the ledger).
+    CustomerId,
+    UUID_LEN
+);

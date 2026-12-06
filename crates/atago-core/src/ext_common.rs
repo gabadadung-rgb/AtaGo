@@ -115,6 +115,30 @@ pub fn read_choice<'v, 'a>(
     }
 }
 
+/// Optional list of clean texts; an absent key or an empty list means no items.
+/// At most `max_items` items, each non-blank, without control characters, at most `max_bytes` bytes.
+pub fn read_text_list<'v, 'a>(
+    map: MapView<'v, 'a>,
+    key: &str,
+    max_items: usize,
+    max_bytes: usize,
+) -> Result<Vec<&'a str>, DomainError> {
+    match lookup(map, key) {
+        None => Ok(Vec::new()),
+        Some(CborValue::TextList(items))
+            if items.len() <= max_items
+                && items.iter().all(|text| {
+                    !text.trim().is_empty()
+                        && text.len() <= max_bytes
+                        && !text.chars().any(char::is_control)
+                }) =>
+        {
+            Ok(items.clone())
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Required 16-byte identifier.
 pub fn read_bytes16(map: MapView<'_, '_>, key: &str) -> Result<[u8; UUID_LEN], DomainError> {
     match lookup(map, key) {

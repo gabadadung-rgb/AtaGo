@@ -20,6 +20,13 @@ kontrak `12B-0 v5` belum memuatnya. Penanda di kode baru boleh dihapus setelah a
 | `SPEC-12B1A-009` | `catalog_uom_upsert` | Tier grosir mulai dari 0 | Ditolak (`min_qty_scaled >= 1`) | `catalog_uom_upsert.rs::validate_price_tiers` | Default disetujui 2026-12-06 |
 | `SPEC-12B1A-010` | `catalog_uom_upsert` | Batas langkah jual pecahan | Pecahan `1..=QTY_SCALE`; utuh `0` atau `QTY_SCALE` | `catalog_uom_upsert.rs::validate_single_uom_option` | Default disetujui 2026-12-06 |
 | `SPEC-12B1A-011` | `catalog_uom_upsert` | Batas jumlah/panjang atribut varian | Mengikuti konstanta `MAX_VARIANT_*` | `catalog_uom_upsert.rs::validate_variant_attributes` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-014` | `stock_in_bonus` | Biaya baris barang bonus | `unit_cost_minor = 0` dan `line_cost_minor = 0` | `stock_movement_common.rs::validate_line_cost` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-015` | `stock_*` (irisan A) | Format `expiry_date_utc` | `YYYY-MM-DD` dan dicek kalender sungguhan; tanggal lampau boleh | `stock_movement_common.rs::validate_expiry_date` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-016` | `stock_*` (irisan A) | Batas panjang `batch_code`, `supplier_ref`, nomor seri | 32 / 64 / 64 byte, tanpa karakter kontrol | `stock_movement_common.rs::validate_text_limits` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-017` | `stock_*` (irisan A) | Nomor seri yang diisi | Tidak boleh kembar; jumlahnya sama dengan jumlah barang utuh | `stock_movement_common.rs::validate_serials` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-018` | `consignment_stock_in` | Harga pada barang titip jual | `unit_cost_minor = 0` dan `line_cost_minor = 0` (tanpa jurnal, tidak boleh ada nilai persediaan) | `stock_movement_common.rs::validate_line_cost` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-019` | `stock_*` (irisan A) | Baris kembar dalam satu dokumen | Tolak kombinasi (`item_id`, `batch_code`, `expiry_date_utc`) yang sama | `stock_movement_common.rs::validate_lines_unique` | Default disetujui 2026-12-06 |
+| `SPEC-12B1A-021` | `stock_in_bonus`, `consignment_stock_in` | `freight_minor` pada tipe tanpa jurnal | Wajib `0` | `stock_movement_common.rs::validate_free_receipt` | Default disetujui 2026-12-06 |
 
 ## Pengingat lintas irisan (belum ada kodenya, jangan terlupa)
 
@@ -27,3 +34,4 @@ kontrak `12B-0 v5` belum memuatnya. Penanda di kode baru boleh dihapus setelah a
 |---|---|---|
 | `SPEC-12B1A-012` | Barcode yang sama di dua barang berbeda harus ditolak: indeks unik per tenant. Modul `atago-core` hanya melihat satu barang. | Migrasi PostgreSQL `0029` |
 | `SPEC-12B1A-013` | Diskon tetap lebih besar dari harga barang (harga menjadi minus) dan promo yang bertabrakan. | `12B-3` (evaluasi harga/promo) |
+| `SPEC-12B1A-020` | Apakah item wajib bernomor seri (`require_serial = 1`) hanya diketahui dari katalog, bukan dari payload. | Proyektor atau SQL irisan D (`0029`) |

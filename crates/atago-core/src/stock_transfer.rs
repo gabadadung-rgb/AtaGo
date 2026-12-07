@@ -7,9 +7,7 @@
 use std::collections::BTreeSet;
 
 use crate::cbor::{decode_deterministic, CborValue};
-use crate::constants::{
-    EXT_NS_STEP_UP, INVENTORY_QTY_SCALE, INVENTORY_SCHEMA_VERSION, MAX_AMOUNT_MINOR, UUID_LEN,
-};
+use crate::constants::{EXT_NS_STEP_UP, INVENTORY_QTY_SCALE, INVENTORY_SCHEMA_VERSION, UUID_LEN};
 use crate::error::DomainError;
 use crate::ext_common::{
     encode_inventory_payload, open_ext, read_bytes16, read_choice, read_opt_map, read_rows,
@@ -110,7 +108,8 @@ fn validate_serials(line: &StockTransferLine) -> Result<(), DomainError> {
 }
 
 fn validate_line(line: &StockTransferLine) -> Result<(), DomainError> {
-    let qty_ok = (1..=MAX_AMOUNT_MINOR).contains(&line.base_qty_scaled);
+    let qty_ok =
+        (1..=crate::stock_movement_common::MAX_BASE_QTY_SCALED).contains(&line.base_qty_scaled);
     let batch_ok =
         line.batch_code.is_empty() || is_clean_non_blank(&line.batch_code, MAX_BATCH_CODE_BYTES);
     if !qty_ok || !batch_ok {

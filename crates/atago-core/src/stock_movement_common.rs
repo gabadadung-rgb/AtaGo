@@ -29,7 +29,7 @@ pub const MAX_SERIAL_BYTES: usize = 64;
 /// Maximum number of serial numbers on one line.
 pub const MAX_SERIALS_PER_LINE: usize = 1024;
 /// Largest base quantity representable on the wire.
-const MAX_BASE_QTY_SCALED: u64 = MAX_AMOUNT_MINOR;
+pub(crate) const MAX_BASE_QTY_SCALED: u64 = MAX_AMOUNT_MINOR;
 
 /// Required length of `expiry_date_utc` when present (`YYYY-MM-DD`).
 const EXPIRY_DATE_LEN: usize = 10;

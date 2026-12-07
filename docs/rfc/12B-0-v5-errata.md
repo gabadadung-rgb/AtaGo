@@ -79,3 +79,17 @@ Status E-040 s.d. E-050: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.** 
 | E-048 | Barcode yang sama pada dua barang berbeda **lolos**; baris satuan yang terdampak diberi `duplicate_barcode_warning = true` dan dihitung ulang dalam transaksi proyeksi yang sama. Barcode kosong tidak pernah diberi peringatan. Ini menggantikan usulan indeks unik per tenant pada `SPEC-12B1A-012`. |
 | E-049 | `location_code` tidak unik per tenant, supaya event dari kasir luring tidak tertahan. Harga atau data tingkat "pusat" (`location_id` kosong di event) disimpan dengan `location_id` 16 byte nol. |
 | E-050 | Cabang pertama dibuat lewat event `location_upsert`, bukan diisi migrasi. Stok lama yang belum punya cabang dipetakan di D2. |
+
+Status E-051 s.d. E-053: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+
+| ID | Aturan |
+|---|---|
+| E-051 | Migrasi `0030` tidak memberi hak baca apa pun kepada `atago_cashier_reader` pada tabel data master D1. Tampilan khusus kasir dibuat di irisan yang benar-benar mengevaluasi harga dan promo (`12B-3`). Uji peran membuktikan kasir ditolak (`42501`) pada tabel D1. Ini menggantikan kalimat "kasir membaca lewat tampilan" pada E-047 untuk irisan D1. |
+| E-052 | `catalog_uoms.variant_attributes` disimpan sebagai satu kolom `jsonb` bertipe objek berisi pasangan teks. Atribut hanya dibaca utuh, tidak pernah dicari per atribut. |
+| E-053 | Angka berskala pada tabel D1 (`min_qty_scaled`, `base_units_per_unit_scaled`, `min_step_scaled`) disimpan sebagai `bigint` apa adanya (sama dengan isi CBOR), bukan `NUMERIC(18,4)`. Konversi ke tampilan desimal dilakukan di lapisan atas. |
+
+Status E-054: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+
+| ID | Aturan |
+|---|---|
+| E-054 | Pada `price_books` dan `promos`, `location_id` kosong di event ("berlaku semua cabang") disimpan sebagai uuid nol, sama seperti E-049. Tabel data master D1 tidak memakai foreign key antar-tabel master (hanya induk ke anak), karena event dari kasir luring boleh datang tidak berurutan. |

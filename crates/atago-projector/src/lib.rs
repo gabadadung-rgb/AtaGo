@@ -13,9 +13,11 @@
     clippy::fallible_impl_from
 )]
 
+pub mod barcode_warning;
 pub mod checkpoint;
 pub mod cli;
 pub mod error;
 pub mod lww_projector;
+pub mod master_lww;
 pub mod pncounter;
 pub mod worker;

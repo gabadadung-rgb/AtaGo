@@ -1103,4 +1103,118 @@ DISMISS_TRG_OWN=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -
   "SELECT r.rolname || '|' || r.rolsuper || '|' || r.rolbypassrls FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'forbid_lane_b_dismiss_expired_quarantine' AND p.pronamespace = 'atago'::regnamespace;")
 [[ "$DISMISS_TRG_OWN" == "atago_rls_resolver|false|true" ]] || { echo "GAGAL: pemilik forbid_lane_b_dismiss_expired_quarantine tidak sesuai ($DISMISS_TRG_OWN)" >&2; exit 1; }
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, dan ADR-0135 0028 lulus)"
+# --- Fase 12B-1A slice D1 (migrasi 0030, errata E-040..E-054) ---
+D1_T1='019a1101-0000-7000-8000-000000000001'
+D1_T2='019a1101-0000-7000-8000-000000000002'
+D1_ZERO='00000000-0000-0000-0000-000000000000'
+D1_WIN="decode(repeat('01',16),'hex'), decode(repeat('02',16),'hex')"
+D1_PARENTS="locations catalog_uoms price_books promos"
+D1_CHILDREN="catalog_uom_options catalog_uom_price_tiers price_book_entries promo_targets"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.locations (tenant_id, location_id, location_code, location_name, location_type, is_active, default_tax_mode, default_tax_bps, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000601', 'LOC-T1', 'Toko Satu', 'STORE', true, 'NONE', 0, 1, ${D1_WIN}),
+  ('${D1_T2}', '019a1101-0000-7000-8000-000000000602', 'LOC-T2', 'Toko Dua', 'STORE', true, 'NONE', 0, 1, ${D1_WIN});
+INSERT INTO atago.catalog_uoms (tenant_id, item_id, location_id, base_uom_code, allow_open_price, min_unit_price_minor, track_inventory, is_consignment, require_serial, tax_mode, tax_bps, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000501', '${D1_ZERO}', 'PCS', false, 0, true, false, false, 'NONE', 0, 1, ${D1_WIN});
+INSERT INTO atago.catalog_uom_options (tenant_id, item_id, location_id, uom_code, barcode, base_units_per_unit_scaled, is_fractional, min_step_scaled, unit_price_minor, auto_unpack) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000501', '${D1_ZERO}', 'PCS', '111', 10000, false, 10000, 15000, false);
+INSERT INTO atago.catalog_uom_price_tiers (tenant_id, item_id, location_id, uom_code, customer_tier_code, min_qty_scaled, unit_price_minor) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000501', '${D1_ZERO}', 'PCS', 'GROSIR', 100000, 14000);
+INSERT INTO atago.price_books (tenant_id, price_book_id, price_book_code, location_id, customer_id, is_active, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000611', 'WALK_IN', '${D1_ZERO}', NULL, true, 1, ${D1_WIN});
+INSERT INTO atago.price_book_entries (tenant_id, price_book_id, item_id, uom_code, unit_price_minor) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000611', '019a1101-0000-7000-8000-000000000501', 'PCS', 15000);
+INSERT INTO atago.promos (tenant_id, promo_id, promo_code, location_id, start_at_utc, end_at_utc, discount_type, discount_value, stackable, is_active, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000621', 'PROMO1', '${D1_ZERO}', 1000, 2000, 'PERCENT_BPS', 1000, false, true, 1, ${D1_WIN});
+INSERT INTO atago.promo_targets (tenant_id, promo_id, item_id, uom_code, min_qty_scaled) VALUES
+  ('${D1_T1}', '019a1101-0000-7000-8000-000000000621', '019a1101-0000-7000-8000-000000000501', 'PCS', 0);
+SQL
+
+d1_priv() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT has_table_privilege('$1', 'atago.$2', '$3')::text;"
+}
+d1_expect_priv() {
+  local role=$1 tbl=$2 priv=$3 want=$4 got
+  got=$(d1_priv "$role" "$tbl" "$priv")
+  [[ "$got" == "$want" ]] || { echo "GAGAL: hak ${priv} ${role} pada ${tbl} seharusnya ${want} tetapi ${got}" >&2; exit 1; }
+}
+
+for t in $D1_PARENTS; do
+  for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector "$t" "$p" true; done
+  d1_expect_priv atago_projector "$t" DELETE false
+done
+for t in $D1_CHILDREN; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_projector "$t" "$p" true; done
+done
+for t in $D1_PARENTS $D1_CHILDREN; do
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "$t" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$t" "$p" false; done
+  done
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_cashier_reader "$t" "$p" false; done
+  run_expect_fail "sesi kasir membaca ${t} ditolak" "42501" "permission denied for table ${t}" \
+    "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.${t}; COMMIT;"
+done
+for t in projected_events append_only_ledger ledger_entries; do
+  d1_expect_priv atago_projector "$t" DELETE false
+done
+
+D1_VIEW_T2=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000201';
+SELECT string_agg(location_code, ',' ORDER BY location_code) FROM atago.locations;
+COMMIT;
+SQL
+)
+[[ "$D1_VIEW_T2" == *LOC-T2* && "$D1_VIEW_T2" != *LOC-T1* ]] || { echo "GAGAL: isolasi locations toko 2 salah ($D1_VIEW_T2)" >&2; exit 1; }
+
+D1_VIEW_T1=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000104';
+SELECT string_agg(location_code, ',' ORDER BY location_code) FROM atago.locations;
+COMMIT;
+SQL
+)
+[[ "$D1_VIEW_T1" == *LOC-T1* && "$D1_VIEW_T1" != *LOC-T2* ]] || { echo "GAGAL: isolasi locations toko 1 salah ($D1_VIEW_T1)" >&2; exit 1; }
+
+d1_uom_sql() {
+  echo "INSERT INTO atago.catalog_uoms (tenant_id, item_id, location_id, base_uom_code, allow_open_price, min_unit_price_minor, track_inventory, is_consignment, require_serial, tax_mode, tax_bps, container_is_returnable, container_deposit_minor, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '$1', '${D1_ZERO}', 'PCS', $2, $3, $4, $5, false, 'NONE', 0, $6, $7, 1, ${D1_WIN});"
+}
+d1_promo_sql() {
+  echo "INSERT INTO atago.promos (tenant_id, promo_id, promo_code, location_id, start_at_utc, end_at_utc, discount_type, discount_value, stackable, is_active, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '$1', 'P', '${D1_ZERO}', $2, $3, '$4', $5, false, true, 1, ${D1_WIN});"
+}
+d1_book_sql() {
+  echo "INSERT INTO atago.price_books (tenant_id, price_book_id, price_book_code, location_id, customer_id, is_active, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '$1', '$2', '${D1_ZERO}', $3, true, 1, ${D1_WIN});"
+}
+
+run_expect_fail "promo dengan akhir sama dengan awal ditolak" "23514" "chk_promos_schedule_order" \
+  "$(d1_promo_sql 019a1101-0000-7000-8000-000000000631 2000 2000 FIXED_MINOR 100)"
+run_expect_fail "promo persen di atas 100 persen ditolak" "23514" "chk_promos_percent_within_hundred" \
+  "$(d1_promo_sql 019a1101-0000-7000-8000-000000000632 1000 2000 PERCENT_BPS 10001)"
+run_expect_fail "promo dengan nilai diskon 0 ditolak" "23514" "promos_discount_value_check" \
+  "$(d1_promo_sql 019a1101-0000-7000-8000-000000000633 1000 2000 FIXED_MINOR 0)"
+run_expect_fail "daftar harga CONTRACT tanpa pelanggan ditolak" "23514" "chk_price_books_customer_iff_contract" \
+  "$(d1_book_sql 019a1101-0000-7000-8000-000000000641 CONTRACT NULL)"
+run_expect_fail "daftar harga non-CONTRACT dengan pelanggan ditolak" "23514" "chk_price_books_customer_iff_contract" \
+  "$(d1_book_sql 019a1101-0000-7000-8000-000000000642 WALK_IN "'019a1101-0000-7000-8000-000000000701'")"
+run_expect_fail "konsinyasi tanpa lacak stok ditolak" "23514" "chk_catalog_uoms_consignment_tracks_stock" \
+  "$(d1_uom_sql 019a1101-0000-7000-8000-000000000502 false 0 false true false 0)"
+run_expect_fail "harga terkunci dengan batas bawah ditolak" "23514" "chk_catalog_uoms_locked_price_has_no_floor" \
+  "$(d1_uom_sql 019a1101-0000-7000-8000-000000000503 false 500 true false false 0)"
+run_expect_fail "wadah tak dikembalikan dengan deposit ditolak" "23514" "chk_catalog_uoms_unreturnable_has_no_deposit" \
+  "$(d1_uom_sql 019a1101-0000-7000-8000-000000000504 false 0 true false false 100)"
+run_expect_fail "atribut varian bukan objek ditolak" "23514" "catalog_uoms_variant_attributes_check" \
+  "INSERT INTO atago.catalog_uoms (tenant_id, item_id, location_id, base_uom_code, variant_attributes, allow_open_price, min_unit_price_minor, track_inventory, is_consignment, require_serial, tax_mode, tax_bps, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '019a1101-0000-7000-8000-000000000505', '${D1_ZERO}', 'PCS', '[]'::jsonb, false, 0, true, false, false, 'NONE', 0, 1, ${D1_WIN});"
+run_expect_fail "tier grosir dengan kuantitas minimal 0 ditolak" "23514" "catalog_uom_price_tiers_min_qty_scaled_check" \
+  "INSERT INTO atago.catalog_uom_price_tiers (tenant_id, item_id, location_id, uom_code, customer_tier_code, min_qty_scaled, unit_price_minor) VALUES ('${D1_T1}', '019a1101-0000-7000-8000-000000000501', '${D1_ZERO}', 'PCS', 'ZERO', 0, 100);"
+run_expect_fail "baris daftar harga tanpa induk ditolak" "23503" "violates foreign key constraint" \
+  "INSERT INTO atago.price_book_entries (tenant_id, price_book_id, item_id, uom_code, unit_price_minor) VALUES ('${D1_T1}', '019a1101-0000-7000-8000-000000000699', '019a1101-0000-7000-8000-000000000501', 'PCS', 100);"
+run_expect_fail "jenis lokasi tidak dikenal ditolak" "23514" "locations_location_type_check" \
+  "INSERT INTO atago.locations (tenant_id, location_id, location_code, location_name, location_type, is_active, default_tax_mode, default_tax_bps, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '019a1101-0000-7000-8000-000000000603', 'LOC-X', 'Kios', 'KIOSK', true, 'NONE', 0, 1, ${D1_WIN});"
+# --- akhir blok D1 ---
+
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, dan errata E-040..E-054 0030 lulus)"

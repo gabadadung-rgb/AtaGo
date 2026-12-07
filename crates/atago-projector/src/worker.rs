@@ -52,6 +52,7 @@ pub struct ProjectionBatchReport {
     pub last_ledger_seq: i64,
     pub catalog_events_projected: usize,
     pub general_journals_projected: usize,
+    pub master_events_projected: usize,
 }
 
 fn uuid_from_row(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
@@ -711,7 +712,7 @@ fn insert_v1_checkpoint_rows(
     Ok(epoch_seq_i64)
 }
 
-fn push_json_escaped(out: &mut String, raw: &str) {
+pub(crate) fn push_json_escaped(out: &mut String, raw: &str) {
     out.push('"');
     for ch in raw.chars() {
         match ch {
@@ -1743,6 +1744,28 @@ pub fn run_projection_batch(
                     parsed.is_active,
                 )?;
                 report.catalog_events_projected = report.catalog_events_projected.saturating_add(1);
+            }
+            master_type if crate::master_writer::is_master_event_type(master_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                crate::master_writer::project_master_event(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    master_type,
+                    &payload,
+                )?;
+                report.master_events_projected = report.master_events_projected.saturating_add(1);
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)

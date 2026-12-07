@@ -19,5 +19,6 @@ pub mod cli;
 pub mod error;
 pub mod lww_projector;
 pub mod master_lww;
+pub mod master_writer;
 pub mod pncounter;
 pub mod worker;

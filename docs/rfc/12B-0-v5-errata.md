@@ -93,3 +93,9 @@ Status E-054: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
 | ID | Aturan |
 |---|---|
 | E-054 | Pada `price_books` dan `promos`, `location_id` kosong di event ("berlaku semua cabang") disimpan sebagai uuid nol, sama seperti E-049. Tabel data master D1 tidak memakai foreign key antar-tabel master (hanya induk ke anak), karena event dari kasir luring boleh datang tidak berurutan. |
+
+Status E-055: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+
+| ID | Aturan |
+|---|---|
+| E-055 | Pada proyektor, event `location_upsert`, `catalog_uom_upsert`, `price_book_upsert`, dan `promo_upsert` yang payload-nya tidak lolos parser, berkebijakan jurnal selain `FORBIDDEN`, membawa baris jurnal, atau membawa `reversal_of`, menghasilkan galat keras (`MalformedEventPayload` atau `JournalEntriesMismatch`). Transaksi batch dibatalkan dan offset tidak maju, sama seperti jalur katalog. D1 tidak membuat karantina. |

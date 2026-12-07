@@ -99,3 +99,19 @@ Status E-055: **Diratifikasi pemilik 2026-12-07.**
 | ID | Aturan |
 |---|---|
 | E-055 | Pada proyektor, event `location_upsert`, `catalog_uom_upsert`, `price_book_upsert`, dan `promo_upsert` yang payload-nya tidak lolos parser, berkebijakan jurnal selain `FORBIDDEN`, membawa baris jurnal, atau membawa `reversal_of`, menghasilkan galat keras (`MalformedEventPayload` atau `JournalEntriesMismatch`). Transaksi batch dibatalkan dan offset tidak maju, sama seperti jalur katalog. D1 tidak membuat karantina. |
+
+## Irisan D2 — saldo stok per cabang (migrasi 0031)
+
+Status E-056 s.d. E-064: **Disetujui pemilik 2026-12-07** (`ADR-0151`).
+
+| ID | Aturan |
+|---|---|
+| E-056 | `atago.stock_balances`: kunci utama (`tenant_id`, `location_id`, `item_id`, `batch_code`, `expiry_date`); `qty NUMERIC(18,4)`, `oversell_flag` kolom hitung otomatis (`qty < 0`), dan `needs_review`. Tanpa batch memakai `batch_code = ''`; tanpa kedaluwarsa memakai `expiry_date = 'infinity'`. |
+| E-057 | Stok lama di `cashier_catalog_projections.stock_qty` tidak dipindahkan otomatis; saldo awal per cabang diisi lewat event `initial_stock`. Jalur penjualan lama tetap memakai `stock_qty` sampai `12B-3`. |
+| E-058 | Irisan D2 hanya memproyeksikan jumlah saldo stok dan batch; perhitungan HPP MAC dan pemilihan FEFO otomatis ditunda ke irisan D3. |
+| E-059 | Nomor migrasi D2 adalah `0031` (menggeser penyebutan `0029` di kontrak `12B-0 v5` karena `0029` dan `0030` sudah terpakai). |
+| E-060 | Saldo per cabang boleh minus (kasir luring) dengan `oversell_flag = true`, tidak ditolak. |
+| E-061 | `stock_transfer` menyalin `expiry_date` dari baris asal yang (`item_id`, `batch_code`)-nya sama (termasuk `batch_code = ''`). Lebih dari satu `expiry_date` untuk kode batch yang sama di asal ditolak keras (`MalformedEventPayload`). Jika batch belum dikenal di asal, asal menjadi minus (`oversell_flag = true`) dan tujuan dibuat dengan `expiry_date = 'infinity'` serta `needs_review = true`. |
+| E-062 | Event stok tidak boleh dibalik lewat jurnal umum (ditolak dengan `InvalidReversalTarget`, induk tetap `ACTIVE`); koreksi memakai `stock_adjustment` atau `purchase_return` baru. |
+| E-063 | Jumlah stok di luar batas `NUMERIC(18,4)` ditolak basis data (`22003` -> `NumericOverflow`) dan membatalkan transaksi batch. |
+| E-064 | Dokumen dengan `movement_id` sama tetapi `event_id` berbeda tetap dicatat oleh proyektor agar buku stok dan buku uang sejalan; pencegahan duplikat dokumen berada di lapisan klien dan `admit()`. |

@@ -963,6 +963,19 @@ fn wrong_journal_or_broken_payload_fails_hard_and_writes_nothing() -> TestResult
     assert_count(&mut su, &tn, "stock_balances", 0)?;
     assert_count(&mut su, &tn, "projected_events", 0)?;
     assert_eq!(offset_seq(&mut su, &tn)?, "");
+
+    // (d) a journaled type whose ledger rows do not match the payload entries
+    let (mut su, mut tn, mut proj) = setup(50)?;
+    let mut mismatched = stock_in(tn.tag, 1, LOC_A, vec![line(ITEM_A, 1, UNIT_COST, "", "")])?;
+    mismatched.rows = journal_rows(tn.tag, 1, JournalSide::Debit, ACCOUNT_CASH_VAULT, 9_999);
+    append_event(&mut su, &mut tn, 1, 100, &mismatched)?;
+    let err = project(&mut proj, &tn).err().ok_or(
+        "PERILAKU: jurnal ledger yang tidak cocok dengan payload seharusnya menghentikan batch",
+    )?;
+    assert_eq!(err, ProjectorError::JournalEntriesMismatch);
+    assert_count(&mut su, &tn, "stock_balances", 0)?;
+    assert_count(&mut su, &tn, "projected_events", 0)?;
+    assert_eq!(offset_seq(&mut su, &tn)?, "");
     Ok(())
 }
 

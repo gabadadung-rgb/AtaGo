@@ -36,7 +36,7 @@ kontrak `12B-0 v5` belum memuatnya. Penanda di kode baru boleh dihapus setelah a
 
 | ID | Pengingat | Dikerjakan di |
 |---|---|---|
-| `SPEC-12B1A-012` | Barcode yang sama di dua barang berbeda: **lolos dengan `duplicate_barcode_warning`**, bukan ditolak; modul `atago-core` hanya melihat satu barang. | Migrasi `0030` dan proyektor data master (irisan D1; errata E-048, disetujui 2026-12-07) |
+| `SPEC-12B1A-012` | Barcode yang sama di dua barang berbeda: **lolos dengan `duplicate_barcode_warning`**, bukan ditolak; modul `atago-core` hanya melihat satu barang. | Migrasi `0030` dan proyektor data master (irisan D1; errata E-048) | **Selesai dan diratifikasi 2026-12-07**; lihat `ADR-0150` |
 | `SPEC-12B1A-013` | Diskon tetap lebih besar dari harga barang (harga menjadi minus) dan promo yang bertabrakan. | `12B-3` (evaluasi harga/promo) |
 | `SPEC-12B1A-020` | Apakah item wajib bernomor seri (`require_serial = 1`) hanya diketahui dari katalog, bukan dari payload. | Proyektor atau SQL irisan D (`0029`) |
 | `SPEC-12B1A-026` | Nilai baris OUT harus cocok dengan HPP MAC asli, dan sisa pembulatan alokasi ongkir ditentukan | Irisan D (SQL 12B-1A) |

@@ -64,7 +64,7 @@ Status E-037 s.d. E-039: **Disetujui pemilik 2026-12-06.**
 
 ## Irisan D1 — data master di database (migrasi 0030)
 
-Status E-040 s.d. E-050: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.** Kolom diambil dari kontrak 12B-0 v5 §10.3; satu-satunya tambahan adalah penanda "yang terbaru menang" (E-046) dan `duplicate_barcode_warning` (E-048). Semua tabel berawalan `atago.`.
+Status E-040 s.d. E-050: **Diratifikasi pemilik 2026-12-07.** Kolom diambil dari kontrak 12B-0 v5 §10.3; satu-satunya tambahan adalah penanda "yang terbaru menang" (E-046) dan `duplicate_barcode_warning` (E-048). Semua tabel berawalan `atago.`.
 
 | ID | Aturan |
 |---|---|
@@ -80,7 +80,7 @@ Status E-040 s.d. E-050: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.** 
 | E-049 | `location_code` tidak unik per tenant, supaya event dari kasir luring tidak tertahan. Harga atau data tingkat "pusat" (`location_id` kosong di event) disimpan dengan `location_id` 16 byte nol. |
 | E-050 | Cabang pertama dibuat lewat event `location_upsert`, bukan diisi migrasi. Stok lama yang belum punya cabang dipetakan di D2. |
 
-Status E-051 s.d. E-053: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+Status E-051 dan E-052: **Diratifikasi pemilik 2026-12-07.** Status E-053: **Disetujui pemilik 2026-12-07, menunggu penegasan cakupan** (kolom konfigurasi saja; saldo dan mutasi stok tetap `NUMERIC(18,4)`; lihat `ADR-0150` butir 10).
 
 | ID | Aturan |
 |---|---|
@@ -88,13 +88,13 @@ Status E-051 s.d. E-053: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
 | E-052 | `catalog_uoms.variant_attributes` disimpan sebagai satu kolom `jsonb` bertipe objek berisi pasangan teks. Atribut hanya dibaca utuh, tidak pernah dicari per atribut. |
 | E-053 | Angka berskala pada tabel D1 (`min_qty_scaled`, `base_units_per_unit_scaled`, `min_step_scaled`) disimpan sebagai `bigint` apa adanya (sama dengan isi CBOR), bukan `NUMERIC(18,4)`. Konversi ke tampilan desimal dilakukan di lapisan atas. |
 
-Status E-054: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+Status E-054: **Diratifikasi pemilik 2026-12-07.**
 
 | ID | Aturan |
 |---|---|
 | E-054 | Pada `price_books` dan `promos`, `location_id` kosong di event ("berlaku semua cabang") disimpan sebagai uuid nol, sama seperti E-049. Tabel data master D1 tidak memakai foreign key antar-tabel master (hanya induk ke anak), karena event dari kasir luring boleh datang tidak berurutan. |
 
-Status E-055: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.**
+Status E-055: **Diratifikasi pemilik 2026-12-07.**
 
 | ID | Aturan |
 |---|---|

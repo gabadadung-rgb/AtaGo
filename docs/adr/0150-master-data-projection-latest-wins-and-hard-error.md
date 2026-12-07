@@ -1,6 +1,6 @@
 # ADR-0150: Proyeksi Data Master 12B-1A D1: Yang Terbaru Menang, Peringatan Barcode, dan Galat Keras
 
-- **Status:** Diterima. Butir errata `E-040` s.d. `E-055` menunggu ratifikasi pemilik.
+- **Status:** Diterima. Errata `E-040` s.d. `E-052`, `E-054`, dan `E-055` diratifikasi pemilik 2026-12-07. `E-053` menunggu penegasan cakupan (butir 10).
 - **Tanggal:** 2026-12-07
 - **Terkait:** `docs/rfc/12B-0-v5-errata.md` (`E-040` s.d. `E-055`), `docs/rfc/multi-industry-kernel-and-sembako-contract.md` bagian 10.3, `SPEC-12B1A-012`, `ADR-0120`, `ADR-0121`, `docs/SAD-v0.4.7.md` Bagian 7.5 dan 10
 
@@ -19,6 +19,7 @@ Irisan D1 dari 12B-1A membawa empat jenis event data master ke database: `locati
 7. Semua SQL data master berada di berkas baru `master_writer.rs`. `worker.rs` hanya bertambah satu cabang `match`, satu penghitung `master_events_projected` pada laporan batch, dan `push_json_escaped` menjadi `pub(crate)`.
 8. Daftar jenis event yang tidak boleh dibalik di `project_general_journal_event` tidak diubah. Event data master selalu berkebijakan `FORBIDDEN`, dan pemeriksaan kebijakan induk `REQUIRED` yang sudah ada menolak pembalikannya dengan `InvalidReversalTarget`.
 9. Hak baca `atago_cashier_reader` pada tabel D1 tidak diberikan (`E-051`). Tampilan kasir dibuat di `12B-3`.
+10. Angka berskala pada tabel D1 disimpan sebagai `bigint` (`E-053`). Kolom itu adalah konfigurasi (ambang tier, faktor konversi satuan, langkah jual), bukan saldo atau mutasi stok. SAD v0.4.7 dan CLAUDE.md Bagian 5 butir 1 menetapkan stok sebagai `NUMERIC(18,4)`, sehingga tabel saldo dan mutasi stok pada irisan berikutnya tetap memakai `NUMERIC(18,4)`. Pembacaan cakupan ini menunggu penegasan pemilik.
 
 ## 3. Alternatif yang Ditolak
 
@@ -53,4 +54,4 @@ Irisan D1 dari 12B-1A membawa empat jenis event data master ke database: `locati
 - Proyektor tidak membaca kolom `reversal_of` di tabel buku besar; sumber kebenarannya adalah `body.reversal_of` di payload, seperti jalur katalog.
 - `scripts/test_db_roles.sh` dan `atago-sim` tidak dijalankan ulang setelah refaktor `upsert_catalog_parent`. Refaktor itu hanya mengubah bagian dalam `master_writer.rs`, dan gerbang penuh serta tes database dijalankan ulang sesudahnya.
 - Stok lama yang belum punya cabang dipetakan pada irisan D2 (`E-050`).
-- `E-040` s.d. `E-055` berstatus disetujui pemilik dan menunggu ratifikasi.
+- `E-053` menunggu penegasan cakupan dari pemilik (butir 10). Butir errata lainnya sudah diratifikasi.

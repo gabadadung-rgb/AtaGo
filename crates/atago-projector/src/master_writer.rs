@@ -399,17 +399,17 @@ fn write_location(
     )
 }
 
-fn upsert_catalog_parent(
-    tx: &mut Transaction<'_>,
-    ctx: &Ctx<'_>,
-    spec: &CatalogUomUpsertSpec,
-    item: &[u8],
-    loc: &[u8],
-) -> Result<(), ProjectorError> {
-    let parent: Option<&[u8]> = spec.parent_product_id.as_ref().map(|p| p.as_slice());
-    let variant = variant_json(&spec.variant_attributes);
-    let min_price = to_i64(spec.min_unit_price_minor)?;
-    let bps = to_i64(spec.tax_bps)?;
+/// Scalar columns of a catalog parent row, converted once before the INSERT.
+struct CatalogScalars {
+    variant: String,
+    min_price: i64,
+    bps: i64,
+    returnable: bool,
+    deposit: i64,
+    sale: i64,
+}
+
+fn catalog_scalars(spec: &CatalogUomUpsertSpec) -> Result<CatalogScalars, ProjectorError> {
     let (returnable, deposit, sale) = match &spec.container_policy {
         Some(c) => (
             c.is_returnable,
@@ -418,6 +418,25 @@ fn upsert_catalog_parent(
         ),
         None => (false, 0, 0),
     };
+    Ok(CatalogScalars {
+        variant: variant_json(&spec.variant_attributes),
+        min_price: to_i64(spec.min_unit_price_minor)?,
+        bps: to_i64(spec.tax_bps)?,
+        returnable,
+        deposit,
+        sale,
+    })
+}
+
+fn upsert_catalog_parent(
+    tx: &mut Transaction<'_>,
+    ctx: &Ctx<'_>,
+    spec: &CatalogUomUpsertSpec,
+    item: &[u8],
+    loc: &[u8],
+) -> Result<(), ProjectorError> {
+    let parent: Option<&[u8]> = spec.parent_product_id.as_ref().map(|p| p.as_slice());
+    let sc = catalog_scalars(spec)?;
     let tax: &str = spec.tax_mode.as_str();
     exec(
         tx,
@@ -428,17 +447,17 @@ fn upsert_catalog_parent(
             &loc,
             &spec.base_uom_code,
             &parent,
-            &variant,
+            &sc.variant,
             &spec.allow_open_price,
-            &min_price,
+            &sc.min_price,
             &spec.track_inventory,
             &spec.is_consignment,
             &spec.require_serial,
             &tax,
-            &bps,
-            &returnable,
-            &deposit,
-            &sale,
+            &sc.bps,
+            &sc.returnable,
+            &sc.deposit,
+            &sc.sale,
             &ctx.mark.occurred_at_us,
             &ctx.actor(),
             &ctx.event(),

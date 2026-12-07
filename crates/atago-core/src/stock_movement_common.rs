@@ -16,8 +16,7 @@ use crate::ext_common::{
 use crate::ids::{ActorId, LocationId};
 use crate::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
 
-// TODO(spec): SPEC-12B1A-016 contract gives no length limits for these fields nor a maximum
-// number of lines; owner-approved defaults (2026-12-06), pending contract erratum.
+// Errata E-023.
 /// Maximum number of `lines` rows per document.
 pub const MAX_MOVEMENT_LINES: usize = 256;
 /// Maximum UTF-8 byte length of `batch_code`.
@@ -193,8 +192,7 @@ fn days_in_month(year: u32, month: u32) -> Option<u32> {
 }
 
 fn validate_expiry_date(raw: &str) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-015 contract gives only the `YYYY-MM-DD` shape; owner-approved
-    // default (2026-12-06): real calendar date required, past dates allowed.
+    // Errata E-022.
     if raw.is_empty() {
         return Ok(());
     }
@@ -216,8 +214,7 @@ fn all_unique<T: Ord>(items: impl Iterator<Item = T>) -> bool {
 }
 
 fn validate_serials(line: &StockLineSpec) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-017 contract only says serials are optional; owner-approved default
-    // (2026-12-06): when present they are unique and exactly one per whole base unit.
+    // Errata E-024.
     // Whether an item *requires* serials is catalog data, checked outside `atago-core`.
     let serials = &line.serial_numbers;
     if serials.is_empty() {
@@ -262,8 +259,7 @@ fn validate_text_limits(spec: &StockMovementSpec) -> Result<(), DomainError> {
 }
 
 fn validate_lines_unique(lines: &[StockLineSpec]) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-019 contract does not say whether identical rows are allowed;
-    // owner-approved default (2026-12-06): (item, batch, expiry) must be unique per document.
+    // Errata E-027.
     let identities = lines.iter().map(|line| {
         (
             line.item_id,
@@ -291,9 +287,7 @@ pub fn validate_movement_core(spec: &StockMovementSpec) -> Result<(), DomainErro
 }
 
 fn validate_line_cost(lines: &[StockLineSpec]) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-014 / SPEC-12B1A-018 contract requires zero unit cost only for
-    // `stock_in_bonus`; owner-approved default (2026-12-06): unit and line cost are both zero
-    // for bonus and consignment receipts (no journal, so no inventory value may appear).
+    // Errata E-025: zero unit and line cost on bonus and consignment receipts.
     if lines
         .iter()
         .all(|line| line.unit_cost_minor == 0 && line.line_cost_minor == 0)
@@ -306,9 +300,7 @@ fn validate_line_cost(lines: &[StockLineSpec]) -> Result<(), DomainError> {
 
 /// Extra rules for receipts without a journal (`stock_in_bonus`, `consignment_stock_in`).
 pub fn validate_free_receipt(spec: &StockMovementSpec) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-021 contract does not say whether `freight_minor` may be set on
-    // receipts without a journal; owner-approved default (2026-12-06): must be 0, because no
-    // journal line could record the money. Direction is always `IN` (errata E-020).
+    // Errata E-020 (direction is always `IN`) and E-026 (freight must be 0).
     if spec.direction != MovementDirection::In
         || !spec.adjustment_reason.is_empty()
         || spec.freight_minor != 0

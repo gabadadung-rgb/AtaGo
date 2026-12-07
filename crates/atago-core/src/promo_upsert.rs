@@ -18,8 +18,7 @@ use crate::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry
 /// Event type for time-bounded promotion upsert (`StrictLww`, `Forbidden` journal).
 pub const EVENT_TYPE_PROMO_UPSERT: &str = "promo_upsert";
 
-// TODO(spec): SPEC-12B1A-005 contract gives no length/charset bound for `promo_code`;
-// 32 bytes + no blank/control characters mirrors `price_book_code` (strictest default).
+// Errata E-005.
 /// Maximum UTF-8 byte length of `promo_code`.
 pub const MAX_PROMO_CODE_BYTES: usize = 32;
 /// Maximum UTF-8 byte length of `uom_code` inside each promo target row.
@@ -132,8 +131,7 @@ fn validate_clean_text(raw: &str, max_bytes: usize) -> Result<(), DomainError> {
 }
 
 fn validate_schedule(start_at_utc: u64, end_at_utc: u64) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-004 contract does not say whether `start == end` is allowed;
-    // strictest default requires `end_at_utc > start_at_utc`.
+    // Errata E-004.
     if start_at_utc >= end_at_utc || end_at_utc > MAX_WIRE_UINT {
         return Err(DomainError::InvalidPosPayload);
     }
@@ -141,10 +139,7 @@ fn validate_schedule(start_at_utc: u64, end_at_utc: u64) -> Result<(), DomainErr
 }
 
 fn validate_discount(kind: DiscountType, value: u64) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-001 contract gives no upper bound for `PERCENT_BPS`;
-    // strictest default caps at `MAX_RATE_BPS` (10_000 bps = 100%).
-    // TODO(spec): SPEC-12B1A-002 contract does not say whether `discount_value == 0`
-    // is allowed; strictest default rejects zero.
+    // Errata E-001 (upper bound) and E-002 (zero rejected).
     let max_value = match kind {
         DiscountType::PercentBps => MAX_RATE_BPS,
         DiscountType::FixedMinor => MAX_AMOUNT_MINOR,
@@ -161,8 +156,7 @@ fn validate_targets(targets: &[PromoTargetSpec]) -> Result<(), DomainError> {
     }
     for (idx, target) in targets.iter().enumerate() {
         validate_clean_text(&target.uom_code, MAX_PROMO_UOM_CODE_BYTES)?;
-        // TODO(spec): SPEC-12B1A-003 owner-approved default (2026-12-06): `min_qty_scaled == 0`
-        // means \"no minimum quantity\"; pending contract erratum.
+        // Errata E-003: `min_qty_scaled == 0` means no minimum quantity.
         if target.min_qty_scaled > MAX_WIRE_UINT {
             return Err(DomainError::InvalidPosPayload);
         }

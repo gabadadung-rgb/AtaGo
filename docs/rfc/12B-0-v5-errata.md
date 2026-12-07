@@ -5,7 +5,7 @@ Dokumen ini mencatat aturan yang **disetujui pemilik** tetapi belum tertulis di
 Setiap irisan 12B-1A menambah bagian baru di sini begitu selesai. Penanda `TODO(spec)` di kode
 dihapus ketika aturannya sudah tercatat di sini dan pemilik meratifikasinya.
 
-Status E-001 s.d. E-027: **Disetujui pemilik 2026-12-06, menunggu ratifikasi**.
+Status E-001 s.d. E-027: **Diratifikasi pemilik 2026-12-07.** Penanda `TODO(spec)` `SPEC-12B1A-001` s.d. `-011`, `-014` s.d. `-019`, dan `-021` dihapus dari kode.
 Status E-028 s.d. E-073 mengikuti deklarasi pada kelompok/irisan terkait.
 
 ## Master data (irisan sebelumnya)
@@ -21,8 +21,8 @@ Status E-028 s.d. E-073 mengikuti deklarasi pada kelompok/irisan terkait.
 | E-007 | `catalog_uom_upsert`: `allow_open_price = 0` mewajibkan `min_unit_price_minor = 0`. |
 | E-008 | `catalog_uom_upsert`: `is_returnable = 0` mewajibkan `deposit_minor = 0` dan `sale_price_minor = 0`. |
 | E-009 | `catalog_uom_upsert.price_tiers[].min_qty_scaled` minimal `1`. |
-| E-010 | `catalog_uom_upsert`: batas `min_step_scaled` untuk satuan pecahan dan satuan utuh. |
-| E-011 | `catalog_uom_upsert`: batas jumlah dan panjang `variant_attributes`. |
+| E-010 | `catalog_uom_upsert.uom_options[].min_step_scaled`: untuk satuan pecahan (`is_fractional`) harus `1` s.d. `10_000`; untuk satuan utuh harus `0` atau `10_000`. |
+| E-011 | `catalog_uom_upsert.variant_attributes`: paling banyak 16 atribut; nama atribut tidak kosong dan paling banyak 64 byte; nilai atribut tidak kosong dan paling banyak 128 byte. |
 | E-012 | `price_book_upsert`: `customer_id` ada jika dan hanya jika `price_book_code = "CONTRACT"`. |
 
 ## Irisan A — mutasi stok tanpa jurnal

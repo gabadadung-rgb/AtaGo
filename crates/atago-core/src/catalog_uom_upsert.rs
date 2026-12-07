@@ -201,7 +201,7 @@ fn validate_tax_config(mode: TaxMode, bps: u64) -> Result<(), DomainError> {
 }
 
 fn validate_variant_attributes(attrs: &[(String, String)]) -> Result<(), DomainError> {
-    // TODO(spec): SPEC-12B1A-011 variant attribute count/length limits not stated in contract.
+    // Errata E-011.
     if attrs.len() > MAX_VARIANT_ATTRIBUTES {
         return Err(DomainError::InvalidPosPayload);
     }
@@ -225,7 +225,7 @@ fn validate_price_tiers(tiers: &[PriceTierSpec]) -> Result<(), DomainError> {
     }
     for (idx, tier) in tiers.iter().enumerate() {
         validate_non_empty_text(&tier.customer_tier_code, MAX_TIER_CODE_BYTES)?;
-        // TODO(spec): SPEC-12B1A-009 tier threshold `0` rejected (base price already applies below first tier); not stated in contract.
+        // Errata E-009.
         if tier.min_qty_scaled == 0 || tier.unit_price_minor > MAX_AMOUNT_MINOR {
             return Err(DomainError::InvalidPosPayload);
         }
@@ -246,7 +246,7 @@ fn validate_single_uom_option(opt: &UomOptionSpec) -> Result<(), DomainError> {
     if opt.base_units_per_unit_scaled == 0 || opt.unit_price_minor > MAX_AMOUNT_MINOR {
         return Err(DomainError::InvalidPosPayload);
     }
-    // TODO(spec): SPEC-12B1A-010 fractional step bounds (`1..=QTY_SCALE`; whole units `0` or `QTY_SCALE`) not stated in contract.
+    // Errata E-010.
     if opt.is_fractional {
         if opt.min_step_scaled == 0 || opt.min_step_scaled > QTY_SCALE {
             return Err(DomainError::InvalidPosPayload);
@@ -289,7 +289,7 @@ fn validate_container_policy(policy: &ContainerPolicySpec) -> Result<(), DomainE
     if policy.deposit_minor > MAX_AMOUNT_MINOR || policy.sale_price_minor > MAX_AMOUNT_MINOR {
         return Err(DomainError::InvalidPosPayload);
     }
-    // TODO(spec): SPEC-12B1A-008 non-returnable container requires zero deposit and sale price; not stated in contract.
+    // Errata E-008.
     if !policy.is_returnable && (policy.deposit_minor != 0 || policy.sale_price_minor != 0) {
         return Err(DomainError::InvalidPosPayload);
     }
@@ -301,11 +301,11 @@ fn validate_catalog_spec(spec: &CatalogUomUpsertSpec) -> Result<(), DomainError>
     if spec.min_unit_price_minor > MAX_AMOUNT_MINOR {
         return Err(DomainError::InvalidPosPayload);
     }
-    // TODO(spec): SPEC-12B1A-007 locked price requires `min_unit_price_minor == 0`; not stated in contract (owner-approved default).
+    // Errata E-007.
     if !spec.allow_open_price && spec.min_unit_price_minor != 0 {
         return Err(DomainError::InvalidPosPayload);
     }
-    // TODO(spec): SPEC-12B1A-006 consignment requires a stocked item; not stated in contract (owner-approved default).
+    // Errata E-006.
     if spec.is_consignment && !spec.track_inventory {
         return Err(DomainError::InvalidPosPayload);
     }

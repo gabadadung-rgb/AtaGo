@@ -1217,4 +1217,52 @@ run_expect_fail "jenis lokasi tidak dikenal ditolak" "23514" "locations_location
 # --- akhir blok D1 ---
 
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, dan errata E-040..E-054 0030 lulus)"
+# --- Fase 12B-1A slice D2 (migrasi 0031, saldo stok per cabang) ---
+D2_LOC1='019a1101-0000-7000-8000-000000000601'
+D2_LOC2='019a1101-0000-7000-8000-000000000602'
+D2_ITEM='019a1101-0000-7000-8000-000000000501'
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty) VALUES
+  ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', 'B1', '2027-01-31', 5.0000),
+  ('${D1_T2}', '${D2_LOC2}', '${D2_ITEM}', '', 'infinity', -1.5000);
+SQL
+
+D2_FLAGS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT string_agg(oversell_flag::text, ',' ORDER BY qty) FROM atago.stock_balances;")
+[[ "$D2_FLAGS" == "true,false" ]] || { echo "GAGAL: oversell_flag otomatis salah ($D2_FLAGS)" >&2; exit 1; }
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector stock_balances "$p" true; done
+d1_expect_priv atago_projector stock_balances DELETE false
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" stock_balances SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" stock_balances "$p" false; done
+done
+for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_cashier_reader stock_balances "$p" false; done
+run_expect_fail "sesi kasir membaca stock_balances ditolak" "42501" "permission denied for table stock_balances" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.stock_balances; COMMIT;"
+
+d2_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT string_agg(qty::text, ',') FROM atago.stock_balances;
+COMMIT;
+SQL
+}
+D2_VIEW_T1=$(d2_view 019a1101-0000-7000-8000-000000000104)
+[[ "$D2_VIEW_T1" == *5.0000* && "$D2_VIEW_T1" != *-1.5000* ]] || { echo "GAGAL: isolasi stock_balances toko 1 salah ($D2_VIEW_T1)" >&2; exit 1; }
+D2_VIEW_T2=$(d2_view 019a1101-0000-7000-8000-000000000201)
+[[ "$D2_VIEW_T2" == *-1.5000* && "$D2_VIEW_T2" != *5.0000* ]] || { echo "GAGAL: isolasi stock_balances toko 2 salah ($D2_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "oversell_flag tidak bisa diisi langsung" "428C9" "oversell_flag" \
+  "INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty, oversell_flag) VALUES ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', 'B2', '2027-01-31', 1, true);"
+run_expect_fail "saldo melampaui batas kolom ditolak" "22003" "numeric field overflow" \
+  "INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty) VALUES ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', 'B3', '2027-01-31', 100000000000000);"
+run_expect_fail "kode batch lebih dari 32 byte ditolak" "23514" "stock_balances_batch_code_check" \
+  "INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty) VALUES ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', repeat('B', 33), '2027-01-31', 1);"
+run_expect_fail "kunci saldo kembar ditolak" "23505" "stock_balances_pkey" \
+  "INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty) VALUES ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', 'B1', '2027-01-31', 1);"
+# --- akhir blok D2 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, dan stock_balances 0031 lulus)"

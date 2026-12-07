@@ -17,9 +17,19 @@ use atago_core::catalog_uom_upsert::{
     encode_catalog_uom_upsert_payload, CatalogUomUpsertSpec, PriceTierSpec, UomOptionSpec,
 };
 use atago_core::cbor::{encode, CborValue};
+use atago_core::constants::{
+    DIRECTION_CREDIT, DIRECTION_DEBIT, KEY_ACCOUNT_CODE, KEY_AMOUNT_MINOR, KEY_DIRECTION,
+    KEY_ENTRIES, KEY_ENTRY_ID, KEY_REVERSAL_OF, MIN_SCHEMA_VERSION,
+};
 use atago_core::constants::{KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE};
+use atago_core::ext_step_up::{StepUpEvidence, StepUpReasonCode};
 use atago_core::ids::{ActorId, LocationId};
 use atago_core::location_upsert::TaxMode;
+use atago_core::location_upsert::{
+    encode_location_upsert_payload, LocationType, LocationUpsertSpec,
+};
+use atago_core::payload::encode_validated_payload;
+use atago_core::pos_m1::ACCOUNT_CASH;
 use atago_core::pos_m1::POS_M1_SCHEMA_VERSION;
 use atago_core::price_book_upsert::{
     encode_price_book_upsert_payload, PriceBookCode, PriceBookEntrySpec, PriceBookUpsertSpec,
@@ -820,5 +830,368 @@ fn master_projection_is_isolated_between_tenants() -> TestResult {
     assert_count(&mut su, &b, "catalog_uoms", 1)?;
     assert_eq!(pcs_price(&mut su, &a, 1)?, "1000");
     assert_eq!(pcs_price(&mut su, &b, 1)?, "2000");
+    Ok(())
+}
+
+/// One journal line of a general-journal ledger event: (entry id, account, direction, amount).
+type JLine<'a> = (Bytes16, &'a str, &'a str, u64);
+
+const STEP_UP_THRESHOLD: u64 = 1;
+const STEP_UP_OBSERVED: u64 = 2;
+const JOURNAL_AMOUNT_MINOR: u64 = 5_000;
+
+fn location_payload(
+    actor: Bytes16,
+    loc: u8,
+    code: &str,
+    name: &str,
+    active: bool,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let spec = LocationUpsertSpec {
+        actor_id: ActorId::from_bytes(actor),
+        location_id: LocationId::from_bytes(id_n(0x70, loc)),
+        location_code: code.to_owned(),
+        location_name: name.to_owned(),
+        location_type: LocationType::Store,
+        is_active: active,
+        default_tax_mode: TaxMode::None,
+        default_tax_bps: 0,
+        step_up: StepUpEvidence {
+            reason_code: StepUpReasonCode::LocationPolicy,
+            threshold_value: STEP_UP_THRESHOLD,
+            observed_value: STEP_UP_OBSERVED,
+        },
+    };
+    Ok(encode_location_upsert_payload(&spec)
+        .map_err(|_| "pembuat payload location_upsert menolak data uji")?)
+}
+
+/// A `promo_upsert` envelope whose body also carries `reversal_of` (never valid for master data).
+fn promo_with_reversal_payload(parent: &Bytes16) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(encode(&CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(POS_M1_SCHEMA_VERSION)),
+        (KEY_TYPE, CborValue::Text("promo_upsert")),
+        (
+            KEY_BODY,
+            CborValue::Map(vec![
+                (KEY_ACTOR_ID, CborValue::Bytes(LOW.as_slice())),
+                (KEY_REVERSAL_OF, CborValue::Bytes(parent.as_slice())),
+            ]),
+        ),
+    ]))
+    .map_err(|_| "gagal menyandi payload promo dengan reversal_of")?)
+}
+
+fn journal_payload(
+    event_type: &str,
+    reversal_of: Option<&Bytes16>,
+    lines: &[JLine<'_>],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let actor = ActorId::from_bytes(LOW);
+    let mut maps = Vec::with_capacity(lines.len());
+    for (eid, acc, dir, amt) in lines {
+        maps.push(vec![
+            (KEY_ENTRY_ID, CborValue::Bytes(eid)),
+            (KEY_ACCOUNT_CODE, CborValue::Text(acc)),
+            (KEY_DIRECTION, CborValue::Text(dir)),
+            (KEY_AMOUNT_MINOR, CborValue::Uint(*amt)),
+        ]);
+    }
+    let mut body = vec![
+        (KEY_ACTOR_ID, CborValue::Bytes(actor.as_bytes())),
+        (KEY_ENTRIES, CborValue::MapList(maps)),
+    ];
+    if let Some(parent) = reversal_of {
+        body.push((KEY_REVERSAL_OF, CborValue::Bytes(parent)));
+    }
+    let body_cbor = encode(&CborValue::Map(body)).map_err(|_| "gagal menyandi body jurnal")?;
+    let payload = encode_validated_payload(MIN_SCHEMA_VERSION, event_type, &body_cbor, &actor)
+        .map_err(|_| "gagal menyandi payload jurnal")?;
+    Ok(payload)
+}
+
+/// Appends one `REQUIRED` event with its journal lines in a single transaction.
+fn append_journaled(
+    su: &mut Client,
+    tn: &mut Tenant,
+    ev: u8,
+    at: i64,
+    payload: &[u8],
+    reversal_of: Option<Bytes16>,
+    lines: &[JLine<'_>],
+) -> TestResult {
+    tn.counter = tn.counter.saturating_add(1);
+    let (tag, counter) = (tn.tag, tn.counter);
+    let next: [u8; 32] = std::array::from_fn(|i| if i == 0 { tag } else { counter });
+    let prev = tn.last_hash;
+    tn.last_hash = next;
+    let event = id_n(0x40, ev);
+    let occurred = BASE_US + at;
+    let tb: &[u8] = &tn.id;
+    let db: &[u8] = &tn.device;
+    let eb: &[u8] = &event;
+    let pb: &[u8] = &prev;
+    let nb: &[u8] = &next;
+    let rev: Option<&[u8]> = reversal_of.as_ref().map(|r| r.as_slice());
+    let zero_sig = vec![0u8; 64];
+
+    let mut tx = su.transaction()?;
+    tx.execute(
+        "INSERT INTO atago.append_only_ledger (
+            tenant_id, event_id, device_id, prev_event_hash, event_hash,
+            occurred_at_us, payload, reversal_of, seal_key_id, seal_sig, journal_policy
+        ) VALUES (
+            encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+            encode($3::bytea, 'hex')::uuid, $4, $5, $6, $7,
+            encode($8::bytea, 'hex')::uuid, 'seal-proj-test', $9, 'REQUIRED'
+        )",
+        &[
+            &tb, &eb, &db, &pb, &nb, &occurred, &payload, &rev, &zero_sig,
+        ],
+    )?;
+    for (idx, (entry, account, side, amount)) in lines.iter().enumerate() {
+        let line_no = i32::try_from(idx)?;
+        let entry_b: &[u8] = entry;
+        let amount_minor = i64::try_from(*amount)?;
+        tx.execute(
+            "INSERT INTO atago.ledger_entries (
+                tenant_id, event_id, entry_id, line_no, account_code, side, amount_minor
+            ) VALUES (
+                encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid,
+                encode($3::bytea, 'hex')::uuid, $4, $5, $6, $7
+            )",
+            &[&tb, &eb, &entry_b, &line_no, account, side, &amount_minor],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn location_col(
+    su: &mut Client,
+    tn: &Tenant,
+    loc: u8,
+    column: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let sql = format!(
+        "SELECT {column}::text FROM atago.locations WHERE {TENANT_EQ} AND location_id = '{}'::uuid",
+        hex16(&id_n(0x70, loc))
+    );
+    scalar(su, tn, &sql)
+}
+
+fn projected_status(
+    su: &mut Client,
+    tn: &Tenant,
+    ev: u8,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let sql = format!(
+        "SELECT status FROM atago.projected_events WHERE {TENANT_EQ} AND event_id = '{}'::uuid",
+        hex16(&id_n(0x40, ev))
+    );
+    scalar(su, tn, &sql)
+}
+
+fn offset_seq(su: &mut Client, tn: &Tenant) -> Result<String, Box<dyn std::error::Error>> {
+    let sql =
+        format!("SELECT last_ledger_seq::text FROM atago.projection_offsets WHERE {TENANT_EQ}");
+    scalar(su, tn, &sql)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn master_location_follows_latest_wins_with_actor_tie_break() -> TestResult {
+    let mut su = connect_su()?;
+    let mut tn = seed_tenant(&mut su, 11)?;
+    let mut proj = connect_as("atago_projector")?;
+
+    append(
+        &mut su,
+        &mut tn,
+        1,
+        100,
+        &location_payload(LOW, 1, "TK-A", "Toko A", true)?,
+    )?;
+    let rep = project(&mut proj, &tn)?;
+    assert_eq!(rep.master_events_projected, 1);
+    assert_count(&mut su, &tn, "locations", 1)?;
+    assert_count(&mut su, &tn, "projected_events", 1)?;
+    assert_eq!(location_col(&mut su, &tn, 1, "location_name")?, "Toko A");
+    assert_eq!(location_col(&mut su, &tn, 1, "location_type")?, "STORE");
+
+    append(
+        &mut su,
+        &mut tn,
+        2,
+        200,
+        &location_payload(LOW, 1, "TK-A", "Toko A Baru", false)?,
+    )?;
+    project(&mut proj, &tn)?;
+    assert_eq!(
+        location_col(&mut su, &tn, 1, "location_name")?,
+        "Toko A Baru"
+    );
+    assert_eq!(location_col(&mut su, &tn, 1, "is_active")?, "false");
+
+    append(
+        &mut su,
+        &mut tn,
+        3,
+        150,
+        &location_payload(LOW, 1, "TK-A", "Terlalu Lama", true)?,
+    )?;
+    project(&mut proj, &tn)?;
+    assert_eq!(
+        location_col(&mut su, &tn, 1, "location_name")?,
+        "Toko A Baru",
+        "event lebih lama kalah"
+    );
+
+    append(
+        &mut su,
+        &mut tn,
+        4,
+        200,
+        &location_payload(HIGH, 1, "TK-A", "Aktor Besar", true)?,
+    )?;
+    project(&mut proj, &tn)?;
+    assert_eq!(
+        location_col(&mut su, &tn, 1, "location_name")?,
+        "Aktor Besar",
+        "waktu sama, aktor lebih besar menang"
+    );
+
+    append(
+        &mut su,
+        &mut tn,
+        5,
+        200,
+        &location_payload(LOW, 1, "TK-A", "Aktor Kecil", true)?,
+    )?;
+    project(&mut proj, &tn)?;
+    assert_eq!(
+        location_col(&mut su, &tn, 1, "location_name")?,
+        "Aktor Besar",
+        "waktu sama, aktor lebih kecil kalah"
+    );
+
+    assert_count(&mut su, &tn, "locations", 1)?;
+    assert_count(&mut su, &tn, "projected_events", 5)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn master_event_carrying_reversal_of_fails_hard_and_writes_nothing() -> TestResult {
+    let mut su = connect_su()?;
+    let mut tn = seed_tenant(&mut su, 12)?;
+    let mut proj = connect_as("atago_projector")?;
+
+    append(
+        &mut su,
+        &mut tn,
+        1,
+        100,
+        &promo(LOW, 1, 500, &[(1, "PCS", 0)])?,
+    )?;
+    append(
+        &mut su,
+        &mut tn,
+        2,
+        200,
+        &promo_with_reversal_payload(&id_n(0x40, 1))?,
+    )?;
+
+    let err = project(&mut proj, &tn)
+        .err()
+        .ok_or("event data master ber-reversal_of seharusnya menghentikan batch (E-055)")?;
+    assert_eq!(err, ProjectorError::MalformedEventPayload);
+    assert_count(&mut su, &tn, "promos", 0)?;
+    assert_count(&mut su, &tn, "projected_events", 0)?;
+    assert_eq!(offset_seq(&mut su, &tn)?, "");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn master_event_with_required_journal_policy_fails_hard_and_writes_nothing() -> TestResult {
+    let mut su = connect_su()?;
+    let mut tn = seed_tenant(&mut su, 13)?;
+    let mut proj = connect_as("atago_projector")?;
+
+    let lines: [JLine<'_>; 2] = [
+        (
+            id_n(0x42, 1),
+            "LISTRIK",
+            DIRECTION_DEBIT,
+            JOURNAL_AMOUNT_MINOR,
+        ),
+        (
+            id_n(0x42, 2),
+            ACCOUNT_CASH,
+            DIRECTION_CREDIT,
+            JOURNAL_AMOUNT_MINOR,
+        ),
+    ];
+    let payload = promo(LOW, 1, 500, &[(1, "PCS", 0)])?;
+    append_journaled(&mut su, &mut tn, 1, 100, &payload, None, &lines)?;
+
+    let err = project(&mut proj, &tn)
+        .err()
+        .ok_or("event data master berjurnal seharusnya menghentikan batch (E-055)")?;
+    assert_eq!(err, ProjectorError::JournalEntriesMismatch);
+    assert_count(&mut su, &tn, "promos", 0)?;
+    assert_count(&mut su, &tn, "projected_events", 0)?;
+    assert_eq!(offset_seq(&mut su, &tn)?, "");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn general_journal_cannot_reverse_a_master_event() -> TestResult {
+    let mut su = connect_su()?;
+    let mut tn = seed_tenant(&mut su, 14)?;
+    let mut proj = connect_as("atago_projector")?;
+
+    let options = vec![opt("PCS", "", UNIT, 1_000, vec![])];
+    append(&mut su, &mut tn, 1, 100, &cat(LOW, 1, None, options)?)?;
+    assert_eq!(project(&mut proj, &tn)?.master_events_projected, 1);
+    let seq_before = offset_seq(&mut su, &tn)?;
+    assert_eq!(projected_status(&mut su, &tn, 1)?, "ACTIVE");
+
+    let parent = id_n(0x40, 1);
+    let lines: [JLine<'_>; 2] = [
+        (
+            id_n(0x42, 3),
+            ACCOUNT_CASH,
+            DIRECTION_DEBIT,
+            JOURNAL_AMOUNT_MINOR,
+        ),
+        (
+            id_n(0x42, 4),
+            "LISTRIK",
+            DIRECTION_CREDIT,
+            JOURNAL_AMOUNT_MINOR,
+        ),
+    ];
+    let payload = journal_payload("expense_reversal", Some(&parent), &lines)?;
+    append_journaled(&mut su, &mut tn, 2, 200, &payload, Some(parent), &lines)?;
+
+    let err = project(&mut proj, &tn)
+        .err()
+        .ok_or("pembalikan jurnal umum atas event data master seharusnya ditolak")?;
+    assert_eq!(err, ProjectorError::InvalidReversalTarget);
+    assert_eq!(
+        projected_status(&mut su, &tn, 1)?,
+        "ACTIVE",
+        "event induk tidak boleh berubah"
+    );
+    assert_count(&mut su, &tn, "projected_events", 1)?;
+    assert_eq!(
+        offset_seq(&mut su, &tn)?,
+        seq_before,
+        "offset tidak boleh maju"
+    );
+    assert_eq!(pcs_price(&mut su, &tn, 1)?, "1000");
     Ok(())
 }

@@ -2080,6 +2080,27 @@ pub fn run_projection_batch(
                 )?;
                 report.master_events_projected = report.master_events_projected.saturating_add(1);
             }
+            bom_type if crate::bom_writer::is_bom_event_type(bom_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                crate::bom_writer::project_bom_event(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    &payload,
+                )?;
+                report.master_events_projected = report.master_events_projected.saturating_add(1);
+            }
             stock_type if crate::stock_writer::is_stock_event_type(stock_type) => {
                 let rev_of = extract_reversal_parent(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;

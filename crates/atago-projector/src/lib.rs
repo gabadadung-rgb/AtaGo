@@ -14,6 +14,7 @@
 )]
 
 pub mod barcode_warning;
+pub mod bom_writer;
 pub mod checkpoint;
 mod checkpoint_v3_capture;
 mod checkpoint_v3_store;

@@ -1331,4 +1331,68 @@ done
 
 # --- akhir blok D4 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033 lulus)"
+# --- Fase 12B-1B slice E1-b (migrasi 0034, item_boms & item_bom_components) ---
+E1B_P1='019a1101-0000-7000-8000-000000000701'
+E1B_P2='019a1101-0000-7000-8000-000000000702'
+E1B_C1='019a1101-0000-7000-8000-000000000711'
+E1B_C2='019a1101-0000-7000-8000-000000000712'
+
+for tbl in item_boms item_bom_components; do
+  TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+  POLICY_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$POLICY_COUNT" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "$tbl" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+done
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector item_boms "$p" true; done
+d1_expect_priv atago_projector item_boms DELETE false
+for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_projector item_bom_components "$p" true; done
+
+run_expect_fail "sesi kasir membaca item_boms ditolak" "42501" "permission denied for table item_boms" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.item_boms; COMMIT;"
+run_expect_fail "sesi kasir membaca item_bom_components ditolak" "42501" "permission denied for table item_bom_components" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.item_bom_components; COMMIT;"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.item_boms (tenant_id, parent_item_id, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '${E1B_P1}', 1793491200000100, decode('11111111111111111111111111111111', 'hex'), decode('22222222222222222222222222222222', 'hex')),
+  ('${D1_T2}', '${E1B_P2}', 1793491200000100, decode('11111111111111111111111111111111', 'hex'), decode('33333333333333333333333333333333', 'hex'));
+INSERT INTO atago.item_bom_components (tenant_id, parent_item_id, component_item_id, component_base_qty_scaled) VALUES
+  ('${D1_T1}', '${E1B_P1}', '${E1B_C1}', 10000),
+  ('${D1_T2}', '${E1B_P2}', '${E1B_C2}', 20000);
+SQL
+
+e1b_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(parent_item_id::text, ','), '') FROM atago.item_boms;
+COMMIT;
+SQL
+}
+E1B_VIEW_T1=$(e1b_view 019a1101-0000-7000-8000-000000000104)
+[[ "$E1B_VIEW_T1" == *"$E1B_P1"* && "$E1B_VIEW_T1" != *"$E1B_P2"* ]] || { echo "GAGAL: isolasi item_boms toko 1 salah ($E1B_VIEW_T1)" >&2; exit 1; }
+E1B_VIEW_T2=$(e1b_view 019a1101-0000-7000-8000-000000000201)
+[[ "$E1B_VIEW_T2" == *"$E1B_P2"* && "$E1B_VIEW_T2" != *"$E1B_P1"* ]] || { echo "GAGAL: isolasi item_boms toko 2 salah ($E1B_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "parent_item_id nol ditolak" "23514" "chk_item_boms_parent_not_nil" \
+  "INSERT INTO atago.item_boms (tenant_id, parent_item_id, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '00000000-0000-0000-0000-000000000000', 1793491200000100, decode('11111111111111111111111111111111', 'hex'), decode('44444444444444444444444444444444', 'hex'));"
+run_expect_fail "komponen sama dengan induk ditolak" "23514" "chk_item_bom_components_not_self" \
+  "INSERT INTO atago.item_bom_components (tenant_id, parent_item_id, component_item_id, component_base_qty_scaled) VALUES ('${D1_T1}', '${E1B_P1}', '${E1B_P1}', 10000);"
+run_expect_fail "component_item_id nol ditolak" "23514" "chk_item_bom_components_not_nil" \
+  "INSERT INTO atago.item_bom_components (tenant_id, parent_item_id, component_item_id, component_base_qty_scaled) VALUES ('${D1_T1}', '${E1B_P1}', '00000000-0000-0000-0000-000000000000', 10000);"
+run_expect_fail "kuantitas bahan nol ditolak" "23514" "item_bom_components_component_base_qty_scaled_check" \
+  "INSERT INTO atago.item_bom_components (tenant_id, parent_item_id, component_item_id, component_base_qty_scaled) VALUES ('${D1_T1}', '${E1B_P1}', '${E1B_C2}', 0);"
+# --- akhir blok E1-b ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034 lulus)" 

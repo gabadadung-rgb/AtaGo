@@ -30,7 +30,7 @@ use crate::error::{map_pg_error, ProjectorError};
 use crate::master_lww::{compare_master_lww, MasterLwwOutcome, MasterWatermark};
 use crate::worker::push_json_escaped;
 
-type Param<'a> = &'a (dyn ToSql + Sync);
+pub(crate) type Param<'a> = &'a (dyn ToSql + Sync);
 
 const KEY_LOCATION: &str = "location_id = encode($2::bytea, 'hex')::uuid";
 const KEY_CATALOG: &str = "item_id = encode($2::bytea, 'hex')::uuid \
@@ -164,28 +164,28 @@ const SQL_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
  )";
 
 /// Tenant plus the winner key of the incoming event.
-struct Ctx<'a> {
-    tenant: &'a [u8],
-    mark: MasterWatermark,
+pub(crate) struct Ctx<'a> {
+    pub(crate) tenant: &'a [u8],
+    pub(crate) mark: MasterWatermark,
 }
 
 impl Ctx<'_> {
-    fn actor(&self) -> &[u8] {
+    pub(crate) fn actor(&self) -> &[u8] {
         self.mark.actor_id.as_bytes()
     }
 
-    fn event(&self) -> &[u8] {
+    pub(crate) fn event(&self) -> &[u8] {
         self.mark.event_id.as_bytes()
     }
 }
 
-enum Plan {
+pub(crate) enum Plan {
     Insert,
     Replace,
     Ignore,
 }
 
-fn make_ctx<'a>(
+pub(crate) fn make_ctx<'a>(
     tenant: &'a [u8],
     occurred_at_us: i64,
     event_id: &EventId,
@@ -201,7 +201,7 @@ fn make_ctx<'a>(
     }
 }
 
-fn malformed<E>(_: E) -> ProjectorError {
+pub(crate) fn malformed<E>(_: E) -> ProjectorError {
     ProjectorError::MalformedEventPayload
 }
 
@@ -213,7 +213,7 @@ fn db_err(err: postgres::Error) -> ProjectorError {
     map_pg_error(&err)
 }
 
-fn to_i64(value: u64) -> Result<i64, ProjectorError> {
+pub(crate) fn to_i64(value: u64) -> Result<i64, ProjectorError> {
     i64::try_from(value).map_err(|_| ProjectorError::NumericOverflow)
 }
 
@@ -251,7 +251,11 @@ fn variant_json(attrs: &[(String, String)]) -> String {
     out
 }
 
-fn exec(tx: &mut Transaction<'_>, sql: &str, params: &[Param<'_>]) -> Result<(), ProjectorError> {
+pub(crate) fn exec(
+    tx: &mut Transaction<'_>,
+    sql: &str,
+    params: &[Param<'_>],
+) -> Result<(), ProjectorError> {
     tx.execute(sql, params).map(|_| ()).map_err(db_err)
 }
 
@@ -279,7 +283,7 @@ fn read_winner(
 }
 
 /// A missing row is always inserted; the comparison only runs against an existing winner.
-fn plan(
+pub(crate) fn plan(
     tx: &mut Transaction<'_>,
     table: &str,
     key_clause: &str,
@@ -700,7 +704,7 @@ fn write_promo(
     Ok(())
 }
 
-fn record_projected(
+pub(crate) fn record_projected(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     event_id: &EventId,

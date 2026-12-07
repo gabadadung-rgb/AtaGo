@@ -1306,4 +1306,29 @@ run_expect_fail "avg HPP negatif ditolak" "23514" "stock_cost_balances_avg_unit_
   "INSERT INTO atago.stock_cost_balances (tenant_id, location_id, item_id, owned_qty, total_cost_minor, avg_unit_cost_minor) VALUES ('${D1_T1}', '${D3_LOC2}', '${D3_ITEM}', 1, 0, -1);"
 # --- akhir blok D3 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, dan stock_cost_balances 0032 lulus)"
+# --- Fase 12B-1A slice D4 (migrasi 0033, V3 checkpoint append-only) ---
+for tbl in projection_epoch_checkpoint_master projection_epoch_checkpoint_stock projection_epoch_checkpoint_stock_cost; do
+  TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+  POLICY_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$POLICY_COUNT" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  TRIGGER_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${tbl}'::regclass AND tgname = 'trg_${tbl}_immutable' AND NOT tgisinternal;")
+  [[ "$TRIGGER_COUNT" == "1" ]] || { echo "GAGAL: trigger immutable ${tbl} tidak ditemukan" >&2; exit 1; }
+
+  for p in SELECT INSERT; do d1_expect_priv atago_projector "$tbl" "$p" true; done
+  for p in UPDATE DELETE; do d1_expect_priv atago_projector "$tbl" "$p" false; done
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "$tbl" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+done
+
+# --- akhir blok D4 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033 lulus)"

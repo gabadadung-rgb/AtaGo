@@ -51,6 +51,7 @@ use atago_core::reversal_check::{verify_general_reversal_journal, ParentLookup};
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
 use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
+use atago_core::type_registry_12b1a::register_12b1a_types;
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 
 use crate::error::SimError;
@@ -143,6 +144,7 @@ impl SimWorld {
         )?;
         registry.register(EVENT_TYPE_NO_JOURNAL_NOTE, &[1])?;
         register_catalog_lww_types(&mut registry)?;
+        register_12b1a_types(&mut registry)?;
         registry.register_with_all_policies(
             EVENT_TYPE_EXPENSE,
             &[1],

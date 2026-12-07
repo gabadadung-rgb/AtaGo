@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use atago_core::catalog_lww::{EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE};
+use atago_core::checkpoint_12b1a::{
+    compute_checkpoint_snapshot_hash_v3, EpochCheckpointMasterRow, EpochCheckpointStockBalance,
+    EpochCheckpointStockCostBalance, EpochCheckpointV3State,
+};
 use atago_core::constants::{DIRECTION_CREDIT, DIRECTION_DEBIT, UUID_LEN};
 use atago_core::epoch_checkpoint::{
     compute_checkpoint_snapshot_hash, compute_checkpoint_snapshot_hash_v2,
@@ -577,6 +581,53 @@ pub struct SealedEpochCheckpointV2 {
     pub catalog_entries: Vec<EpochCheckpointCatalogEntry>,
     pub cost_entries: Vec<EpochCheckpointCostEntry>,
     pub journal_events: Vec<EpochCheckpointJournalEvent>,
+}
+
+/// V3 sealed checkpoint includes the complete Fase 12B-1A master, stock, and MAC state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedEpochCheckpointV3 {
+    pub v2: SealedEpochCheckpointV2,
+    pub snapshot_hash_v3: Hash32,
+    pub master_rows: Vec<EpochCheckpointMasterRow>,
+    pub stock_balances: Vec<EpochCheckpointStockBalance>,
+    pub stock_cost_balances: Vec<EpochCheckpointStockCostBalance>,
+}
+
+/// Verifies a V3 snapshot digest over all V2 and Fase 12B-1A state.
+pub fn verify_checkpoint_v3_snapshot(cp: &SealedEpochCheckpointV3) -> Result<(), ProjectorError> {
+    verify_checkpoint_v2_snapshot(&cp.v2)?;
+    let base = &cp.v2.base;
+    let last_seq_u64 =
+        u64::try_from(base.last_server_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let expected = compute_checkpoint_snapshot_hash_v3(
+        &EpochSnapshotHeader {
+            tenant_id: &base.tenant_id,
+            projector_name: &base.projector_name,
+            epoch_seq: base.epoch_seq,
+            frontier_us: base.frontier_us,
+            offline_window_us: base.offline_window_us,
+            last_server_seq: last_seq_u64,
+        },
+        &base.items,
+        &base.sales,
+        &cp.v2.catalog_entries,
+        &cp.v2.cost_entries,
+        &cp.v2.journal_events,
+        &EpochCheckpointV3State {
+            master_rows: &cp.master_rows,
+            stock_balances: &cp.stock_balances,
+            stock_cost_balances: &cp.stock_cost_balances,
+        },
+    )
+    .map_err(|_| ProjectorError::CheckpointIntegrityViolation {
+        detail: "format checkpoint V3 tidak valid untuk hash kanonik".to_owned(),
+    })?;
+    if expected != cp.snapshot_hash_v3 {
+        return Err(ProjectorError::CheckpointIntegrityViolation {
+            detail: "snapshot_hash_v3 tidak cocok dengan isi checkpoint".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Verifies base V1 checkpoint integrity plus V2 canonical BLAKE3 digest and margin parity.

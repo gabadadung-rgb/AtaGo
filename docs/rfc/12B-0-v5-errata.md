@@ -5,7 +5,8 @@ Dokumen ini mencatat aturan yang **disetujui pemilik** tetapi belum tertulis di
 Setiap irisan 12B-1A menambah bagian baru di sini begitu selesai. Penanda `TODO(spec)` di kode
 dihapus ketika aturannya sudah tercatat di sini dan pemilik meratifikasinya.
 
-Status semua baris: **Disetujui 2026-12-06, menunggu ratifikasi**.
+Status E-001 s.d. E-027: **Disetujui pemilik 2026-12-06, menunggu ratifikasi**.
+Status E-028 s.d. E-073 mengikuti deklarasi pada kelompok/irisan terkait.
 
 ## Master data (irisan sebelumnya)
 
@@ -130,3 +131,76 @@ Status E-065 s.d. E-072: **Disetujui pemilik 2026-12-07** (`ADR-0152`).
 | E-070 | `stock_transfer` memindahkan nilai modal berdasarkan `avg_unit_cost_minor` cabang asal ke cabang tujuan; jika asal belum memiliki stok milik sendiri, cabang tujuan ditandai `needs_review = true`. |
 | E-071 | Pengeluaran dengan `batch_code = ''` (`stock_transfer`, `stock_adjustment` `OUT`, `purchase_return`) memotong baris `stock_balances` secara otomatis menurut urutan FEFO: `expiry_date ASC` (termasuk tanggal yang sudah kedaluwarsa lebih dulu, `'infinity'` terakhir) lalu `batch_code ASC`. |
 | E-072 | `atago.stock_cost_balances` dilindungi `FORCE ROW LEVEL SECURITY` (`tenant_isolation`). `atago_cashier_reader` tidak memiliki hak akses (`42501`, *Zero-HPP Isolation*); `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_projector` hanya `SELECT, INSERT, UPDATE`. |
+
+## Irisan D4 — checkpoint epoch V3 dan registri tipe
+
+Status E-073: **Diratifikasi pemilik 2026-12-07** (`ADR-0153`).
+
+| ID | Aturan |
+|---|---|
+| E-073 | Checkpoint V3 mengikat hash V2, delapan tabel master D1, `stock_balances`, dan `stock_cost_balances` menggunakan hash BLAKE3 32 byte. Format byte normatif dijelaskan di bawah. |
+
+### Format byte E-073
+
+- Header `snapshot_hash_v3` bernilai `NULL` untuk checkpoint historis tanpa V3.
+  Jika hash V3 tersedia tetapi verifikasinya gagal, hasilnya galat integritas;
+  pembaca tidak boleh beralih ke checkpoint V2.
+- Preimage V3 adalah penggabungan byte berikut, tanpa pemisah tambahan:
+
+  ```text
+  UTF8("ATAGO_EPOCH_CHECKPOINT_V3:")
+  || deterministic_cbor({
+       "base_v2": bstr(32),
+       "master_count": uint,
+       "stock_count": uint,
+       "stock_cost_count": uint
+     })
+  || master rows
+  || stock rows
+  || stock-cost rows
+  ```
+
+  Peta metadata dan setiap peta baris memakai CBOR deterministik RFC 8949
+  §4.2.1. `base_v2` berisi hash V2 mentah 32 byte. Hasil hash adalah
+  `BLAKE3(preimage)` 32 byte. Setiap `*_count` menghitung jumlah baris pada
+  kelompok terkait, bukan jumlah tabel.
+- Delapan nama tabel master adalah `locations`, `catalog_uoms`,
+  `catalog_uom_options`, `catalog_uom_price_tiers`, `price_books`,
+  `price_book_entries`, `promos`, dan `promo_targets`. Baris diurutkan menurut
+  `table_name` UTF-8 lalu `row_key` bytewise. Setiap baris master dikodekan
+  sebagai peta `{"key": bstr, "row": bstr(canonical_row), "table": tstr}`;
+  `canonical_row` adalah peta CBOR deterministik berisi kolom proyeksi
+  non-`tenant_id` E-040 s.d. E-045. Baris kepala `locations`, `catalog_uoms`, `price_books`, dan
+  `promos` juga memuat `win_occurred_at_us`, `win_actor_id`, dan `win_event_id`.
+  UUID memakai bstr 16 byte; teks memakai UTF-8; bilangan nonnegatif memakai
+  `uint`; boolean memakai `uint` 0 atau 1; `variant_attributes` adalah peta
+  teks-ke-teks; kolom opsional `parent_product_id` dan `customer_id` dihilangkan
+  bila `NULL`.
+- `row_key` master dibentuk dari byte natural key berikut:
+  - `locations`: `location_id` (16 byte).
+  - `catalog_uoms`: `item_id` (16 byte) || `location_id` (16 byte).
+  - `catalog_uom_options`: `item_id` (16 byte) || `location_id` (16 byte) ||
+    `uom_code` UTF-8.
+  - `catalog_uom_price_tiers`: `item_id` (16 byte) || `location_id` (16 byte) ||
+    `u32_be(length(uom_code_utf8))` || `uom_code` UTF-8 ||
+    `u32_be(length(customer_tier_code_utf8))` || `customer_tier_code` UTF-8 ||
+    `min_qty_scaled` i64 big-endian.
+  - `price_books`: `price_book_id` (16 byte).
+  - `price_book_entries`: `price_book_id` (16 byte) || `item_id` (16 byte) ||
+    `uom_code` UTF-8.
+  - `promos`: `promo_id` (16 byte).
+  - `promo_targets`: `promo_id` (16 byte) || `item_id` (16 byte) ||
+    `uom_code` UTF-8.
+  Komponen panjang pada kunci tangga harga mencegah batas teks yang berbeda
+  menghasilkan `row_key` sama. Kunci duplikat pada semua kelompok baris ditolak.
+- Baris stok diurutkan menurut `location_id` (16 byte), `item_id` (16 byte),
+  `batch_code` UTF-8, lalu `expiry_date` UTF-8. Tiap baris adalah peta
+  `{"batch_code": tstr, "expiry_date": tstr, "item_id": bstr(16),
+  "location_id": bstr(16), "needs_review": uint(0|1), "qty": tstr}`.
+- Baris HPP MAC diurutkan menurut `location_id` (16 byte), lalu `item_id`
+  (16 byte). Tiap baris adalah peta `{"avg_unit_cost_minor": uint,
+  "item_id": bstr(16), "location_id": bstr(16), "needs_review": uint(0|1),
+  "owned_qty": tstr, "total_cost_minor": uint}`. `qty` dan `owned_qty` memakai
+  teks desimal kanonis `[-]integer.fraction` untuk `NUMERIC(18,4)`: 1–14 digit
+  integer tanpa nol awalan (kecuali `0`), tepat empat digit pecahan, tanpa
+  eksponen atau tanda plus; `-0.0000` ditolak. Nilai modal negatif ditolak.

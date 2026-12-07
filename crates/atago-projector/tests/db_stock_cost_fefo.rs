@@ -15,6 +15,7 @@
 )]
 
 use atago_core::consignment_stock_in::encode_consignment_stock_in_payload;
+use atago_core::constants::QUARANTINE_TTL_MICROS;
 use atago_core::ext_step_up::{StepUpEvidence, StepUpReasonCode};
 use atago_core::ids::{ActorId, LocationId};
 use atago_core::journal_rows::{JournalRow, JournalSide};
@@ -28,7 +29,11 @@ use atago_core::stock_journal_match::{
 };
 use atago_core::stock_movement_common::{MovementDirection, StockLineSpec, StockMovementSpec};
 use atago_core::stock_transfer::{encode_stock_transfer, StockTransferLine, StockTransferSpec};
-use atago_projector::worker::{run_projection_batch, DEFAULT_PROJECTION_BATCH_SIZE};
+use atago_projector::checkpoint::verify_checkpoint_v3_snapshot;
+use atago_projector::worker::{
+    load_latest_epoch_checkpoint_v3, run_projection_batch, seal_projection_epoch_checkpoint_v2,
+    seal_projection_epoch_checkpoint_v3, DEFAULT_PROJECTION_BATCH_SIZE,
+};
 use postgres::{Client, Config, NoTls};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -38,6 +43,7 @@ type MacSnapshot = (String, i64, i64, bool);
 const LOW: Bytes16 = [0x11; 16];
 const UNIT: u64 = 10_000;
 const BASE_US: i64 = 1_794_000_000_000_000;
+const DAY_US: i64 = 86_400_000_000;
 const NO_EXPIRY: &str = "infinity";
 const EXPIRY_PAST: &str = "2026-01-01";
 const EXPIRY_NEAR: &str = "2027-02-15";
@@ -659,5 +665,37 @@ fn out_of_order_transfer_and_dust_zeroing_set_needs_review_and_recover_cleanly()
         .err()
         .ok_or("PERILAKU: kasir tidak boleh membaca stock_cost_balances")?;
     assert_eq!(err.as_db_error().map(|e| e.code().code()), Some("42501"));
+
+    let seal_time = BASE_US + QUARANTINE_TTL_MICROS + 10_000_000;
+    let checkpoint_v2 =
+        seal_projection_epoch_checkpoint_v2(&mut proj, &tn.session, &tn.id, seal_time, DAY_US)?
+            .ok_or("checkpoint V2 seharusnya tersegel")?;
+    let checkpoint_v3 = seal_projection_epoch_checkpoint_v3(
+        &mut proj,
+        &tn.session,
+        &tn.id,
+        seal_time + DAY_US,
+        DAY_US,
+    )?
+    .ok_or("checkpoint V3 seharusnya tersegel dari checkpoint V2")?;
+    assert_eq!(checkpoint_v2.base.epoch_seq, 1);
+    assert_eq!(checkpoint_v3.v2.base.epoch_seq, 2);
+    assert!(!checkpoint_v3.stock_balances.is_empty());
+    assert_eq!(checkpoint_v3.stock_cost_balances.len(), 2);
+    assert_eq!(
+        load_latest_epoch_checkpoint_v3(&mut proj, &tn.session, &tn.id)?,
+        Some(checkpoint_v3.clone())
+    );
+
+    let mut tampered = checkpoint_v3;
+    let cost_row = tampered
+        .stock_cost_balances
+        .first_mut()
+        .ok_or("checkpoint V3 seharusnya berisi HPP MAC")?;
+    cost_row.total_cost_minor += 1;
+    assert!(matches!(
+        verify_checkpoint_v3_snapshot(&tampered),
+        Err(atago_projector::error::ProjectorError::CheckpointIntegrityViolation { .. })
+    ));
     Ok(())
 }

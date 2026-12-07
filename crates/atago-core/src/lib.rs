@@ -49,6 +49,7 @@ pub mod ext_step_up;
 pub mod idle_lock;
 pub mod ids;
 pub mod initial_stock;
+pub mod item_bom_upsert;
 pub mod journal_check;
 pub mod journaled_movement;
 pub mod location_upsert;

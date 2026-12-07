@@ -80,7 +80,7 @@ Status E-040 s.d. E-050: **Diratifikasi pemilik 2026-12-07.** Kolom diambil dari
 | E-049 | `location_code` tidak unik per tenant, supaya event dari kasir luring tidak tertahan. Harga atau data tingkat "pusat" (`location_id` kosong di event) disimpan dengan `location_id` 16 byte nol. |
 | E-050 | Cabang pertama dibuat lewat event `location_upsert`, bukan diisi migrasi. Stok lama yang belum punya cabang dipetakan di D2. |
 
-Status E-051 dan E-052: **Diratifikasi pemilik 2026-12-07.** Status E-053: **Disetujui pemilik 2026-12-07, menunggu penegasan cakupan** (kolom konfigurasi saja; saldo dan mutasi stok tetap `NUMERIC(18,4)`; lihat `ADR-0150` butir 10).
+Status E-051 s.d. E-053: **Diratifikasi pemilik 2026-12-07.** Cakupan `E-053` ditegaskan pemilik 2026-12-07: hanya kolom konfigurasi D1 berskala; saldo dan mutasi stok tetap `NUMERIC(18,4)` (`ADR-0150` butir 10).
 
 | ID | Aturan |
 |---|---|

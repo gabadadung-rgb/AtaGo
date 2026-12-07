@@ -44,3 +44,11 @@ kontrak `12B-0 v5` belum memuatnya. Penanda di kode baru boleh dihapus setelah a
 | `SPEC-12B1A-028` | Batas yang diketahui: barang konsinyasi bernilai modal 0 tidak bisa disesuaikan atau diretur karena total jurnalnya Rp0; solusinya belum diputuskan | Keputusan di irisan berikutnya |
 | `SPEC-12B1A-029` | Menyambungkan seluruh tipe 12B-1A ke perakit registri klien, server admisi, dan simulator hanya setelah proyektor/checkpoint siap. | Diratifikasi 2026-12-07; registri dan checkpoint V3 selesai pada D4 (`ADR-0153`, errata E-073); gerbang 13/13, E2E proyektor, dan uji role/RLS lulus |
 | `SPEC-12B1A-030` | Deduplikasi `movement_id` antar-`event_id` berbeda (E-064, `ADR-0151`): proyektor tetap mencatat agar sejalan dengan jurnal uang; pencegahan duplikat di klien/`admit()` | Klien / `admit()` | Terbuka |
+| `SPEC-12B1B-001` | Resep/BOM belum bisa dimatikan atau dikosongkan (kontrak mewajibkan minimal 1 bahan, tidak ada `is_active`). Sementara: nonaktifkan barangnya di katalog. | `12B-3` (atau errata kontrak) |
+| `SPEC-12B1B-002` | Pemotongan stok bahan BOM saat penjualan (`sale`/`sale_authorized`). 12B-1B hanya menyimpan resep. | `12B-3` |
+| `SPEC-12B1B-003` | Resep di dalam resep (BOM bersarang) belum didukung; komponen yang punya resep sendiri dianggap barang biasa. | Keputusan di irisan berikutnya |
+| `SPEC-12B1B-004` | Penandaan nomor seri "terjual" saat penjualan. 12B-1B hanya mencatat masuk, keluar, dan pindah lokasi. | `12B-3` |
+| `SPEC-12B1B-005` | Barang titipan (konsinyasi), barang bernomor seri, dan jasa ditolak sebagai bahan/barang jadi produksi. Dokumen produksi di kontrak tidak punya tempat nomor seri dan tidak ada pencatatan uang barang titipan. | Tinjau ulang bila lapangan butuh |
+| `SPEC-12B1B-006` | Keanehan nomor seri (masuk dua kali, keluar tanpa pernah tercatat, katalog belum sampai) hanya ditandai `needs_review`, tidak menolak. Layar tinjauan untuk pemilik belum ada. | `12B-5` (UI karantina/tinjauan) |
+| `SPEC-12B1B-007` | Angka batas sementara: maks. 64 bahan per resep dan 64 baris bahan per produksi. Belum ada dasar data lapangan. | Tinjau setelah uji lapangan |
+| `SPEC-12B1B-008` | Segel checkpoint baru V4 (membungkus V3, menambah tabel resep dan nomor seri). Format byte final dicatat di errata. | Diratifikasi bersama errata 12B-1B |

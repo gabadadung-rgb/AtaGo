@@ -61,3 +61,21 @@ Status E-037 s.d. E-039: **Disetujui pemilik 2026-12-06.**
 | E-037 | Satu dokumen `stock_transfer` tidak boleh memuat dua baris dengan kombinasi (`item_id`, `batch_code`) yang sama (termasuk jika keduanya ber-`batch_code` kosong `""`). |
 | E-038 | `batch_code` pada `stock_transfer` boleh kosong `""` (untuk barang non-batch/FEFO otomatis), dan bila diisi mengikuti batas `E-023` (maks. 32 byte tanpa karakter kontrol) serta aturan nomor seri `E-024`. |
 | E-039 | `stock_transfer` wajib menyertakan `body.ext.step_up` dengan `reason_code = "STOCK_TRANSFER"`. |
+
+## Irisan D1 — data master di database (migrasi 0030)
+
+Status E-040 s.d. E-050: **Disetujui pemilik 2026-12-07, menunggu ratifikasi.** Kolom diambil dari kontrak 12B-0 v5 §10.3; satu-satunya tambahan adalah penanda "yang terbaru menang" (E-046) dan `duplicate_barcode_warning` (E-048). Semua tabel berawalan `atago.`.
+
+| ID | Aturan |
+|---|---|
+| E-040 | `locations`: kunci (`tenant_id`, `location_id`); kolom `location_code`, `location_name`, `location_type` (`STORE`/`WAREHOUSE`), `is_active`, `default_tax_mode`, `default_tax_bps`. |
+| E-041 | `catalog_uoms` (kepala): kunci (`tenant_id`, `item_id`, `location_id`); kolom `base_uom_code`, `parent_product_id`, `variant_attributes`, `allow_open_price`, `min_unit_price_minor`, `track_inventory`, `is_consignment`, `require_serial`, `tax_mode`, `tax_bps`, serta kebijakan wadah (`is_returnable`, `deposit_minor`, `sale_price_minor`). |
+| E-042 | `catalog_uom_options` (anak E-041): kunci (kepala, `uom_code`); kolom `barcode`, `base_units_per_unit_scaled`, `is_fractional`, `min_step_scaled`, `unit_price_minor`, `auto_unpack`, `duplicate_barcode_warning`. |
+| E-043 | `catalog_uom_price_tiers` (anak E-042): kunci (satuan, `customer_tier_code`, `min_qty_scaled`); kolom `unit_price_minor`. |
+| E-044 | `price_books` dan `price_book_entries`: kunci `price_book_id`; kolom `price_book_code`, `location_id`, `customer_id` (boleh kosong), `is_active`; rincian per (`item_id`, `uom_code`) dengan `unit_price_minor`. |
+| E-045 | `promos` dan `promo_targets`: kunci `promo_id`; kolom `promo_code`, `location_id`, `start_at_utc`, `end_at_utc`, `discount_type`, `discount_value`, `stackable`, `is_active`; target per (`item_id`, `uom_code`) dengan `min_qty_scaled`. |
+| E-046 | Data master memakai "yang terbaru menang" untuk satu record utuh. Pembandingnya (`occurred_at_us`, `actor_id`, `event_id`) dibaca urut, dengan `actor_id` dan `event_id` dibandingkan sebagai 16 byte mentah. Event yang lebih lama diabaikan. Event yang menang mengganti kepala dan seluruh anaknya dalam satu transaksi. Pembanding ini ditulis baru di modul terpisah; `is_newer_lww` yang lama (katalog dan harga modal) tidak diubah. |
+| E-047 | Semua tabel D1: `ENABLE` dan `FORCE ROW LEVEL SECURITY` dengan aturan `tenant_isolation`. Hanya `atago_projector` yang menulis. Hak `DELETE` diberikan hanya pada tabel anak (E-042, E-043, rincian E-044, target E-045); buku besar dan `projected_events` tetap tanpa `DELETE`. Kasir hanya membaca lewat tampilan yang tidak memuat kolom modal (tabel D1 memang tidak punya kolom modal). `scripts/test_db_roles.sh` diperluas untuk menegaskan kedua sisi ini, tidak dilonggarkan. |
+| E-048 | Barcode yang sama pada dua barang berbeda **lolos**; baris satuan yang terdampak diberi `duplicate_barcode_warning = true` dan dihitung ulang dalam transaksi proyeksi yang sama. Barcode kosong tidak pernah diberi peringatan. Ini menggantikan usulan indeks unik per tenant pada `SPEC-12B1A-012`. |
+| E-049 | `location_code` tidak unik per tenant, supaya event dari kasir luring tidak tertahan. Harga atau data tingkat "pusat" (`location_id` kosong di event) disimpan dengan `location_id` 16 byte nol. |
+| E-050 | Cabang pertama dibuat lewat event `location_upsert`, bukan diisi migrasi. Stok lama yang belum punya cabang dipetakan di D2. |

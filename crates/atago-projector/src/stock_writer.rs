@@ -1,7 +1,7 @@
-//! Per-location stock-balance projection writer (Fase 12B-1A slice D2).
-//!
-//! Writes `atago.stock_balances` for the seven slice A/B/C stock movement types inside the
-//! caller's batch transaction. Costing (HPP MAC) and automatic FEFO selection stay in slice D3.
+//! Per-location stock-balance, HPP MAC costing, freight allocation, and FEFO projection writer
+//! (Fase 12B-1A slices D2 & D3; `SPEC-12B1A-026`, `E-061`, `E-065`..`E-072`).
+
+use std::str::FromStr;
 
 use atago_core::consignment_stock_in::{
     parse_consignment_stock_in_payload, EVENT_TYPE_CONSIGNMENT_STOCK_IN,
@@ -13,12 +13,16 @@ use atago_core::purchase_return::{parse_purchase_return, EVENT_TYPE_PURCHASE_RET
 use atago_core::stock_adjustment::{parse_stock_adjustment, EVENT_TYPE_STOCK_ADJUSTMENT};
 use atago_core::stock_in::{parse_stock_in, EVENT_TYPE_STOCK_IN};
 use atago_core::stock_in_bonus::{parse_stock_in_bonus_payload, EVENT_TYPE_STOCK_IN_BONUS};
-use atago_core::stock_movement_common::{MovementDirection, StockMovementSpec};
+use atago_core::stock_movement_common::{MovementDirection, StockLineSpec, StockMovementSpec};
 use atago_core::stock_transfer::{
     parse_stock_transfer, StockTransferSpec, EVENT_TYPE_STOCK_TRANSFER,
 };
 use postgres::Transaction;
 
+use crate::cost_mac::{
+    allocate_freight_minor, apply_mac_inbound, apply_mac_outbound, compute_transfer_cost_minor,
+    plan_fefo_deductions, MacCostState, StockBatchSlot,
+};
 use crate::error::{map_pg_error, ProjectorError};
 
 const NO_EXPIRY_DATE: &str = "infinity";
@@ -32,12 +36,41 @@ const SQL_UPSERT_BALANCE: &str = "INSERT INTO atago.stock_balances ( \
      qty = atago.stock_balances.qty + EXCLUDED.qty, \
      needs_review = atago.stock_balances.needs_review OR EXCLUDED.needs_review";
 
-const SQL_LOOKUP_EXPIRY: &str = "SELECT DISTINCT expiry_date::text \
+const SQL_LOOKUP_EXPIRY: &str = "SELECT expiry_date::text \
  FROM atago.stock_balances \
  WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
    AND location_id = encode($2::bytea, 'hex')::uuid \
    AND item_id = encode($3::bytea, 'hex')::uuid \
-   AND batch_code = $4";
+   AND batch_code = $4 \
+ FOR UPDATE";
+
+const SQL_LOCK_FEFO_SLOTS: &str = "SELECT batch_code, expiry_date::text, qty::text \
+ FROM atago.stock_balances \
+ WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+   AND location_id = encode($2::bytea, 'hex')::uuid \
+   AND item_id = encode($3::bytea, 'hex')::uuid \
+   AND qty > 0 \
+ FOR UPDATE";
+
+const SQL_LOCK_MAC_STATE: &str =
+    "SELECT owned_qty::text, total_cost_minor, avg_unit_cost_minor, needs_review \
+ FROM atago.stock_cost_balances \
+ WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+   AND location_id = encode($2::bytea, 'hex')::uuid \
+   AND item_id = encode($3::bytea, 'hex')::uuid \
+ FOR UPDATE";
+
+const SQL_UPSERT_MAC_STATE: &str = "INSERT INTO atago.stock_cost_balances ( \
+     tenant_id, location_id, item_id, owned_qty, total_cost_minor, avg_unit_cost_minor, needs_review, updated_at \
+ ) VALUES ( \
+     encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, \
+     encode($3::bytea, 'hex')::uuid, $4::text::numeric(18,4), $5, $6, $7, now() \
+ ) ON CONFLICT (tenant_id, location_id, item_id) DO UPDATE SET \
+     owned_qty = EXCLUDED.owned_qty, \
+     total_cost_minor = EXCLUDED.total_cost_minor, \
+     avg_unit_cost_minor = EXCLUDED.avg_unit_cost_minor, \
+     needs_review = EXCLUDED.needs_review, \
+     updated_at = now()";
 
 const SQL_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
      tenant_id, event_id, event_type, status, reversed_by_event_id \
@@ -54,7 +87,16 @@ struct BalanceDelta {
     needs_review: bool,
 }
 
-/// Returns `true` for the seven stock-movement types handled by slice D2.
+#[derive(Clone, Copy)]
+enum CostPolicy {
+    InboundDirect,
+    InboundWithFreight,
+    BonusZeroCost,
+    ConsignmentExcluded,
+    OutboundLedgerMatch,
+}
+
+/// Returns `true` for the seven stock-movement types handled by slices D2 & D3.
 pub fn is_stock_event_type(event_type: &str) -> bool {
     matches!(
         event_type,
@@ -92,50 +134,137 @@ fn format_qty_scaled(delta_scaled: i128) -> String {
     format!("{sign}{whole}.{frac:04}")
 }
 
-fn movement_deltas(spec: &StockMovementSpec) -> Vec<BalanceDelta> {
-    let location_id = *spec.location_id.as_bytes();
-    spec.lines
-        .iter()
-        .map(|line| {
-            let qty = i128::from(line.base_qty_scaled);
-            let delta_scaled = match spec.direction {
-                MovementDirection::In => qty,
-                MovementDirection::Out => -qty,
-            };
-            let expiry_date = if line.expiry_date_utc.is_empty() {
-                NO_EXPIRY_DATE.to_owned()
-            } else {
-                line.expiry_date_utc.clone()
-            };
-            BalanceDelta {
-                location_id,
-                item_id: line.item_id,
-                batch_code: line.batch_code.clone(),
-                expiry_date,
-                delta_scaled,
-                needs_review: false,
-            }
-        })
-        .collect()
+fn parse_numeric_18_4_scaled(raw: &str) -> Result<i128, ProjectorError> {
+    let trimmed = raw.trim();
+    let (neg, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let (whole_str, frac_str) = match unsigned.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (unsigned, ""),
+    };
+    if frac_str.len() > 4 {
+        return Err(ProjectorError::InvalidDatabaseValue);
+    }
+    let whole = i128::from_str(whole_str).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let mut padded = String::with_capacity(4);
+    padded.push_str(frac_str);
+    while padded.len() < 4 {
+        padded.push('0');
+    }
+    let frac = i128::from_str(&padded).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let mag = whole
+        .checked_mul(i128::from(INVENTORY_QTY_SCALE))
+        .and_then(|v| v.checked_add(frac))
+        .ok_or(ProjectorError::NumericOverflow)?;
+    Ok(if neg { -mag } else { mag })
 }
 
-fn resolve_transfer_expiry(
+fn load_mac_state(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
-    from_location: &[u8; UUID_LEN],
+    location_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+) -> Result<MacCostState, ProjectorError> {
+    let loc_b: &[u8] = location_id;
+    let item_b: &[u8] = item_id;
+    let Some(row) = tx
+        .query_opt(SQL_LOCK_MAC_STATE, &[&tenant, &loc_b, &item_b])
+        .map_err(|e| map_pg_error(&e))?
+    else {
+        return Ok(MacCostState::default());
+    };
+    let qty_raw: String = row
+        .try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    Ok(MacCostState {
+        owned_qty_scaled: parse_numeric_18_4_scaled(&qty_raw)?,
+        total_cost_minor: row
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+        avg_unit_cost_minor: row
+            .try_get(2)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+        needs_review: row
+            .try_get(3)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+    })
+}
+
+fn save_mac_state(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    location_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+    state: MacCostState,
+) -> Result<(), ProjectorError> {
+    let loc_b: &[u8] = location_id;
+    let item_b: &[u8] = item_id;
+    let qty_text = format_qty_scaled(state.owned_qty_scaled);
+    tx.execute(
+        SQL_UPSERT_MAC_STATE,
+        &[
+            &tenant,
+            &loc_b,
+            &item_b,
+            &qty_text,
+            &state.total_cost_minor,
+            &state.avg_unit_cost_minor,
+            &state.needs_review,
+        ],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+    Ok(())
+}
+
+fn load_fefo_slots(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    location_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+) -> Result<Vec<StockBatchSlot>, ProjectorError> {
+    let loc_b: &[u8] = location_id;
+    let item_b: &[u8] = item_id;
+    let rows = tx
+        .query(SQL_LOCK_FEFO_SLOTS, &[&tenant, &loc_b, &item_b])
+        .map_err(|e| map_pg_error(&e))?;
+    let mut slots = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let batch_code: String = row
+            .try_get(0)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let expiry_date: String = row
+            .try_get(1)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        let qty_raw: String = row
+            .try_get(2)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+        slots.push(StockBatchSlot {
+            batch_code,
+            expiry_date,
+            qty_scaled: parse_numeric_18_4_scaled(&qty_raw)?,
+        });
+    }
+    Ok(slots)
+}
+
+fn resolve_explicit_batch_expiry(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    location_id: &[u8; UUID_LEN],
     item_id: &[u8; UUID_LEN],
     batch_code: &str,
+    default_if_missing: bool,
 ) -> Result<(String, bool), ProjectorError> {
-    let from_bytes: &[u8] = from_location;
-    let item_bytes: &[u8] = item_id;
+    let loc_b: &[u8] = location_id;
+    let item_b: &[u8] = item_id;
     let rows = tx
-        .query(
-            SQL_LOOKUP_EXPIRY,
-            &[&tenant, &from_bytes, &item_bytes, &batch_code],
-        )
+        .query(SQL_LOOKUP_EXPIRY, &[&tenant, &loc_b, &item_b, &batch_code])
         .map_err(|e| map_pg_error(&e))?;
     match rows.as_slice() {
-        [] => Ok((NO_EXPIRY_DATE.to_owned(), true)),
+        [] if default_if_missing => Ok((NO_EXPIRY_DATE.to_owned(), true)),
+        [] => Err(ProjectorError::MalformedEventPayload),
         [row] => {
             let expiry: String = row
                 .try_get(0)
@@ -144,38 +273,6 @@ fn resolve_transfer_expiry(
         }
         _ => Err(ProjectorError::MalformedEventPayload),
     }
-}
-
-fn transfer_deltas(
-    tx: &mut Transaction<'_>,
-    tenant: &[u8],
-    spec: &StockTransferSpec,
-) -> Result<Vec<BalanceDelta>, ProjectorError> {
-    let from_id = *spec.from_location_id.as_bytes();
-    let to_id = *spec.to_location_id.as_bytes();
-    let mut deltas = Vec::with_capacity(spec.lines.len().saturating_mul(2));
-    for line in &spec.lines {
-        let (expiry_date, needs_review) =
-            resolve_transfer_expiry(tx, tenant, &from_id, &line.item_id, &line.batch_code)?;
-        let qty = i128::from(line.base_qty_scaled);
-        deltas.push(BalanceDelta {
-            location_id: from_id,
-            item_id: line.item_id,
-            batch_code: line.batch_code.clone(),
-            expiry_date: expiry_date.clone(),
-            delta_scaled: -qty,
-            needs_review: false,
-        });
-        deltas.push(BalanceDelta {
-            location_id: to_id,
-            item_id: line.item_id,
-            batch_code: line.batch_code.clone(),
-            expiry_date,
-            delta_scaled: qty,
-            needs_review,
-        });
-    }
-    Ok(deltas)
 }
 
 fn apply_delta(
@@ -202,40 +299,219 @@ fn apply_delta(
     Ok(())
 }
 
-fn decode_deltas(
+fn build_outbound_line_deltas(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
-    event_type: &str,
-    payload: &[u8],
+    location_id: [u8; UUID_LEN],
+    line: &StockLineSpec,
 ) -> Result<Vec<BalanceDelta>, ProjectorError> {
-    match event_type {
-        EVENT_TYPE_INITIAL_STOCK => Ok(movement_deltas(
-            &parse_initial_stock(payload).map_err(malformed)?.movement,
-        )),
-        EVENT_TYPE_STOCK_IN => Ok(movement_deltas(
-            &parse_stock_in(payload).map_err(malformed)?.movement,
-        )),
-        EVENT_TYPE_STOCK_ADJUSTMENT => Ok(movement_deltas(
-            &parse_stock_adjustment(payload).map_err(malformed)?.movement,
-        )),
-        EVENT_TYPE_PURCHASE_RETURN => Ok(movement_deltas(
-            &parse_purchase_return(payload).map_err(malformed)?.movement,
-        )),
-        EVENT_TYPE_STOCK_IN_BONUS => Ok(movement_deltas(
-            &parse_stock_in_bonus_payload(payload).map_err(malformed)?,
-        )),
-        EVENT_TYPE_CONSIGNMENT_STOCK_IN => Ok(movement_deltas(
-            &parse_consignment_stock_in_payload(payload).map_err(malformed)?,
-        )),
-        EVENT_TYPE_STOCK_TRANSFER => {
-            let spec = parse_stock_transfer(payload).map_err(malformed)?;
-            transfer_deltas(tx, tenant, &spec)
-        }
-        _ => Err(ProjectorError::MalformedEventPayload),
+    if line.batch_code.is_empty() {
+        let slots = load_fefo_slots(tx, tenant, &location_id, &line.item_id)?;
+        let slices = plan_fefo_deductions(&slots, line.base_qty_scaled, false)?;
+        return Ok(slices
+            .into_iter()
+            .map(|s| BalanceDelta {
+                location_id,
+                item_id: line.item_id,
+                batch_code: s.batch_code,
+                expiry_date: s.expiry_date,
+                delta_scaled: -s.deducted_qty_scaled,
+                needs_review: s.needs_review,
+            })
+            .collect());
     }
+    let expiry_date = if !line.expiry_date_utc.is_empty() {
+        line.expiry_date_utc.clone()
+    } else {
+        let (exp, _) = resolve_explicit_batch_expiry(
+            tx,
+            tenant,
+            &location_id,
+            &line.item_id,
+            &line.batch_code,
+            true,
+        )?;
+        exp
+    };
+    Ok(vec![BalanceDelta {
+        location_id,
+        item_id: line.item_id,
+        batch_code: line.batch_code.clone(),
+        expiry_date,
+        delta_scaled: -i128::from(line.base_qty_scaled),
+        needs_review: false,
+    }])
 }
 
-/// Projects one slice D2 stock-movement event into `atago.stock_balances` and `projected_events`.
+fn apply_movement_balances(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    spec: &StockMovementSpec,
+) -> Result<(), ProjectorError> {
+    let location_id = *spec.location_id.as_bytes();
+    for line in &spec.lines {
+        let deltas = match spec.direction {
+            MovementDirection::In => {
+                let expiry_date = if line.expiry_date_utc.is_empty() {
+                    NO_EXPIRY_DATE.to_owned()
+                } else {
+                    line.expiry_date_utc.clone()
+                };
+                vec![BalanceDelta {
+                    location_id,
+                    item_id: line.item_id,
+                    batch_code: line.batch_code.clone(),
+                    expiry_date,
+                    delta_scaled: i128::from(line.base_qty_scaled),
+                    needs_review: false,
+                }]
+            }
+            MovementDirection::Out => build_outbound_line_deltas(tx, tenant, location_id, line)?,
+        };
+        for delta in &deltas {
+            apply_delta(tx, tenant, delta)?;
+        }
+    }
+    Ok(())
+}
+
+fn line_cost_i64(raw: u64) -> Result<i64, ProjectorError> {
+    i64::try_from(raw).map_err(|_| ProjectorError::NumericOverflow)
+}
+
+fn apply_movement_mac_costs(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    spec: &StockMovementSpec,
+    policy: CostPolicy,
+) -> Result<(), ProjectorError> {
+    if matches!(policy, CostPolicy::ConsignmentExcluded) {
+        return Ok(());
+    }
+    let freight_allocs = if matches!(policy, CostPolicy::InboundWithFreight) {
+        let line_costs: Vec<u64> = spec.lines.iter().map(|l| l.line_cost_minor).collect();
+        allocate_freight_minor(spec.freight_minor, &line_costs)?
+    } else {
+        vec![0; spec.lines.len()]
+    };
+
+    let loc = *spec.location_id.as_bytes();
+    for (line, &freight_share) in spec.lines.iter().zip(freight_allocs.iter()) {
+        let current = load_mac_state(tx, tenant, &loc, &line.item_id)?;
+        let next = match policy {
+            CostPolicy::InboundDirect | CostPolicy::InboundWithFreight => {
+                let added_cost = line_cost_i64(line.line_cost_minor)?
+                    .checked_add(freight_share)
+                    .ok_or(ProjectorError::NumericOverflow)?;
+                apply_mac_inbound(current, line.base_qty_scaled, added_cost)?
+            }
+            CostPolicy::BonusZeroCost => apply_mac_inbound(current, line.base_qty_scaled, 0)?,
+            CostPolicy::OutboundLedgerMatch => {
+                let out_cost = line_cost_i64(line.line_cost_minor)?;
+                apply_mac_outbound(current, line.base_qty_scaled, out_cost, true)?
+            }
+            CostPolicy::ConsignmentExcluded => current,
+        };
+        save_mac_state(tx, tenant, &loc, &line.item_id, next)?;
+    }
+    Ok(())
+}
+
+fn project_standard_movement(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    spec: &StockMovementSpec,
+    policy: CostPolicy,
+) -> Result<(), ProjectorError> {
+    apply_movement_balances(tx, tenant, spec)?;
+    apply_movement_mac_costs(tx, tenant, spec, policy)
+}
+
+fn project_transfer_line(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    from_id: &[u8; UUID_LEN],
+    to_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+    batch_code: &str,
+    base_qty_scaled: u64,
+) -> Result<(), ProjectorError> {
+    let slices = if batch_code.is_empty() {
+        let slots = load_fefo_slots(tx, tenant, from_id, item_id)?;
+        plan_fefo_deductions(&slots, base_qty_scaled, true)?
+    } else {
+        let (expiry_date, needs_review) =
+            resolve_explicit_batch_expiry(tx, tenant, from_id, item_id, batch_code, true)?;
+        vec![crate::cost_mac::FefoSlice {
+            batch_code: batch_code.to_owned(),
+            expiry_date,
+            deducted_qty_scaled: i128::from(base_qty_scaled),
+            needs_review,
+        }]
+    };
+
+    for slice in &slices {
+        apply_delta(
+            tx,
+            tenant,
+            &BalanceDelta {
+                location_id: *from_id,
+                item_id: *item_id,
+                batch_code: slice.batch_code.clone(),
+                expiry_date: slice.expiry_date.clone(),
+                delta_scaled: -slice.deducted_qty_scaled,
+                needs_review: false,
+            },
+        )?;
+        apply_delta(
+            tx,
+            tenant,
+            &BalanceDelta {
+                location_id: *to_id,
+                item_id: *item_id,
+                batch_code: slice.batch_code.clone(),
+                expiry_date: slice.expiry_date.clone(),
+                delta_scaled: slice.deducted_qty_scaled,
+                needs_review: slice.needs_review,
+            },
+        )?;
+    }
+
+    let src_mac = load_mac_state(tx, tenant, from_id, item_id)?;
+    let (transfer_cost, transfer_review) = compute_transfer_cost_minor(src_mac, base_qty_scaled)?;
+    let mut next_src = apply_mac_outbound(src_mac, base_qty_scaled, transfer_cost, false)?;
+    next_src.needs_review = next_src.needs_review || transfer_review;
+    save_mac_state(tx, tenant, from_id, item_id, next_src)?;
+
+    let dst_mac = load_mac_state(tx, tenant, to_id, item_id)?;
+    let mut next_dst = apply_mac_inbound(dst_mac, base_qty_scaled, transfer_cost)?;
+    next_dst.needs_review = next_dst.needs_review || transfer_review;
+    save_mac_state(tx, tenant, to_id, item_id, next_dst)
+}
+
+fn project_transfer(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    spec: &StockTransferSpec,
+) -> Result<(), ProjectorError> {
+    let from_id = *spec.from_location_id.as_bytes();
+    let to_id = *spec.to_location_id.as_bytes();
+    for line in &spec.lines {
+        project_transfer_line(
+            tx,
+            tenant,
+            &from_id,
+            &to_id,
+            &line.item_id,
+            &line.batch_code,
+            line.base_qty_scaled,
+        )?;
+    }
+    Ok(())
+}
+
+/// Projects one slice D2/D3 stock-movement event into `atago.stock_balances`,
+/// `atago.stock_cost_balances`, and `atago.projected_events`.
 pub fn project_stock_event(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
@@ -243,10 +519,42 @@ pub fn project_stock_event(
     event_id: &EventId,
     payload: &[u8],
 ) -> Result<(), ProjectorError> {
-    let deltas = decode_deltas(tx, tenant, event_type, payload)?;
-    for delta in &deltas {
-        apply_delta(tx, tenant, delta)?;
+    match event_type {
+        EVENT_TYPE_INITIAL_STOCK => {
+            let doc = parse_initial_stock(payload).map_err(malformed)?;
+            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::InboundDirect)?;
+        }
+        EVENT_TYPE_STOCK_IN => {
+            let doc = parse_stock_in(payload).map_err(malformed)?;
+            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::InboundWithFreight)?;
+        }
+        EVENT_TYPE_STOCK_ADJUSTMENT => {
+            let doc = parse_stock_adjustment(payload).map_err(malformed)?;
+            let policy = match doc.movement.direction {
+                MovementDirection::In => CostPolicy::InboundDirect,
+                MovementDirection::Out => CostPolicy::OutboundLedgerMatch,
+            };
+            project_standard_movement(tx, tenant, &doc.movement, policy)?;
+        }
+        EVENT_TYPE_PURCHASE_RETURN => {
+            let doc = parse_purchase_return(payload).map_err(malformed)?;
+            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::OutboundLedgerMatch)?;
+        }
+        EVENT_TYPE_STOCK_IN_BONUS => {
+            let spec = parse_stock_in_bonus_payload(payload).map_err(malformed)?;
+            project_standard_movement(tx, tenant, &spec, CostPolicy::BonusZeroCost)?;
+        }
+        EVENT_TYPE_CONSIGNMENT_STOCK_IN => {
+            let spec = parse_consignment_stock_in_payload(payload).map_err(malformed)?;
+            project_standard_movement(tx, tenant, &spec, CostPolicy::ConsignmentExcluded)?;
+        }
+        EVENT_TYPE_STOCK_TRANSFER => {
+            let spec = parse_stock_transfer(payload).map_err(malformed)?;
+            project_transfer(tx, tenant, &spec)?;
+        }
+        _ => return Err(ProjectorError::MalformedEventPayload),
     }
+
     let event_bytes: &[u8] = event_id.as_bytes();
     tx.execute(SQL_PROJECTED, &[&tenant, &event_bytes, &event_type])
         .map_err(|e| map_pg_error(&e))?;
@@ -255,14 +563,13 @@ pub fn project_stock_event(
 
 #[cfg(test)]
 mod tests {
-    use super::format_qty_scaled;
+    use super::{format_qty_scaled, parse_numeric_18_4_scaled};
 
     #[test]
-    fn formats_positive_negative_and_fractional_scaled_quantities() {
-        assert_eq!(format_qty_scaled(0), "0.0000");
-        assert_eq!(format_qty_scaled(50_000), "5.0000");
-        assert_eq!(format_qty_scaled(-30_000), "-3.0000");
-        assert_eq!(format_qty_scaled(12_500), "1.2500");
-        assert_eq!(format_qty_scaled(-1), "-0.0001");
+    fn formats_and_parses_scaled_quantities_roundtrip() {
+        for sample in [0_i128, 50_000, -30_000, 12_500, -1, 999_999_999_999_999_999] {
+            let formatted = format_qty_scaled(sample);
+            assert_eq!(parse_numeric_18_4_scaled(&formatted), Ok(sample));
+        }
     }
 }

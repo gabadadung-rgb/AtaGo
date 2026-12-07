@@ -115,3 +115,18 @@ Status E-056 s.d. E-064: **Disetujui pemilik 2026-12-07** (`ADR-0151`).
 | E-062 | Event stok tidak boleh dibalik lewat jurnal umum (ditolak dengan `InvalidReversalTarget`, induk tetap `ACTIVE`); koreksi memakai `stock_adjustment` atau `purchase_return` baru. |
 | E-063 | Jumlah stok di luar batas `NUMERIC(18,4)` ditolak basis data (`22003` -> `NumericOverflow`) dan membatalkan transaksi batch. |
 | E-064 | Dokumen dengan `movement_id` sama tetapi `event_id` berbeda tetap dicatat oleh proyektor agar buku stok dan buku uang sejalan; pencegahan duplikat dokumen berada di lapisan klien dan `admit()`. |
+
+## Irisan D3 — HPP MAC per cabang, alokasi ongkir, & pemotongan FEFO (migrasi 0032)
+
+Status E-065 s.d. E-072: **Disetujui pemilik 2026-12-07** (`ADR-0152`).
+
+| ID | Aturan |
+|---|---|
+| E-065 | `atago.stock_cost_balances` (migrasi `0032`): kunci utama (`tenant_id`, `location_id`, `item_id`); menyimpan `owned_qty NUMERIC(18,4)`, `total_cost_minor BIGINT >= 0`, `avg_unit_cost_minor BIGINT >= 0`, dan `needs_review`. |
+| E-066 | Seluruh perhitungan HPP MAC dan pembagian ongkir memakai aritmetika bilangan bulat `u128`/`i128` (`checked_*`). Pada `stock_in`, `freight_minor` dialokasikan proporsional terhadap `line_cost_minor`, dan sisa pembulatan diberikan ke baris dengan `line_cost_minor` terbesar (pemecah seri: indeks baris paling awal). |
+| E-067 | `stock_in_bonus` menambah `owned_qty` dengan modal `0` (mengencerkan `avg_unit_cost_minor`). `consignment_stock_in` tidak dicatat di `stock_cost_balances` karena barang titip jual bukan milik toko. |
+| E-068 | Saat `owned_qty` kembali menjadi `0`, `total_cost_minor` dinolkan menjadi `0` agar tidak menyisakan receh pembulatan (*ghost dust*), sedangkan `avg_unit_cost_minor` tetap menyimpan rata-rata terakhir. |
+| E-069 | Jika pengeluaran mendahului stok masuk (`owned_qty < 0`), `total_cost_minor` tertahan di `0` dengan `needs_review = true`, dan penerimaan berikutnya memulihkan saldo minus tanpa menggelembungkan `avg_unit_cost_minor`. |
+| E-070 | `stock_transfer` memindahkan nilai modal berdasarkan `avg_unit_cost_minor` cabang asal ke cabang tujuan; jika asal belum memiliki stok milik sendiri, cabang tujuan ditandai `needs_review = true`. |
+| E-071 | Pengeluaran dengan `batch_code = ''` (`stock_transfer`, `stock_adjustment` `OUT`, `purchase_return`) memotong baris `stock_balances` secara otomatis menurut urutan FEFO: `expiry_date ASC` (termasuk tanggal yang sudah kedaluwarsa lebih dulu, `'infinity'` terakhir) lalu `batch_code ASC`. |
+| E-072 | `atago.stock_cost_balances` dilindungi `FORCE ROW LEVEL SECURITY` (`tenant_isolation`). `atago_cashier_reader` tidak memiliki hak akses (`42501`, *Zero-HPP Isolation*); `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_projector` hanya `SELECT, INSERT, UPDATE`. |

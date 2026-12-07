@@ -16,6 +16,7 @@
 pub mod barcode_warning;
 pub mod checkpoint;
 pub mod cli;
+pub mod cost_mac;
 pub mod error;
 pub mod lww_projector;
 pub mod master_lww;

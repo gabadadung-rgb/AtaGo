@@ -1265,4 +1265,45 @@ run_expect_fail "kunci saldo kembar ditolak" "23505" "stock_balances_pkey" \
   "INSERT INTO atago.stock_balances (tenant_id, location_id, item_id, batch_code, expiry_date, qty) VALUES ('${D1_T1}', '${D2_LOC1}', '${D2_ITEM}', 'B1', '2027-01-31', 1);"
 # --- akhir blok D2 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, dan stock_balances 0031 lulus)"
+# --- Fase 12B-1A slice D3 (migrasi 0032, HPP MAC per cabang & isolasi Zero-HPP) ---
+D3_LOC1='019a1101-0000-7000-8000-000000000601'
+D3_LOC2='019a1101-0000-7000-8000-000000000602'
+D3_ITEM='019a1101-0000-7000-8000-000000000501'
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.stock_cost_balances (tenant_id, location_id, item_id, owned_qty, total_cost_minor, avg_unit_cost_minor) VALUES
+  ('${D1_T1}', '${D3_LOC1}', '${D3_ITEM}', 10.0000, 125000, 12500),
+  ('${D1_T2}', '${D3_LOC2}', '${D3_ITEM}', 5.0000, 99000, 19800);
+SQL
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector stock_cost_balances "$p" true; done
+d1_expect_priv atago_projector stock_cost_balances DELETE false
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" stock_cost_balances SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" stock_cost_balances "$p" false; done
+done
+for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_cashier_reader stock_cost_balances "$p" false; done
+run_expect_fail "sesi kasir membaca stock_cost_balances ditolak" "42501" "permission denied for table stock_cost_balances" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.stock_cost_balances; COMMIT;"
+
+d3_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT string_agg(avg_unit_cost_minor::text, ',') FROM atago.stock_cost_balances;
+COMMIT;
+SQL
+}
+D3_VIEW_T1=$(d3_view 019a1101-0000-7000-8000-000000000104)
+[[ "$D3_VIEW_T1" == *12500* && "$D3_VIEW_T1" != *19800* ]] || { echo "GAGAL: isolasi stock_cost_balances toko 1 salah ($D3_VIEW_T1)" >&2; exit 1; }
+D3_VIEW_T2=$(d3_view 019a1101-0000-7000-8000-000000000201)
+[[ "$D3_VIEW_T2" == *19800* && "$D3_VIEW_T2" != *12500* ]] || { echo "GAGAL: isolasi stock_cost_balances toko 2 salah ($D3_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "total modal negatif ditolak" "23514" "stock_cost_balances_total_cost_minor_check" \
+  "INSERT INTO atago.stock_cost_balances (tenant_id, location_id, item_id, owned_qty, total_cost_minor, avg_unit_cost_minor) VALUES ('${D1_T1}', '${D3_LOC2}', '${D3_ITEM}', 1, -1, 0);"
+run_expect_fail "avg HPP negatif ditolak" "23514" "stock_cost_balances_avg_unit_cost_minor_check" \
+  "INSERT INTO atago.stock_cost_balances (tenant_id, location_id, item_id, owned_qty, total_cost_minor, avg_unit_cost_minor) VALUES ('${D1_T1}', '${D3_LOC2}', '${D3_ITEM}', 1, 0, -1);"
+# --- akhir blok D3 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, dan stock_cost_balances 0032 lulus)"

@@ -53,6 +53,7 @@ pub struct ProjectionBatchReport {
     pub catalog_events_projected: usize,
     pub general_journals_projected: usize,
     pub master_events_projected: usize,
+    pub stock_events_projected: usize,
 }
 
 fn uuid_from_row(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
@@ -1524,6 +1525,7 @@ fn project_general_journal_event(
         || parent_type == EVENT_TYPE_SALE_REVERSAL
         || parent_type == EVENT_TYPE_CATALOG_ITEM_UPSERT
         || parent_type == EVENT_TYPE_CATALOG_PRICE_UPDATE
+        || crate::stock_writer::is_stock_event_type(&parent_type)
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -1766,6 +1768,35 @@ pub fn run_projection_batch(
                     &payload,
                 )?;
                 report.master_events_projected = report.master_events_projected.saturating_add(1);
+            }
+            stock_type if crate::stock_writer::is_stock_event_type(stock_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if crate::stock_writer::expects_journal(stock_type) {
+                    if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
+                    {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    verify_ledger_entries_match(&payload_rows, &entries)?;
+                } else if journal_policy != "FORBIDDEN"
+                    || !payload_rows.is_empty()
+                    || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                crate::stock_writer::project_stock_event(
+                    &mut tx,
+                    tenant_bytes,
+                    stock_type,
+                    &event_id,
+                    &payload,
+                )?;
+                report.stock_events_projected = report.stock_events_projected.saturating_add(1);
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)

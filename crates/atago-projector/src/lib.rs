@@ -21,4 +21,5 @@ pub mod lww_projector;
 pub mod master_lww;
 pub mod master_writer;
 pub mod pncounter;
+pub mod stock_writer;
 pub mod worker;

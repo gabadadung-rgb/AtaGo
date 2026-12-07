@@ -100,5 +100,6 @@ export PGDATABASE="$DB_NAME"
 
 cargo test -p atago-projector --test db_projector -- --ignored --nocapture --test-threads=1
 cargo test -p atago-projector --test db_master_data -- --ignored --nocapture --test-threads=1
+cargo test -p atago-projector --test db_stock_balances -- --ignored --nocapture --test-threads=1
 
 printf '\n=== PROJECTOR DATABASE E2E TEST PASSED ===\n'

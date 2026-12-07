@@ -71,6 +71,7 @@ pub mod signature;
 pub mod signer;
 pub mod step_up_check;
 pub mod stock_adjustment;
+pub mod stock_assembly;
 pub mod stock_cost_check;
 pub mod stock_in;
 pub mod stock_in_bonus;

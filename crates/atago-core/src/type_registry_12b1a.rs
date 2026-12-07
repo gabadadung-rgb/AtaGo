@@ -10,6 +10,7 @@ use crate::price_book_upsert::register_price_book_upsert_type;
 use crate::promo_upsert::register_promo_upsert_type;
 use crate::purchase_return::register_purchase_return_type;
 use crate::stock_adjustment::register_stock_adjustment_type;
+use crate::stock_assembly::register_stock_assembly_type;
 use crate::stock_in::register_stock_in_type;
 use crate::stock_in_bonus::register_stock_in_bonus_type;
 use crate::stock_transfer::register_stock_transfer_type;
@@ -28,7 +29,8 @@ pub fn register_12b1a_types(registry: &mut TypeRegistry) -> Result<(), DomainErr
     register_stock_transfer_type(registry)?;
     register_stock_adjustment_type(registry)?;
     register_purchase_return_type(registry)?;
-    register_item_bom_upsert_type(registry)
+    register_item_bom_upsert_type(registry)?;
+    register_stock_assembly_type(registry)
 }
 
 #[cfg(test)]
@@ -114,6 +116,12 @@ mod tests {
                 TimePolicy::StrictLww,
                 JournalPolicy::Forbidden,
             ),
+            (
+                "stock_assembly",
+                false,
+                TimePolicy::OfflinePos,
+                JournalPolicy::Forbidden,
+            ),
         ];
         for (event_type, step_up, time, journal) in expectations {
             assert_eq!(
@@ -124,7 +132,7 @@ mod tests {
             assert_eq!(registry.time_policy(event_type), time, "{event_type}");
             assert_eq!(registry.journal_policy(event_type), journal, "{event_type}");
         }
-        assert_eq!(expectations.len(), 12);
+        assert_eq!(expectations.len(), 13);
         Ok(())
     }
 }

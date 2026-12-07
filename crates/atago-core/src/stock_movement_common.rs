@@ -31,7 +31,7 @@ pub const MAX_SERIALS_PER_LINE: usize = 1024;
 pub(crate) const MAX_BASE_QTY_SCALED: u64 = MAX_AMOUNT_MINOR;
 
 /// Required length of `expiry_date_utc` when present (`YYYY-MM-DD`).
-const EXPIRY_DATE_LEN: usize = 10;
+pub(crate) const EXPIRY_DATE_LEN: usize = 10;
 const YEAR_DIGITS: usize = 4;
 const PART_DIGITS: usize = 2;
 const MIN_EXPIRY_YEAR: u32 = 1;
@@ -149,7 +149,7 @@ fn is_clean_text(raw: &str, max_bytes: usize) -> bool {
     !raw.trim().is_empty() && raw.len() <= max_bytes && !raw.chars().any(char::is_control)
 }
 
-fn validate_optional_text(raw: &str, max_bytes: usize) -> Result<(), DomainError> {
+pub(crate) fn validate_optional_text(raw: &str, max_bytes: usize) -> Result<(), DomainError> {
     if raw.is_empty() || is_clean_text(raw, max_bytes) {
         Ok(())
     } else {
@@ -191,7 +191,7 @@ fn days_in_month(year: u32, month: u32) -> Option<u32> {
     }
 }
 
-fn validate_expiry_date(raw: &str) -> Result<(), DomainError> {
+pub(crate) fn validate_expiry_date(raw: &str) -> Result<(), DomainError> {
     // Errata E-022.
     if raw.is_empty() {
         return Ok(());

@@ -11,6 +11,9 @@ use atago_core::ids::EventId;
 use atago_core::initial_stock::{parse_initial_stock, EVENT_TYPE_INITIAL_STOCK};
 use atago_core::purchase_return::{parse_purchase_return, EVENT_TYPE_PURCHASE_RETURN};
 use atago_core::stock_adjustment::{parse_stock_adjustment, EVENT_TYPE_STOCK_ADJUSTMENT};
+use atago_core::stock_assembly::{
+    parse_stock_assembly, AssemblyInputLine, StockAssemblySpec, EVENT_TYPE_STOCK_ASSEMBLY,
+};
 use atago_core::stock_in::{parse_stock_in, EVENT_TYPE_STOCK_IN};
 use atago_core::stock_in_bonus::{parse_stock_in_bonus_payload, EVENT_TYPE_STOCK_IN_BONUS};
 use atago_core::stock_movement_common::{MovementDirection, StockLineSpec, StockMovementSpec};
@@ -72,6 +75,17 @@ const SQL_UPSERT_MAC_STATE: &str = "INSERT INTO atago.stock_cost_balances ( \
      needs_review = EXCLUDED.needs_review, \
      updated_at = now()";
 
+const SQL_LOOKUP_ASSEMBLY_CATALOG: &str = "SELECT track_inventory, is_consignment, require_serial \
+ FROM atago.catalog_uoms \
+ WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+   AND item_id = encode($2::bytea, 'hex')::uuid \
+   AND location_id IN ( \
+       encode($3::bytea, 'hex')::uuid, \
+       '00000000-0000-0000-0000-000000000000'::uuid \
+   ) \
+ ORDER BY (location_id = encode($3::bytea, 'hex')::uuid) DESC \
+ LIMIT 1";
+
 const SQL_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
      tenant_id, event_id, event_type, status, reversed_by_event_id \
  ) VALUES ( \
@@ -107,6 +121,7 @@ pub fn is_stock_event_type(event_type: &str) -> bool {
             | EVENT_TYPE_STOCK_IN_BONUS
             | EVENT_TYPE_CONSIGNMENT_STOCK_IN
             | EVENT_TYPE_STOCK_TRANSFER
+            | EVENT_TYPE_STOCK_ASSEMBLY
     )
 }
 
@@ -510,6 +525,151 @@ fn project_transfer(
     Ok(())
 }
 
+fn check_assembly_item_eligible(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    location_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+) -> Result<bool, ProjectorError> {
+    let item_b: &[u8] = item_id;
+    let loc_b: &[u8] = location_id;
+    let Some(row) = tx
+        .query_opt(SQL_LOOKUP_ASSEMBLY_CATALOG, &[&tenant, &item_b, &loc_b])
+        .map_err(|e| map_pg_error(&e))?
+    else {
+        return Ok(true);
+    };
+    let track_inventory: bool = row
+        .try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let is_consignment: bool = row
+        .try_get(1)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    let require_serial: bool = row
+        .try_get(2)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
+    if !track_inventory || is_consignment || require_serial {
+        return Err(ProjectorError::MalformedEventPayload);
+    }
+    Ok(false)
+}
+
+fn deduct_assembly_input_balances(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    loc_id: &[u8; UUID_LEN],
+    line: &AssemblyInputLine,
+    total_out_scaled: u64,
+    catalog_missing: bool,
+) -> Result<bool, ProjectorError> {
+    let slices = if line.batch_code.is_empty() {
+        let slots = load_fefo_slots(tx, tenant, loc_id, &line.item_id)?;
+        plan_fefo_deductions(&slots, total_out_scaled, true)?
+    } else {
+        let (expiry_date, needs_review) = resolve_explicit_batch_expiry(
+            tx,
+            tenant,
+            loc_id,
+            &line.item_id,
+            &line.batch_code,
+            true,
+        )?;
+        vec![crate::cost_mac::FefoSlice {
+            batch_code: line.batch_code.clone(),
+            expiry_date,
+            deducted_qty_scaled: i128::from(total_out_scaled),
+            needs_review,
+        }]
+    };
+    let mut short_review = false;
+    for slice in &slices {
+        short_review = short_review || slice.needs_review;
+        apply_delta(
+            tx,
+            tenant,
+            &BalanceDelta {
+                location_id: *loc_id,
+                item_id: line.item_id,
+                batch_code: slice.batch_code.clone(),
+                expiry_date: slice.expiry_date.clone(),
+                delta_scaled: -slice.deducted_qty_scaled,
+                needs_review: slice.needs_review || catalog_missing,
+            },
+        )?;
+    }
+    Ok(short_review)
+}
+
+fn project_assembly_input(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    loc_id: &[u8; UUID_LEN],
+    line: &AssemblyInputLine,
+) -> Result<(i64, bool), ProjectorError> {
+    let catalog_missing = check_assembly_item_eligible(tx, tenant, loc_id, &line.item_id)?;
+    let total_out_scaled = line
+        .used_base_qty_scaled
+        .checked_add(line.waste_base_qty_scaled)
+        .ok_or(ProjectorError::NumericOverflow)?;
+    let short_review = deduct_assembly_input_balances(
+        tx,
+        tenant,
+        loc_id,
+        line,
+        total_out_scaled,
+        catalog_missing,
+    )?;
+    let src_mac = load_mac_state(tx, tenant, loc_id, &line.item_id)?;
+    let (input_cost, cost_review) = compute_transfer_cost_minor(src_mac, total_out_scaled)?;
+    let mut next_src = apply_mac_outbound(src_mac, total_out_scaled, input_cost, false)?;
+    next_src.needs_review = next_src.needs_review || cost_review || short_review || catalog_missing;
+    save_mac_state(tx, tenant, loc_id, &line.item_id, next_src)?;
+    Ok((input_cost, next_src.needs_review))
+}
+
+fn project_assembly(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    spec: &StockAssemblySpec,
+) -> Result<(), ProjectorError> {
+    let loc_id = *spec.location_id.as_bytes();
+    let mut review_needed =
+        check_assembly_item_eligible(tx, tenant, &loc_id, &spec.output_item_id)?;
+    let mut total_output_cost_minor: i64 = 0;
+    for line in &spec.inputs {
+        let (cost, line_review) = project_assembly_input(tx, tenant, &loc_id, line)?;
+        total_output_cost_minor = total_output_cost_minor
+            .checked_add(cost)
+            .ok_or(ProjectorError::NumericOverflow)?;
+        review_needed = review_needed || line_review;
+    }
+    let output_expiry = if spec.output_expiry_date_utc.is_empty() {
+        NO_EXPIRY_DATE.to_owned()
+    } else {
+        spec.output_expiry_date_utc.clone()
+    };
+    apply_delta(
+        tx,
+        tenant,
+        &BalanceDelta {
+            location_id: loc_id,
+            item_id: spec.output_item_id,
+            batch_code: spec.output_batch_code.clone(),
+            expiry_date: output_expiry,
+            delta_scaled: i128::from(spec.output_base_qty_scaled),
+            needs_review: review_needed,
+        },
+    )?;
+    let dst_mac = load_mac_state(tx, tenant, &loc_id, &spec.output_item_id)?;
+    let mut next_dst = apply_mac_inbound(
+        dst_mac,
+        spec.output_base_qty_scaled,
+        total_output_cost_minor,
+    )?;
+    next_dst.needs_review = next_dst.needs_review || review_needed;
+    save_mac_state(tx, tenant, &loc_id, &spec.output_item_id, next_dst)
+}
+
 /// Projects one slice D2/D3 stock-movement event into `atago.stock_balances`,
 /// `atago.stock_cost_balances`, and `atago.projected_events`.
 pub fn project_stock_event(
@@ -551,6 +711,10 @@ pub fn project_stock_event(
         EVENT_TYPE_STOCK_TRANSFER => {
             let spec = parse_stock_transfer(payload).map_err(malformed)?;
             project_transfer(tx, tenant, &spec)?;
+        }
+        EVENT_TYPE_STOCK_ASSEMBLY => {
+            let spec = parse_stock_assembly(payload).map_err(malformed)?;
+            project_assembly(tx, tenant, &spec)?;
         }
         _ => return Err(ProjectorError::MalformedEventPayload),
     }

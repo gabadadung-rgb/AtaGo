@@ -306,4 +306,49 @@ Status E-090 s.d. E-103: **Diratifikasi pemilik 2026-12-08**.
 | E-100 | Anomali urutan hanya ditandai `needs_review` secara lengket, tanpa menolak event ledger (pola `SPEC-12B1B-006`): `shift_open` kedua untuk `shift_id` yang sama; `cash_payout` pada shift berstatus bukan `OPEN`; `shift_close` pada shift yang sudah `CLOSED`; dan saldo `treasury_account_balances` yang menjadi minus. Bukti: `shift_treasury_writer.rs` (klausa `needs_review` pada `cashier_shifts` dan `treasury_account_balances`); belum ada tes khusus per anomali (`SPEC-12B2-006`). |
 | E-101 | `daily_close` yang membawa baris jurnal masuk karantina `UNEXPECTED_JOURNAL_ROWS` (bukan ditolak sebagai `Unbalanced`), baik jurnalnya seimbang maupun tidak, sesuai SAD v0.4.7 dan `ADR-0120`; kebijakan `Forbidden` ditegakkan oleh worker dan database. Bukti: skenario simulator 25 (`scenarios_12b2.rs`). |
 | E-102 | Tujuh tipe 12B-2 didaftarkan lewat `register_12b2_types` ke registri klien (`peer_verify.rs`), admisi (`tenant_loop.rs`), dan simulator (`world.rs`) dengan kebijakan: `shift_open` (`OfflinePos`, `Required`, tanpa step-up); `shift_close`, `cash_payout`, `treasury_expense`, `treasury_transfer`, `equity_movement` (`OfflinePos`, `Required`, step-up `Required`); `daily_close` (`StrictLww`, `Forbidden`, step-up `Required`). Bukti: `fase12b2_shift_treasury_contracts.rs::registry_registers_all_seven_12b2_types_with_exact_policies`. |
-| E-103 | Migrasi `0037` membuat empat tabel: `cashier_shifts`, `treasury_account_balances`, `treasury_movements`, dan `daily_closes`. Hak akses dan `ROW LEVEL SECURITY` diverifikasi oleh `scripts/test_db_roles.sh` (lulus 2026-12-08). Tabel-tabel ini belum disegel checkpoint epoch (`SPEC-12B2-005`). |
+| E-103 | Migrasi `0037` membuat empat tabel: `cashier_shifts`, `treasury_account_balances`, `treasury_movements`, dan `daily_closes`. Hak akses dan `ROW LEVEL SECURITY` diverifikasi oleh `scripts/test_db_roles.sh` (lulus 2026-12-08). Tabel-tabel ini disegel checkpoint epoch V5 (E-104 s.d. E-109; `SPEC-12B2-005` selesai). |
+
+## Irisan G — checkpoint epoch V5 (12B-2) dan batas `last_server_seq`
+
+Status E-104 s.d. E-109: **Diratifikasi pemilik 2026-12-08** (`ADR-0156`).
+
+| ID | Aturan |
+|---|---|
+| E-104 | Checkpoint V5 membungkus V4: hash V5 mengikat hash V4 yang sudah terverifikasi dan empat tabel proyeksi 12B-2 (`cashier_shifts`, `treasury_account_balances`, `treasury_movements`, `daily_closes`) dengan hash BLAKE3 32 byte. Format byte normatif dijelaskan di bawah. |
+| E-105 | Urutan baris bersifat bytewise: `table_name` UTF-8 lalu `row_key` byte demi byte. Kunci kembar ditolak. Nama tabel di luar empat nama di atas ditolak. Pada sisi segel dan sisi muat urutannya sama. |
+| E-106 | Kolom bernilai `NULL` dihilangkan dari peta CBOR `canonical_row` (nilai `NULL` berbeda dari `0`). Saldo `treasury_account_balances` disimpan sebagai besaran (`balance_abs_minor`) dan penanda (`balance_negative`), bukan bilangan bertanda. `tenant_id` tidak ikut dikodekan. |
+| E-107 | Tanpa fallback dan tanpa turun versi: bila lapisan V4 gagal diverifikasi atau hash V5 tidak cocok, hasilnya galat integritas, bukan pembacaan checkpoint versi lama. Setelah sebuah tenant memiliki header dengan `snapshot_hash_v5`, penyegelan versi yang lebih lama ditolak; penyegelan berikutnya harus V5. |
+| E-108 | Migrasi `0038` menambah kolom `snapshot_hash_v5` (boleh `NULL`) pada `projection_epoch_checkpoints` dengan constraint panjang 32 byte dan `chk_projection_epoch_snapshot_hash_v5_requires_v4`, serta tabel `projection_epoch_checkpoint_v5_rows` (`row_key` 1–256 byte, `canonical_row` 1–65536 byte). Tabel itu dilindungi `ENABLE` dan `FORCE ROW LEVEL SECURITY` (`tenant_isolation`) dan trigger larangan `UPDATE`/`DELETE`. `atago_projector` hanya `SELECT, INSERT`; `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_cashier_reader` dan `atago_api_user` tidak memiliki hak. Diverifikasi oleh `scripts/test_db_roles.sh` (lulus). |
+| E-109 | Batas `last_server_seq` (`SPEC-12B1B-014`): penyegel V3, V4, dan V5 memotret tabel hidup, sehingga `last_server_seq` yang disegel dibatasi oleh yang lebih kecil antara seq ledger tertinggi dan `last_ledger_seq` pada `atago.projection_offsets` milik proyektor (`0` bila tenant belum pernah memproyeksikan). Nilai itu dibaca di transaksi potret yang sama. Bila seq epoch sebelumnya lebih tinggi dari batas ini, tidak ada epoch baru yang disegel sampai proyektor mengejar (keadaan aman dan pulih sendiri). Penyegel V1 dan V2 tidak berubah. |
+
+### Format byte E-104
+
+- Header `snapshot_hash_v5` bernilai `NULL` untuk checkpoint tanpa V5 (V1–V4).
+- Preimage V5 adalah penggabungan byte berikut, tanpa pemisah tambahan:
+
+  ```text
+  UTF8("ATAGO_EPOCH_CHECKPOINT_V5:")
+  || deterministic_cbor({
+       "base_v4": bstr(32),
+       "cashier_shift_count": uint,
+       "daily_close_count": uint,
+       "treasury_balance_count": uint,
+       "treasury_movement_count": uint
+     })
+  || rows
+  ```
+
+  `base_v4` adalah `snapshot_hash_v4` checkpoint yang sama. Hasilnya adalah hash BLAKE3
+  32 byte atas preimage tersebut. Tiap baris dikodekan seperti baris master E-073:
+  `{"key": bstr, "row": bstr(canonical_row), "table": tstr}`.
+- `row_key` dibentuk dari byte natural key berikut:
+  - `cashier_shifts`: `shift_id` (16 byte).
+  - `treasury_account_balances`: `location_id` (16 byte) || `u32_be(length(account_code_utf8))` || `account_code` UTF-8.
+  - `treasury_movements`: `event_id` (16 byte).
+  - `daily_closes`: `location_id` (16 byte) || `business_date_utc` ASCII (tepat 10 byte, `YYYY-MM-DD`).
+- `canonical_row` adalah peta CBOR deterministik tanpa `tenant_id`:
+  - `cashier_shifts`: `location_id`, `needs_review` (0 atau 1), `shift_id`, `status`, `total_payout_minor`, ditambah kolom opsional yang dihilangkan bila `NULL`: `closed_at_us`, `closed_event_id`, `counted_cash_minor`, `expected_cash_minor`, `opened_at_us`, `opened_by_actor_id`, `opened_event_id`, `opening_cash_minor`, `variance_direction`, `variance_minor` (paling banyak 15 kolom).
+  - `treasury_account_balances`: `account_code`, `balance_abs_minor`, `balance_negative` (0 atau 1), `last_event_id`, `location_id`, `needs_review`.
+  - `treasury_movements`: `amount_minor`, `credit_account`, `debit_account`, `event_id`, `event_type`, `expense_category`, `external_ref`, `location_id`, `note`, `occurred_at_us`, `ref_id`. Teks kosong tetap ditulis sebagai string kosong.
+  - `daily_closes`: `business_date_utc`, `closed_shift_ids` (gabungan byte seluruh `shift_id` menurut urutan tabel), `location_id`, `needs_review`, `total_net_sales_minor`, `win_actor_id`, `win_event_id`, `win_occurred_at_us`.
+- Vektor emas: `crates/atago-core/tests/checkpoint_v5_golden.rs`, dihitung ulang secara independen oleh `hitung_vektor_checkpoint_v5.py`.

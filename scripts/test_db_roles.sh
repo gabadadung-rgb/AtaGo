@@ -1514,4 +1514,43 @@ done
 run_expect_fail "sesi kasir membaca treasury_account_balances ditolak" "42501" "permission denied for table treasury_account_balances" \
   "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.treasury_account_balances; COMMIT;"
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037 lulus)" 
+# --- Fase 12B-2 checkpoint V5 (migrasi 0038, V5 checkpoint append-only) ---
+F2_TBL=projection_epoch_checkpoint_v5_rows
+F2_COL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT data_type || '|' || is_nullable FROM information_schema.columns WHERE table_schema = 'atago' AND table_name = 'projection_epoch_checkpoints' AND column_name = 'snapshot_hash_v5';")
+[[ "$F2_COL" == "bytea|YES" ]] || { echo "GAGAL: kolom snapshot_hash_v5 tidak sesuai ($F2_COL)" >&2; exit 1; }
+for con in chk_projection_epoch_snapshot_hash_v5_len chk_projection_epoch_snapshot_hash_v5_requires_v4; do
+  F2_CON=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT count(*) FROM pg_constraint WHERE conrelid = 'atago.projection_epoch_checkpoints'::regclass AND conname = '${con}';")
+  [[ "$F2_CON" == "1" ]] || { echo "GAGAL: constraint ${con} tidak ditemukan" >&2; exit 1; }
+done
+
+F2_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${F2_TBL}';")
+[[ "$F2_RLS" == "true|true" ]] || { echo "GAGAL: ${F2_TBL} tidak ENABLE+FORCE RLS ($F2_RLS)" >&2; exit 1; }
+F2_POLICY=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${F2_TBL}' AND policyname = 'tenant_isolation';")
+[[ "$F2_POLICY" == "1" ]] || { echo "GAGAL: ${F2_TBL} tidak memiliki tenant_isolation" >&2; exit 1; }
+F2_TRIGGER=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${F2_TBL}'::regclass AND tgname = 'trg_${F2_TBL}_immutable' AND NOT tgisinternal;")
+[[ "$F2_TRIGGER" == "1" ]] || { echo "GAGAL: trigger immutable ${F2_TBL} tidak ditemukan" >&2; exit 1; }
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector "$F2_TBL" "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector "$F2_TBL" "$p" false; done
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" "$F2_TBL" SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$F2_TBL" "$p" false; done
+done
+for role in atago_cashier_reader atago_api_user; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "$F2_TBL" "$p" false; done
+done
+
+run_expect_fail "tabel V5 di luar empat nama sah ditolak" "23514" "projection_epoch_checkpoint_v5_rows_table_name_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v5_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'item_boms', '\x01', '\x01');"
+run_expect_fail "row_key V5 kosong ditolak" "23514" "projection_epoch_checkpoint_v5_rows_row_key_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v5_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'cashier_shifts', '\x', '\x01');"
+run_expect_fail "canonical_row V5 kosong ditolak" "23514" "projection_epoch_checkpoint_v5_rows_canonical_row_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v5_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'daily_closes', '\x01', '\x');"
+# --- akhir blok V5 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038 lulus)" 

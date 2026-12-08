@@ -1,5 +1,5 @@
-//! Header row insertion for sealed epoch checkpoints, including the V4 downgrade guard
-//! (`SPEC-12B1B-008`).
+//! Header row insertion for sealed epoch checkpoints, including the downgrade guards of the
+//! V4 and V5 layers (`SPEC-12B1B-008`, `SPEC-12B2-005`).
 
 use atago_core::ids::Hash32;
 use postgres::Transaction;
@@ -12,16 +12,23 @@ const SQL_HAS_V4_HEADER: &str = "SELECT EXISTS ( \
      WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2 \
        AND snapshot_hash_v4 IS NOT NULL)";
 
+const SQL_HAS_V5_HEADER: &str = "SELECT EXISTS ( \
+     SELECT 1 FROM atago.projection_epoch_checkpoints \
+     WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2 \
+       AND snapshot_hash_v5 IS NOT NULL)";
+
 const SQL_INSERT_HEADER: &str = "INSERT INTO atago.projection_epoch_checkpoints ( \
          tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, \
          last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, \
-         snapshot_hash_v4 \
+         snapshot_hash_v4, snapshot_hash_v5 \
      ) VALUES ( \
-         encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
+         encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 \
      )";
 
 const DETAIL_V4_DOWNGRADE: &str =
-    "Checkpoint V4 sudah pernah tersegel; penyegelan berikutnya harus memakai V4";
+    "Checkpoint V4 sudah pernah tersegel; penyegelan berikutnya harus memakai V4 atau lebih baru";
+const DETAIL_V5_DOWNGRADE: &str =
+    "Checkpoint V5 sudah pernah tersegel; penyegelan berikutnya harus memakai V5";
 
 /// Snapshot hashes of the layers a sealer binds; a layer the sealer does not know stays `None`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,26 +36,40 @@ pub(crate) struct CheckpointHashes<'a> {
     pub v2: Option<&'a Hash32>,
     pub v3: Option<&'a Hash32>,
     pub v4: Option<&'a Hash32>,
+    pub v5: Option<&'a Hash32>,
 }
 
-/// Refuses a V1-V3 seal once the tenant already holds a V4 header (no silent downgrade).
+fn header_layer_exists(
+    tx: &mut Transaction<'_>,
+    sql: &str,
+    tenant_bytes: &[u8],
+    projector_name: &str,
+) -> Result<bool, ProjectorError> {
+    tx.query_one(sql, &[&tenant_bytes, &projector_name])
+        .map_err(|e| map_pg_error(&e))?
+        .try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)
+}
+
+/// Refuses a seal older than the newest layer the tenant already holds (no silent downgrade).
+/// A V5 header always carries a V4 hash, so the V4 check also covers V1-V3 sealers.
 fn reject_downgrade(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     projector_name: &str,
     hashes: &CheckpointHashes<'_>,
 ) -> Result<(), ProjectorError> {
-    if hashes.v4.is_some() {
+    if hashes.v5.is_some() {
         return Ok(());
     }
-    let has_v4: bool = tx
-        .query_one(SQL_HAS_V4_HEADER, &[&tenant_bytes, &projector_name])
-        .map_err(|e| map_pg_error(&e))?
-        .try_get(0)
-        .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-    if has_v4 {
+    let (sql, detail) = if hashes.v4.is_some() {
+        (SQL_HAS_V5_HEADER, DETAIL_V5_DOWNGRADE)
+    } else {
+        (SQL_HAS_V4_HEADER, DETAIL_V4_DOWNGRADE)
+    };
+    if header_layer_exists(tx, sql, tenant_bytes, projector_name)? {
         return Err(ProjectorError::CheckpointIntegrityViolation {
-            detail: DETAIL_V4_DOWNGRADE.to_owned(),
+            detail: detail.to_owned(),
         });
     }
     Ok(())
@@ -67,6 +88,7 @@ pub(crate) fn insert_checkpoint_header(
     let hash_v2: Option<&[u8]> = hashes.v2.map(|h| h.as_bytes().as_slice());
     let hash_v3: Option<&[u8]> = hashes.v3.map(|h| h.as_bytes().as_slice());
     let hash_v4: Option<&[u8]> = hashes.v4.map(|h| h.as_bytes().as_slice());
+    let hash_v5: Option<&[u8]> = hashes.v5.map(|h| h.as_bytes().as_slice());
     tx.execute(
         SQL_INSERT_HEADER,
         &[
@@ -81,6 +103,7 @@ pub(crate) fn insert_checkpoint_header(
             &hash_v2,
             &hash_v3,
             &hash_v4,
+            &hash_v5,
         ],
     )
     .map_err(|e| map_pg_error(&e))?;

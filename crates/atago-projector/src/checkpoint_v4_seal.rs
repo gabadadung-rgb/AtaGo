@@ -35,7 +35,7 @@ fn integrity_violation(detail: &str) -> ProjectorError {
     }
 }
 
-fn build_v4_from_v3_and_live(
+pub(crate) fn build_v4_from_v3_and_live(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     v3: SealedEpochCheckpointV3,
@@ -55,16 +55,18 @@ fn build_v4_from_v3_and_live(
     Ok(cp)
 }
 
-fn persist_v4_checkpoint(
+pub(crate) fn persist_v4_checkpoint(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     cp: &SealedEpochCheckpointV4,
+    v5: Option<&Hash32>,
 ) -> Result<(), ProjectorError> {
     let v2 = &cp.v3.v2;
     let hashes = CheckpointHashes {
         v2: Some(&v2.snapshot_hash_v2),
         v3: Some(&cp.v3.snapshot_hash_v3),
         v4: Some(&cp.snapshot_hash_v4),
+        v5,
     };
     let epoch = insert_v1_checkpoint_rows(tx, tenant_bytes, &v2.base, hashes)?;
     persist_v2_child_rows(tx, tenant_bytes, epoch, v2)?;
@@ -72,13 +74,13 @@ fn persist_v4_checkpoint(
     persist_v4_rows(tx, tenant_bytes, &v2.base.projector_name, epoch, &cp.rows)
 }
 
-fn hash32_from_bytes(raw: Vec<u8>) -> Result<Hash32, ProjectorError> {
+pub(crate) fn hash32_from_bytes(raw: Vec<u8>) -> Result<Hash32, ProjectorError> {
     <[u8; HASH_LEN]>::try_from(raw)
         .map(Hash32::from_bytes)
         .map_err(|_| ProjectorError::InvalidDatabaseValue)
 }
 
-fn load_latest_checkpoint_v4_in_tx(
+pub(crate) fn load_latest_checkpoint_v4_in_tx(
     tx: &mut Transaction<'_>,
     tenant_id: &[u8; UUID_LEN],
 ) -> Result<Option<SealedEpochCheckpointV4>, ProjectorError> {
@@ -142,7 +144,7 @@ pub fn seal_projection_epoch_checkpoint_v4(
     };
     let v3 = build_v3_from_v2_and_live(&mut tx, tenant_bytes, new_v2)?;
     let cp = build_v4_from_v3_and_live(&mut tx, tenant_bytes, v3)?;
-    persist_v4_checkpoint(&mut tx, tenant_bytes, &cp)?;
+    persist_v4_checkpoint(&mut tx, tenant_bytes, &cp, None)?;
     tx.commit().map_err(|e| map_pg_error(&e))?;
     Ok(Some(cp))
 }

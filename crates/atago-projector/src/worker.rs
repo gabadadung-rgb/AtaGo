@@ -1247,6 +1247,7 @@ pub fn seal_projection_epoch_checkpoint_v3(
             v2: Some(&new_cp.v2.snapshot_hash_v2),
             v3: Some(&new_cp.snapshot_hash_v3),
             v4: None,
+            v5: None,
         },
     )?;
     persist_v2_child_rows(&mut tx, tenant_bytes, epoch_seq_i64, &new_cp.v2)?;
@@ -1272,7 +1273,37 @@ fn previous_v2_for_seal(
     }
 }
 
+const SQL_PROJECTED_SEQ_CEILING: &str = "SELECT last_ledger_seq \
+     FROM atago.projection_offsets \
+     WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2";
+
+/// Highest ledger `seq` the projector has already folded into the live tables (`0` when it has
+/// never run). Read inside the snapshot transaction, so it matches the tables captured there.
+fn projected_seq_ceiling_in_tx(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+) -> Result<i64, ProjectorError> {
+    let row = tx
+        .query_opt(
+            SQL_PROJECTED_SEQ_CEILING,
+            &[&tenant_bytes, &PROJECTOR_NAME_POS_M1],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    let seq: i64 = match row {
+        Some(r) => r
+            .try_get(0)
+            .map_err(|_| ProjectorError::InvalidDatabaseValue)?,
+        None => 0,
+    };
+    if seq < 0 {
+        return Err(ProjectorError::InvalidDatabaseValue);
+    }
+    Ok(seq)
+}
+
 /// Builds the next V2 checkpoint inside `tx`, or `None` when no new epoch may be sealed yet.
+/// Only the V3-V5 sealers call this; they also snapshot live tables, so the sealed
+/// `last_server_seq` is capped at the projected position (`SPEC-12B1B-014`, SAD 3.2).
 pub(crate) fn build_next_v2_in_tx(
     tx: &mut Transaction<'_>,
     tenant_id: &[u8; UUID_LEN],
@@ -1281,6 +1312,9 @@ pub(crate) fn build_next_v2_in_tx(
 ) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
     let tenant_bytes: &[u8] = tenant_id;
     let bounds = read_frontier_bounds_in_tx(tx, tenant_bytes)?;
+    let seq_ceiling = bounds
+        .max_ledger_seq
+        .min(projected_seq_ceiling_in_tx(tx, tenant_bytes)?);
     let prev_cp = previous_v2_for_seal(tx, tenant_id)?;
     let raw_cand = compute_candidate_frontier_us(EpochFrontierInput {
         now_us,
@@ -1294,7 +1328,7 @@ pub(crate) fn build_next_v2_in_tx(
     let EpochSealDecision::Seal {
         frontier_us,
         last_server_seq,
-    } = decide_epoch_seal(prev_coords, raw_cand, bounds.max_ledger_seq)
+    } = decide_epoch_seal(prev_coords, raw_cand, seq_ceiling)
     else {
         return Ok(None);
     };

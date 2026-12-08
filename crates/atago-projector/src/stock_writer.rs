@@ -27,6 +27,7 @@ use crate::cost_mac::{
     plan_fefo_deductions, MacCostState, StockBatchSlot,
 };
 use crate::error::{map_pg_error, ProjectorError};
+use crate::serial_writer::{project_movement_serials, project_transfer_serials, SerialMoveInput};
 
 const NO_EXPIRY_DATE: &str = "infinity";
 
@@ -435,11 +436,22 @@ fn apply_movement_mac_costs(
 fn project_standard_movement(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
+    event_id: &EventId,
     spec: &StockMovementSpec,
     policy: CostPolicy,
 ) -> Result<(), ProjectorError> {
     apply_movement_balances(tx, tenant, spec)?;
-    apply_movement_mac_costs(tx, tenant, spec, policy)
+    apply_movement_mac_costs(tx, tenant, spec, policy)?;
+    project_movement_serials(
+        tx,
+        tenant,
+        &SerialMoveInput {
+            event_id,
+            location_id: spec.location_id.as_bytes(),
+            direction: spec.direction,
+            lines: &spec.lines,
+        },
+    )
 }
 
 fn project_transfer_line(
@@ -507,6 +519,7 @@ fn project_transfer_line(
 fn project_transfer(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
+    event_id: &EventId,
     spec: &StockTransferSpec,
 ) -> Result<(), ProjectorError> {
     let from_id = *spec.from_location_id.as_bytes();
@@ -522,7 +535,7 @@ fn project_transfer(
             line.base_qty_scaled,
         )?;
     }
-    Ok(())
+    project_transfer_serials(tx, tenant, event_id, spec)
 }
 
 fn check_assembly_item_eligible(
@@ -682,11 +695,23 @@ pub fn project_stock_event(
     match event_type {
         EVENT_TYPE_INITIAL_STOCK => {
             let doc = parse_initial_stock(payload).map_err(malformed)?;
-            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::InboundDirect)?;
+            project_standard_movement(
+                tx,
+                tenant,
+                event_id,
+                &doc.movement,
+                CostPolicy::InboundDirect,
+            )?;
         }
         EVENT_TYPE_STOCK_IN => {
             let doc = parse_stock_in(payload).map_err(malformed)?;
-            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::InboundWithFreight)?;
+            project_standard_movement(
+                tx,
+                tenant,
+                event_id,
+                &doc.movement,
+                CostPolicy::InboundWithFreight,
+            )?;
         }
         EVENT_TYPE_STOCK_ADJUSTMENT => {
             let doc = parse_stock_adjustment(payload).map_err(malformed)?;
@@ -694,23 +719,35 @@ pub fn project_stock_event(
                 MovementDirection::In => CostPolicy::InboundDirect,
                 MovementDirection::Out => CostPolicy::OutboundLedgerMatch,
             };
-            project_standard_movement(tx, tenant, &doc.movement, policy)?;
+            project_standard_movement(tx, tenant, event_id, &doc.movement, policy)?;
         }
         EVENT_TYPE_PURCHASE_RETURN => {
             let doc = parse_purchase_return(payload).map_err(malformed)?;
-            project_standard_movement(tx, tenant, &doc.movement, CostPolicy::OutboundLedgerMatch)?;
+            project_standard_movement(
+                tx,
+                tenant,
+                event_id,
+                &doc.movement,
+                CostPolicy::OutboundLedgerMatch,
+            )?;
         }
         EVENT_TYPE_STOCK_IN_BONUS => {
             let spec = parse_stock_in_bonus_payload(payload).map_err(malformed)?;
-            project_standard_movement(tx, tenant, &spec, CostPolicy::BonusZeroCost)?;
+            project_standard_movement(tx, tenant, event_id, &spec, CostPolicy::BonusZeroCost)?;
         }
         EVENT_TYPE_CONSIGNMENT_STOCK_IN => {
             let spec = parse_consignment_stock_in_payload(payload).map_err(malformed)?;
-            project_standard_movement(tx, tenant, &spec, CostPolicy::ConsignmentExcluded)?;
+            project_standard_movement(
+                tx,
+                tenant,
+                event_id,
+                &spec,
+                CostPolicy::ConsignmentExcluded,
+            )?;
         }
         EVENT_TYPE_STOCK_TRANSFER => {
             let spec = parse_stock_transfer(payload).map_err(malformed)?;
-            project_transfer(tx, tenant, &spec)?;
+            project_transfer(tx, tenant, event_id, &spec)?;
         }
         EVENT_TYPE_STOCK_ASSEMBLY => {
             let spec = parse_stock_assembly(payload).map_err(malformed)?;

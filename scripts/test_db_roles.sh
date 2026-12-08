@@ -1395,4 +1395,60 @@ run_expect_fail "kuantitas bahan nol ditolak" "23514" "item_bom_components_compo
   "INSERT INTO atago.item_bom_components (tenant_id, parent_item_id, component_item_id, component_base_qty_scaled) VALUES ('${D1_T1}', '${E1B_P1}', '${E1B_C2}', 0);"
 # --- akhir blok E1-b ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034 lulus)" 
+# --- Fase 12B-1B slice E3 (migrasi 0035, serial_numbers) ---
+E3_ITEM1='019a1101-0000-7000-8000-000000000801'
+E3_ITEM2='019a1101-0000-7000-8000-000000000802'
+E3_LOC1='019a1101-0000-7000-8000-000000000811'
+E3_LOC2='019a1101-0000-7000-8000-000000000812'
+E3_EV1='019a1101-0000-7000-8000-000000000821'
+E3_EV2='019a1101-0000-7000-8000-000000000822'
+
+TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = 'serial_numbers';")
+[[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: serial_numbers tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+POLICY_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = 'serial_numbers' AND policyname = 'tenant_isolation';")
+[[ "$POLICY_COUNT" == "1" ]] || { echo "GAGAL: serial_numbers tidak memiliki tenant_isolation" >&2; exit 1; }
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector serial_numbers "$p" true; done
+d1_expect_priv atago_projector serial_numbers DELETE false
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" serial_numbers SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" serial_numbers "$p" false; done
+done
+for role in atago_cashier_reader atago_api_user; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" serial_numbers "$p" false; done
+done
+
+run_expect_fail "sesi kasir membaca serial_numbers ditolak" "42501" "permission denied for table serial_numbers" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.serial_numbers; COMMIT;"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, batch_code, status, needs_review, last_event_id) VALUES
+  ('${D1_T1}', '${E3_ITEM1}', 'SN-T1-001', '${E3_LOC1}', 'B1', 'IN_STOCK', false, '${E3_EV1}'),
+  ('${D1_T2}', '${E3_ITEM2}', 'SN-T2-001', '${E3_LOC2}', 'B2', 'IN_STOCK', false, '${E3_EV2}');
+SQL
+
+e3_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(serial_number, ','), '') FROM atago.serial_numbers;
+COMMIT;
+SQL
+}
+E3_VIEW_T1=$(e3_view 019a1101-0000-7000-8000-000000000104)
+[[ "$E3_VIEW_T1" == *"SN-T1-001"* && "$E3_VIEW_T1" != *"SN-T2-001"* ]] || { echo "GAGAL: isolasi serial_numbers toko 1 salah ($E3_VIEW_T1)" >&2; exit 1; }
+E3_VIEW_T2=$(e3_view 019a1101-0000-7000-8000-000000000201)
+[[ "$E3_VIEW_T2" == *"SN-T2-001"* && "$E3_VIEW_T2" != *"SN-T1-001"* ]] || { echo "GAGAL: isolasi serial_numbers toko 2 salah ($E3_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "serial_number kosong ditolak" "23514" "serial_numbers_serial_number_check" \
+  "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', '   ', '${E3_LOC1}', 'IN_STOCK', '${E3_EV1}');"
+run_expect_fail "serial_number berkarakter kontrol ditolak" "23514" "serial_numbers_serial_number_check" \
+  "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', E'SN\n1', '${E3_LOC1}', 'IN_STOCK', '${E3_EV1}');"
+run_expect_fail "status serial tidak sah ditolak" "23514" "serial_numbers_status_check" \
+  "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', 'SN-BAD-ST', '${E3_LOC1}', 'SOLD', '${E3_EV1}');"
+# --- akhir blok E3 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035 lulus)" 

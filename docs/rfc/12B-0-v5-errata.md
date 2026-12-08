@@ -352,3 +352,21 @@ Status E-104 s.d. E-109: **Diratifikasi pemilik 2026-12-08** (`ADR-0156`).
   - `treasury_movements`: `amount_minor`, `credit_account`, `debit_account`, `event_id`, `event_type`, `expense_category`, `external_ref`, `location_id`, `note`, `occurred_at_us`, `ref_id`. Teks kosong tetap ditulis sebagai string kosong.
   - `daily_closes`: `business_date_utc`, `closed_shift_ids` (gabungan byte seluruh `shift_id` menurut urutan tabel), `location_id`, `needs_review`, `total_net_sales_minor`, `win_actor_id`, `win_event_id`, `win_occurred_at_us`.
 - Vektor emas: `crates/atago-core/tests/checkpoint_v5_golden.rs`, dihitung ulang secara independen oleh `hitung_vektor_checkpoint_v5.py`.
+
+## Irisan H — harga, diskon, dan pajak penjualan (12B-3)
+
+Status E-110 s.d. E-120: **Diratifikasi pemilik 2026-12-08**.
+
+| ID | Aturan |
+|---|---|
+| E-110 | Pembulatan sisa `qty_scaled × unit_price_minor / 10_000` dan seluruh perhitungan persentase memakai pembulatan setengah ke atas (half-up) atas bilangan bulat lebar `u128`. Hasil akhir wajib `<= MAX_AMOUNT_MINOR`; kelebihan ditolak, tidak dipotong. Tidak ada aritmetika pecahan biner di jalur uang (`SPEC-12B3-001`). |
+| E-111 | Urutan perhitungan tagihan: `bruto = gross_items - manual_discount + service_charge`; `service_charge = half_up((gross_items - manual_discount) × service_charge_bps / 10_000)`. Pajak inklusif: `tax_minor = half_up(bruto × tax_bps / (10_000 + tax_bps))`, dan `bruto` sudah termasuk pajak itu. Pajak eksklusif: `tax_minor = half_up(bruto × tax_bps / 10_000)` ditambahkan di atasnya. `tax_mode = "NONE"` mewajibkan `tax_bps = 0`. Bila `tax_mode` tidak diketahui, bawaan tenant adalah tanpa pajak (warung non-PKP); PB1 hanya berlaku bila `location_upsert.default_tax_mode` menyatakannya (`SPEC-12B3-002`). |
+| E-112 | `line_discount_minor > line_subtotal_minor` ditolak dengan `DomainError::InvalidPosPayload`. Klien wajib menggeser kelebihan diskon baris ke `manual_discount_minor` sebelum menandatangani; `manual_discount_minor > gross_items_minor` juga ditolak (`SPEC-12B3-003`). |
+| E-113 | Promo `stackable` **tidak digabung**. Bila beberapa promo cocok pada satu baris, yang berlaku adalah harga satuan terendah setelah diskon promo; bila harganya seri, `promo_id` terkecil menang. Penggabungan berantai ditolak karena tidak dapat dijelaskan ke kasir dan rawan salah hitung (`SPEC-12B3-004`). |
+| E-114 | Jendela promo inklusif di kedua batas: promo berlaku bila `start_at_utc <= occurred_at_utc <= end_at_utc`. `location_id` kosong berarti berlaku di semua cabang tenant (`SPEC-12B3-005`). |
+| E-115 | Tagihan boleh dipecah paling banyak `MAX_PAYMENT_LEGS = 8` kaki. Jumlah seluruh kaki wajib sama persis dengan `net_payable_minor`, setiap kaki wajib `> 0`, dan hanya satu kaki boleh berjenis `AR_CREDIT`. Kaki `AR_CREDIT` dan `CUSTOMER_ADVANCE` mewajibkan pelanggan terdaftar (`SPEC-12B3-006`). |
+| E-116 | `net_payable_minor == 0` ditolak pada `sale` dan `sale_authorized`; `line_net_minor == 0` diperbolehkan selama minimal satu baris lain bernilai lebih dari 0. Tagihan tanpa baris ditolak (`SPEC-12B3-007`). |
+| E-117 | `sale` menerima dua bentuk payload yang dibedakan kolom `schema`. `schema = 1` adalah wire M-1 yang sudah dibekukan (`body.items`, tanpa `body.ext.sembako_pack`). `schema = 2` adalah bentuk kaya kontrak (`body.ext.sembako_pack`, tanpa `body.items`). `sale_authorized` hanya menerima `schema = 2`. Proyektor memilih jalur proyeksi berdasarkan kolom `schema`, bukan berdasarkan kehadiran `body.ext` (`SPEC-12B3-008`). |
+| E-118 | Pembulatan kasir `rounding_minor > 0` hanya boleh bila tagihan memuat minimal satu kaki `CASH` dan tidak memuat kaki `AR_CREDIT`. Arah `GAIN` menambah, `LOSS` mengurangi; `rounding_direction = "NONE"` mewajibkan `rounding_minor = 0` (`SPEC-12B3-011`). |
+| E-119 | Persamaan neraca RFC 12B-0 v5 §4.2 diperbaiki menjadi `net_payable = gross_items - manual_discount + service_charge + tax + rounding`. `service_charge_minor` wajib ikut dijumlahkan; tanpa itu jurnal penjualan tidak balance (`SPEC-12B3-013`). |
+| E-120 | `PromoDiscount::FixedMinor` berlaku **per unit** (`unit_price_minor`), bukan per baris, dan hasilnya diklem di 0 sehingga harga satuan tidak pernah negatif. `PromoDiscount::PercentBps` juga per unit dengan batas `<= MAX_RATE_BPS` (`SPEC-12B3-014`). |

@@ -74,6 +74,7 @@ pub mod promo_upsert;
 pub mod purchase_return;
 pub mod quarantine_release;
 pub mod reversal_check;
+pub mod sale_common;
 pub mod sale_pricing;
 pub mod shift_cash_common;
 pub mod shift_close;

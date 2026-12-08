@@ -38,7 +38,7 @@ fn load_master_rows(
              FROM atago.projection_epoch_checkpoint_master \
              WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
                AND projector_name = $2 AND epoch_seq = $3 \
-             ORDER BY table_name, row_key",
+             ORDER BY table_name COLLATE \"C\", row_key",
             &[&tenant, &projector, &epoch],
         )
         .map_err(|e| map_pg_error(&e))?;

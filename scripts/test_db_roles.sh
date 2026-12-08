@@ -1451,4 +1451,43 @@ run_expect_fail "status serial tidak sah ditolak" "23514" "serial_numbers_status
   "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', 'SN-BAD-ST', '${E3_LOC1}', 'SOLD', '${E3_EV1}');"
 # --- akhir blok E3 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035 lulus)" 
+# --- Fase 12B-1B slice E4 (migrasi 0036, V4 checkpoint append-only) ---
+E4_TBL=projection_epoch_checkpoint_v4_rows
+E4_COL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT data_type || '|' || is_nullable FROM information_schema.columns WHERE table_schema = 'atago' AND table_name = 'projection_epoch_checkpoints' AND column_name = 'snapshot_hash_v4';")
+[[ "$E4_COL" == "bytea|YES" ]] || { echo "GAGAL: kolom snapshot_hash_v4 tidak sesuai ($E4_COL)" >&2; exit 1; }
+for con in chk_projection_epoch_snapshot_hash_v4_len chk_projection_epoch_snapshot_hash_v4_requires_v3; do
+  E4_CON=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+    "SELECT count(*) FROM pg_constraint WHERE conrelid = 'atago.projection_epoch_checkpoints'::regclass AND conname = '${con}';")
+  [[ "$E4_CON" == "1" ]] || { echo "GAGAL: constraint ${con} tidak ditemukan" >&2; exit 1; }
+done
+
+TBL_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${E4_TBL}';")
+[[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: ${E4_TBL} tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+POLICY_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${E4_TBL}' AND policyname = 'tenant_isolation';")
+[[ "$POLICY_COUNT" == "1" ]] || { echo "GAGAL: ${E4_TBL} tidak memiliki tenant_isolation" >&2; exit 1; }
+TRIGGER_COUNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${E4_TBL}'::regclass AND tgname = 'trg_${E4_TBL}_immutable' AND NOT tgisinternal;")
+[[ "$TRIGGER_COUNT" == "1" ]] || { echo "GAGAL: trigger immutable ${E4_TBL} tidak ditemukan" >&2; exit 1; }
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector "$E4_TBL" "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector "$E4_TBL" "$p" false; done
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" "$E4_TBL" SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$E4_TBL" "$p" false; done
+done
+for role in atago_cashier_reader atago_api_user; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "$E4_TBL" "$p" false; done
+done
+
+run_expect_fail "tabel V4 di luar tiga nama sah ditolak" "23514" "projection_epoch_checkpoint_v4_rows_table_name_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v4_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'locations', '\x01', '\x01');"
+run_expect_fail "row_key V4 kosong ditolak" "23514" "projection_epoch_checkpoint_v4_rows_row_key_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v4_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'item_boms', '\x', '\x01');"
+run_expect_fail "canonical_row V4 kosong ditolak" "23514" "projection_epoch_checkpoint_v4_rows_canonical_row_check" \
+  "INSERT INTO atago.projection_epoch_checkpoint_v4_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'item_boms', '\x01', '\x');"
+# --- akhir blok E4 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036 lulus)" 

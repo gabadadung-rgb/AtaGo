@@ -16,7 +16,7 @@ type CapturedV3State = (
     Vec<EpochCheckpointStockCostBalance>,
 );
 
-fn uuid16(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
+pub(crate) fn uuid16(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
     let raw: Vec<u8> = row
         .try_get(idx)
         .map_err(|_| ProjectorError::InvalidDatabaseValue)?;
@@ -35,35 +35,54 @@ fn opt_uuid16(row: &Row, idx: usize) -> Result<Option<[u8; UUID_LEN]>, Projector
     }
 }
 
-fn push_bytes_field<'a>(fields: &mut Vec<(&'a str, CborValue<'a>)>, key: &'a str, value: &'a [u8]) {
+pub(crate) fn push_bytes_field<'a>(
+    fields: &mut Vec<(&'a str, CborValue<'a>)>,
+    key: &'a str,
+    value: &'a [u8],
+) {
     fields.push((key, CborValue::Bytes(value)));
 }
 
-fn push_text_field<'a>(fields: &mut Vec<(&'a str, CborValue<'a>)>, key: &'a str, value: &'a str) {
+pub(crate) fn push_text_field<'a>(
+    fields: &mut Vec<(&'a str, CborValue<'a>)>,
+    key: &'a str,
+    value: &'a str,
+) {
     fields.push((key, CborValue::Text(value)));
 }
 
-fn push_flag_field<'a>(fields: &mut Vec<(&'a str, CborValue<'a>)>, key: &'a str, value: bool) {
+pub(crate) fn push_flag_field<'a>(
+    fields: &mut Vec<(&'a str, CborValue<'a>)>,
+    key: &'a str,
+    value: bool,
+) {
     fields.push((key, CborValue::Uint(u64::from(value))));
 }
 
-fn push_u64_field<'a>(fields: &mut Vec<(&'a str, CborValue<'a>)>, key: &'a str, value: u64) {
+pub(crate) fn push_u64_field<'a>(
+    fields: &mut Vec<(&'a str, CborValue<'a>)>,
+    key: &'a str,
+    value: u64,
+) {
     fields.push((key, CborValue::Uint(value)));
 }
 
-fn encode_fields(fields: Vec<(&str, CborValue<'_>)>) -> Result<Vec<u8>, ProjectorError> {
+pub(crate) fn encode_fields(fields: Vec<(&str, CborValue<'_>)>) -> Result<Vec<u8>, ProjectorError> {
     encode(&CborValue::Map(fields)).map_err(|_| ProjectorError::InvalidDatabaseValue)
 }
 
-fn i64_as_u64(value: i64) -> Result<u64, ProjectorError> {
+pub(crate) fn i64_as_u64(value: i64) -> Result<u64, ProjectorError> {
     u64::try_from(value).map_err(|_| ProjectorError::InvalidDatabaseValue)
 }
 
-fn append_key(parts: &mut Vec<u8>, chunk: &[u8]) {
+pub(crate) fn append_key(parts: &mut Vec<u8>, chunk: &[u8]) {
     parts.extend_from_slice(chunk);
 }
 
-fn append_length_prefixed_key(parts: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ProjectorError> {
+pub(crate) fn append_length_prefixed_key(
+    parts: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Result<(), ProjectorError> {
     let len = u32::try_from(chunk.len()).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
     append_key(parts, &len.to_be_bytes());
     append_key(parts, chunk);
@@ -685,6 +704,9 @@ pub(crate) fn capture_live_v3_state(
     master.extend(capture_price_book_entries(tx, tenant)?);
     master.extend(capture_promos(tx, tenant)?);
     master.extend(capture_promo_targets(tx, tenant)?);
+    master.sort_by(|a, b| {
+        (a.table_name.as_str(), a.key.as_slice()).cmp(&(b.table_name.as_str(), b.key.as_slice()))
+    });
     Ok((
         master,
         capture_stock_balances(tx, tenant)?,

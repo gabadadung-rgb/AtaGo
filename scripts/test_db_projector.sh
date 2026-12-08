@@ -105,5 +105,6 @@ cargo test -p atago-projector --test db_stock_cost_fefo -- --ignored --nocapture
 cargo test -p atago-projector --test db_bom -- --ignored --nocapture --test-threads=1
 cargo test -p atago-projector --test db_stock_assembly -- --ignored --nocapture --test-threads=1
 cargo test -p atago-projector --test db_serial_numbers -- --ignored --nocapture --test-threads=1
+cargo test -p atago-projector --test db_checkpoint_v4 -- --ignored --nocapture --test-threads=1
 
 printf '\n=== PROJECTOR DATABASE E2E TEST PASSED ===\n'

@@ -34,6 +34,7 @@ use crate::checkpoint::{
     FullEpochFoldEvent, FullTenantReducer, SealCheckpointParams, SealedEpochCheckpoint,
     SealedEpochCheckpointV2, SealedEpochCheckpointV3,
 };
+use crate::checkpoint_header::{insert_checkpoint_header, CheckpointHashes};
 use crate::checkpoint_v3_capture::capture_live_v3_state;
 use crate::checkpoint_v3_store::{load_v3_state, persist_v3_state};
 use crate::error::{map_pg_error, ProjectorError};
@@ -79,7 +80,7 @@ fn event_id_from_row(row: &Row, idx: usize) -> Result<EventId, ProjectorError> {
     Ok(EventId::from_bytes(uuid_from_row(row, idx)?))
 }
 
-fn begin_projector_tx<'a>(
+pub(crate) fn begin_projector_tx<'a>(
     client: &'a mut Client,
     session_id: &[u8; UUID_LEN],
     tenant_id: &[u8; UUID_LEN],
@@ -89,7 +90,7 @@ fn begin_projector_tx<'a>(
     Ok(tx)
 }
 
-fn begin_projector_snapshot_tx<'a>(
+pub(crate) fn begin_projector_snapshot_tx<'a>(
     client: &'a mut Client,
     session_id: &[u8; UUID_LEN],
     tenant_id: &[u8; UUID_LEN],
@@ -661,39 +662,15 @@ fn read_frontier_bounds_in_tx(
     })
 }
 
-fn insert_v1_checkpoint_rows(
+pub(crate) fn insert_v1_checkpoint_rows(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     base: &SealedEpochCheckpoint,
-    snapshot_hash_v2: Option<&Hash32>,
-    snapshot_hash_v3: Option<&Hash32>,
+    hashes: CheckpointHashes<'_>,
 ) -> Result<i64, ProjectorError> {
     let epoch_seq_i64 =
         i64::try_from(base.epoch_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
-    let hash_bytes: &[u8] = base.snapshot_hash.as_bytes();
-    let hash_v2_opt: Option<&[u8]> = snapshot_hash_v2.map(|h| h.as_bytes().as_slice());
-    let hash_v3_opt: Option<&[u8]> = snapshot_hash_v3.map(|h| h.as_bytes().as_slice());
-    tx.execute(
-        "INSERT INTO atago.projection_epoch_checkpoints ( \
-             tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, \
-             last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3 \
-         ) VALUES ( \
-             encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10 \
-         )",
-        &[
-            &tenant_bytes,
-            &base.projector_name,
-            &epoch_seq_i64,
-            &base.frontier_us,
-            &base.offline_window_us,
-            &base.last_server_seq,
-            &hash_bytes,
-            &base.sealed_at_us,
-            &hash_v2_opt,
-            &hash_v3_opt,
-        ],
-    )
-    .map_err(|e| map_pg_error(&e))?;
+    insert_checkpoint_header(tx, tenant_bytes, base, epoch_seq_i64, hashes)?;
 
     for item in &base.items {
         let item_bytes: &[u8] = item.item_id.as_bytes();
@@ -868,7 +845,7 @@ pub fn seal_projection_epoch_checkpoint(
         &delta_v1,
     )?;
 
-    let _ = insert_v1_checkpoint_rows(&mut tx, tenant_bytes, &new_cp, None, None)?;
+    let _ = insert_v1_checkpoint_rows(&mut tx, tenant_bytes, &new_cp, CheckpointHashes::default())?;
     tx.commit().map_err(|e| map_pg_error(&e))?;
     Ok(Some(new_cp))
 }
@@ -931,8 +908,10 @@ pub fn seal_projection_epoch_checkpoint_v2(
         &mut tx,
         tenant_bytes,
         &new_cp.base,
-        Some(&new_cp.snapshot_hash_v2),
-        None,
+        CheckpointHashes {
+            v2: Some(&new_cp.snapshot_hash_v2),
+            ..CheckpointHashes::default()
+        },
     )?;
 
     for c in &new_cp.catalog_entries {
@@ -1037,7 +1016,7 @@ pub fn seal_projection_epoch_checkpoint_v2(
     Ok(Some(new_cp))
 }
 
-fn build_v3_from_v2_and_live(
+pub(crate) fn build_v3_from_v2_and_live(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     v2: SealedEpochCheckpointV2,
@@ -1081,7 +1060,7 @@ fn build_v3_from_v2_and_live(
     Ok(cp)
 }
 
-fn persist_v2_child_rows(
+pub(crate) fn persist_v2_child_rows(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     epoch_seq_i64: i64,
@@ -1194,7 +1173,7 @@ fn persist_v2_cost_and_journal_rows(
     Ok(())
 }
 
-fn load_latest_checkpoint_v3_in_tx(
+pub(crate) fn load_latest_checkpoint_v3_in_tx(
     tx: &mut Transaction<'_>,
     tenant_id: &[u8; UUID_LEN],
 ) -> Result<Option<SealedEpochCheckpointV3>, ProjectorError> {
@@ -1255,11 +1234,54 @@ pub fn seal_projection_epoch_checkpoint_v3(
     }
     let mut tx = begin_projector_snapshot_tx(client, session_id, tenant_id)?;
     let tenant_bytes: &[u8] = tenant_id;
-    let bounds = read_frontier_bounds_in_tx(&mut tx, tenant_bytes)?;
-    let prev_cp = match load_latest_checkpoint_v3_in_tx(&mut tx, tenant_id)? {
-        Some(v3) => Some(v3.v2),
-        None => load_latest_checkpoint_v2_in_tx(&mut tx, tenant_id)?,
+    let Some(new_v2) = build_next_v2_in_tx(&mut tx, tenant_id, now_us, offline_window_us)? else {
+        tx.commit().map_err(|e| map_pg_error(&e))?;
+        return Ok(None);
     };
+    let new_cp = build_v3_from_v2_and_live(&mut tx, tenant_bytes, new_v2)?;
+    let epoch_seq_i64 = insert_v1_checkpoint_rows(
+        &mut tx,
+        tenant_bytes,
+        &new_cp.v2.base,
+        CheckpointHashes {
+            v2: Some(&new_cp.v2.snapshot_hash_v2),
+            v3: Some(&new_cp.snapshot_hash_v3),
+            v4: None,
+        },
+    )?;
+    persist_v2_child_rows(&mut tx, tenant_bytes, epoch_seq_i64, &new_cp.v2)?;
+    persist_v3_state(
+        &mut tx,
+        tenant_bytes,
+        &new_cp.v2.base.projector_name,
+        epoch_seq_i64,
+        &new_cp,
+    )?;
+    tx.commit().map_err(|e| map_pg_error(&e))?;
+    Ok(Some(new_cp))
+}
+
+/// Picks the checkpoint a V3 or V4 sealer builds on: the latest V3 when present, otherwise V2.
+fn previous_v2_for_seal(
+    tx: &mut Transaction<'_>,
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
+    match load_latest_checkpoint_v3_in_tx(tx, tenant_id)? {
+        Some(v3) => Ok(Some(v3.v2)),
+        None => load_latest_checkpoint_v2_in_tx(tx, tenant_id),
+    }
+}
+
+/// Builds the next V2 checkpoint inside `tx`, or `None` when no new epoch may be sealed yet.
+pub(crate) fn build_next_v2_in_tx(
+    tx: &mut Transaction<'_>,
+    tenant_id: &[u8; UUID_LEN],
+    now_us: i64,
+    offline_window_us: i64,
+) -> Result<Option<SealedEpochCheckpointV2>, ProjectorError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let bounds = read_frontier_bounds_in_tx(tx, tenant_bytes)?;
+    let prev_cp = previous_v2_for_seal(tx, tenant_id)?;
     let raw_cand = compute_candidate_frontier_us(EpochFrontierInput {
         now_us,
         offline_window_us,
@@ -1274,16 +1296,32 @@ pub fn seal_projection_epoch_checkpoint_v3(
         last_server_seq,
     } = decide_epoch_seal(prev_coords, raw_cand, bounds.max_ledger_seq)
     else {
-        tx.commit().map_err(|e| map_pg_error(&e))?;
         return Ok(None);
     };
-    let prev_seq = prev_cp.as_ref().map_or(0, |cp| cp.base.last_server_seq);
+    let new_v2 = build_v2_through(
+        tx,
+        tenant_id,
+        prev_cp.as_ref(),
+        (frontier_us, last_server_seq),
+        (now_us, offline_window_us),
+    )?;
+    Ok(Some(new_v2))
+}
+
+/// Builds the next V2 checkpoint from `prev_cp` up to the decided `(frontier_us, last_server_seq)`.
+fn build_v2_through(
+    tx: &mut Transaction<'_>,
+    tenant_id: &[u8; UUID_LEN],
+    prev_cp: Option<&SealedEpochCheckpointV2>,
+    (frontier_us, last_server_seq): (i64, i64),
+    (now_us, offline_window_us): (i64, i64),
+) -> Result<SealedEpochCheckpointV2, ProjectorError> {
+    let tenant_bytes: &[u8] = tenant_id;
+    let prev_seq = prev_cp.map_or(0, |cp| cp.base.last_server_seq);
     let delta_full =
-        load_ledger_full_events_in_range(&mut tx, tenant_bytes, prev_seq, Some(last_server_seq))?;
-    let next_epoch = prev_cp
-        .as_ref()
-        .map_or(1, |cp| cp.base.epoch_seq.saturating_add(1));
-    let new_v2 = build_sealed_checkpoint_v2_incremental(
+        load_ledger_full_events_in_range(tx, tenant_bytes, prev_seq, Some(last_server_seq))?;
+    let next_epoch = prev_cp.map_or(1, |cp| cp.base.epoch_seq.saturating_add(1));
+    build_sealed_checkpoint_v2_incremental(
         &SealCheckpointParams {
             tenant_id: *tenant_id,
             epoch_seq: next_epoch,
@@ -1292,27 +1330,9 @@ pub fn seal_projection_epoch_checkpoint_v3(
             target_last_server_seq: last_server_seq,
             sealed_at_us: now_us,
         },
-        prev_cp.as_ref(),
+        prev_cp,
         &delta_full,
-    )?;
-    let new_cp = build_v3_from_v2_and_live(&mut tx, tenant_bytes, new_v2)?;
-    let epoch_seq_i64 = insert_v1_checkpoint_rows(
-        &mut tx,
-        tenant_bytes,
-        &new_cp.v2.base,
-        Some(&new_cp.v2.snapshot_hash_v2),
-        Some(&new_cp.snapshot_hash_v3),
-    )?;
-    persist_v2_child_rows(&mut tx, tenant_bytes, epoch_seq_i64, &new_cp.v2)?;
-    persist_v3_state(
-        &mut tx,
-        tenant_bytes,
-        &new_cp.v2.base.projector_name,
-        epoch_seq_i64,
-        &new_cp,
-    )?;
-    tx.commit().map_err(|e| map_pg_error(&e))?;
-    Ok(Some(new_cp))
+    )
 }
 
 /// Rebuilds the pure PN-Counter stock reducer from the latest verified V1 epoch checkpoint plus tail.

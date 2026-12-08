@@ -204,3 +204,52 @@ Status E-073: **Diratifikasi pemilik 2026-12-07** (`ADR-0153`).
   teks desimal kanonis `[-]integer.fraction` untuk `NUMERIC(18,4)`: 1–14 digit
   integer tanpa nol awalan (kecuali `0`), tepat empat digit pecahan, tanpa
   eksponen atau tanda plus; `-0.0000` ditolak. Nilai modal negatif ditolak.
+
+## Irisan E4 — checkpoint epoch V4 (12B-1B)
+
+Status E-074 s.d. E-077: **Diusulkan 2026-12-08, menunggu ratifikasi pemilik** (`ADR-0154`).
+
+| ID | Aturan |
+|---|---|
+| E-074 | Checkpoint V4 membungkus V3: hash V4 mengikat hash V3 yang sudah terverifikasi dan tiga tabel proyeksi 12B-1B (`item_boms`, `item_bom_components`, `serial_numbers`) menggunakan hash BLAKE3 32 byte. Format byte normatif dijelaskan di bawah. |
+| E-075 | Urutan baris bersifat bytewise dan sama pada sisi segel dan sisi muat: `table_name` UTF-8 lalu `row_key` byte demi byte. Aturan ini juga berlaku untuk baris master V3 dan merupakan klarifikasi E-073 (yang sudah menyatakan urutan bytewise), bukan perubahan format; hash V3 tidak berubah karena fungsi hash mengurutkan sendiri. |
+| E-076 | Tanpa fallback dan tanpa turun versi: bila header memuat `snapshot_hash_v4` tetapi lapisan V3 hilang atau segel V4 gagal diverifikasi, hasilnya galat integritas, bukan pembacaan checkpoint versi lama. Setelah sebuah tenant memiliki header dengan hash V4, penyegelan V1, V2, atau V3 untuk tenant itu ditolak sebagai galat integritas; penyegelan berikutnya harus V4. |
+| E-077 | `atago.projection_epoch_checkpoint_v4_rows` dilindungi `ENABLE` dan `FORCE ROW LEVEL SECURITY` (`tenant_isolation`) serta larangan `UPDATE`/`DELETE`. `atago_projector` hanya `SELECT, INSERT`; `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_cashier_reader` dan `PUBLIC` tidak memiliki hak. `row_key` 1–256 byte dan `canonical_row` 1–65536 byte. Header menolak `snapshot_hash_v4` yang bukan 32 byte atau yang ada tanpa `snapshot_hash_v3`. |
+
+### Format byte E-074
+
+- Header `snapshot_hash_v4` bernilai `NULL` untuk checkpoint tanpa V4 (V1–V3).
+- Preimage V4 adalah penggabungan byte berikut, tanpa pemisah tambahan:
+
+  ```text
+  UTF8("ATAGO_EPOCH_CHECKPOINT_V4:")
+  || deterministic_cbor({
+       "base_v3": bstr(32),
+       "bom_component_count": uint,
+       "bom_count": uint,
+       "serial_count": uint
+     })
+  || rows
+  ```
+
+  `base_v3` adalah `snapshot_hash_v3` checkpoint yang sama. Hasilnya adalah hash BLAKE3
+  32 byte atas preimage tersebut.
+- Nama tabel hanya `item_boms`, `item_bom_components`, dan `serial_numbers`; nama lain
+  ditolak. Baris diurutkan menurut `(table_name, row_key)` bytewise (E-075). Kunci
+  duplikat ditolak. Tiap baris dikodekan seperti baris master E-073:
+  `{"key": bstr, "row": bstr(canonical_row), "table": tstr}`.
+- `row_key` dibentuk dari byte natural key berikut:
+  - `item_boms`: `parent_item_id` (16 byte).
+  - `item_bom_components`: `parent_item_id` (16 byte) || `component_item_id` (16 byte).
+  - `serial_numbers`: `item_id` (16 byte) || `u32_be(length(serial_number_utf8))` ||
+    `serial_number` UTF-8 (paling panjang 84 byte).
+- `canonical_row` adalah peta CBOR deterministik tanpa `tenant_id`:
+  - `item_boms`: `parent_item_id` bstr(16), `win_actor_id` bstr(16),
+    `win_event_id` bstr(16), `win_occurred_at_us` uint.
+  - `item_bom_components`: `component_base_qty_scaled` uint, `component_item_id`
+    bstr(16), `parent_item_id` bstr(16).
+  - `serial_numbers`: `batch_code` tstr, `item_id` bstr(16), `last_event_id` bstr(16),
+    `location_id` bstr(16), `needs_review` uint (0 atau 1), `serial_number` tstr,
+    `status` tstr.
+- Kolom `updated_at` pada `serial_numbers` sengaja tidak ikut: nilainya jam tembok yang
+  berbeda pada tiap salinan sehingga hash tidak akan sama di semua replika.

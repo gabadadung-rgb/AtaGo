@@ -16,8 +16,13 @@
 pub mod barcode_warning;
 pub mod bom_writer;
 pub mod checkpoint;
+mod checkpoint_header;
 mod checkpoint_v3_capture;
 mod checkpoint_v3_store;
+pub mod checkpoint_v4;
+mod checkpoint_v4_capture;
+pub mod checkpoint_v4_seal;
+mod checkpoint_v4_store;
 pub mod cli;
 pub mod cost_mac;
 pub mod error;

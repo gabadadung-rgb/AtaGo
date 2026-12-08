@@ -39,7 +39,7 @@ pub struct EpochCheckpointStockCostBalance {
     pub needs_review: bool,
 }
 
-fn ordered_unique<'a, T, K: Ord>(
+pub(crate) fn ordered_unique<'a, T, K: Ord>(
     entries: &'a [T],
     key: impl Fn(&'a T) -> K,
 ) -> Result<BTreeMap<K, &'a T>, DomainError> {
@@ -52,7 +52,7 @@ fn ordered_unique<'a, T, K: Ord>(
     Ok(sorted)
 }
 
-fn encode_master_row(row: &EpochCheckpointMasterRow) -> Result<Vec<u8>, DomainError> {
+pub(crate) fn encode_master_row(row: &EpochCheckpointMasterRow) -> Result<Vec<u8>, DomainError> {
     if row.table_name.is_empty() || row.key.is_empty() || row.canonical_row.is_empty() {
         return Err(DomainError::MalformedCbor);
     }

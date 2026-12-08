@@ -29,6 +29,7 @@ pub mod catalog_uom_upsert;
 pub mod cbor;
 pub mod chain_hash;
 pub mod checkpoint_12b1a;
+pub mod checkpoint_12b1b;
 pub mod clock_drift_check;
 pub mod consignment_stock_in;
 pub mod constants;

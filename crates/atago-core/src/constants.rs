@@ -264,6 +264,8 @@ pub const DISMISS_QUARANTINE_ACTION: &str = "dismiss_quarantine";
 pub const EPOCH_CHECKPOINT_V2_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V2:";
 /// Domain-separation prefix for Fase 12B-1A V3 epoch checkpoint snapshots.
 pub const EPOCH_CHECKPOINT_V3_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V3:";
+/// Domain tag for the Fase 12B-1B V4 epoch checkpoint digest (SPEC-12B1B-008).
+pub const EPOCH_CHECKPOINT_V4_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V4:";
 
 // --- Fase 12B-1A: inventory master data (RFC 12B-0 v5, chapters 8 to 10) ---
 /// Body key that holds the namespaced extensions (`body.ext.<namespace>`).

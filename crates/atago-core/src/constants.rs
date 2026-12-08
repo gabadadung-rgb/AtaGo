@@ -284,3 +284,6 @@ pub const MAX_RATE_BPS: u64 = 10_000;
 pub const KEY_REASON_CODE: &str = "reason_code";
 pub const KEY_THRESHOLD_VALUE: &str = "threshold_value";
 pub const KEY_OBSERVED_VALUE: &str = "observed_value";
+
+// --- Fase 12B-2: shift, treasury, equity, & daily close (RFC 12B-0 v5, §10.5) ---
+pub const EXT_NS_SHIFT_CASH: &str = "shift_cash";

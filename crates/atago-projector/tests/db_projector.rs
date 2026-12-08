@@ -344,7 +344,7 @@ fn e2e_projector_sale_reversal_idempotency_rls_and_negative_cases() -> TestResul
     let ev_config = id_n(0x10, 2);
     let payload_cfg = encode(&CborValue::Map(vec![
         (KEY_SCHEMA, CborValue::Uint(POS_M1_SCHEMA_VERSION)),
-        (KEY_TYPE, CborValue::Text("shift_open")),
+        (KEY_TYPE, CborValue::Text("config_ping")),
         (
             KEY_BODY,
             CborValue::Map(vec![(KEY_ACTOR_ID, CborValue::Bytes(A1.as_slice()))]),

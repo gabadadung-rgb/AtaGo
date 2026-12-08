@@ -1490,4 +1490,28 @@ run_expect_fail "canonical_row V4 kosong ditolak" "23514" "projection_epoch_chec
   "INSERT INTO atago.projection_epoch_checkpoint_v4_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'item_boms', '\x01', '\x');"
 # --- akhir blok E4 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036 lulus)" 
+# --- Fase 12B-2 (migrasi 0037, shift kasir, treasury, & tutup buku) ---
+for tbl in cashier_shifts treasury_account_balances treasury_movements daily_closes; do
+  TBL_RLS="$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '$tbl';")"
+  [[ "$TBL_RLS" == "true|true" ]] || { echo "GAGAL: $tbl tidak ENABLE+FORCE RLS ($TBL_RLS)" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "$tbl" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_api_user "$tbl" "$p" false; done
+done
+for tbl in cashier_shifts treasury_account_balances daily_closes; do
+  for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector "$tbl" "$p" true; done
+  d1_expect_priv atago_projector "$tbl" DELETE false
+done
+for p in SELECT INSERT; do d1_expect_priv atago_projector treasury_movements "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector treasury_movements "$p" false; done
+d1_expect_priv atago_cashier_reader cashier_shifts SELECT true
+for p in INSERT UPDATE DELETE; do d1_expect_priv atago_cashier_reader cashier_shifts "$p" false; done
+for tbl in treasury_account_balances treasury_movements daily_closes; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_cashier_reader "$tbl" "$p" false; done
+done
+run_expect_fail "sesi kasir membaca treasury_account_balances ditolak" "42501" "permission denied for table treasury_account_balances" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.treasury_account_balances; COMMIT;"
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037 lulus)" 

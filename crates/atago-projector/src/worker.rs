@@ -1857,6 +1857,7 @@ fn project_general_journal_event(
         || parent_type == EVENT_TYPE_CATALOG_ITEM_UPSERT
         || parent_type == EVENT_TYPE_CATALOG_PRICE_UPDATE
         || crate::stock_writer::is_stock_event_type(&parent_type)
+        || crate::shift_treasury_writer::is_shift_treasury_event_type(&parent_type)
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -2149,6 +2150,35 @@ pub fn run_projection_batch(
                     &payload,
                 )?;
                 report.stock_events_projected = report.stock_events_projected.saturating_add(1);
+            }
+            st_type if crate::shift_treasury_writer::is_shift_treasury_event_type(st_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if crate::shift_treasury_writer::expects_journal(st_type) {
+                    if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
+                    {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    verify_ledger_entries_match(&payload_rows, &entries)?;
+                } else if journal_policy != "FORBIDDEN"
+                    || !payload_rows.is_empty()
+                    || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                crate::shift_treasury_writer::project_shift_treasury_event(
+                    &mut tx,
+                    tenant_bytes,
+                    st_type,
+                    occurred_at_us,
+                    &event_id,
+                    &payload,
+                )?;
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)

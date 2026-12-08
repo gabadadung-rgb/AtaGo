@@ -60,3 +60,15 @@ kontrak `12B-0 v5` belum memuatnya. Penanda di kode baru boleh dihapus setelah a
 | `SPEC-12B1B-016` | Query muat stok V3 mengurutkan `batch_code` (teks) tanpa `COLLATE "C"`; belum terbukti urutannya sama dengan sisi segel di semua kolasi. Master V3 dan baris V4 sudah diseragamkan di E4. | Perbaikan kecil di irisan berikutnya (tidak mengubah hash) |
 
 > Catatan: ID `SPEC-12B1B-011` s.d. `-013` dipensiunkan oleh pemilik (2026-12-08); nomor tidak dipakai ulang.
+
+## Celah dan batas yang diketahui — Fase 12B-2
+
+| ID | Celah / batas | Jawaban atau keputusan | Dikerjakan di | Status |
+|---|---|---|---|---|
+| `SPEC-12B2-001` | `shift_close` dengan laci kosong (`counted_cash_minor = 0` dan `variance_minor = 0`) ditolak karena jurnal `Required` butuh minimal dua baris bernilai lebih dari 0 | Pemilik memilih Opsi A (2026-12-08): kode tidak diubah (errata E-096). Opsi B (jurnal opsional) butuh jenis kebijakan jurnal baru, perubahan SAD, `admit()`, worker, dan migrasi `0038` | Irisan terpisah bila lapangan membutuhkannya | Diputuskan (Opsi A) |
+| `SPEC-12B2-002` | Pemeriksaan shift `daily_close` di proyektor tidak menyaring `location_id`; shift cabang lain yang `CLOSED` ikut terhitung | Batas yang diketahui; hasilnya hanya memengaruhi `needs_review` (errata E-098), tidak ada jurnal | `12B-3` | Terbuka |
+| `SPEC-12B2-003` | Shift cabang di tanggal itu yang tidak dicantumkan tidak terdeteksi; penjualan sesudah tutup buku belum diblokir | Batas yang diketahui; penguncian penjualan diperkirakan di `12B-3` | `12B-3` | Terbuka |
+| `SPEC-12B2-004` | `expected_cash_minor` pada `shift_close` adalah klaim klien, hanya dicek konsistensi hitungannya dan tidak dicocokkan dengan buku besar | Batas yang diketahui; mitigasi: step-up tanda tangan kedua (E-094, E-095) | Keputusan di irisan berikutnya | Terbuka |
+| `SPEC-12B2-005` | Tabel `cashier_shifts`, `treasury_account_balances`, `treasury_movements`, `daily_closes` belum disebut di berkas `checkpoint*.rs` proyektor, jadi belum ikut disegel checkpoint epoch | Batas yang diketahui; tidak disebut di ROADMAP `12B-2` | Keputusan dan tes di irisan berikutnya (usulan: sebelum `12B-3`, bersama `SPEC-12B1B-014`) | Terbuka |
+| `SPEC-12B2-006` | Anomali urutan (E-100) hanya terjamin lewat kode; uji database proyektor hanya satu tes ujung ke ujung (`e2e_shift_payout_treasury_equity_and_daily_close`) | Tambahkan tes database per anomali | Irisan berikutnya | Terbuka |
+| `SPEC-12B2-007` | `daily_close` dengan `total_net_sales_minor = 0` diterima kode; kontrak diam | Sementara: diterima (E-097); belum ada tes karena belum diputuskan | Keputusan pemilik | Terbuka |

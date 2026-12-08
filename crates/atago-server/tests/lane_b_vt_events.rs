@@ -1448,3 +1448,116 @@ fn live_postgres_vt_events_fido2_kms_and_admit_e2e() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn daily_close_lane_b_enforces_domain_and_approver_match() -> TestResult {
+    use atago_core::daily_close::{encode_daily_close, DailyCloseSpec};
+    use atago_core::ext_step_up::{StepUpEvidence, StepUpReasonCode};
+    use atago_core::ids::LocationId;
+    use atago_server::lane_b_vt_events::execute_vt_event;
+
+    let tid = [0x91u8; UUID_LEN];
+    let did = [0x92u8; UUID_LEN];
+    let eid = [0x93u8; UUID_LEN];
+    let act_id = [0x94u8; UUID_LEN];
+    let other_act_id = [0x95u8; UUID_LEN];
+    let app_id = [0x96u8; UUID_LEN];
+    let ch1 = [0x97u8; UUID_LEN];
+    let ch2 = [0x98u8; UUID_LEN];
+
+    let valid_daily_close = encode_daily_close(&DailyCloseSpec {
+        actor_id: ActorId::from_bytes(act_id),
+        location_id: LocationId::from_bytes([0x99u8; UUID_LEN]),
+        business_date_utc: "2026-12-08".into(),
+        closed_shift_ids: vec![[0x9Au8; UUID_LEN]],
+        total_net_sales_minor: 750_000,
+        step_up: StepUpEvidence {
+            reason_code: StepUpReasonCode::DailyClose,
+            threshold_value: 0,
+            observed_value: 0,
+        },
+    })?;
+
+    let act_wire = AssertionWire {
+        actor_id: &act_id,
+        challenge_id: &ch1,
+        credential_id: &[0xAAu8; 32],
+        auth_data: &[0x05u8; 37],
+        client_data: br#"{"type":"webauthn.get"}"#,
+        signature: &[0xBBu8; 64],
+    };
+    let app_wire = AssertionWire {
+        actor_id: &app_id,
+        challenge_id: &ch2,
+        credential_id: &[0xCCu8; 32],
+        auth_data: &[0x05u8; 37],
+        client_data: br#"{"type":"webauthn.get"}"#,
+        signature: &[0xDDu8; 64],
+    };
+
+    let (signer, _mock_transport) = make_test_signer(
+        tid,
+        did,
+        SigningKey::from_bytes(&[0x11u8; 32]),
+        SoftwareMldsa65DeviceSigner::new(
+            DeviceId::from_bytes(did),
+            Zeroizing::new([0x22u8; MLDSA65_SEED_LEN]),
+        )?,
+        BTreeMap::new(),
+    )?;
+
+    // 1. Missing approver on daily_close fails closed before touching DB or KMS
+    let auth_no_app = StubAuth {
+        calls: Mutex::new(0),
+    };
+    let raw_no_app = encode_vt_event_cbor(&tid, &did, &eid, &valid_daily_close, &act_wire, None)?;
+    let req_no_app = decode_vt_event_request(&raw_no_app)?;
+    assert_eq!(
+        execute_vt_event(&auth_no_app, signer.as_ref(), ORIGIN, &req_no_app),
+        Err(ServerError::DomainRuleRejected)
+    );
+    assert_eq!(*auth_no_app.calls.lock().map_err(|_| "lock")?, 0);
+
+    // 2. Actor mismatch between FIDO2 assertion and daily_close body fails closed
+    let auth_mismatch = StubAuth {
+        calls: Mutex::new(0),
+    };
+    let wrong_act_wire = AssertionWire {
+        actor_id: &other_act_id,
+        ..act_wire
+    };
+    let raw_mismatch = encode_vt_event_cbor(
+        &tid,
+        &did,
+        &eid,
+        &valid_daily_close,
+        &wrong_act_wire,
+        Some(&app_wire),
+    )?;
+    let req_mismatch = decode_vt_event_request(&raw_mismatch)?;
+    assert_eq!(
+        execute_vt_event(&auth_mismatch, signer.as_ref(), ORIGIN, &req_mismatch),
+        Err(ServerError::DomainRuleRejected)
+    );
+    assert_eq!(*auth_mismatch.calls.lock().map_err(|_| "lock")?, 0);
+
+    // 3. Valid daily_close with matching actor + approver passes domain gate and reaches DB tx
+    let auth_ok = StubAuth {
+        calls: Mutex::new(0),
+    };
+    let raw_ok = encode_vt_event_cbor(
+        &tid,
+        &did,
+        &eid,
+        &valid_daily_close,
+        &act_wire,
+        Some(&app_wire),
+    )?;
+    let req_ok = decode_vt_event_request(&raw_ok)?;
+    assert_eq!(
+        execute_vt_event(&auth_ok, signer.as_ref(), ORIGIN, &req_ok),
+        Err(ServerError::DatabaseUnavailable)
+    );
+    assert_eq!(*auth_ok.calls.lock().map_err(|_| "lock")?, 1);
+    Ok(())
+}

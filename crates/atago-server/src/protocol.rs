@@ -2,11 +2,22 @@
 
 use std::collections::BTreeSet;
 
+use atago_core::cash_payout::EVENT_TYPE_CASH_PAYOUT;
 use atago_core::catalog_lww::EVENT_TYPE_CATALOG_PRICE_UPDATE;
 use atago_core::constants::{ED25519_SIG_LEN, HASH_LEN, MLDSA65_SIG_LEN, UUID_LEN};
+use atago_core::daily_close::EVENT_TYPE_DAILY_CLOSE;
 use atago_core::decision::RejectCode;
+use atago_core::equity_movement::EVENT_TYPE_EQUITY_MOVEMENT;
+use atago_core::initial_stock::EVENT_TYPE_INITIAL_STOCK;
+use atago_core::location_upsert::EVENT_TYPE_LOCATION_UPSERT;
 use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::EVENT_TYPE_SALE_REVERSAL;
+use atago_core::purchase_return::EVENT_TYPE_PURCHASE_RETURN;
+use atago_core::shift_close::EVENT_TYPE_SHIFT_CLOSE;
+use atago_core::stock_adjustment::EVENT_TYPE_STOCK_ADJUSTMENT;
+use atago_core::stock_transfer::EVENT_TYPE_STOCK_TRANSFER;
+use atago_core::treasury_expense::EVENT_TYPE_TREASURY_EXPENSE;
+use atago_core::treasury_transfer::EVENT_TYPE_TREASURY_TRANSFER;
 
 use crate::api_error::ServerError;
 
@@ -173,6 +184,17 @@ pub fn default_step_up_types() -> BTreeSet<String> {
     BTreeSet::from([
         EVENT_TYPE_SALE_REVERSAL.to_owned(),
         EVENT_TYPE_CATALOG_PRICE_UPDATE.to_owned(),
+        EVENT_TYPE_LOCATION_UPSERT.to_owned(),
+        EVENT_TYPE_INITIAL_STOCK.to_owned(),
+        EVENT_TYPE_STOCK_TRANSFER.to_owned(),
+        EVENT_TYPE_STOCK_ADJUSTMENT.to_owned(),
+        EVENT_TYPE_PURCHASE_RETURN.to_owned(),
+        EVENT_TYPE_SHIFT_CLOSE.to_owned(),
+        EVENT_TYPE_CASH_PAYOUT.to_owned(),
+        EVENT_TYPE_TREASURY_EXPENSE.to_owned(),
+        EVENT_TYPE_TREASURY_TRANSFER.to_owned(),
+        EVENT_TYPE_EQUITY_MOVEMENT.to_owned(),
+        EVENT_TYPE_DAILY_CLOSE.to_owned(),
     ])
 }
 

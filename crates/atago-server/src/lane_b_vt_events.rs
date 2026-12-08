@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::{HASH_LEN, UUID_LEN};
+use atago_core::daily_close::{parse_daily_close, EVENT_TYPE_DAILY_CLOSE};
 use atago_core::device_head::next_device_head;
 use atago_core::ids::{DeviceId, EventId, Hash32};
+use atago_core::payload_shape::decode_payload;
 use atago_core::preimage::{approve_preimage, device_preimage};
 use postgres::Row;
 
@@ -309,6 +311,7 @@ pub fn execute_vt_event(
     req: &VtEventRequest,
 ) -> Result<VtEventReply, ServerError> {
     validate_vt_request_shape(req)?;
+    validate_vt_domain_payload(req)?;
     let consumed = consume_vt_assertions(auth, req)?;
     let verified = verify_assertions_or_lockout(auth, webauthn_origin, req, &consumed)?;
     let dev_id = DeviceId::from_bytes(req.device_id);
@@ -336,6 +339,20 @@ pub fn execute_vt_event(
     let new_head =
         next_device_head(&dev_preimage).map_err(|_| ServerError::MalformedWirePayload)?;
     commit_vt_event(auth, req, &consumed, &verified, &sigs, &new_head)
+}
+
+fn validate_vt_domain_payload(req: &VtEventRequest) -> Result<(), ServerError> {
+    let (_, view) = decode_payload(&req.payload).map_err(|_| ServerError::MalformedWirePayload)?;
+    if view.event_type == EVENT_TYPE_DAILY_CLOSE {
+        let spec = parse_daily_close(&req.payload).map_err(|_| ServerError::DomainRuleRejected)?;
+        if req.actor.actor_id != *spec.actor_id.as_bytes() {
+            return Err(ServerError::DomainRuleRejected);
+        }
+        if req.approver.is_none() {
+            return Err(ServerError::DomainRuleRejected);
+        }
+    }
+    Ok(())
 }
 
 fn validate_vt_request_shape(req: &VtEventRequest) -> Result<(), ServerError> {

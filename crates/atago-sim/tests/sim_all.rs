@@ -20,6 +20,7 @@ use atago_sim::scenarios::{
     scenario_23_adr0135_general_reversal_and_quarantine_dismiss,
     scenario_24_adr0135_revoked_device_quarantine_release_and_ttl,
 };
+use atago_sim::scenarios_12b2::scenario_25_fase12b2_shift_treasury_and_daily_close;
 
 #[test]
 fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
@@ -47,6 +48,7 @@ fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
     scenario_22_adr0135_catalog_lww_and_cost_isolation()?;
     scenario_23_adr0135_general_reversal_and_quarantine_dismiss()?;
     scenario_24_adr0135_revoked_device_quarantine_release_and_ttl()?;
+    scenario_25_fase12b2_shift_treasury_and_daily_close()?;
     Ok(())
 }
 

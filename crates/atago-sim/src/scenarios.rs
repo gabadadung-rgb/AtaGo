@@ -42,8 +42,8 @@ use crate::types::{
 };
 use crate::world::SimWorld;
 
-const BASE_WALL_MICROS: i64 = 1_700_000_000_000_000;
-const HOUR_US: i64 = 3_600 * (MICROS_PER_SEC as i64);
+pub(crate) const BASE_WALL_MICROS: i64 = 1_700_000_000_000_000;
+pub(crate) const HOUR_US: i64 = 3_600 * (MICROS_PER_SEC as i64);
 const MINUTE_US: i64 = 60 * (MICROS_PER_SEC as i64);
 const DAY_US: i64 = 24 * HOUR_US;
 
@@ -55,17 +55,17 @@ pub struct SimSummary {
     pub digest: Hash32,
 }
 
-struct SetupEnv {
-    rng: SimRng,
-    world: SimWorld,
-    client: SimClient,
-    approver_signer: SoftwareEd25519ActorSigner,
+pub(crate) struct SetupEnv {
+    pub(crate) rng: SimRng,
+    pub(crate) world: SimWorld,
+    pub(crate) client: SimClient,
+    pub(crate) approver_signer: SoftwareEd25519ActorSigner,
     owner_actor_id: ActorId,
-    cert_window: CertValidityWindow,
-    mono: MonotonicMicros,
+    pub(crate) cert_window: CertValidityWindow,
+    pub(crate) mono: MonotonicMicros,
 }
 
-fn setup_standard_env(seed: u64, tag: &str) -> Result<SetupEnv, SimError> {
+pub(crate) fn setup_standard_env(seed: u64, tag: &str) -> Result<SetupEnv, SimError> {
     let mut rng = SimRng::new(SimSeed(seed));
     let mut world = SimWorld::new(&mut rng, BASE_WALL_MICROS)?;
     let mono = MonotonicMicros(MICROS_PER_SEC);
@@ -128,24 +128,24 @@ fn setup_standard_env(seed: u64, tag: &str) -> Result<SetupEnv, SimError> {
     })
 }
 
-fn next_event_id(rng: &mut SimRng) -> EventId {
+pub(crate) fn next_event_id(rng: &mut SimRng) -> EventId {
     EventId::from_bytes(rng.derive_uuid(b"ev"))
 }
 
-fn next_entry_pair(rng: &mut SimRng) -> ([u8; UUID_LEN], [u8; UUID_LEN]) {
+pub(crate) fn next_entry_pair(rng: &mut SimRng) -> ([u8; UUID_LEN], [u8; UUID_LEN]) {
     (rng.derive_uuid(b"e1"), rng.derive_uuid(b"e2"))
 }
 
-struct RecordSpec<'a> {
-    event_id: EventId,
-    event_type: &'a str,
-    body_cbor: &'a [u8],
-    occurred_at_micros: i64,
-    cert_validity: CertValidityWindow,
-    step_up: Option<StepUpApproval<'a>>,
+pub(crate) struct RecordSpec<'a> {
+    pub(crate) event_id: EventId,
+    pub(crate) event_type: &'a str,
+    pub(crate) body_cbor: &'a [u8],
+    pub(crate) occurred_at_micros: i64,
+    pub(crate) cert_validity: CertValidityWindow,
+    pub(crate) step_up: Option<StepUpApproval<'a>>,
 }
 
-fn record_client(
+pub(crate) fn record_client(
     client: &mut SimClient,
     spec: RecordSpec<'_>,
     now: MonotonicMicros,
@@ -1818,6 +1818,7 @@ pub fn run_all_with_seed(seed: u64) -> Result<SimSummary, SimError> {
     scenario_22_adr0135_catalog_lww_and_cost_isolation()?;
     scenario_23_adr0135_general_reversal_and_quarantine_dismiss()?;
     scenario_24_adr0135_revoked_device_quarantine_release_and_ttl()?;
+    crate::scenarios_12b2::scenario_25_fase12b2_shift_treasury_and_daily_close()?;
     run_seeded_workload(seed)
 }
 

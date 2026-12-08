@@ -15,5 +15,6 @@ pub mod client;
 pub mod error;
 pub mod rng;
 pub mod scenarios;
+pub mod scenarios_12b2;
 pub mod types;
 pub mod world;

@@ -35,6 +35,7 @@ use atago_core::signature::verify_ed25519;
 use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort};
 use atago_core::type_registry::{check_known_type, JournalPolicy, TypeRegistry};
 use atago_core::type_registry_12b1a::register_12b1a_types;
+use atago_core::type_registry_12b2::register_12b2_types;
 use atago_vault_sql::guarded::GuardedDb;
 use atago_vault_sql::peer_store::{PeerEventStoreOutcome, VerifiedPeerStoreInput};
 
@@ -55,6 +56,7 @@ pub fn pos_type_registry() -> Result<TypeRegistry, DomainError> {
     register_pos_m1_types(&mut registry)?;
     register_catalog_lww_types(&mut registry)?;
     register_12b1a_types(&mut registry)?;
+    register_12b2_types(&mut registry)?;
     Ok(registry)
 }
 

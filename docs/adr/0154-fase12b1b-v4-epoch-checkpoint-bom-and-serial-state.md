@@ -1,6 +1,6 @@
 # ADR-0154: Checkpoint Epoch V4 untuk Resep (BOM) dan Nomor Seri Fase 12B-1B
 
-- **Status:** Diusulkan 2026-12-08, menunggu ratifikasi pemilik
+- **Status:** Diratifikasi pemilik 2026-12-08
 - **Tanggal:** 2026-12-08
 - **Irisan:** Fase 12B-1B E4 (`db/migrations/0036_fase12b1b_checkpoint_v4.sql`)
 - **Terkait:** `ADR-0153`, errata E-073 s.d. E-077, `SPEC-12B1B-008`, `SPEC-12B1B-014`, `SPEC-12B1B-015`, `SPEC-12B1B-016`

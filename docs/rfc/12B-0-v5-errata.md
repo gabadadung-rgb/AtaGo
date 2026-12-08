@@ -207,12 +207,12 @@ Status E-073: **Diratifikasi pemilik 2026-12-07** (`ADR-0153`).
 
 ## Irisan E4 — checkpoint epoch V4 (12B-1B)
 
-Status E-074 s.d. E-077: **Diusulkan 2026-12-08, menunggu ratifikasi pemilik** (`ADR-0154`).
+Status E-074 s.d. E-077: **Diratifikasi pemilik 2026-12-08** (`ADR-0154`).
 
 | ID | Aturan |
 |---|---|
 | E-074 | Checkpoint V4 membungkus V3: hash V4 mengikat hash V3 yang sudah terverifikasi dan tiga tabel proyeksi 12B-1B (`item_boms`, `item_bom_components`, `serial_numbers`) menggunakan hash BLAKE3 32 byte. Format byte normatif dijelaskan di bawah. |
-| E-075 | Urutan baris bersifat bytewise dan sama pada sisi segel dan sisi muat: `table_name` UTF-8 lalu `row_key` byte demi byte. Aturan ini juga berlaku untuk baris master V3 dan merupakan klarifikasi E-073 (yang sudah menyatakan urutan bytewise), bukan perubahan format; hash V3 tidak berubah karena fungsi hash mengurutkan sendiri. |
+| E-075 | Urutan baris bersifat bytewise dan sama pada sisi segel dan sisi muat: `table_name` UTF-8 lalu `row_key` byte demi byte. Aturan ini berlaku khusus untuk baris master V3 dan baris V4, serta merupakan klarifikasi E-073 (yang sudah menyatakan urutan bytewise), bukan perubahan format; hash V3 tidak berubah karena fungsi hash mengurutkan sendiri. (Urutan `batch_code` pada query muat stok V3 tetap terbuka sebagai `SPEC-12B1B-016`.) |
 | E-076 | Tanpa fallback dan tanpa turun versi: bila header memuat `snapshot_hash_v4` tetapi lapisan V3 hilang atau segel V4 gagal diverifikasi, hasilnya galat integritas, bukan pembacaan checkpoint versi lama. Setelah sebuah tenant memiliki header dengan hash V4, penyegelan V1, V2, atau V3 untuk tenant itu ditolak sebagai galat integritas; penyegelan berikutnya harus V4. |
 | E-077 | `atago.projection_epoch_checkpoint_v4_rows` dilindungi `ENABLE` dan `FORCE ROW LEVEL SECURITY` (`tenant_isolation`) serta larangan `UPDATE`/`DELETE`. `atago_projector` hanya `SELECT, INSERT`; `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_cashier_reader` dan `PUBLIC` tidak memiliki hak. `row_key` 1–256 byte dan `canonical_row` 1–65536 byte. Header menolak `snapshot_hash_v4` yang bukan 32 byte atau yang ada tanpa `snapshot_hash_v3`. |
 
@@ -253,3 +253,36 @@ Status E-074 s.d. E-077: **Diusulkan 2026-12-08, menunggu ratifikasi pemilik** (
     `status` tstr.
 - Kolom `updated_at` pada `serial_numbers` sengaja tidak ikut: nilainya jam tembok yang
   berbeda pada tiap salinan sehingga hash tidak akan sama di semua replika.
+
+## Irisan E1 — resep / BOM (`item_bom_upsert`, migrasi 0034)
+
+Status E-078 s.d. E-082: **Diratifikasi pemilik 2026-12-08**.
+
+| ID | Aturan |
+|---|---|
+| E-078 | `item_bom_upsert` terdaftar sebagai `StrictLww`, `JournalPolicy::Forbidden`, dan `StepUpPolicy::NotRequired` (`register_item_bom_upsert_type`). Satu resep berlaku untuk satu `parent_item_id` di seluruh tenant (payload tidak membawa `location_id`), tanpa foreign key ke tabel katalog (`0034`). |
+| E-079 | Batas dan isi `item_bom_upsert` (`validate_item_bom_upsert`): `components` berisi `1` s.d. `MAX_BOM_COMPONENTS` (`64`, sementara `SPEC-12B1B-007`), `component_base_qty_scaled` bernilai `1` s.d. `MAX_BASE_QTY_SCALED`, `parent_item_id` dan `component_item_id` tidak boleh seluruh byte-nya nol (`SPEC-12B1B-009`), komponen tidak boleh sama dengan `parent_item_id`, dan tidak boleh ada `component_item_id` kembar dalam satu resep. Kunci payload tertutup (`ALLOWED_BOM_KEYS`, `ALLOWED_COMPONENT_KEYS`). Bukti: `item_bom_upsert.rs`, `0034` (`chk_item_boms_parent_not_nil`, `chk_item_bom_components_not_self`, `chk_item_bom_components_not_nil`). |
+| E-080 | Proyektor `item_bom_upsert` (`bom_writer.rs::write_bom`, `project_bom_event`) memakai pembanding "yang terbaru menang" D1 (`E-046`: `win_occurred_at_us`, `win_actor_id`, `win_event_id`). Pemenang mengganti `atago.item_boms` dan seluruh baris anaknya di `atago.item_bom_components` dalam satu transaksi; event kalah tidak mengubah data tetapi tetap dicatat di `projected_events`. Payload rusak menjadi galat keras `MalformedEventPayload` dan membatalkan batch (`E-055`). Bukti: `db_bom.rs`. |
+| E-081 | Proyektor tidak memeriksa keberadaan atau kelayakan barang ke katalog saat menyimpan resep, dan resep yang saling memuat (siklus) tetap disimpan tanpa pemblokiran (`SPEC-12B1B-003`, `SPEC-12B1B-010`). Pemeriksaan kelayakan komponen dan pencegahan perulangan pemotongan stok dilakukan saat penjualan (`12B-3`). Bukti: `bom_writer.rs`, `db_bom.rs::bom_recipes_that_contain_each_other_are_stored_without_blocking`. |
+| E-082 | `atago.item_boms` dan `atago.item_bom_components` dilindungi `ENABLE` dan `FORCE ROW LEVEL SECURITY` (`tenant_isolation`). `atago_projector` hanya `SELECT, INSERT, UPDATE` pada `item_boms` (tanpa `DELETE`) dan `SELECT, INSERT, UPDATE, DELETE` pada `item_bom_components`; `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_cashier_reader` tidak memiliki hak akses (`42501`, `E-051`). Bukti: `0034`, `scripts/test_db_roles.sh:1334-1395`, `db_bom.rs::bom_projection_is_isolated_between_tenants`. |
+
+## Irisan E2 — produksi / repacking (`stock_assembly`)
+
+Status E-083 s.d. E-086: **Diratifikasi pemilik 2026-12-08**.
+
+| ID | Aturan |
+|---|---|
+| E-083 | `stock_assembly` terdaftar sebagai `OfflinePos`, `JournalPolicy::Forbidden`, dan `StepUpPolicy::NotRequired` (`register_stock_assembly_type`). Event `stock_assembly` tidak boleh membawa baris jurnal dan tidak dapat dibalik lewat jurnal umum. Bukti: `stock_assembly.rs`, `db_stock_assembly.rs::rejects_journal_rows_and_reversal_of_stock_assembly`. |
+| E-084 | Batas dan isi `stock_assembly` (`validate_stock_assembly`, `validate_input_line`): `output_base_qty_scaled` bernilai `1` s.d. `MAX_BASE_QTY_SCALED`; `inputs` berisi `1` s.d. `MAX_ASSEMBLY_INPUTS` (`64`, sementara `SPEC-12B1B-007`); `output_item_id` dan `item_id` bahan tidak boleh nol (`SPEC-12B1B-009`); `item_id` bahan tidak boleh sama dengan `output_item_id`; kombinasi (`item_id`, `batch_code`) pada `inputs` tidak boleh kembar; `used_base_qty_scaled + waste_base_qty_scaled` tidak boleh meluap dan bernilai `1` s.d. `MAX_BASE_QTY_SCALED`. `output_batch_code` dan `batch_code` mengikuti batas teks `E-023` (32 byte tanpa karakter kontrol) dan `output_expiry_date_utc` mengikuti `E-022`. Baris bahan dengan sisa buangan saja (`used_base_qty_scaled = 0`, `waste_base_qty_scaled > 0`) sah diterima (diratifikasi pemilik 2026-12-08; `validates_output_and_input_quantities`). |
+| E-085 | Kelayakan katalog `stock_assembly` (`stock_writer.rs::project_assembly`): untuk `output_item_id` dan setiap `item_id` bahan, proyektor mencari `catalog_uoms` cabang lalu pusat (`00000000-...`). Jika baris katalog belum ada, proyeksi tetap jalan dengan `needs_review = true`. Jika baris katalog ada dan `!track_inventory` (jasa), `is_consignment` (titipan), atau `require_serial` (bernomor seri), proyeksi gagal keras (`MalformedEventPayload`, `SPEC-12B1B-005`). Bukti: `db_stock_assembly.rs::missing_catalog_row_still_projects_with_needs_review`, `rejects_service_consignment_and_serial_items_in_catalog`. |
+| E-086 | Dampak stok dan HPP MAC `stock_assembly` (`stock_writer.rs::project_assembly`): tiap bahan memotong `stock_balances` sebesar `used_base_qty_scaled + waste_base_qty_scaled` (`batch_code = ''` memakai FEFO `E-071`; kekurangan stok menandai `oversell_flag` dan `needs_review`), dan biaya modal seluruh bahan (termasuk `waste`) dari `avg_unit_cost_minor` dijumlahkan dengan `checked_add` (`NumericOverflow` bila meluap). Keluaran menambah `stock_balances` (`output_expiry_date_utc` kosong menjadi `'infinity'`) dan `stock_cost_balances` via `apply_mac_inbound` dengan total biaya bahan tersebut serta mewarisi `needs_review`. Bukti: `db_stock_assembly.rs`. |
+
+## Irisan E3 — nomor seri 1:1 (`serial_numbers`, migrasi 0035)
+
+Status E-087 s.d. E-089: **Diratifikasi pemilik 2026-12-08**.
+
+| ID | Aturan |
+|---|---|
+| E-087 | `atago.serial_numbers` (`0035`) melacak nomor seri 1:1 per (`tenant_id`, `item_id`, `serial_number`) sehingga nomor seri sama boleh ada pada `item_id` berbeda, dengan kolom `location_id`, `batch_code` (maks. 32 byte, default `''`), `status` (`'IN_STOCK'` atau `'OUT'`), `needs_review`, `last_event_id`, dan `updated_at`. `serial_number` wajib tidak kosong setelah `trim`, maks. 64 byte, tanpa karakter kontrol. Tanpa foreign key ke `catalog_uoms` atau `locations` (`E-054`). Bukti: `0035`, `db_serial_numbers.rs::e3_catalog_missing_non_serial_mismatch_and_shared_serial_across_items`. |
+| E-088 | `atago.serial_numbers` dilindungi `ENABLE` dan `FORCE ROW LEVEL SECURITY` (`tenant_isolation`). `atago_projector` hanya `SELECT, INSERT, UPDATE` (tanpa `DELETE`); `atago_owner_reader` dan `atago_auditor` hanya `SELECT`; `atago_cashier_reader` dan `PUBLIC` tidak memiliki hak (`42501`, `E-051`). Bukti: `0035`, `scripts/test_db_roles.sh:1398-1447`. |
+| E-089 | Penegakan `require_serial` dan toleransi anomali (`serial_writer.rs`, `stock_writer.rs`): (1) `project_movement_serials` dan `project_transfer_serials` dipanggil sesudah `apply_delta` sehingga baris `stock_balances` sudah tersedia; (2) jika `serial_numbers` kosong padahal katalog cabang/pusat mensyaratkan `require_serial = true`, `stock_balances.needs_review` ditandai `true` pada cabang terkait (`stock_transfer`: asal dan tujuan; Opsi A `SPEC-12B1A-020`); (3) jika `serial_numbers` terisi saat katalog belum ada atau `require_serial = false`, baris `serial_numbers` ditandai `needs_review = true`; (4) anomali masuk ganda (`IN_STOCK`), keluar/transfer seri tak dikenal, keluar ganda (`OUT`), atau salah lokasi hanya menyetel `needs_review = true` secara lengket (`existing.needs_review \|\| ...`) tanpa menolak event ledger (`SPEC-12B1B-006`). Penandaan status terjual (`SOLD`) ditunda ke `12B-3` (`SPEC-12B1B-004`). Bukti: `serial_writer.rs`, `stock_writer.rs:388,445,481,493,538`, dan 6 tes `db_serial_numbers.rs` (`e3_*`). |

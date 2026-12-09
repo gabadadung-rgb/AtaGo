@@ -10,12 +10,14 @@ use crate::error::DomainError;
 pub const MAX_SALE_LINES: usize = MAX_CBOR_COLLECTION_ELEMENTS;
 
 /// Maximum length of `uom_code` in bytes.
-pub const MAX_UOM_CODE_BYTES: usize = 16;
+///
+/// Re-exported from the catalog so a unit that is valid in the catalog can always be sold.
+pub use crate::catalog_uom_upsert::MAX_UOM_CODE_BYTES;
 
-/// Maximum length of `receipt_seq` in bytes (`12B-0 v5` chapter 10.1).
-pub const MAX_RECEIPT_SEQ_BYTES: usize = 32;
-
-/// Maximum length of `order_label` in bytes (`12B-0 v5` chapter 10.1).
+/// Maximum length of `order_label` in bytes.
+///
+/// TODO(spec): SPEC-12B3-015 - `12B-0 v5` chapter 10.1 makes `order_label` optional text but
+/// gives no byte limit; 64 is a provisional safety cap, not a ratified contract value.
 pub const MAX_ORDER_LABEL_BYTES: usize = 64;
 
 /// Rejects empty, oversized, or control-character text.
@@ -43,4 +45,20 @@ pub fn validate_qty_scaled(qty_scaled: u64) -> Result<(), DomainError> {
         return Err(DomainError::InvalidPosPayload);
     }
     Ok(())
+}
+
+/// Rejects `receipt_seq` equal to zero (`12B-0 v5` chapter 10.1: `u64`, `> 0`).
+pub fn validate_receipt_seq(receipt_seq: u64) -> Result<u64, DomainError> {
+    if receipt_seq == 0 {
+        return Err(DomainError::InvalidPosPayload);
+    }
+    Ok(receipt_seq)
+}
+
+/// Accepts an empty `order_label`; otherwise applies the byte and control-character rules.
+pub fn validate_order_label(order_label: &str) -> Result<(), DomainError> {
+    if order_label.is_empty() {
+        return Ok(());
+    }
+    validate_text(order_label, MAX_ORDER_LABEL_BYTES)
 }

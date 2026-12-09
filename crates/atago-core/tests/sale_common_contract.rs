@@ -1,9 +1,10 @@
 //! Contract vectors for the shared sale validation (Fase 12B-3, irisan 3B).
 
+use atago_core::catalog_uom_upsert;
 use atago_core::error::DomainError;
 use atago_core::sale_common::{
-    validate_line_count, validate_qty_scaled, validate_text, MAX_ORDER_LABEL_BYTES, MAX_SALE_LINES,
-    MAX_UOM_CODE_BYTES,
+    validate_line_count, validate_order_label, validate_qty_scaled, validate_receipt_seq,
+    validate_text, MAX_ORDER_LABEL_BYTES, MAX_SALE_LINES, MAX_UOM_CODE_BYTES,
 };
 
 #[test]
@@ -62,4 +63,59 @@ fn errors_use_the_existing_pos_variant() {
     assert_eq!(validate_text("", 4), Err(DomainError::InvalidPosPayload));
     assert_eq!(validate_line_count(0), Err(DomainError::InvalidPosPayload));
     assert_eq!(validate_qty_scaled(0), Err(DomainError::InvalidPosPayload));
+}
+
+#[test]
+fn uom_code_limit_is_the_catalog_limit() {
+    // A unit that is valid in the catalog must never be rejected when it is sold.
+    assert_eq!(MAX_UOM_CODE_BYTES, catalog_uom_upsert::MAX_UOM_CODE_BYTES);
+    assert_eq!(MAX_UOM_CODE_BYTES, 32);
+    let longest_catalog_unit = "U".repeat(MAX_UOM_CODE_BYTES);
+    assert!(validate_text(&longest_catalog_unit, MAX_UOM_CODE_BYTES).is_ok());
+    let too_long = "U".repeat(MAX_UOM_CODE_BYTES + 1);
+    assert!(validate_text(&too_long, MAX_UOM_CODE_BYTES).is_err());
+}
+
+#[test]
+fn receipt_seq_must_be_a_positive_number() {
+    assert_eq!(validate_receipt_seq(1), Ok(1));
+    assert_eq!(validate_receipt_seq(u64::MAX), Ok(u64::MAX));
+    assert_eq!(validate_receipt_seq(0), Err(DomainError::InvalidPosPayload));
+}
+
+#[test]
+fn order_label_may_be_empty() {
+    assert!(validate_order_label("").is_ok());
+}
+
+#[test]
+fn order_label_accepts_real_labels() {
+    for label in ["Meja 4", "GoFood #882", "Antrean 12", "Meja 12 - Budi"] {
+        assert!(validate_order_label(label).is_ok(), "label: {label}");
+    }
+}
+
+#[test]
+fn order_label_rejects_control_characters() {
+    for label in ["Meja\n4", "Meja\u{0000}", "\u{001f}", "\t"] {
+        assert_eq!(
+            validate_order_label(label),
+            Err(DomainError::InvalidPosPayload),
+            "label: {label:?}"
+        );
+    }
+}
+
+#[test]
+fn order_label_is_measured_in_bytes() {
+    let at_limit = "a".repeat(MAX_ORDER_LABEL_BYTES);
+    assert!(validate_order_label(&at_limit).is_ok());
+    let over_limit = "a".repeat(MAX_ORDER_LABEL_BYTES + 1);
+    assert!(validate_order_label(&over_limit).is_err());
+    // "é" is 2 bytes: 32 of them fill the limit exactly, 33 overflow it.
+    let multibyte_at_limit = "é".repeat(MAX_ORDER_LABEL_BYTES / 2);
+    assert_eq!(multibyte_at_limit.len(), MAX_ORDER_LABEL_BYTES);
+    assert!(validate_order_label(&multibyte_at_limit).is_ok());
+    let multibyte_over = "é".repeat(MAX_ORDER_LABEL_BYTES / 2 + 1);
+    assert!(validate_order_label(&multibyte_over).is_err());
 }

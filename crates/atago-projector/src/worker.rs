@@ -43,6 +43,7 @@ use crate::pncounter::{
     verify_ledger_entries_match, verify_ledger_reversal_entries, CatalogStockReducer,
     PROJECTOR_NAME_POS_M1,
 };
+use crate::sale_stock_writer::{is_sale_v2_event, project_sale_v2_event};
 
 /// Default batch size per projection transaction.
 pub const DEFAULT_PROJECTION_BATCH_SIZE: i64 = 250;
@@ -2045,6 +2046,17 @@ pub fn run_projection_batch(
         let entries = load_event_journal_rows(&mut tx, tenant_bytes, event_bytes)?;
 
         match view.event_type {
+            sale_v2_type if is_sale_v2_event(sale_v2_type, view.schema) => {
+                project_sale_v2_event(
+                    &mut tx,
+                    tenant_bytes,
+                    &event_id,
+                    sale_v2_type,
+                    &payload,
+                    &entries,
+                )?;
+                report.sales_projected = report.sales_projected.saturating_add(1);
+            }
             EVENT_TYPE_SALE => {
                 project_sale_event(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
                 report.sales_projected = report.sales_projected.saturating_add(1);

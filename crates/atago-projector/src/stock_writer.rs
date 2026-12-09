@@ -93,13 +93,13 @@ const SQL_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
      encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
  )";
 
-struct BalanceDelta {
-    location_id: [u8; UUID_LEN],
-    item_id: [u8; UUID_LEN],
-    batch_code: String,
-    expiry_date: String,
-    delta_scaled: i128,
-    needs_review: bool,
+pub(crate) struct BalanceDelta {
+    pub(crate) location_id: [u8; UUID_LEN],
+    pub(crate) item_id: [u8; UUID_LEN],
+    pub(crate) batch_code: String,
+    pub(crate) expiry_date: String,
+    pub(crate) delta_scaled: i128,
+    pub(crate) needs_review: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -177,7 +177,7 @@ fn parse_numeric_18_4_scaled(raw: &str) -> Result<i128, ProjectorError> {
     Ok(if neg { -mag } else { mag })
 }
 
-fn load_mac_state(
+pub(crate) fn load_mac_state(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     location_id: &[u8; UUID_LEN],
@@ -208,7 +208,7 @@ fn load_mac_state(
     })
 }
 
-fn save_mac_state(
+pub(crate) fn save_mac_state(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     location_id: &[u8; UUID_LEN],
@@ -234,7 +234,7 @@ fn save_mac_state(
     Ok(())
 }
 
-fn load_fefo_slots(
+pub(crate) fn load_fefo_slots(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     location_id: &[u8; UUID_LEN],
@@ -291,7 +291,7 @@ fn resolve_explicit_batch_expiry(
     }
 }
 
-fn apply_delta(
+pub(crate) fn apply_delta(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     delta: &BalanceDelta,

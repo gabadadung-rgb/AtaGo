@@ -1448,7 +1448,13 @@ run_expect_fail "serial_number kosong ditolak" "23514" "serial_numbers_serial_nu
 run_expect_fail "serial_number berkarakter kontrol ditolak" "23514" "serial_numbers_serial_number_check" \
   "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', E'SN\n1', '${E3_LOC1}', 'IN_STOCK', '${E3_EV1}');"
 run_expect_fail "status serial tidak sah ditolak" "23514" "serial_numbers_status_check" \
-  "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', 'SN-BAD-ST', '${E3_LOC1}', 'SOLD', '${E3_EV1}');"
+  "INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', 'SN-BAD-ST', '${E3_LOC1}', 'BOGUS', '${E3_EV1}');"
+# 12B-3 irisan 3C (migrasi 0039): status SOLD sah (SPEC-12B1B-004); baris dibatalkan lewat ROLLBACK.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL || { echo "GAGAL: status serial SOLD harus diterima (migrasi 0039)" >&2; exit 1; }
+BEGIN;
+INSERT INTO atago.serial_numbers (tenant_id, item_id, serial_number, location_id, status, last_event_id) VALUES ('${D1_T1}', '${E3_ITEM1}', 'SN-SOLD-OK', '${E3_LOC1}', 'SOLD', '${E3_EV1}');
+ROLLBACK;
+SQL
 # --- akhir blok E3 ---
 
 # --- Fase 12B-1B slice E4 (migrasi 0036, V4 checkpoint append-only) ---

@@ -11,6 +11,7 @@ use crate::error::{map_pg_error, ProjectorError};
 
 const STATUS_IN_STOCK: &str = "IN_STOCK";
 const STATUS_OUT: &str = "OUT";
+const STATUS_SOLD: &str = "SOLD";
 
 const SQL_LOOKUP_SERIAL_CATALOG: &str = "SELECT require_serial \
  FROM atago.catalog_uoms \
@@ -383,6 +384,83 @@ pub fn project_transfer_serials(
             };
             record_transfer_serial(tx, tenant, &params)?;
         }
+    }
+    Ok(())
+}
+
+fn record_sold_serial(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    p: &SerialRecordParams<'_>,
+) -> Result<(), ProjectorError> {
+    let Some(existing) = lock_existing_serial(tx, tenant, p.item_id, p.serial)? else {
+        return write_serial_row(
+            tx,
+            SQL_INSERT_SERIAL,
+            &SerialRowWrite {
+                tenant,
+                item_id: p.item_id,
+                serial: p.serial,
+                location_id: p.to_location_id,
+                batch_code: p.batch_code,
+                status: STATUS_SOLD,
+                needs_review: true,
+                event_id: p.event_id,
+            },
+        );
+    };
+    let anomaly = existing.status != STATUS_IN_STOCK || &existing.location_id != p.to_location_id;
+    let needs_review = existing.needs_review || anomaly || p.catalog_mismatch;
+    write_serial_row(
+        tx,
+        SQL_UPDATE_SERIAL,
+        &SerialRowWrite {
+            tenant,
+            item_id: p.item_id,
+            serial: p.serial,
+            location_id: p.to_location_id,
+            batch_code: existing.batch_code.as_str(),
+            status: STATUS_SOLD,
+            needs_review,
+            event_id: p.event_id,
+        },
+    )
+}
+
+/// Parameters for marking the serial numbers of one sale line as `SOLD`.
+pub struct SaleSerialInput<'a> {
+    pub event_id: &'a EventId,
+    pub location_id: &'a [u8; UUID_LEN],
+    pub item_id: &'a [u8; UUID_LEN],
+    pub serials: &'a [String],
+}
+
+/// Marks sold serial numbers `SOLD` (`SPEC-12B1B-004`). Unknown, repeated, or wrong-branch serials
+/// only set `needs_review` (`SPEC-12B1B-006`); they never reject the admitted ledger event.
+pub fn project_sale_serials(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &SaleSerialInput<'_>,
+) -> Result<(), ProjectorError> {
+    let cat = lookup_serial_catalog(tx, tenant, input.location_id, input.item_id)?;
+    if input.serials.is_empty() {
+        if cat == SerialCatalogState::Required {
+            flag_balance_needs_review(tx, tenant, input.location_id, input.item_id)?;
+        }
+        return Ok(());
+    }
+    let catalog_mismatch = cat != SerialCatalogState::Required;
+    for serial in input.serials {
+        let params = SerialRecordParams {
+            event_id: input.event_id,
+            from_location_id: input.location_id,
+            to_location_id: input.location_id,
+            item_id: input.item_id,
+            batch_code: "",
+            serial,
+            catalog_mismatch,
+        };
+        record_sold_serial(tx, tenant, &params)?;
     }
     Ok(())
 }

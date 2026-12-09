@@ -614,7 +614,8 @@ fn percent_of(value: u64, bps: u64) -> Result<u64, DomainError> {
     to_minor(divide_half_up(product, u128::from(MAX_RATE_BPS))?)
 }
 
-fn scale_amount(qty_scaled: u64, unit_price_minor: u64) -> Result<u64, DomainError> {
+/// Scales `unit_price_minor` by `qty_scaled` using half-up integer division (`E-110`).
+pub fn scale_amount(qty_scaled: u64, unit_price_minor: u64) -> Result<u64, DomainError> {
     let product = u128::from(qty_scaled)
         .checked_mul(u128::from(unit_price_minor))
         .ok_or(DomainError::InvalidPosPayload)?;

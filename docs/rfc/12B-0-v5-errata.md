@@ -386,3 +386,12 @@ Status E-121: **Disetujui pemilik 2026-12-09**.
 | E-127 | `sale` (`StepUpPolicy::NotRequired`) menolak `body.ext.step_up`; `sale_authorized` (`StepUpPolicy::Required`) wajib membawanya. Nilai ambang pemicu step-up belum ditetapkan dan diputuskan di irisan 3B-4 (`SPEC-12B3-018`). |
 
 Status E-122 s.d. E-127: **Diratifikasi pemilik 2026-12-09**.
+
+## Irisan H (lanjutan) — pencocokan jurnal penjualan schema 2 (`3B-3`)
+
+Status E-128 s.d. E-129: **Disetujui pemilik 2026-12-09 (menunggu ratifikasi)**.
+
+| ID | Aturan |
+|---|---|
+| E-128 | Pada `tax_mode = "INCLUSIVE"` dengan `tax_minor > 0`, kredit `SALES` bernilai `gross_items_minor - tax_minor` dan `TAX_PAYABLE` dikredit sebesar `tax_minor` agar jurnal tetap seimbang tanpa menagih pajak dua kali. Jika `gross_items_minor <= tax_minor` (sehingga `SALES <= 0`), transaksi ditolak (`SPEC-12B3-019`). |
+| E-129 | Kaki pembayaran (`payment_legs`) dengan `method_code` yang sama digabung menjadi satu baris `DEBIT` per akun pada `body.entries`, sehingga seluruh jurnal penjualan schema 2 memuat paling banyak satu baris per `account_code` (`SPEC-12B3-020`). |

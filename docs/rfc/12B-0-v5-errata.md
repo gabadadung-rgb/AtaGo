@@ -446,3 +446,17 @@ Status E-147 s.d. E-156: **Diratifikasi pemilik 2026-12-09**. E-147..E-152 dijag
 | E-154 | (`3E-1b`, keputusan D3) Hanya induk yang tidak ada atau bukan penjualan yang ditolak keras. Anomali lain ditandai `needs_review`. Induk yang sudah `REVERSED` tetap `DuplicateReversal`. |
 | E-155 | (`3E-2`, keputusan D5) `sales_return` tidak punya ambang nilai: selalu `step_up` Required (kontrak §10.4). Menutup `SPEC-12B3-012`. |
 | E-156 | (`3E-1b`/`3E-3`, keputusan D6) Pembatalan induk yang sudah diretur sebagian ditandai `needs_review` dan dicatat sebagai batas yang diketahui. Tabel pelacak retur (keputusan D4) dan penyegelannya diputuskan bersama V6. |
+
+## Irisan J — pembatalan penuh penjualan schema 2 (12B-3, irisan 3E-1b)
+
+Status E-157 s.d. E-163: **Usulan 2026-12-09** (menunggu ratifikasi pemilik). E-157..E-161 dijaga 17 tes E2E baru, 3 tes unit `sale_restore::tests`, dan 21 mutan 100% KILLED (`scripts/mut_12b3_3e1b_reversal.sh`). E-162 dan E-163 adalah batas yang diketahui. Tidak ada aturan yang sudah diratifikasi diubah: E-153 disempurnakan oleh E-157, bukan diganti.
+
+| ID | Aturan |
+|---|---|
+| E-157 | Menyempurnakan E-153. Pembatalan penjualan schema 2 memakai catatan `sale_stock_allocations` bila ada: tiap irisan kembali ke `(batch_code, expiry_date)` asal. Resep saat ini dipakai hanya sebagai cadangan untuk penjualan tanpa alokasi. |
+| E-158 | Cadangan ditentukan per baris penjualan, bukan per penjualan. Tanpa alokasi, `expand_line` dan `lookup_tracking` dijalankan: barang tidak dilacak dilewati, konsinyasi hanya stok fisik, barang dilacak masuk ke slot sintetis `('', 'infinity')`. Baris jasa tidak membuat baris stok. |
+| E-159 | Jalur alokasi menambahkan ke HPP jumlah dan `cost_minor` irisan `costed` lewat `apply_mac_inbound`, lalu rata-rata dihitung ulang. Jalur cadangan memakai modal rata-rata saat ini (half-up). `needs_review` mengikuti irisan alokasi atau cadangan (cadangan selalu menyala) dan tidak pernah dihapus. |
+| E-160 | Serial: `SOLD` kembali `IN_STOCK` di lokasi penjualan. Status atau lokasi yang tidak cocok menandai `needs_review`. Serial tanpa baris dilewati karena tidak ada yang dipulihkan. |
+| E-161 | Menutup E-145. Pembatalan induk `sale` atau `sale_authorized` schema 2 lolos dan tidak lagi menahan antrean. Jalur dipilih dari schema induk di `append_only_ledger`. Induk schema 1, tidak ada, atau tidak bisa di-decode tetap lewat fungsi lama tanpa perubahan. `cashier_catalog_projections` tidak disentuh (E-143). |
+| E-162 | Klarifikasi E-154: induk `REVERSED` memang berarti `DuplicateReversal`, tetapi di E2E pembatalan kedua ditolak lebih dulu oleh constraint `uq_ledger_single_reversal_per_parent`. Cabang `DuplicateReversal` di `lock_parent` adalah pertahanan berlapis, tidak terjangkau E2E, tidak dijadikan target mutan, dan tidak diklaim teruji. |
+| E-163 | Pembatalan induk yang sudah diretur sebagian (E-156) belum teruji di `3E-1b` karena `sales_return` belum ada. Tesnya dijadwalkan di `3E-3`. |

@@ -289,3 +289,7 @@ pub const KEY_OBSERVED_VALUE: &str = "observed_value";
 
 // --- Fase 12B-2: shift, treasury, equity, & daily close (RFC 12B-0 v5, §10.5) ---
 pub const EXT_NS_SHIFT_CASH: &str = "shift_cash";
+
+// --- Fase 12B-3: sale schema 2 (RFC 12B-0 v5, section 10.1) ---
+pub const EXT_NS_SEMBAKO_PACK: &str = "sembako_pack";
+pub const SALE_V2_SCHEMA_VERSION: u64 = 2;

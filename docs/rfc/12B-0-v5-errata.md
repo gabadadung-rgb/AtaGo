@@ -405,3 +405,17 @@ Status E-130 s.d. E-132: **Diratifikasi pemilik 2026-12-09**.
 | E-130 | Kernel `atago-core` bersifat stateless dan tidak menyimpan ambang kebijakan per-tenant/cabang; validasi `body.ext.step_up` memeriksa konsistensi antara `threshold_value` dan `observed_value` terhadap fakta tagihan di payload (`SPEC-12B3-018`). |
 | E-131 | `sale_authorized` hanya mengizinkan 7 `reason_code` penjualan dari RFC §10.2 (`DISCOUNT_OVER_THRESHOLD`, `OPEN_PRICE_BELOW_MIN`, `ROUNDING_OVER_THRESHOLD`, `CREDIT_LIMIT_EXCEEDED`, `OVERDUE_OVERRIDE`, `NEGATIVE_STOCK_OVERRIDE`, `CONTAINER_LOAN_OVER_THRESHOLD`); 17 `reason_code` non-penjualan ditolak. |
 | E-132 | Arah pembanding dan pencocokan fakta `sale_authorized`: `OPEN_PRICE_BELOW_MIN` mewajibkan `observed_value < threshold_value` dan ada baris dengan `unit_price_minor == observed_value`; keenam alasan lain mewajibkan `observed_value > threshold_value`. Selain itu: `DISCOUNT_OVER_THRESHOLD` wajib `observed_value == manual_discount_minor + sum(line_discount_minor) > 0`; `ROUNDING_OVER_THRESHOLD` wajib `rounding_minor > 0` dan `observed_value == rounding_minor`; `CREDIT_LIMIT_EXCEEDED` wajib ada kaki `AR_CREDIT` dan `observed_value >= ar_credit_amount`; `OVERDUE_OVERRIDE` wajib ada kaki `AR_CREDIT`; `CONTAINER_LOAN_OVER_THRESHOLD` wajib ada `customer_id`. |
+
+## Irisan H (lanjutan) — `body.ext.container` pada `sale`/`sale_authorized` (`3B-5`, E-133..E-137)
+
+Status E-133 s.d. E-137: **Diratifikasi pemilik 2026-12-09.**
+
+| ID | Aturan |
+|---|---|
+| E-133 | `body.ext.container` **OPSIONAL** pada `sale` dan `sale_authorized`; bila hadir wajib memuat `location_id` (`bstr(16)`) dan `containers` (`MapList`, `MIN_CONTAINER_ROWS = 1` s.d. `MAX_CONTAINER_ROWS = 64` baris). `loan_qty_scaled > 0` mewajibkan `sale.customer_id.is_some()`; penegakan ini independen dari aturan `step_up` (`E-130..E-132`). |
+| E-134 | `ext.container.location_id` wajib identik dengan `ext.sembako_pack.location_id`; ketidakcocokan ditolak `DomainError::InvalidPosPayload` (mencegah klaim wadah di cabang lain). |
+| E-135 | Invarian per baris: `empty_returned_qty_scaled + bought_or_deposit_qty_scaled + loan_qty_scaled == sold_full_qty_scaled` (dua arah: undershoot maupun overshoot ditolak). `container_item_id` tidak boleh kembar antar baris dalam satu penjualan. |
+| E-136 | Baris wadah pada `sale` dan `sale_authorized` memakai closed-keys 5 kunci sale (`container_item_id`, `sold_full_qty_scaled`, `empty_returned_qty_scaled`, `bought_or_deposit_qty_scaled`, `loan_qty_scaled`). Field agen `sent_empty_qty_scaled` dan `received_full_qty_scaled` (khusus `supplier_container_exchange`) ditolak di konteks sale. |
+| E-137 | `MAX_CONTAINER_ROWS = 64` (lebih ketat dari batas koleksi umum `ADR-0123` = 256) dan `MIN_CONTAINER_ROWS = 1`. Nilai di luar rentang ditolak `DomainError::InvalidPosPayload`. |
+
+Bukti: `crates/atago-core/tests/sale_v2_container_contract.rs` (17 kasus), `scripts/mut_12b3_3b5_container.sh` (10 dari 10 mutan KILLED), dan `scripts/gates.sh` (13 dari 13 gerbang lulus).

@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 
 use crate::cbor::{decode_deterministic, CborValue};
 use crate::constants::{
-    EXT_NS_SEMBAKO_PACK, EXT_NS_STEP_UP, INVENTORY_QTY_SCALE, KEY_ACTOR_ID, KEY_BODY, KEY_ENTRIES,
-    KEY_EXT, KEY_SCHEMA, KEY_TYPE, MAX_RATE_BPS, REQUIRED_ROOT_KEYS, SALE_V2_SCHEMA_VERSION,
-    UUID_LEN,
+    EXT_NS_CONTAINER, EXT_NS_SEMBAKO_PACK, EXT_NS_STEP_UP, INVENTORY_QTY_SCALE, KEY_ACTOR_ID,
+    KEY_BODY, KEY_ENTRIES, KEY_EXT, KEY_SCHEMA, KEY_TYPE, MAX_RATE_BPS, REQUIRED_ROOT_KEYS,
+    SALE_V2_SCHEMA_VERSION, UUID_LEN,
 };
 use crate::error::DomainError;
 use crate::ext_common::{
@@ -24,6 +24,7 @@ use crate::sale_common::{
     validate_order_label, validate_qty_scaled, validate_receipt_seq, MAX_SALE_LINES,
     MAX_UOM_CODE_BYTES,
 };
+use crate::sale_container::{parse_container_ext, validate_sale_container, ContainerExt};
 use crate::sale_pricing::{PaymentLegKind, RoundingDirection, TaxMode, MAX_PAYMENT_LEGS};
 use crate::shift_cash_common::MAX_EXTERNAL_REF_BYTES;
 use crate::stock_movement_common::{MAX_SERIALS_PER_LINE, MAX_SERIAL_BYTES};
@@ -167,6 +168,7 @@ pub struct SaleV2 {
     pub payment_legs: Vec<SaleV2Leg>,
     pub has_step_up: bool,
     pub step_up: Option<StepUpEvidence>,
+    pub container: Option<ContainerExt>,
 }
 
 /// Parses and validates a deterministic CBOR `sale` or `sale_authorized` schema-2 payload.
@@ -181,7 +183,10 @@ pub fn parse_sale_v2(event_type: &str, payload: &[u8]) -> Result<SaleV2, DomainE
     let ext = read_map(body, KEY_EXT)?;
     let step_up = check_ext_envelope(ext, is_authorized)?;
     let pack = read_map(ext, EXT_NS_SEMBAKO_PACK)?;
-    build_sale_v2(event_type, actor_id, step_up, pack)
+    let container = parse_container_ext(ext)?;
+    let sale = build_sale_v2(event_type, actor_id, step_up, pack, container)?;
+    validate_sale_container(&sale)?;
+    Ok(sale)
 }
 
 fn check_supported_event_type(event_type: &str) -> Result<bool, DomainError> {
@@ -211,10 +216,13 @@ fn check_ext_envelope(
     is_authorized: bool,
 ) -> Result<Option<StepUpEvidence>, DomainError> {
     if is_authorized {
-        require_closed_keys(ext, &[EXT_NS_SEMBAKO_PACK, EXT_NS_STEP_UP])?;
+        require_closed_keys(
+            ext,
+            &[EXT_NS_SEMBAKO_PACK, EXT_NS_STEP_UP, EXT_NS_CONTAINER],
+        )?;
         return Ok(Some(parse_required_step_up(ext)?));
     }
-    require_closed_keys(ext, &[EXT_NS_SEMBAKO_PACK])?;
+    require_closed_keys(ext, &[EXT_NS_SEMBAKO_PACK, EXT_NS_CONTAINER])?;
     Ok(None)
 }
 
@@ -223,6 +231,7 @@ fn build_sale_v2(
     actor_id: ActorId,
     step_up: Option<StepUpEvidence>,
     pack: MapView<'_, '_>,
+    container: Option<ContainerExt>,
 ) -> Result<SaleV2, DomainError> {
     require_closed_keys(pack, &ALLOWED_PACK_KEYS)?;
     let client_intent_id = read_bytes16(pack, KEY_CLIENT_INTENT_ID)?;
@@ -264,6 +273,7 @@ fn build_sale_v2(
         payment_legs,
         has_step_up: step_up.is_some(),
         step_up,
+        container,
     })
 }
 

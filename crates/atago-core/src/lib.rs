@@ -75,6 +75,7 @@ pub mod purchase_return;
 pub mod quarantine_release;
 pub mod reversal_check;
 pub mod sale_common;
+pub mod sale_container;
 pub mod sale_journal_match;
 pub mod sale_pricing;
 pub mod sale_step_up;

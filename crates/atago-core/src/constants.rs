@@ -276,6 +276,7 @@ pub const KEY_EXT: &str = "ext";
 pub const EXT_NS_INVENTORY: &str = "inventory";
 /// Extension namespace of the second-approver evidence on step-up events.
 pub const EXT_NS_STEP_UP: &str = "step_up";
+pub const EXT_NS_CONTAINER: &str = "container";
 /// Payload `schema` of every Fase 12B event type.
 pub const INVENTORY_SCHEMA_VERSION: u64 = 1;
 /// Fixed-point scale of quantities: 1 whole unit = 10_000.

@@ -429,3 +429,20 @@ Status E-133 s.d. E-137: **Diratifikasi pemilik 2026-12-09.**
 | E-146 | Worker proyektor membedakan sale lewat `is_sale_v2_event`: schema 1 memakai `project_sale_event` (jalur lama, tidak berubah); schema 2 `sale`/`sale_authorized` memakai `project_sale_v2_event`. Schema selain 1 dan 2 ditolak `ProjectorError::MalformedEventPayload`. |
 
 Bukti: `crates/atago-core/tests/sale_v2_container_contract.rs` (17 kasus), `scripts/mut_12b3_3b5_container.sh` (10 dari 10 mutan KILLED), dan `scripts/gates.sh` (13 dari 13 gerbang lulus).
+
+## Irisan I — alokasi stok penjualan schema 2 dan keputusan pembatalan/retur (12B-3, migrasi 0040)
+
+Status E-147 s.d. E-156: **Usulan 2026-12-09** (menunggu ratifikasi pemilik). E-147..E-152 dijaga 14 tes E2E `sale_v2_allocation_*`, 5 tes unit `sale_allocation::tests`, dan mutan A01-A11 + W01-W06 100% KILLED (`scripts/mut_12b3_3e1a_allocation.sh`). E-153..E-156 adalah keputusan pemilik untuk irisan `3E-1b`..`3E-3` dan belum dikodekan.
+
+| ID | Aturan |
+|---|---|
+| E-147 | Proyeksi `sale`/`sale_authorized` schema 2 mencatat satu baris `atago.sale_stock_allocations` per irisan batch FEFO per baris penjualan, dalam transaksi yang sama dengan penjualan. Kunci: `(tenant_id, sale_event_id, line_no, item_id, batch_code, expiry_date)`. Tabel append-only, RLS `FORCE`, tanpa foreign key, dan tanpa hak apa pun untuk `atago_cashier_reader` dan `atago_api_user` (Zero-HPP). Barang resep hanya mencatat komponen. |
+| E-148 | Modal yang diambil dibagi ke irisan proporsional menurut jumlah, dibulatkan half-up. Irisan terakhir menerima sisa dan tidak ada bagian yang melebihi sisa, sehingga jumlah bagian persis sama dengan modal yang diambil dari `stock_cost_balances`. Irisan berkunci `(batch_code, expiry_date)` sama digabung dulu: jumlah dijumlahkan dan `needs_review` di-OR. |
+| E-149 | `costed = false` dan `cost_minor = 0` hanya untuk barang konsinyasi. Katalog hilang: `costed = true`, modal dicatat, `needs_review = true`. Jasa (tidak dilacak) tidak punya baris. CHECK database: `costed OR cost_minor = 0`. |
+| E-150 | `line_no` adalah indeks nol baris dalam `body.lines` penjualan, sehingga baris barang kembar (E-126) tidak bertabrakan. |
+| E-151 | Penjualan yang diproyeksikan sebelum migrasi `0040` tidak punya alokasi. Pembatalannya di `3E-1b` memakai baris sintetis `('', 'infinity')` dengan modal rata-rata saat ini dan `needs_review = true`. |
+| E-152 | Koreksi E-145 dan `SPEC-12B3-032`: nama tipe `sale_authorized_reversal` tidak ada di kode maupun kontrak. Pembatalan penjualan `sale_authorized` adalah `sale_reversal` dengan induk bertipe `sale_authorized`. Kode lama menolak induk selain `sale`, jadi `3E-1b` harus menerima induk `sale_authorized` schema 2. |
+| E-153 | (`3E-1b`, keputusan D2) Pembatalan penjualan berresep memakai resep saat ini, bukan resep saat jual. `needs_review` bila resep berbeda atau hilang. Jasa dilewati, konsinyasi hanya stok fisik, dan serial `SOLD` kembali `IN_STOCK`. |
+| E-154 | (`3E-1b`, keputusan D3) Hanya induk yang tidak ada atau bukan penjualan yang ditolak keras. Anomali lain ditandai `needs_review`. Induk yang sudah `REVERSED` tetap `DuplicateReversal`. |
+| E-155 | (`3E-2`, keputusan D5) `sales_return` tidak punya ambang nilai: selalu `step_up` Required (kontrak §10.4). Menutup `SPEC-12B3-012`. |
+| E-156 | (`3E-1b`/`3E-3`, keputusan D6) Pembatalan induk yang sudah diretur sebagian ditandai `needs_review` dan dicatat sebagai batas yang diketahui. Tabel pelacak retur (keputusan D4) dan penyegelannya diputuskan bersama V6. |

@@ -398,7 +398,7 @@ Status E-128 s.d. E-129: **Diratifikasi pemilik 2026-12-09.**
 
 ## Irisan H (lanjutan) — aturan `step_up` `sale_authorized` (`3B-4`)
 
-Status E-130 s.d. E-132: **Disetujui pemilik 2026-12-09 (menunggu ratifikasi)**.
+Status E-130 s.d. E-132: **Diratifikasi pemilik 2026-12-09**.
 
 | ID | Aturan |
 |---|---|

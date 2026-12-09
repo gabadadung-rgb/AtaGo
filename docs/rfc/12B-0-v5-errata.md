@@ -389,9 +389,19 @@ Status E-122 s.d. E-127: **Diratifikasi pemilik 2026-12-09**.
 
 ## Irisan H (lanjutan) — pencocokan jurnal penjualan schema 2 (`3B-3`)
 
-Status E-128 s.d. E-129: **Disetujui pemilik 2026-12-09 (menunggu ratifikasi)**.
+Status E-128 s.d. E-129: **Diratifikasi pemilik 2026-12-09.**
 
 | ID | Aturan |
 |---|---|
 | E-128 | Pada `tax_mode = "INCLUSIVE"` dengan `tax_minor > 0`, kredit `SALES` bernilai `gross_items_minor - tax_minor` dan `TAX_PAYABLE` dikredit sebesar `tax_minor` agar jurnal tetap seimbang tanpa menagih pajak dua kali. Jika `gross_items_minor <= tax_minor` (sehingga `SALES <= 0`), transaksi ditolak (`SPEC-12B3-019`). |
 | E-129 | Kaki pembayaran (`payment_legs`) dengan `method_code` yang sama digabung menjadi satu baris `DEBIT` per akun pada `body.entries`, sehingga seluruh jurnal penjualan schema 2 memuat paling banyak satu baris per `account_code` (`SPEC-12B3-020`). |
+
+## Irisan H (lanjutan) — aturan `step_up` `sale_authorized` (`3B-4`)
+
+Status E-130 s.d. E-132: **Disetujui pemilik 2026-12-09 (menunggu ratifikasi)**.
+
+| ID | Aturan |
+|---|---|
+| E-130 | Kernel `atago-core` bersifat stateless dan tidak menyimpan ambang kebijakan per-tenant/cabang; validasi `body.ext.step_up` memeriksa konsistensi antara `threshold_value` dan `observed_value` terhadap fakta tagihan di payload (`SPEC-12B3-018`). |
+| E-131 | `sale_authorized` hanya mengizinkan 7 `reason_code` penjualan dari RFC §10.2 (`DISCOUNT_OVER_THRESHOLD`, `OPEN_PRICE_BELOW_MIN`, `ROUNDING_OVER_THRESHOLD`, `CREDIT_LIMIT_EXCEEDED`, `OVERDUE_OVERRIDE`, `NEGATIVE_STOCK_OVERRIDE`, `CONTAINER_LOAN_OVER_THRESHOLD`); 17 `reason_code` non-penjualan ditolak. |
+| E-132 | Arah pembanding dan pencocokan fakta `sale_authorized`: `OPEN_PRICE_BELOW_MIN` mewajibkan `observed_value < threshold_value` dan ada baris dengan `unit_price_minor == observed_value`; keenam alasan lain mewajibkan `observed_value > threshold_value`. Selain itu: `DISCOUNT_OVER_THRESHOLD` wajib `observed_value == manual_discount_minor + sum(line_discount_minor) > 0`; `ROUNDING_OVER_THRESHOLD` wajib `rounding_minor > 0` dan `observed_value == rounding_minor`; `CREDIT_LIMIT_EXCEEDED` wajib ada kaki `AR_CREDIT` dan `observed_value >= ar_credit_amount`; `OVERDUE_OVERRIDE` wajib ada kaki `AR_CREDIT`; `CONTAINER_LOAN_OVER_THRESHOLD` wajib ada `customer_id`. |

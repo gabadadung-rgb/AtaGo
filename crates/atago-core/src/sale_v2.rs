@@ -14,9 +14,10 @@ use crate::constants::{
 };
 use crate::error::DomainError;
 use crate::ext_common::{
-    read_bytes16, read_choice, read_opt_bytes16, read_opt_map, read_rows, read_text,
-    read_text_list, read_text_or_empty, read_u63, require_closed_keys, MapView,
+    read_bytes16, read_choice, read_opt_bytes16, read_rows, read_text, read_text_list,
+    read_text_or_empty, read_u63, require_closed_keys, MapView,
 };
+use crate::ext_step_up::{parse_required_step_up, StepUpEvidence};
 use crate::ids::{ActorId, CustomerId, ItemId, LocationId};
 use crate::payload_shape::{as_map, lookup};
 use crate::sale_common::{
@@ -165,6 +166,7 @@ pub struct SaleV2 {
     pub rounding_minor: u64,
     pub payment_legs: Vec<SaleV2Leg>,
     pub has_step_up: bool,
+    pub step_up: Option<StepUpEvidence>,
 }
 
 /// Parses and validates a deterministic CBOR `sale` or `sale_authorized` schema-2 payload.
@@ -177,9 +179,9 @@ pub fn parse_sale_v2(event_type: &str, payload: &[u8]) -> Result<SaleV2, DomainE
     require_closed_keys(body, &ALLOWED_BODY_KEYS)?;
     let actor_id = ActorId::from_bytes(read_bytes16(body, KEY_ACTOR_ID)?);
     let ext = read_map(body, KEY_EXT)?;
-    let has_step_up = check_ext_envelope(ext, is_authorized)?;
+    let step_up = check_ext_envelope(ext, is_authorized)?;
     let pack = read_map(ext, EXT_NS_SEMBAKO_PACK)?;
-    build_sale_v2(event_type, actor_id, has_step_up, pack)
+    build_sale_v2(event_type, actor_id, step_up, pack)
 }
 
 fn check_supported_event_type(event_type: &str) -> Result<bool, DomainError> {
@@ -204,22 +206,22 @@ fn check_root_header(root: MapView<'_, '_>, event_type: &str) -> Result<(), Doma
     }
 }
 
-fn check_ext_envelope(ext: MapView<'_, '_>, is_authorized: bool) -> Result<bool, DomainError> {
+fn check_ext_envelope(
+    ext: MapView<'_, '_>,
+    is_authorized: bool,
+) -> Result<Option<StepUpEvidence>, DomainError> {
     if is_authorized {
         require_closed_keys(ext, &[EXT_NS_SEMBAKO_PACK, EXT_NS_STEP_UP])?;
-        if read_opt_map(ext, EXT_NS_STEP_UP)?.is_none() {
-            return Err(DomainError::InvalidPosPayload);
-        }
-        return Ok(true);
+        return Ok(Some(parse_required_step_up(ext)?));
     }
     require_closed_keys(ext, &[EXT_NS_SEMBAKO_PACK])?;
-    Ok(false)
+    Ok(None)
 }
 
 fn build_sale_v2(
     event_type: &str,
     actor_id: ActorId,
-    has_step_up: bool,
+    step_up: Option<StepUpEvidence>,
     pack: MapView<'_, '_>,
 ) -> Result<SaleV2, DomainError> {
     require_closed_keys(pack, &ALLOWED_PACK_KEYS)?;
@@ -260,7 +262,8 @@ fn build_sale_v2(
         rounding_direction,
         rounding_minor,
         payment_legs,
-        has_step_up,
+        has_step_up: step_up.is_some(),
+        step_up,
     })
 }
 

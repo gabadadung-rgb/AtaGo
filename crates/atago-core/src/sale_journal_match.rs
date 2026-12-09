@@ -12,6 +12,7 @@ use crate::sale_pricing::{
     compute_bill_totals, scale_amount, validate_payment_legs, validate_rounding_policy, BillInput,
     BillTotals, PaymentLeg, PaymentLegKind, RoundingDirection, TaxMode,
 };
+use crate::sale_step_up::validate_sale_v2_step_up;
 use crate::sale_v2::{parse_sale_v2, SaleV2};
 
 pub const ACCOUNT_CASH_DRAWER: &str = "CASH_DRAWER";
@@ -247,6 +248,7 @@ pub fn parse_and_validate_sale_v2_with_journal(
     if rows.is_empty() {
         return Err(invalid());
     }
+    validate_sale_v2_step_up(&sale)?;
     let totals = validate_sale_v2_totals(&sale)?;
     validate_sale_v2_journal(&sale, &totals, &rows)?;
     Ok((sale, totals, rows))

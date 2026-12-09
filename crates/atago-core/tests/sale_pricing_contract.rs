@@ -215,11 +215,52 @@ fn restaurant_inclusive_pb1_and_service_charge_balance() -> Result<(), DomainErr
     })?;
     assert_eq!(totals.service_charge_minor, 2_250);
     assert_eq!(totals.tax_minor, 4_295);
-    assert_eq!(totals.net_payable_minor, 51_545);
+    // E-121: inclusive tax is already inside the price, so it is never added again.
+    assert_eq!(totals.net_payable_minor, 47_250);
     assert_eq!(
         totals.net_payable_minor,
-        totals.gross_items_minor + totals.service_charge_minor + totals.tax_minor
+        totals.gross_items_minor + totals.service_charge_minor
     );
+    Ok(())
+}
+
+#[test]
+fn inclusive_tax_is_never_charged_twice_but_exclusive_is_added() -> Result<(), DomainError> {
+    let inclusive = BillInput {
+        line_nets: &[11_100],
+        tax_mode: TaxMode::Inclusive,
+        tax_bps: 1_100,
+        ..base_bill()
+    };
+    let totals = compute_bill_totals(&inclusive)?;
+    assert_eq!(
+        (totals.tax_minor, totals.net_payable_minor),
+        (1_100, 11_100)
+    );
+    let totals = compute_bill_totals(&BillInput {
+        tax_mode: TaxMode::Exclusive,
+        ..inclusive
+    })?;
+    assert_eq!(
+        (totals.tax_minor, totals.net_payable_minor),
+        (1_221, 12_321)
+    );
+    Ok(())
+}
+
+#[test]
+fn inclusive_tax_keeps_discount_and_rounding_in_the_total() -> Result<(), DomainError> {
+    let totals = compute_bill_totals(&BillInput {
+        line_nets: &[47_300],
+        manual_discount_minor: 300,
+        tax_mode: TaxMode::Inclusive,
+        tax_bps: 1_000,
+        rounding_direction: RoundingDirection::Gain,
+        rounding_minor: 500,
+        ..base_bill()
+    })?;
+    assert_eq!(totals.tax_minor, 4_273);
+    assert_eq!(totals.net_payable_minor, 47_500);
     Ok(())
 }
 

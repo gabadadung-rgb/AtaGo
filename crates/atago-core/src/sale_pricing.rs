@@ -232,12 +232,10 @@ pub fn compute_bill_totals(input: &BillInput<'_>) -> Result<BillTotals, DomainEr
     validate_amount(tax_base)?;
     let tax_minor = compute_tax(tax_base, input.tax_mode, input.tax_bps)?;
     validate_rounding(input.rounding_direction, input.rounding_minor)?;
-    // TODO(spec): SPEC-12B3-013 -- RFC 12B-0 v5 section 4.2 omits service_charge_minor
-    // from the balance equation; the kernel adds it so the journal stays balanced.
     let net_payable_minor = net_payable(
         after_discount,
         service_charge_minor,
-        tax_minor,
+        tax_added_on_top(input.tax_mode, tax_minor),
         input.rounding_direction,
         input.rounding_minor,
     )?;
@@ -428,8 +426,7 @@ fn best_promo_price(
     query: &PriceQuery<'_>,
     base_price: u64,
 ) -> Result<Option<(PromoId, u64)>, DomainError> {
-    // TODO(spec): SPEC-12B3-004 -- the stacking order is not ratified yet, so stackable
-    // promos currently participate in BestPriceWins without compounding.
+    // E-113: stackable promos are never compounded; the lowest price wins.
     let mut best: Option<(PromoId, u64)> = None;
     for promo in query.promos {
         if !promo_matches(promo, query) {
@@ -458,7 +455,7 @@ fn promo_matches(promo: &PromoRule<'_>, query: &PriceQuery<'_>) -> bool {
             return false;
         }
     }
-    // TODO(spec): SPEC-12B3-005 -- promo window boundaries are inclusive.
+    // E-114: both promo window boundaries are inclusive.
     if query.occurred_at_utc_ms < promo.start_at_utc_ms
         || query.occurred_at_utc_ms > promo.end_at_utc_ms
     {
@@ -491,8 +488,7 @@ fn promo_unit_price(base_price: u64, discount: PromoDiscount) -> Result<u64, Dom
             let cut = percent_of(base_price, bps)?;
             Ok(base_price.saturating_sub(cut))
         }
-        // TODO(spec): SPEC-12B3-014 -- the contract does not say whether FIXED_MINOR is
-        // per unit or per line; the interim rule applies it per unit and clamps at zero.
+        // E-120: FIXED_MINOR applies per unit and is clamped at zero.
         PromoDiscount::FixedMinor(value) => {
             validate_amount(value)?;
             Ok(base_price.saturating_sub(value))
@@ -532,17 +528,25 @@ fn inclusive_tax_minor(gross_minor: u64, bps: u64) -> Result<u64, DomainError> {
     Ok(tax_minor)
 }
 
+/// Only exclusive tax raises the bill; inclusive tax is already inside the price (E-121).
+fn tax_added_on_top(mode: TaxMode, tax_minor: u64) -> u64 {
+    match mode {
+        TaxMode::Exclusive => tax_minor,
+        TaxMode::None | TaxMode::Inclusive => 0,
+    }
+}
+
 fn net_payable(
     after_discount: u64,
     service_charge_minor: u64,
-    tax_minor: u64,
+    added_tax_minor: u64,
     direction: RoundingDirection,
     rounding_minor: u64,
 ) -> Result<u64, DomainError> {
     let mut net = i128::from(after_discount)
         .checked_add(i128::from(service_charge_minor))
         .ok_or(DomainError::InvalidPosPayload)?
-        .checked_add(i128::from(tax_minor))
+        .checked_add(i128::from(added_tax_minor))
         .ok_or(DomainError::InvalidPosPayload)?;
     net = match direction {
         RoundingDirection::None => net,
@@ -614,7 +618,7 @@ fn scale_amount(qty_scaled: u64, unit_price_minor: u64) -> Result<u64, DomainErr
     let product = u128::from(qty_scaled)
         .checked_mul(u128::from(unit_price_minor))
         .ok_or(DomainError::InvalidPosPayload)?;
-    // TODO(spec): SPEC-12B3-001 -- the qty x price residual is rounded half up.
+    // E-110: the qty x price residual is rounded half up.
     to_minor(divide_half_up(product, u128::from(PRICING_QTY_SCALE))?)
 }
 

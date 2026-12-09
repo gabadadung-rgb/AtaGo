@@ -370,3 +370,11 @@ Status E-110 s.d. E-120: **Diratifikasi pemilik 2026-12-08**.
 | E-118 | Pembulatan kasir `rounding_minor > 0` hanya boleh bila tagihan memuat minimal satu kaki `CASH` dan tidak memuat kaki `AR_CREDIT`. Arah `GAIN` menambah, `LOSS` mengurangi; `rounding_direction = "NONE"` mewajibkan `rounding_minor = 0` (`SPEC-12B3-011`). |
 | E-119 | Persamaan neraca RFC 12B-0 v5 §4.2 diperbaiki menjadi `net_payable = gross_items - manual_discount + service_charge + tax + rounding`. `service_charge_minor` wajib ikut dijumlahkan; tanpa itu jurnal penjualan tidak balance (`SPEC-12B3-013`). |
 | E-120 | `PromoDiscount::FixedMinor` berlaku **per unit** (`unit_price_minor`), bukan per baris, dan hasilnya diklem di 0 sehingga harga satuan tidak pernah negatif. `PromoDiscount::PercentBps` juga per unit dengan batas `<= MAX_RATE_BPS` (`SPEC-12B3-014`). |
+
+## Amendemen irisan H — pajak inklusif
+
+Status E-121: **Disetujui pemilik 2026-12-09**.
+
+| ID | Aturan |
+|---|---|
+| E-121 | Mengamendemen E-119 agar selaras dengan E-111. `net_payable = gross_items - manual_discount + service_charge + added_tax + rounding`, dengan `added_tax = tax_minor` hanya pada `tax_mode = "EXCLUSIVE"` dan `0` pada `"INCLUSIVE"` maupun `"NONE"`. Pada mode inklusif `tax_minor` tetap dihitung dan dicatat, tetapi tidak ditambahkan ke tagihan. |

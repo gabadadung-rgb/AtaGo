@@ -449,7 +449,7 @@ Status E-147 s.d. E-156: **Diratifikasi pemilik 2026-12-09**. E-147..E-152 dijag
 
 ## Irisan J — pembatalan penuh penjualan schema 2 (12B-3, irisan 3E-1b)
 
-Status E-157 s.d. E-163: **Usulan 2026-12-09** (menunggu ratifikasi pemilik). E-157..E-161 dijaga 17 tes E2E baru, 3 tes unit `sale_restore::tests`, dan 21 mutan 100% KILLED (`scripts/mut_12b3_3e1b_reversal.sh`). E-162 dan E-163 adalah batas yang diketahui. Tidak ada aturan yang sudah diratifikasi diubah: E-153 disempurnakan oleh E-157, bukan diganti.
+Status E-157 s.d. E-163: **Diratifikasi pemilik 2026-12-09** (`ADR-0160`). E-157..E-161 dijaga 17 tes E2E baru, 3 tes unit `sale_restore::tests`, dan 21 mutan 100% KILLED (`scripts/mut_12b3_3e1b_reversal.sh`). E-162 dan E-163 adalah batas yang diketahui. Tidak ada aturan yang sudah diratifikasi diubah: E-153 disempurnakan oleh E-157, bukan diganti.
 
 | ID | Aturan |
 |---|---|

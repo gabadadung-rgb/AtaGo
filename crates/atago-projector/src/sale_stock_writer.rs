@@ -10,9 +10,12 @@ use atago_core::sale_journal_match::parse_and_validate_sale_v2_with_journal;
 use atago_core::sale_v2::{SaleV2Line, EVENT_TYPE_SALE_AUTHORIZED, EVENT_TYPE_SALE_V2};
 use postgres::Transaction;
 
-use crate::cost_mac::{apply_mac_outbound, compute_transfer_cost_minor, plan_fefo_deductions};
+use crate::cost_mac::{
+    apply_mac_outbound, compute_transfer_cost_minor, plan_fefo_deductions, FefoSlice,
+};
 use crate::error::{map_pg_error, ProjectorError};
 use crate::pncounter::verify_ledger_entries_match;
+use crate::sale_allocation::{record_allocations, AllocationScope};
 use crate::serial_writer::{project_sale_serials, SaleSerialInput};
 use crate::stock_writer::{
     apply_delta, load_fefo_slots, load_mac_state, save_mac_state, BalanceDelta,
@@ -157,30 +160,30 @@ fn expand_line(
     Ok(out)
 }
 
-/// Deducts FEFO batches; returns `true` when physical stock was short (oversell flagged).
+/// Deducts FEFO batches and returns the slices taken; a slice is flagged `needs_review` when
+/// physical stock was short (oversell) or the catalog row is missing.
 fn deduct_balances(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     loc: &[u8; UUID_LEN],
     d: &Deduction,
     catalog_missing: bool,
-) -> Result<bool, ProjectorError> {
+) -> Result<Vec<FefoSlice>, ProjectorError> {
     let slots = load_fefo_slots(tx, tenant, loc, &d.item_id)?;
-    let slices = plan_fefo_deductions(&slots, d.qty_scaled, true)?;
-    let mut short = false;
-    for slice in &slices {
-        short = short || slice.needs_review;
+    let mut slices = plan_fefo_deductions(&slots, d.qty_scaled, true)?;
+    for slice in &mut slices {
+        slice.needs_review = slice.needs_review || catalog_missing;
         let delta = BalanceDelta {
             location_id: *loc,
             item_id: d.item_id,
             batch_code: slice.batch_code.clone(),
             expiry_date: slice.expiry_date.clone(),
             delta_scaled: -slice.deducted_qty_scaled,
-            needs_review: slice.needs_review || catalog_missing,
+            needs_review: slice.needs_review,
         };
         apply_delta(tx, tenant, &delta)?;
     }
-    Ok(short)
+    Ok(slices)
 }
 
 fn deduct_mac(
@@ -189,50 +192,54 @@ fn deduct_mac(
     loc: &[u8; UUID_LEN],
     d: &Deduction,
     review: bool,
-) -> Result<(), ProjectorError> {
+) -> Result<i64, ProjectorError> {
     let current = load_mac_state(tx, tenant, loc, &d.item_id)?;
     let (cost, cost_review) = compute_transfer_cost_minor(current, d.qty_scaled)?;
     let mut next = apply_mac_outbound(current, d.qty_scaled, cost, false)?;
     next.needs_review = next.needs_review || cost_review || review;
-    save_mac_state(tx, tenant, loc, &d.item_id, next)
+    save_mac_state(tx, tenant, loc, &d.item_id, next)?;
+    Ok(cost)
 }
 
 fn deduct_stock(
     tx: &mut Transaction<'_>,
-    tenant: &[u8],
-    loc: &[u8; UUID_LEN],
+    scope: &AllocationScope<'_>,
     d: &Deduction,
 ) -> Result<(), ProjectorError> {
+    let (tenant, loc) = (scope.tenant, scope.location);
     let tracking = lookup_tracking(tx, tenant, loc, &d.item_id)?;
     if matches!(tracking, Tracking::Untracked) {
         return Ok(());
     }
     let missing = matches!(tracking, Tracking::Missing);
-    let short = deduct_balances(tx, tenant, loc, d, missing)?;
-    if matches!(tracking, Tracking::Tracked { consignment: true }) {
-        return Ok(());
-    }
-    deduct_mac(tx, tenant, loc, d, short || missing)
+    let slices = deduct_balances(tx, tenant, loc, d, missing)?;
+    let short = slices.iter().any(|s| s.needs_review);
+    let consignment = matches!(tracking, Tracking::Tracked { consignment: true });
+    let cost = if consignment {
+        None
+    } else {
+        Some(deduct_mac(tx, tenant, loc, d, short)?)
+    };
+    record_allocations(tx, scope, &d.item_id, &slices, cost)
 }
 
 fn project_sale_line(
     tx: &mut Transaction<'_>,
-    tenant: &[u8],
+    scope: &AllocationScope<'_>,
     event_id: &EventId,
-    loc: &[u8; UUID_LEN],
     line: &SaleV2Line,
 ) -> Result<(), ProjectorError> {
     let item = *line.item_id.as_bytes();
-    for deduction in expand_line(tx, tenant, &item, line.base_qty_scaled)? {
-        deduct_stock(tx, tenant, loc, &deduction)?;
+    for deduction in expand_line(tx, scope.tenant, &item, line.base_qty_scaled)? {
+        deduct_stock(tx, scope, &deduction)?;
     }
     let serial_input = SaleSerialInput {
         event_id,
-        location_id: loc,
+        location_id: scope.location,
         item_id: &item,
         serials: &line.serial_numbers,
     };
-    project_sale_serials(tx, tenant, &serial_input)
+    project_sale_serials(tx, scope.tenant, &serial_input)
 }
 
 /// Projects one schema-2 `sale` / `sale_authorized`: validates the payload, matches the ledger
@@ -249,10 +256,17 @@ pub(crate) fn project_sale_v2_event(
         .map_err(|_| ProjectorError::MalformedEventPayload)?;
     verify_ledger_entries_match(&rows, ledger_entries)?;
     let loc = *sale.location_id.as_bytes();
-    for line in &sale.lines {
-        project_sale_line(tx, tenant, event_id, &loc, line)?;
-    }
     let event_bytes: &[u8] = event_id.as_bytes();
+    for (idx, line) in sale.lines.iter().enumerate() {
+        let line_no = i32::try_from(idx).map_err(|_| ProjectorError::NumericOverflow)?;
+        let scope = AllocationScope {
+            tenant,
+            sale_event: event_bytes,
+            location: &loc,
+            line_no,
+        };
+        project_sale_line(tx, &scope, event_id, line)?;
+    }
     tx.execute(SQL_PROJECTED, &[&tenant, &event_bytes, &event_type])
         .map_err(|e| map_pg_error(&e))?;
     Ok(())

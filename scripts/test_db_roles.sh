@@ -1559,4 +1559,39 @@ run_expect_fail "canonical_row V5 kosong ditolak" "23514" "projection_epoch_chec
   "INSERT INTO atago.projection_epoch_checkpoint_v5_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_catalog', 1, 'daily_closes', '\x01', '\x');"
 # --- akhir blok V5 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038 lulus)" 
+# --- Fase 12B-3 irisan 3E-1a (migrasi 0040, sale_stock_allocations) ---
+E1A_TBL=sale_stock_allocations
+E1A_ITEM='019a1101-0000-7000-8000-000000000901'
+E1A_LOC='019a1101-0000-7000-8000-000000000911'
+E1A_EV='019a1101-0000-7000-8000-000000000921'
+
+E1A_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${E1A_TBL}';")
+[[ "$E1A_RLS" == "true|true" ]] || { echo "GAGAL: ${E1A_TBL} tidak ENABLE+FORCE RLS ($E1A_RLS)" >&2; exit 1; }
+E1A_POLICY=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${E1A_TBL}' AND policyname = 'tenant_isolation';")
+[[ "$E1A_POLICY" == "1" ]] || { echo "GAGAL: ${E1A_TBL} tidak memiliki tenant_isolation" >&2; exit 1; }
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector "${E1A_TBL}" "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector "${E1A_TBL}" "$p" false; done
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" "${E1A_TBL}" SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${E1A_TBL}" "$p" false; done
+done
+for role in atago_cashier_reader atago_api_user; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${E1A_TBL}" "$p" false; done
+done
+
+run_expect_fail "sesi kasir membaca sale_stock_allocations ditolak" "42501" "permission denied for table sale_stock_allocations" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.sale_stock_allocations; COMMIT;"
+run_expect_fail "qty alokasi nol ditolak" "23514" "sale_stock_allocations_qty_check" \
+  "INSERT INTO atago.sale_stock_allocations (tenant_id, sale_event_id, line_no, item_id, location_id, batch_code, expiry_date, qty, cost_minor, costed) VALUES ('${D1_T1}', '${E1A_EV}', 0, '${E1A_ITEM}', '${E1A_LOC}', '', 'infinity', 0, 0, true);"
+run_expect_fail "cost_minor alokasi negatif ditolak" "23514" "sale_stock_allocations_cost_minor_check" \
+  "INSERT INTO atago.sale_stock_allocations (tenant_id, sale_event_id, line_no, item_id, location_id, batch_code, expiry_date, qty, cost_minor, costed) VALUES ('${D1_T1}', '${E1A_EV}', 0, '${E1A_ITEM}', '${E1A_LOC}', '', 'infinity', 1, -1, true);"
+run_expect_fail "line_no alokasi negatif ditolak" "23514" "sale_stock_allocations_line_no_check" \
+  "INSERT INTO atago.sale_stock_allocations (tenant_id, sale_event_id, line_no, item_id, location_id, batch_code, expiry_date, qty, cost_minor, costed) VALUES ('${D1_T1}', '${E1A_EV}', -1, '${E1A_ITEM}', '${E1A_LOC}', '', 'infinity', 1, 0, true);"
+run_expect_fail "alokasi tanpa modal wajib bernilai nol" "23514" "sale_stock_allocations_uncosted_zero" \
+  "INSERT INTO atago.sale_stock_allocations (tenant_id, sale_event_id, line_no, item_id, location_id, batch_code, expiry_date, qty, cost_minor, costed) VALUES ('${D1_T1}', '${E1A_EV}', 0, '${E1A_ITEM}', '${E1A_LOC}', '', 'infinity', 1, 5, false);"
+# --- akhir blok 3E-1a ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040 lulus)" 

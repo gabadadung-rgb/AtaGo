@@ -1021,12 +1021,7 @@ fn reversal_of_schema_two_sale_is_rejected_and_blocks_queue_until_3e() -> TestRe
     expect_status(&mut su, &tn, 2, None)
 }
 
-fn seed_cashier_projection(
-    su: &mut Client,
-    tn: &Tenant,
-    item: u8,
-    stock_qty: &str,
-) -> TestResult {
+fn seed_cashier_projection(su: &mut Client, tn: &Tenant, item: u8, stock_qty: &str) -> TestResult {
     let tb: &[u8] = &tn.id;
     let ib = id_n(0x50, item);
     let ib: &[u8] = &ib;
@@ -1059,10 +1054,7 @@ fn read_cashier_qty(
     Ok(row.map(|r| r.get(0)))
 }
 
-fn count_ledger_entries(
-    su: &mut Client,
-    tn: &Tenant,
-) -> Result<i64, Box<dyn std::error::Error>> {
+fn count_ledger_entries(su: &mut Client, tn: &Tenant) -> Result<i64, Box<dyn std::error::Error>> {
     let tb: &[u8] = &tn.id;
     let row = su.query_one(
         "SELECT count(*) FROM atago.ledger_entries
@@ -1085,7 +1077,8 @@ fn sale_v2_does_not_touch_cashier_catalog_projections() -> TestResult {
         ev: 1,
         lines: &lines,
         container_item: None,
-        ledger_skew: 0, schema: SALE_V2_SCHEMA_VERSION,
+        ledger_skew: 0,
+        schema: SALE_V2_SCHEMA_VERSION,
     };
     append_event(&mut su, &mut tn, 1, 10, &build_sale(&plan)?)?;
     project(&mut proj, &tn)?;
@@ -1115,7 +1108,8 @@ fn sale_v2_adds_no_hpp_ledger_entries() -> TestResult {
         ev: 1,
         lines: &lines,
         container_item: None,
-        ledger_skew: 0, schema: SALE_V2_SCHEMA_VERSION,
+        ledger_skew: 0,
+        schema: SALE_V2_SCHEMA_VERSION,
     };
     append_event(&mut su, &mut tn, 1, 10, &build_sale(&plan)?)?;
     let before = count_ledger_entries(&mut su, &tn)?;
@@ -1126,5 +1120,438 @@ fn sale_v2_adds_no_hpp_ledger_entries() -> TestResult {
         after, before,
         "proyeksi schema 2 tidak boleh menambah baris ledger_entries untuk HPP"
     );
+    Ok(())
+}
+
+// ------------------------------------------- 3E-1a: alokasi stok dan HPP per penjualan
+
+#[derive(Debug, PartialEq, Eq)]
+struct AllocRow {
+    line_no: i32,
+    item: Vec<u8>,
+    batch: String,
+    expiry: String,
+    qty: String,
+    cost_minor: i64,
+    costed: bool,
+    needs_review: bool,
+}
+
+fn alloc(
+    key: (i32, u8),
+    slot: (&str, &str),
+    amounts: (&str, i64),
+    flags: (bool, bool),
+) -> AllocRow {
+    AllocRow {
+        line_no: key.0,
+        item: id_n(0x50, key.1).to_vec(),
+        batch: slot.0.to_owned(),
+        expiry: slot.1.to_owned(),
+        qty: amounts.0.to_owned(),
+        cost_minor: amounts.1,
+        costed: flags.0,
+        needs_review: flags.1,
+    }
+}
+
+fn read_allocs(
+    su: &mut Client,
+    tn: &Tenant,
+    ev: u8,
+) -> Result<Vec<AllocRow>, Box<dyn std::error::Error>> {
+    let tb: &[u8] = &tn.id;
+    let eb = id_n(0x41, ev);
+    let eb: &[u8] = &eb;
+    let rows = su.query(
+        "SELECT line_no, uuid_send(item_id), batch_code, expiry_date::text, qty::text,
+                cost_minor, costed, needs_review
+         FROM atago.sale_stock_allocations
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid
+           AND sale_event_id = encode($2::bytea, 'hex')::uuid
+         ORDER BY line_no, item_id, expiry_date, batch_code",
+        &[&tb, &eb],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| AllocRow {
+            line_no: r.get(0),
+            item: r.get(1),
+            batch: r.get(2),
+            expiry: r.get(3),
+            qty: r.get(4),
+            cost_minor: r.get(5),
+            costed: r.get(6),
+            needs_review: r.get(7),
+        })
+        .collect())
+}
+
+fn expect_allocs(su: &mut Client, tn: &Tenant, ev: u8, expected: Vec<AllocRow>) -> TestResult {
+    assert_eq!(read_allocs(su, tn, ev)?, expected);
+    Ok(())
+}
+
+fn seed_two_batches(su: &mut Client, tn: &Tenant, units: (u64, u64)) -> TestResult {
+    seed_stock(su, tn, ITEM_A, "N1", EXPIRY_NEAR, units.0)?;
+    seed_stock(su, tn, ITEM_A, "F1", EXPIRY_FAR, units.1)
+}
+
+fn allocated_cost_total(rows: &[AllocRow]) -> i64 {
+    rows.iter().map(|r| r.cost_minor).sum()
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_records_one_row_per_fefo_slice_with_exact_cost_total() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(21)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (3, 7))?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let rows = read_allocs(&mut su, &tn, 1)?;
+    let after = read_mac(&mut su, &tn, ITEM_A)?.map(|m| m.1);
+    assert_eq!(after.map(|t| t + allocated_cost_total(&rows)), Some(10_000));
+    let expected = || {
+        vec![
+            alloc(
+                (0, ITEM_A),
+                ("N1", EXPIRY_NEAR),
+                ("3.0000", 3_000),
+                (true, false),
+            ),
+            alloc(
+                (0, ITEM_A),
+                ("F1", EXPIRY_FAR),
+                ("2.0000", 2_000),
+                (true, false),
+            ),
+        ]
+    };
+    expect_allocs(&mut su, &tn, 1, expected())?;
+    project(&mut proj, &tn)?;
+    expect_allocs(&mut su, &tn, 1, expected())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_of_recipe_item_covers_components_only() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(22)?;
+    seed_recipe_world(&mut su, &tn)?;
+    let lines = one_line_sale(ITEM_P, 4, 9_000);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![
+            alloc(
+                (0, ITEM_C1),
+                ("", NO_EXPIRY),
+                ("2.0000", 1_000),
+                (true, false),
+            ),
+            alloc(
+                (0, ITEM_C2),
+                ("", NO_EXPIRY),
+                ("8.0000", 16_000),
+                (true, false),
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_of_consignment_item_is_uncosted_with_zero_cost() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(23)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_CONSIGN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    let lines = one_line_sale(ITEM_A, 3, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![alloc(
+            (0, ITEM_A),
+            ("", NO_EXPIRY),
+            ("3.0000", 0),
+            (false, false),
+        )],
+    )?;
+    expect_mac(&mut su, &tn, ITEM_A, None)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_skips_service_items() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(24)?;
+    seed_catalog(&mut su, &tn, ITEM_W, CAT_SERVICE)?;
+    let lines = one_line_sale(ITEM_W, 2, 1_000);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(&mut su, &tn, 1, Vec::new())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_with_missing_catalog_is_costed_and_flagged() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(25)?;
+    seed_stock(&mut su, &tn, ITEM_B, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_B, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_B, 2, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![alloc(
+            (0, ITEM_B),
+            ("", NO_EXPIRY),
+            ("2.0000", 2_000),
+            (true, true),
+        )],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_keeps_repeated_item_lines_apart_by_line_no() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(26)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (3, 7))?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = [
+        SaleLine {
+            item: ITEM_A,
+            units: 2,
+            price: 2_500,
+            serials: Vec::new(),
+        },
+        SaleLine {
+            item: ITEM_A,
+            units: 3,
+            price: 2_500,
+            serials: Vec::new(),
+        },
+    ];
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![
+            alloc(
+                (0, ITEM_A),
+                ("N1", EXPIRY_NEAR),
+                ("2.0000", 2_000),
+                (true, false),
+            ),
+            alloc(
+                (1, ITEM_A),
+                ("N1", EXPIRY_NEAR),
+                ("1.0000", 1_000),
+                (true, false),
+            ),
+            alloc(
+                (1, ITEM_A),
+                ("F1", EXPIRY_FAR),
+                ("2.0000", 2_000),
+                (true, false),
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_gives_the_rounding_remainder_to_the_last_slice() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(27)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (1, 2))?;
+    seed_mac(&mut su, &tn, ITEM_A, 3, 1_000)?;
+    let lines = one_line_sale(ITEM_A, 3, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![
+            alloc(
+                (0, ITEM_A),
+                ("N1", EXPIRY_NEAR),
+                ("1.0000", 333),
+                (true, false),
+            ),
+            alloc(
+                (0, ITEM_A),
+                ("F1", EXPIRY_FAR),
+                ("2.0000", 667),
+                (true, false),
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_never_leaks_across_tenants() -> TestResult {
+    let (mut su_a, mut tn_a, mut proj_a) = setup(28)?;
+    let (mut su_b, mut tn_b, mut proj_b) = setup(29)?;
+    seed_catalog(&mut su_a, &tn_a, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su_a, &tn_a, ITEM_A, "N1", EXPIRY_NEAR, 5)?;
+    seed_mac(&mut su_a, &tn_a, ITEM_A, 5, 5_000)?;
+    seed_catalog(&mut su_b, &tn_b, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su_b, &tn_b, ITEM_A, "F1", EXPIRY_FAR, 5)?;
+    seed_mac(&mut su_b, &tn_b, ITEM_A, 5, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 2, 2_500);
+    let pa = plan(&tn_a, 1, &lines);
+    sell(&mut su_a, &mut tn_a, &mut proj_a, &pa)?;
+    let lines_b = one_line_sale(ITEM_A, 1, 2_500);
+    let pb = plan(&tn_b, 1, &lines_b);
+    sell(&mut su_b, &mut tn_b, &mut proj_b, &pb)?;
+    expect_allocs(
+        &mut su_a,
+        &tn_a,
+        1,
+        vec![alloc(
+            (0, ITEM_A),
+            ("N1", EXPIRY_NEAR),
+            ("2.0000", 2_000),
+            (true, false),
+        )],
+    )?;
+    expect_allocs(
+        &mut su_b,
+        &tn_b,
+        1,
+        vec![alloc(
+            (0, ITEM_A),
+            ("F1", EXPIRY_FAR),
+            ("1.0000", 2_000),
+            (true, false),
+        )],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_merges_oversell_slice_with_existing_synthetic_slot() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(30)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 4)?;
+    seed_mac(&mut su, &tn, ITEM_A, 4, 4_000)?;
+    let lines = one_line_sale(ITEM_A, 10, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![alloc(
+            (0, ITEM_A),
+            ("", NO_EXPIRY),
+            ("10.0000", 4_000),
+            (true, true),
+        )],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_oversell_splits_cost_between_batch_and_shortfall_slice() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(20)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "N1", EXPIRY_NEAR, 2)?;
+    seed_mac(&mut su, &tn, ITEM_A, 2, 2_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_allocs(
+        &mut su,
+        &tn,
+        1,
+        vec![
+            alloc(
+                (0, ITEM_A),
+                ("N1", EXPIRY_NEAR),
+                ("2.0000", 800),
+                (true, false),
+            ),
+            alloc(
+                (0, ITEM_A),
+                ("", NO_EXPIRY),
+                ("3.0000", 1_200),
+                (true, true),
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_marks_hpp_row_for_review_when_stock_is_short() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(19)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 4)?;
+    seed_mac(&mut su, &tn, ITEM_A, 4, 4_000)?;
+    let lines = one_line_sale(ITEM_A, 10, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let review = read_mac(&mut su, &tn, ITEM_A)?.map(|m| m.3);
+    assert_eq!(review, Some(true));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_marks_hpp_row_clean_when_stock_is_enough() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(18)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 3, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let review = read_mac(&mut su, &tn, ITEM_A)?.map(|m| m.3);
+    assert_eq!(review, Some(false));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_hpp_review_is_set_when_catalog_is_missing() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(17)?;
+    seed_stock(&mut su, &tn, ITEM_B, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_B, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_B, 2, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let review = read_mac(&mut su, &tn, ITEM_B)?.map(|m| m.3);
+    assert_eq!(review, Some(true));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_allocation_hpp_review_is_set_when_physical_stock_is_short_but_hpp_is_enough(
+) -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(16)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "N1", EXPIRY_NEAR, 2)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let review = read_mac(&mut su, &tn, ITEM_A)?.map(|m| m.3);
+    assert_eq!(review, Some(true));
     Ok(())
 }

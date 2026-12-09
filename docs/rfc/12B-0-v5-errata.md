@@ -378,3 +378,11 @@ Status E-121: **Disetujui pemilik 2026-12-09**.
 | ID | Aturan |
 |---|---|
 | E-121 | Mengamendemen E-119 agar selaras dengan E-111. `net_payable = gross_items - manual_discount + service_charge + added_tax + rounding`, dengan `added_tax = tax_minor` hanya pada `tax_mode = "EXCLUSIVE"` dan `0` pada `"INCLUSIVE"` maupun `"NONE"`. Pada mode inklusif `tax_minor` tetap dihitung dan dicatat, tetapi tidak ditambahkan ke tagihan. |
+| E-122 | `receipt_seq` wajib `> 0` dan `<= MAX_AMOUNT_MINOR` (`i64::MAX`), mengikuti plafon u63 yang sama dengan semua angka u64 lain, sehingga selalu muat di kolom `BIGINT` (`SPEC-12B3-016`). |
+| E-123 | `external_ref` pada kaki pembayaran bersifat opsional: kosong boleh; bila terisi maksimal `MAX_EXTERNAL_REF_BYTES = 64` byte dan tanpa karakter kontrol (`SPEC-12B3-016`). |
+| E-124 | `policy_epoch` wajib berupa angka `<= MAX_AMOUNT_MINOR`. Parser penjualan hanya memeriksa bentuknya; pencocokan dengan kebijakan `StrictLww` yang aktif bukan tugas parser (`SPEC-12B3-016`). |
+| E-125 | `serial_numbers` pada baris penjualan bersifat opsional (kosong boleh; wajib-tidaknya per item adalah data katalog di luar `atago-core`). Bila terisi: tiap serial bersih dan maksimal `MAX_SERIAL_BYTES = 64` byte, maksimal `MAX_SERIALS_PER_LINE = 1024` per baris, unik di seluruh penjualan (bukan hanya per baris), `base_qty_scaled` kelipatan `10_000`, dan jumlah serial sama dengan `base_qty_scaled / 10_000`; mengikuti E-024 (`SPEC-12B3-016`). |
+| E-126 | Baris barang kembar (`item_id` dan `uom_code` sama) pada satu penjualan **diizinkan**, berbeda dari aturan stok E-027, karena kasir sah menjual barang yang sama dengan harga bebas berbeda. Keunikan serial lintas baris tetap berlaku (E-125) (`SPEC-12B3-017`). |
+| E-127 | `sale` (`StepUpPolicy::NotRequired`) menolak `body.ext.step_up`; `sale_authorized` (`StepUpPolicy::Required`) wajib membawanya. Nilai ambang pemicu step-up belum ditetapkan dan diputuskan di irisan 3B-4 (`SPEC-12B3-018`). |
+
+Status E-122 s.d. E-127: **Diratifikasi pemilik 2026-12-09**.

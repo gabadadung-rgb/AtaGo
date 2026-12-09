@@ -1,6 +1,6 @@
 # ADR-0159: Tabel alokasi stok dan HPP per penjualan schema 2 (Irisan 3E-1a)
 
-- **Status:** Diusulkan (menunggu ratifikasi pemilik).
+- **Status:** Diratifikasi pemilik 2026-12-09.
 - **Tanggal:** 2026-12-09.
 - **Konteks SAD:** SAD v0.4.7 §7 (proyeksi inkremental idempoten).
 - **Konteks RFC:** `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §10.4 (`sale_reversal`, `sales_return`).

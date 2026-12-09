@@ -432,7 +432,7 @@ Bukti: `crates/atago-core/tests/sale_v2_container_contract.rs` (17 kasus), `scri
 
 ## Irisan I — alokasi stok penjualan schema 2 dan keputusan pembatalan/retur (12B-3, migrasi 0040)
 
-Status E-147 s.d. E-156: **Usulan 2026-12-09** (menunggu ratifikasi pemilik). E-147..E-152 dijaga 14 tes E2E `sale_v2_allocation_*`, 5 tes unit `sale_allocation::tests`, dan mutan A01-A11 + W01-W06 100% KILLED (`scripts/mut_12b3_3e1a_allocation.sh`). E-153..E-156 adalah keputusan pemilik untuk irisan `3E-1b`..`3E-3` dan belum dikodekan.
+Status E-147 s.d. E-156: **Diratifikasi pemilik 2026-12-09**. E-147..E-152 dijaga 14 tes E2E `sale_v2_allocation_*`, 5 tes unit `sale_allocation::tests`, dan mutan A01-A11 + W01-W06 100% KILLED (`scripts/mut_12b3_3e1a_allocation.sh`). E-153..E-156 adalah keputusan pemilik untuk irisan `3E-1b`..`3E-3` dan belum dikodekan.
 
 | ID | Aturan |
 |---|---|

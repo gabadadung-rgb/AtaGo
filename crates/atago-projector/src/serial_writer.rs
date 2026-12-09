@@ -427,6 +427,34 @@ fn record_sold_serial(
     )
 }
 
+/// Restores the serial numbers of a voided sale line: `SOLD` goes back to `IN_STOCK` at the sale
+/// branch. A serial with another status or branch is restored but flagged `needs_review`; a serial
+/// with no row is skipped because there is nothing to restore.
+pub fn project_sale_reversal_serials(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &SaleSerialInput<'_>,
+) -> Result<(), ProjectorError> {
+    for serial in input.serials {
+        let Some(existing) = lock_existing_serial(tx, tenant, input.item_id, serial)? else {
+            continue;
+        };
+        let anomaly = existing.status != STATUS_SOLD || &existing.location_id != input.location_id;
+        let row = SerialRowWrite {
+            tenant,
+            item_id: input.item_id,
+            serial: serial.as_str(),
+            location_id: input.location_id,
+            batch_code: existing.batch_code.as_str(),
+            status: STATUS_IN_STOCK,
+            needs_review: existing.needs_review || anomaly,
+            event_id: input.event_id,
+        };
+        write_serial_row(tx, SQL_UPDATE_SERIAL, &row)?;
+    }
+    Ok(())
+}
+
 /// Parameters for marking the serial numbers of one sale line as `SOLD`.
 pub struct SaleSerialInput<'a> {
     pub event_id: &'a EventId,

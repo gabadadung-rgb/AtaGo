@@ -43,6 +43,7 @@ use crate::pncounter::{
     verify_ledger_entries_match, verify_ledger_reversal_entries, CatalogStockReducer,
     PROJECTOR_NAME_POS_M1,
 };
+use crate::sale_reversal_v2::{parent_is_schema_two, project_sale_reversal_v2};
 use crate::sale_stock_writer::{is_sale_v2_event, project_sale_v2_event};
 
 /// Default batch size per projection transaction.
@@ -137,7 +138,7 @@ fn configure_projector_tx(
     Ok(())
 }
 
-fn load_event_journal_rows(
+pub(crate) fn load_event_journal_rows(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     event_bytes: &[u8],
@@ -1462,6 +1463,21 @@ fn apply_reversal_item_delta(
     Ok(())
 }
 
+/// Sends a `sale_reversal` to the schema-2 path when its parent is a schema-2 `sale` or a
+/// `sale_authorized`; every other parent keeps the schema-1 path unchanged.
+fn route_sale_reversal(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    event_id: &EventId,
+    payload: &[u8],
+    ledger_entries: &[JournalRow],
+) -> Result<(), ProjectorError> {
+    if parent_is_schema_two(tx, tenant_bytes, payload)? {
+        return project_sale_reversal_v2(tx, tenant_bytes, event_id, payload, ledger_entries);
+    }
+    project_sale_reversal_event(tx, tenant_bytes, event_id, payload, ledger_entries)
+}
+
 fn project_sale_event(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
@@ -2062,7 +2078,7 @@ pub fn run_projection_batch(
                 report.sales_projected = report.sales_projected.saturating_add(1);
             }
             EVENT_TYPE_SALE_REVERSAL => {
-                project_sale_reversal_event(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
+                route_sale_reversal(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
             }
             EVENT_TYPE_CATALOG_ITEM_UPSERT => {

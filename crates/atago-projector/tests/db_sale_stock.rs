@@ -15,7 +15,8 @@
 )]
 
 use atago_core::cbor::{encode, CborValue};
-use atago_core::constants::SALE_V2_SCHEMA_VERSION;
+use atago_core::constants::{EXT_NS_STEP_UP, SALE_V2_SCHEMA_VERSION};
+use atago_core::ext_step_up::{to_step_up_cbor, StepUpEvidence, StepUpReasonCode};
 use atago_core::journal_rows::{JournalRow, JournalSide};
 use atago_core::pos_m1::POS_M1_SCHEMA_VERSION;
 use atago_core::sale_journal_match::{ACCOUNT_CASH_DRAWER, ACCOUNT_SALES};
@@ -325,6 +326,7 @@ struct SalePlan<'a> {
     container_item: Option<u8>,
     ledger_skew: i64,
     schema: u64,
+    authorized: bool,
 }
 
 struct SaleIds {
@@ -344,6 +346,7 @@ fn plan<'a>(tn: &Tenant, ev: u8, lines: &'a [SaleLine<'a>]) -> SalePlan<'a> {
         container_item: None,
         ledger_skew: 0,
         schema: SALE_V2_SCHEMA_VERSION,
+        authorized: false,
     }
 }
 
@@ -465,6 +468,15 @@ fn build_sale(p: &SalePlan<'_>) -> Result<Prepared, Box<dyn std::error::Error>> 
     let total = sale_total(p.lines);
     let ids = sale_ids(p);
     let mut ext = vec![("sembako_pack", sembako_pack(p.lines, &ids, total))];
+    if p.authorized {
+        let evidence = StepUpEvidence {
+            reason_code: StepUpReasonCode::NegativeStockOverride,
+            threshold_value: 0,
+            observed_value: 1,
+        };
+        let cbor = to_step_up_cbor(&evidence).map_err(|_| "SETUP: step_up gagal")?;
+        ext.push((EXT_NS_STEP_UP, cbor));
+    }
     if p.container_item.is_some() {
         ext.push(("container", container_ext(&ids)));
     }
@@ -475,7 +487,14 @@ fn build_sale(p: &SalePlan<'_>) -> Result<Prepared, Box<dyn std::error::Error>> 
     ];
     let root = cbor_map(vec![
         ("schema", CborValue::Uint(p.schema)),
-        ("type", CborValue::Text("sale")),
+        (
+            "type",
+            CborValue::Text(if p.authorized {
+                "sale_authorized"
+            } else {
+                "sale"
+            }),
+        ),
         ("body", cbor_map(body)),
     ]);
     let payload = encode(&root).map_err(|_| "SETUP: encode sale gagal")?;
@@ -1003,7 +1022,7 @@ fn sale_with_unsupported_schema_is_rejected_and_changes_nothing() -> TestResult 
 
 #[test]
 #[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
-fn reversal_of_schema_two_sale_is_rejected_and_blocks_queue_until_3e() -> TestResult {
+fn reversal_of_schema_two_sale_restores_stock_and_no_longer_blocks_queue() -> TestResult {
     let (mut su, mut tn, mut proj) = setup(10)?;
     seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
     seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
@@ -1014,11 +1033,10 @@ fn reversal_of_schema_two_sale_is_rejected_and_blocks_queue_until_3e() -> TestRe
     let reversal = build_reversal(tn.tag, 2, sale_total(&lines))?;
     let at = 2 * EVENT_SPACING_US;
     append_event_full(&mut su, &mut tn, 2, at, &reversal, Some(id_n(0x41, 1)))?;
-    expect_reversal_rejected(&mut proj, &tn);
-    expect_reversal_rejected(&mut proj, &tn);
-    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("6.0000", false))?;
-    expect_status(&mut su, &tn, 1, Some("ACTIVE"))?;
-    expect_status(&mut su, &tn, 2, None)
+    project(&mut proj, &tn)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("10.0000", false))?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))?;
+    expect_status(&mut su, &tn, 2, Some("ACTIVE"))
 }
 
 fn seed_cashier_projection(su: &mut Client, tn: &Tenant, item: u8, stock_qty: &str) -> TestResult {
@@ -1079,6 +1097,7 @@ fn sale_v2_does_not_touch_cashier_catalog_projections() -> TestResult {
         container_item: None,
         ledger_skew: 0,
         schema: SALE_V2_SCHEMA_VERSION,
+        authorized: false,
     };
     append_event(&mut su, &mut tn, 1, 10, &build_sale(&plan)?)?;
     project(&mut proj, &tn)?;
@@ -1110,6 +1129,7 @@ fn sale_v2_adds_no_hpp_ledger_entries() -> TestResult {
         container_item: None,
         ledger_skew: 0,
         schema: SALE_V2_SCHEMA_VERSION,
+        authorized: false,
     };
     append_event(&mut su, &mut tn, 1, 10, &build_sale(&plan)?)?;
     let before = count_ledger_entries(&mut su, &tn)?;
@@ -1554,4 +1574,438 @@ fn sale_v2_allocation_hpp_review_is_set_when_physical_stock_is_short_but_hpp_is_
     let review = read_mac(&mut su, &tn, ITEM_A)?.map(|m| m.3);
     assert_eq!(review, Some(true));
     Ok(())
+}
+
+// ------------------------------------------- 3E-1b: pembatalan penjualan schema 2
+
+fn reverse_sale(
+    su: &mut Client,
+    tn: &mut Tenant,
+    proj: &mut Client,
+    ev: u8,
+    lines: &[SaleLine<'_>],
+) -> TestResult {
+    let reversal = build_reversal(tn.tag, ev, sale_total(lines))?;
+    let at = i64::from(ev) * EVENT_SPACING_US;
+    append_event_full(su, tn, ev, at, &reversal, Some(id_n(0x41, 1)))?;
+    project(proj, tn)
+}
+
+fn mac_snapshot(units: &str, total: i64, avg: i64, review: bool) -> Option<MacSnapshot> {
+    Some((units.to_owned(), total, avg, review))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_restores_each_batch_and_cost_exactly_and_only_once() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(51)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (3, 7))?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    project(&mut proj, &tn)?;
+    expect_bal(&mut su, &tn, ITEM_A, "N1", EXPIRY_NEAR, ("3.0000", false))?;
+    expect_bal(&mut su, &tn, ITEM_A, "F1", EXPIRY_FAR, ("7.0000", false))?;
+    expect_mac(
+        &mut su,
+        &tn,
+        ITEM_A,
+        mac_snapshot("10.0000", 10_000, 1_000, false),
+    )?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_after_oversell_restores_stock_and_keeps_review_flag() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(52)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 4)?;
+    seed_mac(&mut su, &tn, ITEM_A, 4, 4_000)?;
+    let lines = one_line_sale(ITEM_A, 10, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("4.0000", true))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_of_consignment_restores_physical_stock_only() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(53)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_CONSIGN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    let lines = one_line_sale(ITEM_A, 3, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("10.0000", false))?;
+    expect_mac(&mut su, &tn, ITEM_A, None)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_of_service_only_sale_completes_without_stock_change() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(54)?;
+    seed_catalog(&mut su, &tn, ITEM_W, CAT_SERVICE)?;
+    let lines = one_line_sale(ITEM_W, 2, 1_000);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))?;
+    expect_allocs(&mut su, &tn, 1, Vec::new())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_leaves_cashier_catalog_projection_untouched() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(55)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_cashier_projection(&mut su, &tn, ITEM_A, "7.0000")?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 4, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    assert_eq!(
+        read_cashier_qty(&mut su, &tn, ITEM_A)?,
+        Some("7.0000".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_without_allocations_falls_back_to_synthetic_slot_with_review() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(56)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (3, 7))?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    su.batch_execute(
+        "ALTER TABLE atago.sale_stock_allocations DISABLE TRIGGER trg_sale_stock_allocations_immutable;
+         DELETE FROM atago.sale_stock_allocations;
+         ALTER TABLE atago.sale_stock_allocations ENABLE TRIGGER trg_sale_stock_allocations_immutable;",
+    )?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("5.0000", true))?;
+    expect_mac(
+        &mut su,
+        &tn,
+        ITEM_A,
+        mac_snapshot("10.0000", 10_000, 1_000, true),
+    )
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_ledger_rejects_a_second_reversal_and_state_stays_restored() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(57)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 4, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    let again = build_reversal(tn.tag, 3, sale_total(&lines))?;
+    let second = append_event_full(
+        &mut su,
+        &mut tn,
+        3,
+        3 * EVENT_SPACING_US,
+        &again,
+        Some(id_n(0x41, 1)),
+    );
+    let text = format!("{:?}", second.err());
+    assert!(
+        text.contains("uq_ledger_single_reversal_per_parent"),
+        "{text}"
+    );
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("10.0000", false))?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_of_missing_parent_is_rejected() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(58)?;
+    let lines = one_line_sale(ITEM_A, 1, 2_500);
+    let reversal = build_reversal(tn.tag, 2, sale_total(&lines))?;
+    append_event_full(
+        &mut su,
+        &mut tn,
+        2,
+        2 * EVENT_SPACING_US,
+        &reversal,
+        Some(id_n(0x41, 1)),
+    )?;
+    expect_reversal_rejected(&mut proj, &tn);
+    expect_status(&mut su, &tn, 2, None)
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_with_wrong_amount_is_rejected_and_changes_nothing() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(59)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 4, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let wrong = build_reversal(tn.tag, 2, sale_total(&lines) + 1)?;
+    append_event_full(
+        &mut su,
+        &mut tn,
+        2,
+        2 * EVENT_SPACING_US,
+        &wrong,
+        Some(id_n(0x41, 1)),
+    )?;
+    assert!(matches!(
+        project_result(&mut proj, &tn),
+        Err(ProjectorError::JournalEntriesMismatch)
+    ));
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("6.0000", false))?;
+    expect_status(&mut su, &tn, 1, Some("ACTIVE"))
+}
+
+fn serial_sale_lines() -> Vec<SaleLine<'static>> {
+    vec![SaleLine {
+        item: ITEM_S,
+        units: 2,
+        price: 3_000,
+        serials: vec!["SN-A", "SN-B"],
+    }]
+}
+
+fn setup_sold_serials(no: u8) -> Result<(Client, Tenant, Client), Box<dyn std::error::Error>> {
+    let (mut su, mut tn, mut proj) = setup(no)?;
+    seed_catalog(&mut su, &tn, ITEM_S, CAT_SERIAL)?;
+    seed_stock(&mut su, &tn, ITEM_S, "", NO_EXPIRY, 5)?;
+    seed_mac(&mut su, &tn, ITEM_S, 5, 5_000)?;
+    seed_serial(&mut su, &tn, ITEM_S, "SN-A")?;
+    seed_serial(&mut su, &tn, ITEM_S, "SN-B")?;
+    sell_serials(&mut su, &mut tn, &mut proj, 1, (2, vec!["SN-A", "SN-B"]))?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-A", ("SOLD", false))?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-B", ("SOLD", false))?;
+    Ok((su, tn, proj))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_returns_sold_serials_to_in_stock() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup_sold_serials(60)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &serial_sale_lines())?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-A", ("IN_STOCK", false))?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-B", ("IN_STOCK", false))?;
+    expect_bal(&mut su, &tn, ITEM_S, "", NO_EXPIRY, ("5.0000", false))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_flags_a_serial_that_is_no_longer_sold() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup_sold_serials(61)?;
+    let tb: &[u8] = &tn.id;
+    let ib = id_n(0x50, ITEM_S);
+    let ib: &[u8] = &ib;
+    su.execute(
+        "UPDATE atago.serial_numbers SET status = 'IN_STOCK'
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid
+           AND item_id = encode($2::bytea, 'hex')::uuid AND serial_number = 'SN-A'",
+        &[&tb, &ib],
+    )?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &serial_sale_lines())?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-A", ("IN_STOCK", true))?;
+    expect_serial(&mut su, &tn, ITEM_S, "SN-B", ("IN_STOCK", false))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_skips_a_serial_without_a_row() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup_sold_serials(62)?;
+    let tb: &[u8] = &tn.id;
+    let ib = id_n(0x50, ITEM_S);
+    let ib: &[u8] = &ib;
+    su.execute(
+        "DELETE FROM atago.serial_numbers
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid
+           AND item_id = encode($2::bytea, 'hex')::uuid AND serial_number = 'SN-B'",
+        &[&tb, &ib],
+    )?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &serial_sale_lines())?;
+    assert_eq!(read_serial(&mut su, &tn, ITEM_S, "SN-B")?, None);
+    expect_serial(&mut su, &tn, ITEM_S, "SN-A", ("IN_STOCK", false))?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_of_sale_authorized_restores_stock_and_cost() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(63)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_two_batches(&mut su, &tn, (3, 7))?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 5, 2_500);
+    let p = SalePlan {
+        authorized: true,
+        ..plan(&tn, 1, &lines)
+    };
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_status(&mut su, &tn, 1, Some("ACTIVE"))?;
+    expect_bal(&mut su, &tn, ITEM_A, "N1", EXPIRY_NEAR, ("0.0000", false))?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_bal(&mut su, &tn, ITEM_A, "N1", EXPIRY_NEAR, ("3.0000", false))?;
+    expect_bal(&mut su, &tn, ITEM_A, "F1", EXPIRY_FAR, ("7.0000", false))?;
+    expect_mac(
+        &mut su,
+        &tn,
+        ITEM_A,
+        mac_snapshot("10.0000", 10_000, 1_000, false),
+    )?;
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_never_touches_another_tenant() -> TestResult {
+    let (mut su_a, mut tn_a, mut proj_a) = setup(64)?;
+    let (mut su_b, mut tn_b, mut proj_b) = setup(65)?;
+    seed_catalog(&mut su_a, &tn_a, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su_a, &tn_a, ITEM_A, "N1", EXPIRY_NEAR, 5)?;
+    seed_mac(&mut su_a, &tn_a, ITEM_A, 5, 5_000)?;
+    seed_catalog(&mut su_b, &tn_b, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su_b, &tn_b, ITEM_A, "F1", EXPIRY_FAR, 5)?;
+    seed_mac(&mut su_b, &tn_b, ITEM_A, 5, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 2, 2_500);
+    let pa = plan(&tn_a, 1, &lines);
+    sell(&mut su_a, &mut tn_a, &mut proj_a, &pa)?;
+    let pb = plan(&tn_b, 1, &lines);
+    sell(&mut su_b, &mut tn_b, &mut proj_b, &pb)?;
+    let mac_b_before = read_mac(&mut su_b, &tn_b, ITEM_A)?;
+    reverse_sale(&mut su_a, &mut tn_a, &mut proj_a, 2, &lines)?;
+    expect_bal(
+        &mut su_a,
+        &tn_a,
+        ITEM_A,
+        "N1",
+        EXPIRY_NEAR,
+        ("5.0000", false),
+    )?;
+    expect_status(&mut su_a, &tn_a, 1, Some("REVERSED"))?;
+    expect_bal(
+        &mut su_b,
+        &tn_b,
+        ITEM_A,
+        "F1",
+        EXPIRY_FAR,
+        ("3.0000", false),
+    )?;
+    expect_status(&mut su_b, &tn_b, 1, Some("ACTIVE"))?;
+    assert_eq!(read_mac(&mut su_b, &tn_b, ITEM_A)?, mac_b_before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_of_service_item_creates_no_stock_row() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(66)?;
+    seed_catalog(&mut su, &tn, ITEM_W, CAT_SERVICE)?;
+    let lines = one_line_sale(ITEM_W, 2, 1_000);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    let tb: &[u8] = &tn.id;
+    let ib = id_n(0x50, ITEM_W);
+    let ib: &[u8] = &ib;
+    let row = su.query_one(
+        "SELECT count(*) FROM atago.stock_balances
+         WHERE tenant_id = encode($1::bytea, 'hex')::uuid
+           AND item_id = encode($2::bytea, 'hex')::uuid",
+        &[&tb, &ib],
+    )?;
+    let rows: i64 = row.get(0);
+    assert_eq!(rows, 0);
+    expect_status(&mut su, &tn, 1, Some("REVERSED"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_rejects_payload_that_differs_from_its_own_journal() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(67)?;
+    seed_catalog(&mut su, &tn, ITEM_A, CAT_PLAIN)?;
+    seed_stock(&mut su, &tn, ITEM_A, "", NO_EXPIRY, 10)?;
+    seed_mac(&mut su, &tn, ITEM_A, 10, 10_000)?;
+    let lines = one_line_sale(ITEM_A, 4, 2_500);
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    let mut reversal = build_reversal(tn.tag, 2, sale_total(&lines) + 1)?;
+    for row in &mut reversal.rows {
+        row.amount_minor -= 1;
+    }
+    append_event_full(
+        &mut su,
+        &mut tn,
+        2,
+        2 * EVENT_SPACING_US,
+        &reversal,
+        Some(id_n(0x41, 1)),
+    )?;
+    assert!(matches!(
+        project_result(&mut proj, &tn),
+        Err(ProjectorError::JournalEntriesMismatch)
+    ));
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("6.0000", false))?;
+    expect_status(&mut su, &tn, 1, Some("ACTIVE"))
+}
+
+#[test]
+#[ignore = "requires temporary PostgreSQL; run scripts/test_db_projector.sh"]
+fn sale_v2_reversal_restores_each_line_by_its_own_line_no() -> TestResult {
+    let (mut su, mut tn, mut proj) = setup(68)?;
+    for item in [ITEM_A, ITEM_B] {
+        seed_catalog(&mut su, &tn, item, CAT_PLAIN)?;
+        seed_stock(&mut su, &tn, item, "", NO_EXPIRY, 10)?;
+        seed_mac(&mut su, &tn, item, 10, 10_000)?;
+    }
+    let lines = vec![
+        SaleLine {
+            item: ITEM_A,
+            units: 3,
+            price: 2_500,
+            serials: Vec::new(),
+        },
+        SaleLine {
+            item: ITEM_B,
+            units: 4,
+            price: 2_500,
+            serials: Vec::new(),
+        },
+    ];
+    let p = plan(&tn, 1, &lines);
+    sell(&mut su, &mut tn, &mut proj, &p)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("7.0000", false))?;
+    expect_bal(&mut su, &tn, ITEM_B, "", NO_EXPIRY, ("6.0000", false))?;
+    reverse_sale(&mut su, &mut tn, &mut proj, 2, &lines)?;
+    expect_bal(&mut su, &tn, ITEM_A, "", NO_EXPIRY, ("10.0000", false))?;
+    expect_bal(&mut su, &tn, ITEM_B, "", NO_EXPIRY, ("10.0000", false))?;
+    expect_mac(
+        &mut su,
+        &tn,
+        ITEM_A,
+        mac_snapshot("10.0000", 10_000, 1_000, false),
+    )?;
+    expect_mac(
+        &mut su,
+        &tn,
+        ITEM_B,
+        mac_snapshot("10.0000", 10_000, 1_000, false),
+    )
 }

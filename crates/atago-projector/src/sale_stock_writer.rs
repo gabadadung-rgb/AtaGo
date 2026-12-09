@@ -47,15 +47,15 @@ const SQL_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
  )";
 
 /// How the catalog classifies an item for stock purposes (`Q3`).
-enum Tracking {
+pub(crate) enum Tracking {
     Missing,
     Untracked,
     Tracked { consignment: bool },
 }
 
-struct Deduction {
-    item_id: [u8; UUID_LEN],
-    qty_scaled: u64,
+pub(crate) struct Deduction {
+    pub(crate) item_id: [u8; UUID_LEN],
+    pub(crate) qty_scaled: u64,
 }
 
 /// Returns `true` for schema-2 `sale` and for `sale_authorized`, which only exists in schema 2.
@@ -83,7 +83,7 @@ fn component_qty_scaled(
     u64::try_from(rounded).map_err(|_| ProjectorError::NumericOverflow)
 }
 
-fn lookup_tracking(
+pub(crate) fn lookup_tracking(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     loc: &[u8; UUID_LEN],
@@ -134,7 +134,7 @@ fn load_recipe(
 }
 
 /// A recipe item deducts its components only (`Q2`, one level, no recursion); others deduct themselves.
-fn expand_line(
+pub(crate) fn expand_line(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     item: &[u8; UUID_LEN],

@@ -35,6 +35,8 @@ pub mod master_lww;
 pub mod master_writer;
 pub mod pncounter;
 mod sale_allocation;
+mod sale_restore;
+mod sale_reversal_v2;
 mod sale_stock_writer;
 pub mod serial_writer;
 pub mod shift_treasury_writer;

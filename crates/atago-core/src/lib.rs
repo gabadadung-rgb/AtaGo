@@ -80,6 +80,8 @@ pub mod sale_journal_match;
 pub mod sale_pricing;
 pub mod sale_step_up;
 pub mod sale_v2;
+pub mod sales_return;
+pub mod sales_return_journal_match;
 pub mod shift_cash_common;
 pub mod shift_close;
 pub mod shift_open;

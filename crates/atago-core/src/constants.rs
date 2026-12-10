@@ -294,3 +294,6 @@ pub const EXT_NS_SHIFT_CASH: &str = "shift_cash";
 // --- Fase 12B-3: sale schema 2 (RFC 12B-0 v5, section 10.1) ---
 pub const EXT_NS_SEMBAKO_PACK: &str = "sembako_pack";
 pub const SALE_V2_SCHEMA_VERSION: u64 = 2;
+
+// --- Fase 12B-3: sales_return (RFC 12B-0 v5, section 10.4) ---
+pub const EXT_NS_RETURNS: &str = "returns";

@@ -460,3 +460,15 @@ Status E-157 s.d. E-163: **Diratifikasi pemilik 2026-12-09** (`ADR-0160`). E-157
 | E-161 | Menutup E-145. Pembatalan induk `sale` atau `sale_authorized` schema 2 lolos dan tidak lagi menahan antrean. Jalur dipilih dari schema induk di `append_only_ledger`. Induk schema 1, tidak ada, atau tidak bisa di-decode tetap lewat fungsi lama tanpa perubahan. `cashier_catalog_projections` tidak disentuh (E-143). |
 | E-162 | Klarifikasi E-154: induk `REVERSED` memang berarti `DuplicateReversal`, tetapi di E2E pembatalan kedua ditolak lebih dulu oleh constraint `uq_ledger_single_reversal_per_parent`. Cabang `DuplicateReversal` di `lock_parent` adalah pertahanan berlapis, tidak terjangkau E2E, tidak dijadikan target mutan, dan tidak diklaim teruji. |
 | E-163 | Pembatalan induk yang sudah diretur sebagian (E-156) belum teruji di `3E-1b` karena `sales_return` belum ada. Tesnya dijadwalkan di `3E-3`. |
+
+## Irisan K — retur parsial penjualan di `atago-core` (`sales_return`, irisan 3E-2)
+
+Status E-164 s.d. E-168: **Diratifikasi pemilik 2026-12-10**. Dijaga oleh 7 tes kontrak `sales_return_contract.rs`, 9 dari 9 mutan KILLED (`scripts/mut_12b3_3e2_sales_return.sh`), `scripts/gates.sh` 13/13, dan `atago-sim`.
+
+| ID | Aturan |
+|---|---|
+| E-164 | `sales_return` (`schema = 1`, `OfflinePos`, `JournalPolicy::Required`, `StepUpPolicy::Required`) wajib membawa `body.ext.returns` (kunci tertutup: `return_id`, `location_id`, `original_sale_event_id`, `refund_method_code`, `customer_id` opsional, `lines`) dan `body.ext.step_up`. Seluruh ID 16-byte (`return_id`, `location_id`, `original_sale_event_id`, `customer_id` jika diisi, `item_id`) tidak boleh seluruh byte-nya nol; `customer_id` wajib ada bila `refund_method_code` adalah `"AR_CREDIT"` atau `"CUSTOMER_ADVANCE"`. |
+| E-165 | Batas baris `MAX_RETURN_LINES = 256` (`ADR-0123`). Baris `(item_id, uom_code)` kembar dalam satu dokumen retur **diizinkan** (selaras `E-126`). `serial_numbers` bersifat opsional baik saat `restock = 1` maupun `restock = 0` dengan aturan keunikan lintas dokumen dan kelipatan `INVENTORY_QTY_SCALE` (`E-125`). Total `sum(lines.refund_minor)` wajib `1..=MAX_AMOUNT_MINOR` (dijumlahkan dengan `u128`). |
+| E-166 | Melengkapi `E-155`: `body.ext.step_up` pada `sales_return` wajib memakai `reason_code = "SALES_RETURN"`, `threshold_value = 0`, dan `observed_value == total_refund_minor` (`> 0`). |
+| E-167 | Pencocokan `body.entries` `sales_return`: sisi `CREDIT` tepat 1 baris pada akun pemetaan `refund_method_code` (`"CASH"` -> `CASH_DRAWER`, `"BANK_TRANSFER"` -> `BANK_TRANSFER`, `"AR_CREDIT"` -> `AR_RECEIVABLE`, `"CUSTOMER_ADVANCE"` -> `CUSTOMER_ADVANCE_LIABILITY`) bernilai `total_refund_minor`; sisi `DEBIT` wajib 1 baris `SALES_RETURN` (`> 0`) plus opsional 1 baris `TAX_PAYABLE` (`> 0`), dengan jumlah `DEBIT` tepat `== total_refund_minor`. |
+| E-168 | Batas yang diketahui (`3E-2`): `register_sales_return_type` sudah tersedia di `atago-core`, namun penyambungan ke `atago-admit`/`atago-sim` dan validasi proporsi `TAX_PAYABLE` terhadap faktur induk ditunda ke `3E-3` / `3I`. |

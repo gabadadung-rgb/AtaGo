@@ -13,3 +13,4 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 [dev-dependencies]
 atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }
 ed25519-dalek = "3.0.0"
+rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }

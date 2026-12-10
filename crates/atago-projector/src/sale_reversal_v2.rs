@@ -37,6 +37,12 @@ const SQL_MARK_REVERSED: &str = "UPDATE atago.projected_events \
    AND event_id = encode($2::bytea, 'hex')::uuid \
    AND status = 'ACTIVE'";
 
+const SQL_HAS_PRIOR_RETURNS: &str = "SELECT EXISTS ( \
+     SELECT 1 FROM atago.sales_return_lines \
+     WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+       AND original_sale_event_id = encode($2::bytea, 'hex')::uuid \
+ )";
+
 const SQL_RECORD_REVERSAL: &str = "INSERT INTO atago.projected_events ( \
      tenant_id, event_id, event_type, status, reversed_by_event_id \
  ) VALUES ( \
@@ -104,12 +110,25 @@ fn lock_parent(
     Ok(parent_type)
 }
 
+fn has_prior_returns(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    parent: &[u8],
+) -> Result<bool, ProjectorError> {
+    let row = tx
+        .query_one(SQL_HAS_PRIOR_RETURNS, &[&tenant, &parent])
+        .map_err(|e| map_pg_error(&e))?;
+    row.try_get(0)
+        .map_err(|_| ProjectorError::InvalidDatabaseValue)
+}
+
 fn restore_lines(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
     event_id: &EventId,
     parent: &[u8],
     sale: &SaleV2,
+    force_review: bool,
 ) -> Result<(), ProjectorError> {
     let loc = *sale.location_id.as_bytes();
     for (idx, line) in sale.lines.iter().enumerate() {
@@ -120,7 +139,7 @@ fn restore_lines(
             location: &loc,
             line_no,
         };
-        restore_sale_line(tx, &scope, event_id, line)?;
+        restore_sale_line(tx, &scope, event_id, line, force_review)?;
     }
     Ok(())
 }
@@ -167,6 +186,7 @@ pub(crate) fn project_sale_reversal_v2(
             .map_err(|_| ProjectorError::InvalidReversalTarget)?;
     let parent_entries = load_event_journal_rows(tx, tenant, parent)?;
     verify_ledger_reversal_entries(&parent_entries, ledger_entries)?;
-    restore_lines(tx, tenant, event_id, parent, &sale)?;
+    let prior_returns = has_prior_returns(tx, tenant, parent)?;
+    restore_lines(tx, tenant, event_id, parent, &sale, prior_returns)?;
     mark_reversed(tx, tenant, parent, event_id)
 }

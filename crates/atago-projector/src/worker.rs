@@ -25,6 +25,7 @@ use atago_core::pos_m1::{
     EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
 use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
+use atago_core::sales_return::EVENT_TYPE_SALES_RETURN;
 use postgres::{Client, IsolationLevel, Row, Transaction};
 
 use crate::checkpoint::{
@@ -2079,6 +2080,26 @@ pub fn run_projection_batch(
             }
             EVENT_TYPE_SALE_REVERSAL => {
                 route_sale_reversal(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
+                report.reversals_projected = report.reversals_projected.saturating_add(1);
+            }
+            EVENT_TYPE_SALES_RETURN => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty() {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                crate::sales_return_writer::project_sales_return_event(
+                    &mut tx,
+                    tenant_bytes,
+                    &event_id,
+                    &payload,
+                    &entries,
+                )?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
             }
             EVENT_TYPE_CATALOG_ITEM_UPSERT => {

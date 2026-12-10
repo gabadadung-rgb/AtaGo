@@ -38,6 +38,7 @@ mod sale_allocation;
 mod sale_restore;
 mod sale_reversal_v2;
 mod sale_stock_writer;
+mod sales_return_writer;
 pub mod serial_writer;
 pub mod shift_treasury_writer;
 pub mod stock_writer;

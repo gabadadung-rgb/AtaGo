@@ -81,6 +81,7 @@ fn restore_balance(
     tx: &mut Transaction<'_>,
     scope: &AllocationScope<'_>,
     slice: &AllocatedSlice,
+    force_review: bool,
 ) -> Result<(), ProjectorError> {
     let delta = BalanceDelta {
         location_id: *scope.location,
@@ -88,7 +89,7 @@ fn restore_balance(
         batch_code: slice.batch_code.clone(),
         expiry_date: slice.expiry_date.clone(),
         delta_scaled: i128::from(slice.qty_scaled),
-        needs_review: slice.needs_review,
+        needs_review: slice.needs_review || force_review,
     };
     apply_delta(tx, scope.tenant, &delta)
 }
@@ -130,16 +131,22 @@ fn restore_from_allocations(
     tx: &mut Transaction<'_>,
     scope: &AllocationScope<'_>,
     slices: &[AllocatedSlice],
+    force_review: bool,
 ) -> Result<(), ProjectorError> {
     let mut hpp: BTreeMap<[u8; UUID_LEN], HppRestore> = BTreeMap::new();
     for slice in slices {
-        restore_balance(tx, scope, slice)?;
+        restore_balance(tx, scope, slice, force_review)?;
         if slice.costed {
             accumulate_hpp(&mut hpp, slice)?;
         }
     }
     for (item, restore) in &hpp {
-        restore_hpp(tx, scope, item, restore)?;
+        let flagged = HppRestore {
+            qty_scaled: restore.qty_scaled,
+            cost_minor: restore.cost_minor,
+            needs_review: restore.needs_review || force_review,
+        };
+        restore_hpp(tx, scope, item, &flagged)?;
     }
     Ok(())
 }
@@ -212,13 +219,14 @@ pub(crate) fn restore_sale_line(
     scope: &AllocationScope<'_>,
     event_id: &EventId,
     line: &SaleV2Line,
+    force_review: bool,
 ) -> Result<(), ProjectorError> {
     let item = *line.item_id.as_bytes();
     let slices = load_allocations(tx, scope)?;
     if slices.is_empty() {
         restore_by_fallback(tx, scope, &item, line.base_qty_scaled)?;
     } else {
-        restore_from_allocations(tx, scope, &slices)?;
+        restore_from_allocations(tx, scope, &slices, force_review)?;
     }
     let serial_input = SaleSerialInput {
         event_id,

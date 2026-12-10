@@ -48,6 +48,7 @@ use atago_core::quarantine_release::{
     QuarantineDismissCommand, QuarantineReleaseCommand,
 };
 use atago_core::reversal_check::{verify_general_reversal_journal, ParentLookup};
+use atago_core::sales_return::register_sales_return_type;
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
 use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
@@ -147,6 +148,7 @@ impl SimWorld {
         register_catalog_lww_types(&mut registry)?;
         register_12b1a_types(&mut registry)?;
         register_12b2_types(&mut registry)?;
+        register_sales_return_type(&mut registry)?;
         registry.register_with_all_policies(
             EVENT_TYPE_EXPENSE,
             &[1],

@@ -1594,4 +1594,41 @@ run_expect_fail "alokasi tanpa modal wajib bernilai nol" "23514" "sale_stock_all
   "INSERT INTO atago.sale_stock_allocations (tenant_id, sale_event_id, line_no, item_id, location_id, batch_code, expiry_date, qty, cost_minor, costed) VALUES ('${D1_T1}', '${E1A_EV}', 0, '${E1A_ITEM}', '${E1A_LOC}', '', 'infinity', 1, 5, false);"
 # --- akhir blok 3E-1a ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040 lulus)" 
+# --- Fase 12B-3 irisan 3E-3 (migrasi 0041, sales_return_lines) ---
+E3_RET_TBL=sales_return_lines
+E3_RET_ITEM='019a1101-0000-7000-8000-000000000902'
+E3_RET_LOC='019a1101-0000-7000-8000-000000000912'
+E3_RET_EV='019a1101-0000-7000-8000-000000000922'
+E3_RET_SALE='019a1101-0000-7000-8000-000000000923'
+
+E3_RET_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${E3_RET_TBL}';")
+[[ "$E3_RET_RLS" == "true|true" ]] || { echo "GAGAL: ${E3_RET_TBL} tidak ENABLE+FORCE RLS ($E3_RET_RLS)" >&2; exit 1; }
+E3_RET_POLICY=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${E3_RET_TBL}' AND policyname = 'tenant_isolation';")
+[[ "$E3_RET_POLICY" == "1" ]] || { echo "GAGAL: ${E3_RET_TBL} tidak memiliki tenant_isolation" >&2; exit 1; }
+E3_RET_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c \
+  "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${E3_RET_TBL}'::regclass AND tgname = 'trg_${E3_RET_TBL}_immutable' AND NOT tgisinternal;")
+[[ "$E3_RET_TRG" == "1" ]] || { echo "GAGAL: trigger immutable ${E3_RET_TBL} tidak ditemukan" >&2; exit 1; }
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector "${E3_RET_TBL}" "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector "${E3_RET_TBL}" "$p" false; done
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" "${E3_RET_TBL}" SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${E3_RET_TBL}" "$p" false; done
+done
+for role in atago_cashier_reader atago_api_user; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${E3_RET_TBL}" "$p" false; done
+done
+
+run_expect_fail "sesi kasir membaca sales_return_lines ditolak" "42501" "permission denied for table sales_return_lines" \
+  "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.sales_return_lines; COMMIT;"
+run_expect_fail "return_line_no negatif ditolak" "23514" "sales_return_lines_return_line_no_check" \
+  "INSERT INTO atago.sales_return_lines (tenant_id, return_event_id, return_line_no, original_sale_event_id, item_id, location_id, base_qty_scaled, refund_minor, restock) VALUES ('${D1_T1}', '${E3_RET_EV}', -1, '${E3_RET_SALE}', '${E3_RET_ITEM}', '${E3_RET_LOC}', 1, 100, true);"
+run_expect_fail "base_qty_scaled retur nol ditolak" "23514" "sales_return_lines_base_qty_scaled_check" \
+  "INSERT INTO atago.sales_return_lines (tenant_id, return_event_id, return_line_no, original_sale_event_id, item_id, location_id, base_qty_scaled, refund_minor, restock) VALUES ('${D1_T1}', '${E3_RET_EV}', 0, '${E3_RET_SALE}', '${E3_RET_ITEM}', '${E3_RET_LOC}', 0, 100, true);"
+run_expect_fail "refund_minor retur nol ditolak" "23514" "sales_return_lines_refund_minor_check" \
+  "INSERT INTO atago.sales_return_lines (tenant_id, return_event_id, return_line_no, original_sale_event_id, item_id, location_id, base_qty_scaled, refund_minor, restock) VALUES ('${D1_T1}', '${E3_RET_EV}', 0, '${E3_RET_SALE}', '${E3_RET_ITEM}', '${E3_RET_LOC}', 1, 0, true);"
+# --- akhir blok 3E-3 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041 lulus)" 

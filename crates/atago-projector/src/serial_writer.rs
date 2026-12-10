@@ -492,3 +492,91 @@ pub fn project_sale_serials(
     }
     Ok(())
 }
+
+struct ReturnSerialPolicy<'a> {
+    target_status: &'a str,
+    catalog_mismatch: bool,
+    force_review: bool,
+}
+
+fn update_existing_returned_serial(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &SaleSerialInput<'_>,
+    serial: &str,
+    existing: &ExistingSerial,
+    policy: &ReturnSerialPolicy<'_>,
+) -> Result<(), ProjectorError> {
+    let anomaly = existing.status != STATUS_SOLD || &existing.location_id != input.location_id;
+    let flagged = anomaly || policy.catalog_mismatch || policy.force_review;
+    let needs_review = existing.needs_review || flagged;
+    write_serial_row(
+        tx,
+        SQL_UPDATE_SERIAL,
+        &SerialRowWrite {
+            tenant,
+            item_id: input.item_id,
+            serial,
+            location_id: input.location_id,
+            batch_code: existing.batch_code.as_str(),
+            status: policy.target_status,
+            needs_review,
+            event_id: input.event_id,
+        },
+    )
+}
+
+fn record_returned_serial(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &SaleSerialInput<'_>,
+    serial: &str,
+    policy: &ReturnSerialPolicy<'_>,
+) -> Result<(), ProjectorError> {
+    let Some(existing) = lock_existing_serial(tx, tenant, input.item_id, serial)? else {
+        return write_serial_row(
+            tx,
+            SQL_INSERT_SERIAL,
+            &SerialRowWrite {
+                tenant,
+                item_id: input.item_id,
+                serial,
+                location_id: input.location_id,
+                batch_code: "",
+                status: policy.target_status,
+                needs_review: true,
+                event_id: input.event_id,
+            },
+        );
+    };
+    update_existing_returned_serial(tx, tenant, input, serial, &existing, policy)
+}
+
+/// Projects serial numbers of a `sales_return` line: `restock = true` restores to `IN_STOCK`,
+/// `restock = false` transitions to `OUT`. Unknown, non-`SOLD`, wrong-branch serials, or
+/// forced-review returns are recorded with `needs_review = true` (`E-164`..`E-174`).
+pub fn project_sales_return_serials(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &SaleSerialInput<'_>,
+    restock: bool,
+    force_review: bool,
+) -> Result<(), ProjectorError> {
+    let cat = lookup_serial_catalog(tx, tenant, input.location_id, input.item_id)?;
+    if input.serials.is_empty() {
+        if cat == SerialCatalogState::Required {
+            flag_balance_needs_review(tx, tenant, input.location_id, input.item_id)?;
+        }
+        return Ok(());
+    }
+    let target_status = if restock { STATUS_IN_STOCK } else { STATUS_OUT };
+    let policy = ReturnSerialPolicy {
+        target_status,
+        catalog_mismatch: cat != SerialCatalogState::Required,
+        force_review,
+    };
+    for serial in input.serials {
+        record_returned_serial(tx, tenant, input, serial, &policy)?;
+    }
+    Ok(())
+}

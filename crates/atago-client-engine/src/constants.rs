@@ -134,3 +134,6 @@ pub const STANDARD_ROSTER_MAX_AGE_DAYS: u64 = 30;
 /// High-value store roster freshness thresholds (`ADR-0143`).
 pub const HIGH_VALUE_ROSTER_SOFT_WARN_DAYS: u64 = 7;
 pub const HIGH_VALUE_ROSTER_MAX_AGE_DAYS: u64 = 14;
+
+/// Canonical capability certificate action required to open a `Session<Owner>` (`SAD §4.7`, `K1`).
+pub const OWNER_HPP_CAPABILITY_ACTION: &str = "owner_hpp_read";

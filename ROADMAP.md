@@ -35,7 +35,7 @@
 Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan seluruh sub-irisan bisnis `12B-3` sebelum beralih ke laporan owner dan optimasi infrastruktur skala besar.
 
 ### 2.1 Eksoskeleton Klien Kelas A (`SAD v0.5.0 §6.1`, `ADR-0162`)
-- [ ] **K1 — Compile-Time Zero-HPP (`Typestate Session<Role>`):**
+- [x] **K1 — Compile-Time Zero-HPP (`Typestate Session<Role>`, `ADR-0163`):**
   - Memisahkan `Session<Cashier>` dan `Session<Owner>` di `atago-client-engine` sehingga akses struktur HPP MAC, nilai modal, dan margin mustahil dikompilasi pada jalur kasir.
 - [ ] **K2 — Zero-Copy `rkyv` Cache & `Zstd Dictionary`:**
   - Mengubah penyimpanan snapshot `projection_cache` ke format `rkyv` bertipe *little-endian* eksplisit (`rkyv::rend::i64_le`, `u64_le`) lintas ARM & x86_64 menggunakan validator aman `rkyv::access` (0 `unsafe`, 0 alokasi *heap*), disertai kompresi *Zstd Dictionary* pada halaman cache dan bingkai transpor jaringan.

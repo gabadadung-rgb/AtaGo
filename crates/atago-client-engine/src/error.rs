@@ -58,6 +58,7 @@ pub enum ClientEngineError {
     LanSync(LanSyncError),
     LanSyncInProgress,
     PeerVerify(PeerVerifyError),
+    OwnerRoleRequired,
     WorkerChannelClosed,
 }
 
@@ -162,6 +163,10 @@ impl fmt::Display for ClientEngineError {
                 write!(f, "Pertukaran roster LAN lain sedang berlangsung.")
             }
             Self::PeerVerify(err) => write!(f, "{err}"),
+            Self::OwnerRoleRequired => write!(
+                f,
+                "Sesi kasir tidak memiliki hak akses pemilik untuk data HPP atau modal."
+            ),
             Self::WorkerChannelClosed => write!(f, "Utas pekerja mesin klien sudah berhenti."),
         }
     }

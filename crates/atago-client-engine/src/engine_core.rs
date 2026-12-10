@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::lan_registry::LanSessionRegistry;
+use atago_core::actor_record::ActorStatus;
 use atago_core::admit_profile::AdmitProfile;
+use atago_core::capability_check::{check_certificate, CertificateInput};
 use atago_core::catalog_lww::{
     parse_catalog_item_upsert_payload, parse_catalog_price_update_payload,
     EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE, KEY_IS_ACTIVE, KEY_ITEM_ID,
@@ -15,7 +17,8 @@ use atago_core::catalog_lww::{
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
-    KEY_ACTOR_ID, KEY_APPROVER_ACTOR_ID, KEY_PAYLOAD, MAX_AMOUNT_MINOR, VAULT_DEK_LEN,
+    ED25519_PUBKEY_LEN, ED25519_SIG_LEN, KEY_ACTOR_ID, KEY_APPROVER_ACTOR_ID, KEY_PAYLOAD,
+    MAX_AMOUNT_MINOR, VAULT_DEK_LEN,
 };
 use atago_core::decision::RejectCode;
 use atago_core::error::DomainError;
@@ -49,13 +52,17 @@ use atago_vault_store::state_store::FilePinStateStore;
 use atago_vault_store::DiskVault;
 use zeroize::Zeroizing;
 
-use crate::constants::{MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, ROSTER_REFRESH_MIN_INTERVAL_MICROS};
+use crate::constants::{
+    MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, OWNER_HPP_CAPABILITY_ACTION,
+    ROSTER_REFRESH_MIN_INTERVAL_MICROS,
+};
 use crate::error::ClientEngineError;
 use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_transport::{LanSession, LanTransportError};
 use crate::peer_ingest::PeerClockInputs;
 use crate::peer_roster::{
-    evaluate_roster_freshness, RosterSaveOutcome, StoreRosterSnapshot, StoredStoreRoster,
+    evaluate_roster_freshness, RosterOwnerKeyStatus, RosterSaveOutcome, StoreRosterSnapshot,
+    StoredStoreRoster,
 };
 use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
@@ -63,10 +70,11 @@ use crate::peer_verify::{
 use crate::receipt::{
     build_receipt_view, BuildReceiptInput, ReceiptKind, ReceiptLineView, ReceiptViewState,
 };
+use crate::session::{Cashier, Owner, OwnerCostItemView, Session, SessionRoleKind};
 use crate::types::{
     AppViewState, CartLineView, CartViewState, CatalogItemView, EnabledCapabilities, EngineEvent,
-    EngineRuntimeConfig, Intent, OutboxSummaryView, RecoverableEventView, SessionLockReason,
-    SyncReport, TimeSource, VaultUiStatus,
+    EngineRuntimeConfig, Intent, OutboxSummaryView, OwnerSessionProof, RecoverableEventView,
+    SessionLockReason, SyncReport, TimeSource, UnlockOwnerVaultRequest, VaultUiStatus,
 };
 use crate::wire_client::{ClientIngestOutcome, JalurASyncClient, RosterFetchOutcome};
 
@@ -81,12 +89,68 @@ enum CatalogBase {
 
 type CatalogLabelMap = BTreeMap<ItemId, (Option<String>, String)>;
 
-struct UnlockedMetadata {
+enum ActiveSession {
+    Cashier(Session<Cashier>),
+    Owner(Session<Owner>),
+}
+
+impl ActiveSession {
+    fn role_kind(&self) -> SessionRoleKind {
+        match self {
+            Self::Cashier(s) => s.role_kind(),
+            Self::Owner(s) => s.role_kind(),
+        }
+    }
+
+    fn actor_id(&self) -> ActorId {
+        match self {
+            Self::Cashier(s) => s.actor_id(),
+            Self::Owner(s) => s.actor_id(),
+        }
+    }
+
+    fn cert_validity(&self) -> CertValidityWindow {
+        match self {
+            Self::Cashier(s) => s.cert_validity(),
+            Self::Owner(s) => s.cert_validity(),
+        }
+    }
+
+    fn protection_level(&self) -> ProtectionLevel {
+        match self {
+            Self::Cashier(s) => s.protection_level(),
+            Self::Owner(s) => s.protection_level(),
+        }
+    }
+
+    fn protection_label(&self) -> Option<String> {
+        match self {
+            Self::Cashier(s) => s.protection_label().map(str::to_owned),
+            Self::Owner(s) => s.protection_label().map(str::to_owned),
+        }
+    }
+
+    fn last_seen_monotonic(&self) -> u64 {
+        match self {
+            Self::Cashier(s) => s.last_seen_monotonic(),
+            Self::Owner(s) => s.last_seen_monotonic(),
+        }
+    }
+
+    fn touch_monotonic(&mut self, now_u64: u64) {
+        match self {
+            Self::Cashier(s) => s.touch_monotonic(now_u64),
+            Self::Owner(s) => s.touch_monotonic(now_u64),
+        }
+    }
+}
+
+struct UnlockedGuardOutcome {
+    guard: GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
     actor_id: ActorId,
-    cert_validity: CertValidityWindow,
+    actor_pub: [u8; ED25519_PUBKEY_LEN],
     protection_level: ProtectionLevel,
     protection_label: Option<String>,
-    last_seen_monotonic: u64,
 }
 
 /// Prepared non-borrowing sync snapshot allowing worker network I/O to yield on `SessionLocked`.
@@ -122,7 +186,7 @@ where
     store: FilePinStateStore<StdIo>,
     vault: DiskVault<StdIo>,
     guard: Option<GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>>,
-    session_meta: Option<UnlockedMetadata>,
+    active_session: Option<ActiveSession>,
     last_lock_reason: Option<SessionLockReason>,
     session_epoch: u64,
     catalog_base: CatalogBase,
@@ -163,6 +227,13 @@ where
                 )
             })?;
         }
+        if let Some(owner_pub) = config.trusted_owner_pub.as_ref() {
+            validate_ed25519_enrollment_key(owner_pub).map_err(|_| {
+                ClientEngineError::InvalidConfig(
+                    "trusted_owner_pub tidak valid atau lemah".to_owned(),
+                )
+            })?;
+        }
         let sync_client = match config.jalur_a.as_ref() {
             Some(cfg) => Some(JalurASyncClient::from_config(
                 cfg,
@@ -190,7 +261,7 @@ where
             store,
             vault,
             guard: None,
-            session_meta: None,
+            active_session: None,
             last_lock_reason: initial_reason,
             session_epoch: 0,
             catalog_base: CatalogBase::SnapshotLww(Vec::new()),
@@ -229,11 +300,42 @@ where
         self.build_view_state()
     }
 
+    /// Current unlocked typestate role, or `None` while the vault is locked.
+    pub fn session_role(&self) -> Option<SessionRoleKind> {
+        self.active_session.as_ref().map(ActiveSession::role_kind)
+    }
+
+    /// Active compile-time Zero-HPP cashier session handle when unlocked as `Cashier`.
+    pub fn active_cashier_session(&self) -> Option<&Session<Cashier>> {
+        match self.active_session.as_ref() {
+            Some(ActiveSession::Cashier(s)) => Some(s),
+            Some(ActiveSession::Owner(_)) | None => None,
+        }
+    }
+
+    /// Fail-closed accessor for `Session<Owner>`: locks/rejects on timeout, rollback, lock, or `Cashier`.
+    pub fn active_owner_session(&mut self) -> Result<&Session<Owner>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        match self.active_session.as_ref() {
+            Some(ActiveSession::Owner(owner)) => Ok(owner),
+            Some(ActiveSession::Cashier(_)) => Err(ClientEngineError::OwnerRoleRequired),
+            None => Err(ClientEngineError::VaultLocked),
+        }
+    }
+
+    /// Downgrades an active owner session to `Session<Cashier>`, zeroizing owner HPP RAM buffers.
+    pub fn downgrade_to_cashier(&mut self) -> Result<Session<Cashier>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        self.apply_downgrade_to_cashier()
+    }
+
     /// Checks whether the vault transitioned from unlocked to locked (idle 5m / clock rollback).
     pub fn poll_lock_state(&mut self) -> Option<EngineEvent> {
         let now_u64 = self.time_source.now_monotonic_micros();
         let now = MonotonicMicros(now_u64);
-        self.session_meta.as_ref()?;
+        self.active_session.as_ref()?;
         let state = if let Some(guard) = self.guard.as_mut() {
             guard.sync_lock(&mut self.vault, now)
         } else {
@@ -247,8 +349,8 @@ where
                 state: self.build_view_state(),
             });
         }
-        if let Some(meta) = self.session_meta.as_mut() {
-            meta.last_seen_monotonic = now_u64;
+        if let Some(session) = self.active_session.as_mut() {
+            session.touch_monotonic(now_u64);
         }
         None
     }
@@ -287,6 +389,7 @@ where
             if !matches!(
                 intent,
                 Intent::UnlockVault(_)
+                    | Intent::UnlockOwnerVault(_)
                     | Intent::ProvisionVault(_)
                     | Intent::CheckIdleTimer
                     | Intent::LockShiftChange
@@ -319,6 +422,9 @@ where
         match intent {
             Intent::ProvisionVault(req) => self.handle_provision(req.pin),
             Intent::UnlockVault(req) => self.handle_unlock(req.pin, req.actor, events),
+            Intent::UnlockOwnerVault(req) => self.handle_unlock_owner(req, events),
+            Intent::DowngradeToCashier => self.handle_downgrade_to_cashier(),
+            Intent::LoadOwnerCostItems { items } => self.handle_load_owner_cost_items(items),
             Intent::RecordActivity => self.handle_record_activity(),
             Intent::CheckIdleTimer => Ok(()),
             Intent::LockShiftChange => {
@@ -712,20 +818,19 @@ where
         Ok(())
     }
 
-    fn handle_unlock(
+    fn unlock_and_open_guard(
         &mut self,
-        pin: Zeroizing<Vec<u8>>,
-        actor: crate::types::ActorCredentials,
+        pin: &[u8],
+        actor_signer: SoftwareEd25519ActorSigner,
+        now: MonotonicMicros,
         events: &mut Vec<EngineEvent>,
-    ) -> Result<(), ClientEngineError> {
-        let now_u64 = self.time_source.now_monotonic_micros();
-        let now = MonotonicMicros(now_u64);
+    ) -> Result<UnlockedGuardOutcome, ClientEngineError> {
         let ctx = VaultContext {
             device_id: self.config.device_id.as_bytes(),
             tenant_id: &self.config.tenant_id,
         };
         let outcome = self.vault.unlock_with_options(
-            &pin,
+            pin,
             &ctx,
             &self.secret_port,
             &self.security_port,
@@ -734,31 +839,32 @@ where
         );
         match outcome {
             Ok((SubmitPinOutcome::Unlocked, assessment)) => {
-                let actor_id = actor.signer.actor_id();
-                let mut guard = GuardedDb::open_with_dek_mldsa_policy(
+                let actor_id = actor_signer.actor_id();
+                let actor_pub = actor_signer.public_key_bytes();
+                let guard = match GuardedDb::open_with_dek_mldsa_policy(
                     &self.config.db_path,
                     &mut self.vault,
                     self.config.device_id,
-                    actor.signer,
+                    actor_signer,
                     &assessment,
                     &mut self.entropy,
                     now,
-                )?;
-                self.rebuild_projection_with_guard(&mut guard, now)?;
+                ) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        self.fail_closed_vault_reset();
+                        return Err(ClientEngineError::from(err));
+                    }
+                };
                 let protection_label = (assessment.level == ProtectionLevel::Software)
                     .then(|| "perlindungan kasual".to_owned());
-                self.session_epoch = self.session_epoch.saturating_add(1);
-                self.guard = Some(guard);
-                self.session_meta = Some(UnlockedMetadata {
+                Ok(UnlockedGuardOutcome {
+                    guard,
                     actor_id,
-                    cert_validity: actor.cert_validity,
+                    actor_pub,
                     protection_level: assessment.level,
                     protection_label,
-                    last_seen_monotonic: now_u64,
-                });
-                self.last_lock_reason = None;
-                self.last_sync_error = None;
-                Ok(())
+                })
             }
             Ok((SubmitPinOutcome::Rejected { remaining }, _)) => {
                 Err(ClientEngineError::InvalidPin { remaining })
@@ -774,6 +880,130 @@ where
             }
             Err(other) => Err(ClientEngineError::from(other)),
         }
+    }
+
+    fn finish_unlock_session(
+        &mut self,
+        mut guard: GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        now: MonotonicMicros,
+        session: ActiveSession,
+    ) -> Result<(), ClientEngineError> {
+        if let Err(err) = self.rebuild_projection_with_guard(&mut guard, now) {
+            guard.lock_on_shift_change(&mut self.vault);
+            drop(guard);
+            self.fail_closed_vault_reset();
+            return Err(err);
+        }
+        self.guard = Some(guard);
+        self.active_session = Some(session);
+        self.last_lock_reason = None;
+        self.last_sync_error = None;
+        Ok(())
+    }
+
+    fn fail_closed_vault_reset(&mut self) {
+        let had_active = self.active_session.is_some();
+        self.vault.lock_on_shift_change();
+        if had_active {
+            self.clear_ram_session(SessionLockReason::ShiftChange);
+        } else {
+            self.guard = None;
+            self.active_session = None;
+            self.cart.clear();
+            self.last_receipt = None;
+            self.lan_registry.close_all();
+        }
+    }
+
+    fn handle_unlock(
+        &mut self,
+        pin: Zeroizing<Vec<u8>>,
+        actor: crate::types::ActorCredentials,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        let now_u64 = self.time_source.now_monotonic_micros();
+        let now = MonotonicMicros(now_u64);
+        let unlocked = self.unlock_and_open_guard(&pin, actor.signer, now, events)?;
+        let next_epoch = self.session_epoch.saturating_add(1);
+        let session = ActiveSession::Cashier(Session::new_cashier(
+            next_epoch,
+            unlocked.actor_id,
+            actor.cert_validity,
+            unlocked.protection_level,
+            unlocked.protection_label,
+            now_u64,
+        ));
+        self.session_epoch = next_epoch;
+        self.finish_unlock_session(unlocked.guard, now, session)
+    }
+
+    fn handle_unlock_owner(
+        &mut self,
+        req: UnlockOwnerVaultRequest,
+        events: &mut Vec<EngineEvent>,
+    ) -> Result<(), ClientEngineError> {
+        let now_u64 = self.time_source.now_monotonic_micros();
+        let now = MonotonicMicros(now_u64);
+        let mut unlocked = self.unlock_and_open_guard(&req.pin, req.actor.signer, now, events)?;
+        if let Err(err) = verify_owner_session_proof(
+            &unlocked.guard,
+            &self.config,
+            self.time_source.now_unix_micros(),
+            unlocked.actor_id,
+            unlocked.actor_pub,
+            &req.proof,
+        ) {
+            unlocked.guard.lock_on_shift_change(&mut self.vault);
+            drop(unlocked.guard);
+            self.fail_closed_vault_reset();
+            return Err(err);
+        }
+        let next_epoch = self.session_epoch.saturating_add(1);
+        let session = ActiveSession::Owner(Session::new_owner(
+            next_epoch,
+            unlocked.actor_id,
+            req.actor.cert_validity,
+            unlocked.protection_level,
+            unlocked.protection_label,
+            now_u64,
+        ));
+        self.session_epoch = next_epoch;
+        self.finish_unlock_session(unlocked.guard, now, session)
+    }
+
+    fn apply_downgrade_to_cashier(&mut self) -> Result<Session<Cashier>, ClientEngineError> {
+        let current = self
+            .active_session
+            .take()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        let cashier = match current {
+            ActiveSession::Cashier(c) => c,
+            ActiveSession::Owner(owner) => owner.downgrade_to_cashier(),
+        };
+        let copy = cashier.to_cashier_copy();
+        self.active_session = Some(ActiveSession::Cashier(cashier));
+        Ok(copy)
+    }
+
+    fn handle_downgrade_to_cashier(&mut self) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let _ = self.apply_downgrade_to_cashier()?;
+        self.touch_unlocked(now)
+    }
+
+    fn handle_load_owner_cost_items(
+        &mut self,
+        items: Vec<OwnerCostItemView>,
+    ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        match self.active_session.as_mut() {
+            Some(ActiveSession::Owner(owner)) => owner.replace_cost_items(items),
+            Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
+            None => return Err(ClientEngineError::VaultLocked),
+        }
+        self.touch_unlocked(now)
     }
 
     fn handle_record_activity(&mut self) -> Result<(), ClientEngineError> {
@@ -1292,9 +1522,9 @@ where
 
     fn detect_lock_reason(&self, now_u64: u64) -> SessionLockReason {
         let last_seen = self
-            .session_meta
+            .active_session
             .as_ref()
-            .map_or(0, |meta| meta.last_seen_monotonic);
+            .map_or(0, ActiveSession::last_seen_monotonic);
         if self.vault.is_wipe_required() {
             SessionLockReason::PinWipe
         } else if now_u64 < last_seen {
@@ -1306,8 +1536,8 @@ where
 
     fn touch_unlocked(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
         self.vault.touch(now)?;
-        if let Some(meta) = self.session_meta.as_mut() {
-            meta.last_seen_monotonic = now.0;
+        if let Some(session) = self.active_session.as_mut() {
+            session.touch_monotonic(now.0);
         }
         Ok(())
     }
@@ -1324,15 +1554,15 @@ where
         if has_blocking_recovery(&outbox) {
             return Err(ClientEngineError::ChainRecoveryBlocking);
         }
-        let meta = self
-            .session_meta
+        let session = self
+            .active_session
             .as_ref()
             .ok_or(ClientEngineError::VaultLocked)?;
         Ok((
             now,
             self.time_source.now_unix_micros(),
-            meta.actor_id,
-            meta.cert_validity,
+            session.actor_id(),
+            session.cert_validity(),
         ))
     }
 
@@ -1341,15 +1571,15 @@ where
     ) -> Result<(MonotonicMicros, i64, ActorId, CertValidityWindow), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
-        let meta = self
-            .session_meta
+        let session = self
+            .active_session
             .as_ref()
             .ok_or(ClientEngineError::VaultLocked)?;
         Ok((
             now,
             self.time_source.now_unix_micros(),
-            meta.actor_id,
-            meta.cert_validity,
+            session.actor_id(),
+            session.cert_validity(),
         ))
     }
 
@@ -1493,7 +1723,7 @@ where
     fn clear_ram_session(&mut self, reason: SessionLockReason) {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.guard = None;
-        self.session_meta = None;
+        self.active_session = None;
         self.cart.clear();
         self.last_receipt = None;
         self.last_lock_reason = Some(reason);
@@ -1551,12 +1781,15 @@ where
             capabilities: EnabledCapabilities::default(),
             vault_status,
             lock_reason: self.last_lock_reason,
-            protection_level: self.session_meta.as_ref().map(|m| m.protection_level),
-            protection_label: self
-                .session_meta
+            protection_level: self
+                .active_session
                 .as_ref()
-                .and_then(|m| m.protection_label.clone()),
-            active_actor_id: self.session_meta.as_ref().map(|m| m.actor_id),
+                .map(ActiveSession::protection_level),
+            protection_label: self
+                .active_session
+                .as_ref()
+                .and_then(ActiveSession::protection_label),
+            active_actor_id: self.active_session.as_ref().map(ActiveSession::actor_id),
             store_name: self.config.store_name.clone(),
             device_id: self.config.device_id,
             server_anchor: None,
@@ -1575,7 +1808,7 @@ where
     fn current_vault_ui_status(&self) -> VaultUiStatus {
         if self.vault.is_wipe_required() {
             VaultUiStatus::WipedLocked
-        } else if self.guard.is_some() && self.session_meta.is_some() {
+        } else if self.guard.is_some() && self.active_session.is_some() {
             VaultUiStatus::Unlocked
         } else {
             match self.store.load() {
@@ -1914,4 +2147,141 @@ fn encode_catalog_price_body(
     )?;
     let _ = parse_catalog_price_update_payload(&full)?;
     Ok(body_cbor)
+}
+
+fn verify_owner_session_proof<A: ActorSignerPort, M: atago_core::signer::DeviceMldsaSignerPort>(
+    guard: &GuardedDb<A, M>,
+    config: &EngineRuntimeConfig,
+    now_unix_us: i64,
+    actor_id: ActorId,
+    actor_pub: [u8; ED25519_PUBKEY_LEN],
+    proof: &OwnerSessionProof,
+) -> Result<(), ClientEngineError> {
+    if validate_ed25519_enrollment_key(&actor_pub).is_err() {
+        return Err(ClientEngineError::OwnerRoleRequired);
+    }
+    let stored = guard.load_store_roster(&config.tenant_id)?;
+    let trusted_keys = trusted_owner_keys_for_session(stored.as_ref(), config, actor_id)?;
+    let (cert_cbor, owner_sig, owner_pub, required_action) =
+        extract_and_authorize_owner_proof(&actor_pub, &trusted_keys, proof)?;
+    if required_action != OWNER_HPP_CAPABILITY_ACTION || cert_cbor.is_empty() {
+        return Err(ClientEngineError::OwnerRoleRequired);
+    }
+    if is_cert_revoked_in_roster(stored.as_ref(), cert_cbor, owner_sig) {
+        return Err(ClientEngineError::OwnerRoleRequired);
+    }
+    let cert_in = CertificateInput {
+        bytes: cert_cbor,
+        owner_sig,
+        revoked: false,
+    };
+    check_certificate(
+        cert_in,
+        &owner_pub,
+        &config.tenant_id,
+        actor_id.as_bytes(),
+        required_action,
+        now_unix_us,
+    )
+    .map_err(|_| ClientEngineError::OwnerRoleRequired)
+}
+
+fn trusted_owner_keys_for_session(
+    stored: Option<&StoredStoreRoster>,
+    config: &EngineRuntimeConfig,
+    actor_id: ActorId,
+) -> Result<Vec<[u8; ED25519_PUBKEY_LEN]>, ClientEngineError> {
+    if let Some(roster) = stored {
+        if roster.snapshot.tenant_id != config.tenant_id {
+            return Err(ClientEngineError::OwnerRoleRequired);
+        }
+        if roster
+            .snapshot
+            .actors
+            .iter()
+            .any(|a| a.actor_id == actor_id && a.status != ActorStatus::Active)
+        {
+            return Err(ClientEngineError::OwnerRoleRequired);
+        }
+        let keys: Vec<[u8; ED25519_PUBKEY_LEN]> = roster
+            .snapshot
+            .owner_keys
+            .iter()
+            .filter(|k| {
+                matches!(
+                    k.status,
+                    RosterOwnerKeyStatus::Active | RosterOwnerKeyStatus::Grace
+                ) && validate_ed25519_enrollment_key(&k.ed25519_pub).is_ok()
+            })
+            .map(|k| k.ed25519_pub)
+            .collect();
+        return Ok(keys);
+    }
+    match config.trusted_owner_pub {
+        Some(pk) if validate_ed25519_enrollment_key(&pk).is_ok() => Ok(vec![pk]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+type AuthorizedOwnerProof<'a> = (
+    &'a [u8],
+    &'a [u8; ED25519_SIG_LEN],
+    [u8; ED25519_PUBKEY_LEN],
+    &'a str,
+);
+
+fn extract_and_authorize_owner_proof<'a>(
+    actor_pub: &[u8; ED25519_PUBKEY_LEN],
+    trusted_keys: &[[u8; ED25519_PUBKEY_LEN]],
+    proof: &'a OwnerSessionProof,
+) -> Result<AuthorizedOwnerProof<'a>, ClientEngineError> {
+    match proof {
+        OwnerSessionProof::DirectOwnerKey {
+            cert_cbor,
+            owner_sig_ed25519,
+            required_action,
+        } => {
+            if !trusted_keys.contains(actor_pub) {
+                return Err(ClientEngineError::OwnerRoleRequired);
+            }
+            Ok((
+                cert_cbor.as_slice(),
+                owner_sig_ed25519,
+                *actor_pub,
+                required_action.as_str(),
+            ))
+        }
+        OwnerSessionProof::OwnerSignedDelegation {
+            cert_cbor,
+            owner_sig_ed25519,
+            owner_pub,
+            required_action,
+        } => {
+            if validate_ed25519_enrollment_key(owner_pub).is_err()
+                || !trusted_keys.contains(owner_pub)
+            {
+                return Err(ClientEngineError::OwnerRoleRequired);
+            }
+            Ok((
+                cert_cbor.as_slice(),
+                owner_sig_ed25519,
+                *owner_pub,
+                required_action.as_str(),
+            ))
+        }
+    }
+}
+
+fn is_cert_revoked_in_roster(
+    stored: Option<&StoredStoreRoster>,
+    cert_cbor: &[u8],
+    owner_sig: &[u8; ED25519_SIG_LEN],
+) -> bool {
+    let Some(roster) = stored else {
+        return false;
+    };
+    roster.snapshot.certs.iter().any(|entry| {
+        (entry.cert_cbor == cert_cbor || entry.owner_sig_ed25519 == *owner_sig)
+            && (entry.revoked || roster.snapshot.revoked_cert_ids.contains(&entry.cert_id))
+    })
 }

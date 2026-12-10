@@ -1368,6 +1368,9 @@ fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
                 body: body.into_bytes(),
             }
         }
+        ClientEngineError::OwnerRoleRequired => {
+            json_error_response(403, "FORBIDDEN_OWNER_ROLE", &err.to_string())
+        }
         ClientEngineError::ItemNotFound
         | ClientEngineError::ParentSaleNotFound
         | ClientEngineError::RecoveryEventNotFound => {

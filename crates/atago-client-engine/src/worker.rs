@@ -930,6 +930,9 @@ const fn intent_label(intent: &Intent) -> &'static str {
     match intent {
         Intent::ProvisionVault(_) => "provision_vault",
         Intent::UnlockVault(_) => "unlock_vault",
+        Intent::UnlockOwnerVault(_) => "unlock_owner_vault",
+        Intent::DowngradeToCashier => "downgrade_to_cashier",
+        Intent::LoadOwnerCostItems { .. } => "load_owner_cost_items",
         Intent::RecordActivity => "record_activity",
         Intent::CheckIdleTimer => "check_idle_timer",
         Intent::LockShiftChange => "lock_shift_change",

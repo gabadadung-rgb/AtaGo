@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
 use atago_core::decision::RejectCode;
 use atago_core::ids::{ActorId, DeviceId, EventId, ItemId};
 use atago_core::signer::SoftwareEd25519ActorSigner;
@@ -22,6 +23,7 @@ use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
 use crate::lan_transport::LanRuntimeConfig;
 use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
 use crate::receipt::ReceiptViewState;
+use crate::session::OwnerCostItemView;
 use crate::spki_tls::SpkiPinSet;
 
 /// Maximum allowed forward wall-clock jump relative to active monotonic server anchor (`5 minutes`).
@@ -129,6 +131,7 @@ pub struct EngineRuntimeConfig {
     pub policy_options: VaultPolicyOptions,
     pub jalur_a: Option<JalurASyncConfig>,
     pub trusted_server_roster_pub: Option<[u8; 32]>,
+    pub trusted_owner_pub: Option<[u8; ED25519_PUBKEY_LEN]>,
 }
 
 impl EngineRuntimeConfig {
@@ -154,6 +157,7 @@ impl EngineRuntimeConfig {
             policy_options: VaultPolicyOptions::default(),
             jalur_a: None,
             trusted_server_roster_pub: None,
+            trusted_owner_pub: None,
         }
     }
 
@@ -164,6 +168,11 @@ impl EngineRuntimeConfig {
 
     pub fn with_trusted_server_roster_pub(mut self, pk: [u8; 32]) -> Self {
         self.trusted_server_roster_pub = Some(pk);
+        self
+    }
+
+    pub fn with_trusted_owner_pub(mut self, pk: [u8; ED25519_PUBKEY_LEN]) -> Self {
+        self.trusted_owner_pub = Some(pk);
         self
     }
 }
@@ -220,6 +229,64 @@ impl fmt::Debug for UnlockVaultRequest {
         f.debug_struct("UnlockVaultRequest")
             .field("pin", &"<redacted>")
             .field("actor", &self.actor)
+            .finish()
+    }
+}
+
+/// Cryptographic proof binding an owner-session unlock to a valid capability cert (`SAD §1 #7, §4.7`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum OwnerSessionProof {
+    DirectOwnerKey {
+        cert_cbor: Vec<u8>,
+        owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+        required_action: String,
+    },
+    OwnerSignedDelegation {
+        cert_cbor: Vec<u8>,
+        owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+        owner_pub: [u8; ED25519_PUBKEY_LEN],
+        required_action: String,
+    },
+}
+
+impl fmt::Debug for OwnerSessionProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirectOwnerKey {
+                cert_cbor,
+                required_action,
+                ..
+            } => f
+                .debug_struct("DirectOwnerKey")
+                .field("cert_bytes_len", &cert_cbor.len())
+                .field("required_action", required_action)
+                .finish(),
+            Self::OwnerSignedDelegation {
+                cert_cbor,
+                required_action,
+                ..
+            } => f
+                .debug_struct("OwnerSignedDelegation")
+                .field("cert_bytes_len", &cert_cbor.len())
+                .field("required_action", required_action)
+                .finish(),
+        }
+    }
+}
+
+/// Owner vault unlock request carrying zeroized PIN, actor signer, and owner capability proof.
+pub struct UnlockOwnerVaultRequest {
+    pub pin: Zeroizing<Vec<u8>>,
+    pub actor: ActorCredentials,
+    pub proof: OwnerSessionProof,
+}
+
+impl fmt::Debug for UnlockOwnerVaultRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockOwnerVaultRequest")
+            .field("pin", &"<redacted>")
+            .field("actor", &self.actor)
+            .field("proof", &self.proof)
             .finish()
     }
 }
@@ -438,6 +505,11 @@ pub struct AppViewState {
 pub enum Intent {
     ProvisionVault(ProvisionVaultRequest),
     UnlockVault(UnlockVaultRequest),
+    UnlockOwnerVault(UnlockOwnerVaultRequest),
+    DowngradeToCashier,
+    LoadOwnerCostItems {
+        items: Vec<OwnerCostItemView>,
+    },
     RecordActivity,
     CheckIdleTimer,
     LockShiftChange,
@@ -513,6 +585,12 @@ impl fmt::Debug for Intent {
         match self {
             Self::ProvisionVault(r) => f.debug_tuple("ProvisionVault").field(r).finish(),
             Self::UnlockVault(r) => f.debug_tuple("UnlockVault").field(r).finish(),
+            Self::UnlockOwnerVault(r) => f.debug_tuple("UnlockOwnerVault").field(r).finish(),
+            Self::DowngradeToCashier => write!(f, "DowngradeToCashier"),
+            Self::LoadOwnerCostItems { items } => f
+                .debug_struct("LoadOwnerCostItems")
+                .field("items_len", &items.len())
+                .finish(),
             Self::RecordActivity => write!(f, "RecordActivity"),
             Self::CheckIdleTimer => write!(f, "CheckIdleTimer"),
             Self::LockShiftChange => write!(f, "LockShiftChange"),

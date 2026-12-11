@@ -696,3 +696,205 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+// ---- K2-alpha step 4: owner cost snapshot on disk (ADR-0164) ----
+
+const IDLE_PAST_LIMIT_US: u64 = 301 * 1_000_000;
+
+fn unlock_manager_as_owner(
+    engine: &mut TestEngine,
+    cert: &[u8],
+    sig: [u8; 64],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
+        .verifying_key()
+        .to_bytes();
+    engine
+        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+            pin: test_pin(),
+            actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
+            proof: OwnerSessionProof::OwnerSignedDelegation {
+                cert_cbor: cert.to_vec(),
+                owner_sig_ed25519: sig,
+                owner_pub,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }))
+        .map_err(|(err, _)| err)?;
+    Ok(())
+}
+
+fn load_manager_roster(engine: &mut TestEngine) -> Result<(), Box<dyn std::error::Error>> {
+    let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let manager_pub = SigningKey::from_bytes(&MANAGER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let server_sk = SigningKey::from_bytes(&SERVER_ROSTER_SEED);
+    let mut roster = StoreRosterSnapshot {
+        schema: STORE_ROSTER_SCHEMA_V1,
+        tenant_id: TENANT_ID,
+        roster_seq: 1,
+        issued_at_micros: BASE_UNIX_US,
+        store_tier: StoreRiskTier::Standard,
+        owner_keys: vec![RosterOwnerKey {
+            key_id: [0x01; UUID_LEN],
+            ed25519_pub: owner_pub,
+            status: RosterOwnerKeyStatus::Active,
+        }],
+        devices: Vec::new(),
+        actors: vec![RosterActorEntry {
+            actor_id: ActorId::from_bytes(MANAGER_ACTOR_BYTES),
+            ed25519_pub: manager_pub,
+            status: ActorStatus::Active,
+        }],
+        certs: Vec::new(),
+        revoked_cert_ids: BTreeSet::new(),
+        server_roster_sig: None,
+    };
+    let preimage = roster.signature_preimage()?;
+    roster.server_roster_sig = Some(server_sk.sign(&preimage).to_bytes());
+    engine
+        .dispatch_local(Intent::LoadStoreRoster {
+            snapshot: roster,
+            trusted_server_roster_pub: Some(server_sk.verifying_key().to_bytes()),
+        })
+        .map_err(|(err, _)| err)?;
+    Ok(())
+}
+
+/// Engine with an open owner session, plus the delegation cert and signature to reopen it.
+type OwnerEngineParts = (TestEngine, Vec<u8>, [u8; 64]);
+
+fn open_owner_engine(
+    dir: &TempDirGuard,
+    clock: ControlledClock,
+) -> Result<OwnerEngineParts, Box<dyn std::error::Error>> {
+    let mut engine = open_provisioned_engine(dir, clock)?;
+    engine
+        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: test_pin(),
+            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        }))
+        .map_err(|(err, _)| err)?;
+    load_manager_roster(&mut engine)?;
+    let _ = engine.lock_shift_change();
+    let (cert, sig) = sign_capability_cert(
+        MANAGER_ACTOR_BYTES,
+        &[OWNER_HPP_CAPABILITY_ACTION],
+        BASE_UNIX_US - DAY_US,
+        BASE_UNIX_US + 5 * DAY_US,
+        OWNER_SEED,
+    )?;
+    unlock_manager_as_owner(&mut engine, &cert, sig)?;
+    Ok((engine, cert, sig))
+}
+
+#[test]
+fn k2a_cashier_is_denied_owner_snapshot_and_catalog_snapshot_is_readable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k2a_cashier")?;
+    let clock = ControlledClock::new(1_000, BASE_UNIX_US);
+    let mut engine = open_provisioned_engine(&dir, clock)?;
+    engine
+        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: test_pin(),
+            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        }))
+        .map_err(|(err, _)| err)?;
+    assert_eq!(
+        engine.read_owner_cost_snapshot().err(),
+        Some(ClientEngineError::OwnerRoleRequired)
+    );
+
+    engine
+        .dispatch_local(Intent::LoadCatalogSnapshot {
+            snapshot: Vec::new(),
+            quarantined_ids: BTreeSet::new(),
+        })
+        .map_err(|(err, _)| err)?;
+    let blob = engine
+        .read_catalog_snapshot()?
+        .ok_or("catalog blob must exist after a rebuild")?;
+    assert_eq!(blob.view()?.items.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn k2a_owner_snapshot_roundtrip_persists_after_downgrade_and_locks_on_idle(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k2a_owner")?;
+    let clock = ControlledClock::new(10_000, BASE_UNIX_US);
+    let (mut engine, cert, sig) = open_owner_engine(&dir, clock.clone())?;
+    assert!(engine.read_owner_cost_snapshot()?.is_none());
+
+    // Items are given out of order: the blob must be sorted by item_id.
+    let items = vec![
+        OwnerCostItemView::with_computed_margin(
+            ItemId::from_bytes([0xA2; 16]),
+            Some(88_888),
+            Some(80_000),
+            77_777,
+            BASE_UNIX_US,
+        )?,
+        OwnerCostItemView::with_computed_margin(
+            ItemId::from_bytes([0xA1; 16]),
+            Some(123_456),
+            Some(150_000),
+            0,
+            BASE_UNIX_US,
+        )?,
+    ];
+    engine
+        .dispatch_local(Intent::LoadOwnerCostItems { items })
+        .map_err(|(err, _)| err)?;
+
+    let blob = engine
+        .read_owner_cost_snapshot()?
+        .ok_or("owner blob must exist after LoadOwnerCostItems")?;
+    let mut rows = blob.view()?.items.iter();
+    let first = rows.next().ok_or("row 1 missing")?;
+    let second = rows.next().ok_or("row 2 missing")?;
+    assert!(rows.next().is_none());
+    assert_eq!(first.item_id, [0xA1; 16]);
+    assert_eq!(
+        first.cost_price_minor.as_ref().map(|v| v.to_native()),
+        Some(123_456)
+    );
+    assert_eq!(
+        first.margin_minor.as_ref().map(|v| v.to_native()),
+        Some(26_544)
+    );
+    assert_eq!(first.cost_hlc_us.to_native(), BASE_UNIX_US);
+    assert_eq!(second.item_id, [0xA2; 16]);
+    assert_eq!(second.payout_minor.to_native(), 77_777);
+    assert_eq!(
+        second.margin_minor.as_ref().map(|v| v.to_native()),
+        Some(-8_888)
+    );
+
+    // Downgrade: reading is refused, but the blob stays on disk (ADR-0164 decision).
+    engine
+        .dispatch_local(Intent::DowngradeToCashier)
+        .map_err(|(err, _)| err)?;
+    assert_eq!(
+        engine.read_owner_cost_snapshot().err(),
+        Some(ClientEngineError::OwnerRoleRequired)
+    );
+
+    // Re-open Owner: blob is still there, RAM is NOT auto-hydrated.
+    unlock_manager_as_owner(&mut engine, &cert, sig)?;
+    assert_eq!(engine.active_owner_session()?.cost_items().len(), 0);
+    let kept = engine
+        .read_owner_cost_snapshot()?
+        .ok_or("owner blob must survive downgrade")?;
+    assert_eq!(kept.view()?.items.len(), 2);
+
+    clock.advance_mono(IDLE_PAST_LIMIT_US);
+    assert!(matches!(
+        engine.read_owner_cost_snapshot(),
+        Err(ClientEngineError::SessionLocked(_) | ClientEngineError::VaultLocked)
+    ));
+    Ok(())
+}

@@ -19,6 +19,7 @@ pub mod projection;
 pub mod record;
 pub mod recovery;
 pub mod schema;
+pub mod snapshot;
 
 use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
@@ -135,6 +136,8 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_STORE_ROSTER_CACHE,
         schema::CREATE_PEER_DEVICE_HEADS,
         schema::CREATE_PEER_KNOWN_CHAIN_HEADS,
+        schema::CREATE_CATALOG_SNAPSHOT_BLOB,
+        schema::CREATE_OWNER_SNAPSHOT_BLOB,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

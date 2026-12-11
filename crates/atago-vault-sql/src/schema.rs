@@ -131,3 +131,21 @@ pub const CREATE_PEER_KNOWN_CHAIN_HEADS: &str = "
         PRIMARY KEY (device_id, head_hash)
     );
 ";
+
+/// Single-row `rkyv` catalog snapshot (ADR-0164). Carries no cost data.
+pub const CREATE_CATALOG_SNAPSHOT_BLOB: &str = "
+    CREATE TABLE IF NOT EXISTS catalog_snapshot_blob (
+        snapshot_id    INTEGER PRIMARY KEY CHECK (snapshot_id = 1),
+        format_version INTEGER NOT NULL,
+        payload        BLOB NOT NULL CHECK (length(payload) > 0)
+    );
+";
+
+/// Single-row `rkyv` owner cost snapshot (ADR-0164). Only reachable through owner sessions.
+pub const CREATE_OWNER_SNAPSHOT_BLOB: &str = "
+    CREATE TABLE IF NOT EXISTS owner_snapshot_blob (
+        snapshot_id    INTEGER PRIMARY KEY CHECK (snapshot_id = 1),
+        format_version INTEGER NOT NULL,
+        payload        BLOB NOT NULL CHECK (length(payload) > 0)
+    );
+";

@@ -18,7 +18,7 @@ use atago_core::constants::{
 };
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::{ActorId, DeviceId, ItemId};
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, EntropyPort};
 use atago_core::signer::{
@@ -234,4 +234,32 @@ pub fn stored_envelope_cbor(db: &TempDb, event_byte: u8) -> Vec<u8> {
 
 pub fn raw_execute(db: &TempDb, sql: &str) {
     inspect_execute_sql(&db.0, &DEK, sql).unwrap();
+}
+
+/// K2-alpha: the `rkyv` catalog blob must mirror the legacy `catalog_projection_cache` table.
+pub fn assert_blob_matches_cache(
+    db: &TempDb,
+    blob: &atago_vault_sql::snapshot::CatalogSnapshotBytes,
+    lookup: impl Fn(&ItemId) -> Option<atago_vault_sql::projection::LocalCatalogCacheRow>,
+) {
+    let items = &blob.view().unwrap().items;
+    assert_eq!(
+        count_rows(db, "catalog_projection_cache"),
+        items.len().to_string()
+    );
+    for item in items.iter() {
+        let row = lookup(&ItemId::from_bytes(item.item_id)).unwrap();
+        assert_eq!(row.sku.as_deref(), item.sku.as_ref().map(|s| s.as_str()));
+        assert_eq!(
+            row.item_name.as_deref(),
+            item.item_name.as_ref().map(|s| s.as_str())
+        );
+        assert_eq!(
+            row.selling_price_minor,
+            item.selling_price_minor.as_ref().map(|v| v.to_native())
+        );
+        assert_eq!(row.stock_qty_scaled, item.stock_qty_scaled.to_native());
+        assert_eq!(row.oversell_flag, item.oversell_flag);
+        assert_eq!(row.is_active, item.is_active);
+    }
 }

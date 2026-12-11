@@ -9,8 +9,8 @@ description = "AtaGO local SQLCipher database (SAD section 6, ADR-0070)"
 atago-core = { path = "../atago-core", version = "0.1.0" }
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }
 
 [dev-dependencies]
 atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }
 ed25519-dalek = "3.0.0"
-rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }

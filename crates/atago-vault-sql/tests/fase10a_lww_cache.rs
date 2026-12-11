@@ -255,6 +255,9 @@ fn lww_out_of_order_tie_break_and_strict_zero_hpp_in_sqlcipher() {
     assert_eq!(row_b.sku.as_deref(), Some("TEH-TIE-WIN"));
     assert_eq!(row_b.item_name.as_deref(), Some("Teh Hijau Premium"));
     assert_eq!(row_b.selling_price_minor, Some(15_000));
+    common::assert_blob_matches_cache(&tmp, &gdb.read_catalog_snapshot().unwrap().unwrap(), |id| {
+        gdb.catalog_cache_item(id).unwrap()
+    });
 }
 
 #[test]
@@ -687,4 +690,9 @@ fn lww_epoch_checkpoint_plus_tail_and_local_outbox_matches_full_fold() {
     assert_eq!(final_row.selling_price_minor, Some(4_000));
     assert_eq!(final_row.stock_qty_scaled, 0);
     assert!(!final_row.oversell_flag);
+    common::assert_blob_matches_cache(
+        &tmp_epoch,
+        &gdb_epoch.read_catalog_snapshot().unwrap().unwrap(),
+        |id| gdb_epoch.catalog_cache_item(id).unwrap(),
+    );
 }

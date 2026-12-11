@@ -254,6 +254,9 @@ fn reconcile_advances_local_hlc_with_server_now_micros_and_rebuilds_cache() {
         .unwrap();
     let after_rev = gdb.catalog_cache_item(&item_complete()).unwrap().unwrap();
     assert_eq!(after_rev.stock_qty_scaled, 80_000);
+    common::assert_blob_matches_cache(&tmp, &gdb.read_catalog_snapshot().unwrap().unwrap(), |id| {
+        gdb.catalog_cache_item(id).unwrap()
+    });
 }
 
 #[test]
@@ -478,5 +481,10 @@ fn epoch_checkpoint_plus_tail_and_local_outbox_matches_full_fold() {
             .unwrap()
             .stock_qty_scaled,
         -25_000
+    );
+    common::assert_blob_matches_cache(
+        &tmp_epoch,
+        &gdb_epoch.read_catalog_snapshot().unwrap().unwrap(),
+        |id| gdb_epoch.catalog_cache_item(id).unwrap(),
     );
 }

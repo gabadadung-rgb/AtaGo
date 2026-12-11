@@ -313,6 +313,34 @@ where
         }
     }
 
+    /// Reads the owner cost snapshot persisted on disk (ADR-0164). Owner sessions only.
+    /// It does not load anything into the RAM session.
+    pub fn read_owner_cost_snapshot(
+        &mut self,
+    ) -> Result<Option<atago_vault_sql::snapshot::OwnerSnapshotBytes>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        match self.active_session.as_ref() {
+            Some(ActiveSession::Owner(_)) => {}
+            Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
+            None => return Err(ClientEngineError::VaultLocked),
+        }
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let snapshot = guard.read_owner_snapshot(&mut self.vault, now)?;
+        self.touch_unlocked(now)?;
+        Ok(snapshot)
+    }
+
+    /// Reads the cashier-safe catalog snapshot written by the last projection rebuild (ADR-0164).
+    pub fn read_catalog_snapshot(
+        &mut self,
+    ) -> Result<Option<atago_vault_sql::snapshot::CatalogSnapshotBytes>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        Ok(guard.read_catalog_snapshot()?)
+    }
+
     /// Fail-closed accessor for `Session<Owner>`: locks/rejects on timeout, rollback, lock, or `Cashier`.
     pub fn active_owner_session(&mut self) -> Result<&Session<Owner>, ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
@@ -994,12 +1022,23 @@ where
 
     fn handle_load_owner_cost_items(
         &mut self,
-        items: Vec<OwnerCostItemView>,
+        mut items: Vec<OwnerCostItemView>,
     ) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
         match self.active_session.as_mut() {
-            Some(ActiveSession::Owner(owner)) => owner.replace_cost_items(items),
+            Some(ActiveSession::Owner(owner)) => {
+                let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+                let snapshot = crate::owner_snapshot::owner_snapshot_from(owner, &items);
+                // Disk first: a failed write leaves the RAM session untouched (ADR-0164).
+                if let Err(error) = guard.write_owner_snapshot(&mut self.vault, now, &snapshot) {
+                    for item in &mut items {
+                        zeroize::Zeroize::zeroize(item);
+                    }
+                    return Err(error.into());
+                }
+                owner.replace_cost_items(items);
+            }
             Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
             None => return Err(ClientEngineError::VaultLocked),
         }

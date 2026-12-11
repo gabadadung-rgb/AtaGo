@@ -58,3 +58,39 @@ Selama pengerjaan, gerbang `cargo-deny` gagal karena `serde`, `serde_core`, dan 
 
 - 2026-12-11: `./scripts/gates.sh` penuh: lulus 13/13 gerbang (kode keluar 0) pada pohon kerja K2-α langkah 1.
 - `cargo test -p atago-vault-sql --test k2_alpha_rkyv_roundtrip`: 5 lulus, 0 gagal.
+
+## 9. Hasil K2-α Langkah 2
+
+### Keputusan tambahan
+- Acuan arsitektur untuk irisan ini adalah SAD v0.5.0 (CLAUDE.md masih menunjuk v0.4.7).
+- Dua tabel baru `catalog_snapshot_blob` dan `owner_snapshot_blob`, masing-masing satu baris (`snapshot_id = 1`) dengan kolom `format_version` (nilai 1) dan `payload` (tidak kosong). Tabel `catalog_projection_cache` tidak diubah dan tetap dipakai sampai K2-γ.
+- Batas ukuran satu BLOB adalah 16 MiB (`MAX_SNAPSHOT_BLOB_BYTES`). Penulisan yang melampauinya ditolak dengan `InvalidLength`; pembacaan BLOB yang melampauinya, berversi lain, atau tidak lolos validasi ditolak dengan `DatabaseCorrupt`. Rebuild berikutnya menimpa BLOB yang rusak.
+- BLOB katalog ditulis di `fold_local_events_and_write_cache`, satu titik untuk semua varian `rebuild_projection_cache*`, dalam transaksi yang sama dengan tabel lama. Bila salah satu gagal, keduanya batal. Urutan barang mengikuti `item_id`.
+- Data HPP tidak ada di jalur rebuild, sehingga BLOB Owner ditulis dari `atago-client-engine` pada `Intent::LoadOwnerCostItems`: peran Owner diperiksa, disk ditulis lebih dulu, baru RAM sesi diganti. Fungsi `owner_snapshot_from` menuntut `&Session<Owner>`, sehingga kode kasir tidak dapat memanggilnya saat kompilasi.
+- `GuardedDb::write_owner_snapshot` dan `read_owner_snapshot` tidak dapat menamai `Session<Owner>` (tipe itu ada di lapisan atas). Kewajiban memeriksa peran ada pada pemanggil dan dicatat di dokumentasi method.
+- Pembacaan BLOB Owner tidak memuat apa pun ke RAM sesi secara otomatis. Pemuatan otomatis ditunda ke K2-β.
+- BLOB Owner tetap berada di disk saat sesi turun ke Kasir atau vault terkunci.
+
+### Risiko yang diterima
+HPP kini dapat tersimpan di SQLCipher yang dibuka dengan DEK yang sama dengan sesi kasir. Pelindung HPP dari alur kasir adalah aturan kode dan typestate di `atago-client-engine`, bukan kunci kriptografi terpisah. Pertimbangan penghapusan BLOB Owner saat turun ke Kasir ditunda ke K2-β.
+
+### Alternatif yang ditolak
+- Menyambungkan BLOB Owner ke rebuild: tidak ada data HPP di jalur rebuild.
+- `rkyv::access_unchecked`: membutuhkan `unsafe`, dilarang CLAUDE.md §3.
+- Menghapus tabel lama sekarang: ditunda ke K2-γ agar rollback tetap mungkin.
+
+### Bukti
+- 2026-12-11: `./scripts/gates.sh` penuh: lulus 13/13 gerbang (kode keluar 0) pada pohon kerja K2-α langkah 2.
+- `cargo test -p atago-vault-sql --test k2_alpha_snapshot`: 6 lulus, ditambah 1 uji `compile_fail` yang membuktikan tipe katalog tidak memiliki field HPP.
+- `cargo test -p atago-client-engine --test typestate_zero_hpp`: 5 lulus (3 lama, 2 baru).
+- Uji `pos_m1_cache`, `fase10a_lww_cache`, dan `lan_merged_projection` memeriksa bahwa isi BLOB katalog sama dengan tabel lama; semua ekspektasi lama tidak diubah.
+
+### Batas Bukti
+- Klaim "0 alokasi heap" tidak dibuat. Setiap pemuatan menyalin BLOB ke satu `AlignedVec`, dan alokasi tidak diukur (pengukuran membutuhkan `unsafe`).
+- `view()` memvalidasi ulang seluruh BLOB pada setiap panggilan. Jalur kasir di K2-β sebaiknya memanggilnya sekali per pemuatan.
+- Salinan data di buffer internal SQLite dan cache halaman SQLCipher tidak dapat dinolkan dari kode Rust.
+- Belum ada uji beban dengan jumlah barang realistis. Katalog yang melampaui 16 MiB menggagalkan seluruh rebuild (fail-closed).
+- Uji atomik hanya mencakup arah "tulis BLOB gagal, tabel lama batal".
+- Pagar tipe Zero-HPP hanya berlaku di `atago-client-engine`; pemanggil langsung `GuardedDb` di crate lain tidak terhalang oleh tipe.
+- Uji berjalan di mesin pengembangan ini dengan vault uji, bukan pada perangkat keras keystore maupun arsitektur ARM.
+- Audit musuh (CLAUDE.md Tahap 4) atas langkah ini adalah tinjauan mandiri oleh pengembang, bukan bukti mesin maupun audit independen; butir-butir di atas adalah hasilnya.

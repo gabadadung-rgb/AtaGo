@@ -604,6 +604,9 @@ fn merged_fold_applies_strict_lww_across_local_and_peer() {
     assert!(!ddl.contains("cost_price"));
     assert!(!ddl.contains("margin"));
     assert!(!ddl.contains("payout"));
+    common::assert_blob_matches_cache(&tmp, &gdb.read_catalog_snapshot().unwrap().unwrap(), |id| {
+        gdb.catalog_cache_item(id).unwrap()
+    });
 }
 
 #[test]
@@ -913,5 +916,10 @@ fn merged_epoch_plus_tail_local_and_peer_matches_full_fold_bit_identically() {
     assert_eq!(
         gdb_full.catalog_cache_item(&item_a()).unwrap(),
         gdb_ep.catalog_cache_item(&item_a()).unwrap()
+    );
+    common::assert_blob_matches_cache(
+        &tmp_ep,
+        &gdb_ep.read_catalog_snapshot().unwrap().unwrap(),
+        |id| gdb_ep.catalog_cache_item(id).unwrap(),
     );
 }

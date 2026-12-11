@@ -27,6 +27,7 @@ pub mod lan_frames;
 pub mod lan_registry;
 pub mod lan_runtime;
 pub mod lan_transport;
+mod owner_snapshot;
 pub mod peer_envelope;
 pub mod peer_hlc;
 pub mod peer_ingest;

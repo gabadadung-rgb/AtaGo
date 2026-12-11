@@ -24,6 +24,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::record::verify_tx_device_id;
 use crate::recovery::OutboxStatus;
+use crate::snapshot::{write_catalog_snapshot, CatalogItem, CatalogSnapshot};
 use crate::{map_statement_error, LocalDb};
 
 /// Server snapshot item used as the base of `rebuild_projection_cache`.
@@ -675,6 +676,24 @@ fn write_projection_cache_rows(tx: &Transaction<'_>, state: &FoldState) -> Resul
     Ok(())
 }
 
+/// Builds the cashier-safe snapshot in `item_id` order (`BTreeMap` iteration).
+fn catalog_snapshot_of(state: &FoldState) -> CatalogSnapshot {
+    let items = state
+        .items
+        .values()
+        .map(|LwwCacheItemState { row, .. }| CatalogItem {
+            item_id: *row.item_id.as_bytes(),
+            sku: row.sku.clone(),
+            item_name: row.item_name.clone(),
+            selling_price_minor: row.selling_price_minor,
+            stock_qty_scaled: row.stock_qty_scaled,
+            oversell_flag: row.oversell_flag,
+            is_active: row.is_active,
+        })
+        .collect();
+    CatalogSnapshot { items }
+}
+
 fn fold_local_events_and_write_cache(
     tx: &Transaction<'_>,
     state: &mut FoldState,
@@ -690,6 +709,7 @@ fn fold_local_events_and_write_cache(
         skip_known_sales_and_seen,
     )?;
     write_projection_cache_rows(tx, state)?;
+    write_catalog_snapshot(tx, &catalog_snapshot_of(state))?;
     Ok(report)
 }
 

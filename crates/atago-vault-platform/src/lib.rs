@@ -13,6 +13,7 @@
 
 pub mod file_secret;
 pub mod linux_tpm;
+pub mod memlock;
 pub mod os_entropy;
 pub mod provision;
 pub mod secret_io;
@@ -23,6 +24,11 @@ pub use file_secret::FileDeviceSecret;
 pub use linux_tpm::{
     provision_linux_tpm_secret, DevTpmRm0Transport, LinuxTpmDeviceSecret, Tpm2Transport,
     DEFAULT_TPM_RM_PATH,
+};
+pub use memlock::{
+    DynSecretMemoryLocker, LockedActorSigner, LockedKeyPage, LockedMldsa65DeviceSigner,
+    MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker, SecretMemoryLocker,
+    SharedLockedKeyPage, ACTIVE_KEY_PAGE_BYTES, MAX_KEY_PAGE_BYTES, MIN_KEY_PAGE_BYTES,
 };
 pub use os_entropy::OsEntropy;
 pub use provision::provision_secret;

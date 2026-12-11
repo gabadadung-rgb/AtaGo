@@ -666,3 +666,24 @@ fn preflight_failure_on_open_unexpired_vault_keeps_the_dek() -> TestResult {
     assert_eq!(store.state(), failures(0));
     Ok(())
 }
+
+#[test]
+fn take_dek_for_locked_page_evicts_dek_while_keeping_idle_lock_tracking() -> TestResult {
+    let store = FakeStore::not_provisioned();
+    let secret = FixedSecret(secret_bytes());
+    let mut session = session_on(&store)?;
+    unlock(&mut session, &secret, PIN, at(0))?;
+
+    let taken = session.take_dek_for_locked_page(at(1))?;
+    assert_eq!(*taken, dek_bytes());
+    assert!(!session.has_dek());
+    assert_eq!(
+        session.take_dek_for_locked_page(at(2)).err(),
+        Some(DomainError::VaultLocked)
+    );
+    assert_eq!(session.state(at(2)), LockState::Unlocked);
+    assert_eq!(session.require_unlocked(at(2)), Ok(()));
+    assert_eq!(session.touch(at(2)), Ok(()));
+    assert_eq!(session.state(at(2 + after_idle())), LockState::Locked);
+    Ok(())
+}

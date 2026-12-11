@@ -49,7 +49,11 @@ pub trait ActorSignerPort {
     ) -> Result<[u8; ED25519_SIG_LEN], DomainError>;
 }
 
-fn sign_with_seed(seed: &[u8; ED25519_SEED_LEN], message: &[u8]) -> [u8; ED25519_SIG_LEN] {
+/// Signs `message` with a raw 32-byte RFC 8032 Ed25519 seed (`ADR-0165`).
+pub fn sign_ed25519_with_seed(
+    seed: &[u8; ED25519_SEED_LEN],
+    message: &[u8],
+) -> [u8; ED25519_SIG_LEN] {
     let signing_key = SigningKey::from_bytes(seed);
     signing_key.sign(message).to_bytes()
 }
@@ -76,7 +80,8 @@ fn mldsa65_pubkey_from_seed(
     Ok(pubkey)
 }
 
-fn sign_mldsa65_hedged(
+/// Signs `preimage` using hedged pure FIPS 204 ML-DSA-65 (`ctx = &[]`) with a 32-byte seed (`ADR-0165`).
+pub fn sign_mldsa65_with_seed_hedged(
     seed: &[u8; MLDSA65_SEED_LEN],
     preimage: &[u8],
     entropy: &mut dyn EntropyPort,
@@ -125,6 +130,12 @@ impl SoftwareEd25519DeviceSigner {
     pub fn public_key_bytes(&self) -> [u8; ED25519_PUBKEY_LEN] {
         pubkey_from_seed(&self.seed)
     }
+
+    /// Consumes this signer and yields its `(device_id, zeroized_seed)` for transfer into an
+    /// OS-locked key page (`ADR-0165`).
+    pub fn into_parts(self) -> (DeviceId, Zeroizing<[u8; ED25519_SEED_LEN]>) {
+        (self.device_id, self.seed)
+    }
 }
 
 impl DeviceSignerPort for SoftwareEd25519DeviceSigner {
@@ -133,7 +144,7 @@ impl DeviceSignerPort for SoftwareEd25519DeviceSigner {
     }
 
     fn sign_device_preimage(&self, preimage: &[u8]) -> Result<[u8; ED25519_SIG_LEN], DomainError> {
-        Ok(sign_with_seed(&self.seed, preimage))
+        Ok(sign_ed25519_with_seed(&self.seed, preimage))
     }
 }
 
@@ -169,6 +180,18 @@ impl SoftwareMldsa65DeviceSigner {
     pub fn public_key_bytes(&self) -> [u8; MLDSA65_PUBKEY_LEN] {
         self.public_key
     }
+
+    /// Consumes this signer and yields `(device_id, zeroized_seed, public_key)` for transfer into
+    /// an OS-locked key page (`ADR-0165`).
+    pub fn into_parts(
+        self,
+    ) -> (
+        DeviceId,
+        Zeroizing<[u8; MLDSA65_SEED_LEN]>,
+        [u8; MLDSA65_PUBKEY_LEN],
+    ) {
+        (self.device_id, self.seed, self.public_key)
+    }
 }
 
 impl DeviceMldsaSignerPort for SoftwareMldsa65DeviceSigner {
@@ -185,7 +208,7 @@ impl DeviceMldsaSignerPort for SoftwareMldsa65DeviceSigner {
         preimage: &[u8],
         entropy: &mut dyn EntropyPort,
     ) -> Result<[u8; MLDSA65_SIG_LEN], DomainError> {
-        sign_mldsa65_hedged(&self.seed, preimage, entropy)
+        sign_mldsa65_with_seed_hedged(&self.seed, preimage, entropy)
     }
 }
 
@@ -212,6 +235,12 @@ impl SoftwareEd25519ActorSigner {
     pub fn public_key_bytes(&self) -> [u8; ED25519_PUBKEY_LEN] {
         pubkey_from_seed(&self.seed)
     }
+
+    /// Consumes this signer and yields `(actor_id, zeroized_seed)` for transfer into an OS-locked
+    /// key page (`ADR-0165`).
+    pub fn into_parts(self) -> (ActorId, Zeroizing<[u8; ED25519_SEED_LEN]>) {
+        (self.actor_id, self.seed)
+    }
 }
 
 impl ActorSignerPort for SoftwareEd25519ActorSigner {
@@ -220,14 +249,14 @@ impl ActorSignerPort for SoftwareEd25519ActorSigner {
     }
 
     fn sign_actor_preimage(&self, preimage: &[u8]) -> Result<[u8; ED25519_SIG_LEN], DomainError> {
-        Ok(sign_with_seed(&self.seed, preimage))
+        Ok(sign_ed25519_with_seed(&self.seed, preimage))
     }
 
     fn sign_approver_preimage(
         &self,
         approve_preimage: &[u8],
     ) -> Result<[u8; ED25519_SIG_LEN], DomainError> {
-        Ok(sign_with_seed(&self.seed, approve_preimage))
+        Ok(sign_ed25519_with_seed(&self.seed, approve_preimage))
     }
 }
 

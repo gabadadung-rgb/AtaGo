@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/atago-core", "crates/atago-vault-store", "crates/atago-vault-platform", "crates/atago-vault-sql", "crates/atago-admit", "crates/atago-server", "crates/atago-sim", "crates/atago-projector", "crates/atago-auditor", "crates/atago-client-engine", "crates/atago-ffi", "crates/atago-wasm", "crates/atago-win-cng-sys", "crates/atago-agent", "crates/atago-zstd-frame"]
+members = ["crates/atago-core", "crates/atago-vault-store", "crates/atago-vault-platform", "crates/atago-vault-sql", "crates/atago-admit", "crates/atago-server", "crates/atago-sim", "crates/atago-projector", "crates/atago-auditor", "crates/atago-client-engine", "crates/atago-ffi", "crates/atago-wasm", "crates/atago-win-cng-sys", "crates/atago-memlock-sys", "crates/atago-agent", "crates/atago-zstd-frame"]

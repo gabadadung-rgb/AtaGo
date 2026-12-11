@@ -14,7 +14,7 @@ use atago_core::constants::{
     VAULT_DEK_LEN, VAULT_ID_LEN,
 };
 use atago_core::error::DomainError;
-use atago_core::idle_lock::MonotonicMicros;
+use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, EntropyPort};
 use atago_core::vault_blob::VaultContext;
@@ -518,5 +518,49 @@ fn wipe_failure_takes_precedence_over_pin_wipe_required() -> Result<(), DomainEr
         Err(DomainError::PinWipeRequired)
     );
     assert!(!dir.blob().exists());
+    Ok(())
+}
+
+#[test]
+fn take_dek_for_locked_page_evicts_disk_vault_dek_and_keeps_idle_tracking(
+) -> Result<(), DomainError> {
+    let dir = Dir::new("take_dek");
+    let mut store = dir.store();
+    let dek = [0x66u8; VAULT_DEK_LEN];
+    let (dev_id, ten_id) = test_ids();
+    let ctx = VaultContext {
+        device_id: &dev_id,
+        tenant_id: &ten_id,
+    };
+    let secret = TestSecret::ok();
+    let mut entropy = TestEntropy(29);
+    let _ = provision_vault(
+        &mut store,
+        ProvisionParams {
+            dek: &dek,
+            pin: b"246810",
+            ctx: &ctx,
+            kdf_params: test_params()?,
+            secret_port: &secret,
+            entropy: &mut entropy,
+        },
+    )?;
+
+    let mut vault = DiskVault::open(dir.store(), IDLE_LOCK_TIMEOUT_SECS)?;
+    assert_eq!(
+        vault.unlock_with_pin(b"246810", &ctx, &secret, at(10))?,
+        SubmitPinOutcome::Unlocked
+    );
+    let moved = vault.take_dek_for_locked_page(at(11))?;
+    assert_eq!(*moved, dek);
+    assert_eq!(
+        vault.with_dek(at(12), |k| *k).err(),
+        Some(DomainError::VaultLocked)
+    );
+    assert_eq!(vault.require_unlocked(at(12)), Ok(()));
+    assert_eq!(
+        vault.state(at(12 + IDLE_LOCK_TIMEOUT_SECS)),
+        LockState::Locked
+    );
     Ok(())
 }

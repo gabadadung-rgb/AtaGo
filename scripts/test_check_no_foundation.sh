@@ -432,5 +432,35 @@ refresh_lock "$dir"
 expect_gate "rkyv opsional di balik fitur atago-core gagal (--all-features)" "$dir" 1 --fast
 expect_log "rkyv opsional mencetak GAGAL" "$dir" "rkyv"
 
+echo "== kasus atago-core bebas memlock/vault-platform (ADR-0165 K3-alpha)"
+
+memlock_matcher_case() { # memlock_matcher_case <name> <want-code> <text>
+  local name=$1 want=$2 text=$3 got=0
+  if ! grep -q 'tree_has_forbidden_memlock' "$GATE_SCRIPT"; then
+    record "$name (fungsi tree_has_forbidden_memlock belum ada)" bad
+    return 0
+  fi
+  bash -c 'source "$1" && tree_has_forbidden_memlock "$2"' _ "$GATE_SCRIPT" "$text" >/dev/null 2>&1 || got=$?
+  if [[ $got == "$want" ]]; then
+    record "$name" ok
+  else
+    record "$name (diharapkan $want, didapat $got)" bad
+  fi
+}
+
+memlock_matcher_case "atago-memlock-sys terdeteksi pada graf core" 0 $'atago-core v0.1.0 (/w/crates/atago-core)\natago-memlock-sys v0.1.0'
+memlock_matcher_case "atago-vault-platform terdeteksi pada graf core" 0 $'atago-core v0.1.0 (/w/crates/atago-core)\natago-vault-platform v0.1.0'
+memlock_matcher_case "graf core bersih tanpa memlock" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\nblake3 v1.8.7'
+memlock_matcher_case "nama mirip atago-memlock-extra bukan memlock" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\natago-memlock-extra v0.1.0'
+memlock_matcher_case "keluaran kosong tidak dipercaya (memlock)" 2 ""
+memlock_matcher_case "tanpa baris atago-core tidak dipercaya (memlock)" 2 "blake3 v1.8.7"
+
+dir=$(new_copy)
+replace_once "$dir/crates/atago-core/Cargo.toml" $'[dependencies]\n' \
+  $'[dependencies]\natago-memlock-sys = { path = "../atago-memlock-sys", version = "0.1.0" }\n'
+refresh_lock "$dir"
+expect_gate "atago-memlock-sys di [dependencies] atago-core gagal" "$dir" 1 --fast
+expect_log "atago-memlock-sys di [dependencies] mencetak GAGAL" "$dir" "atago-memlock-sys"
+
 echo "== ringkasan: lolos $passed, gagal $failed"
 ((failed == 0))

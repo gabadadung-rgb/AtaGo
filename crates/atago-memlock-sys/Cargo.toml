@@ -1,0 +1,6 @@
+[package]
+name = "atago-memlock-sys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Isolated POSIX mlock/munlock and Win32 VirtualLock/VirtualUnlock FFI boundary (ADR-0165)"

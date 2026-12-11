@@ -257,6 +257,17 @@ impl<S: PinAttemptStore> VaultSession<S> {
         Ok(f(dek))
     }
 
+    /// Moves the decrypted DEK out of `VaultSession` for storage inside an OS-locked key page
+    /// (`ADR-0165`), leaving zero unlocked DEK copies in `VaultSession` while retaining idle-lock
+    /// and wipe tracking on the inner gate.
+    pub fn take_dek_for_locked_page(&mut self, now: MonotonicMicros) -> Result<Dek, DomainError> {
+        if let Err(error) = self.gate.require_unlocked(now) {
+            self.dek = None;
+            return Err(error);
+        }
+        self.dek.take().ok_or(DomainError::VaultLocked)
+    }
+
     /// Effective lock state. Drops the DEK when the vault is found locked.
     pub fn state(&mut self, now: MonotonicMicros) -> LockState {
         self.drop_dek_if_locked(now);

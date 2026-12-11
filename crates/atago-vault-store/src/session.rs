@@ -159,6 +159,14 @@ impl<I: StoreIo> DiskVault<I> {
         self.session.with_dek(now, f)
     }
 
+    /// Transfers the decrypted DEK out of `DiskVault` into an OS-locked key page (`ADR-0165`).
+    pub fn take_dek_for_locked_page(
+        &mut self,
+        now: MonotonicMicros,
+    ) -> Result<zeroize::Zeroizing<[u8; VAULT_DEK_LEN]>, DomainError> {
+        self.session.take_dek_for_locked_page(now)
+    }
+
     /// Returns the effective lock state, dropping the DEK in RAM if locked.
     pub fn state(&mut self, now: MonotonicMicros) -> LockState {
         self.session.state(now)

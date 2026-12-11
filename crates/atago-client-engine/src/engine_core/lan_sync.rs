@@ -19,7 +19,7 @@ use crate::lan_bucket_sync::{
 };
 use crate::peer_envelope::parse_peer_envelope;
 
-type CoreGuard = GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>;
+type CoreGuard = EngineGuard;
 type PageKey = (i64, Vec<u8>);
 
 /// Facts captured once when a sync round starts.

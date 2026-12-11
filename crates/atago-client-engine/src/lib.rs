@@ -107,3 +107,7 @@ pub use crate::types::{
 };
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;
+pub use atago_vault_platform::{
+    DynSecretMemoryLocker, MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker,
+    SecretMemoryLocker,
+};

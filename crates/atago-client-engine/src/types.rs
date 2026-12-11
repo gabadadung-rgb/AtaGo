@@ -13,6 +13,7 @@ use atago_core::decision::RejectCode;
 use atago_core::ids::{ActorId, DeviceId, EventId, ItemId};
 use atago_core::signer::SoftwareEd25519ActorSigner;
 use atago_core::vault_policy::{ProtectionLevel, VaultPolicyOptions};
+use atago_vault_platform::MemlockStatus;
 use atago_vault_sql::projection::{
     LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent,
 };
@@ -488,6 +489,7 @@ pub struct AppViewState {
     pub lock_reason: Option<SessionLockReason>,
     pub protection_level: Option<ProtectionLevel>,
     pub protection_label: Option<String>,
+    pub memlock_status: Option<MemlockStatus>,
     pub active_actor_id: Option<ActorId>,
     pub store_name: String,
     pub device_id: DeviceId,

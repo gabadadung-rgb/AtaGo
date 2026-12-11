@@ -747,6 +747,69 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     }
 }
 
+/// Input parameters for opening [`GuardedDb`] with a DEK-wrapped ML-DSA-65 signer (`ADR-0165`).
+pub struct MldsaGuardOpen<'a, A> {
+    pub path: &'a Path,
+    pub device_id: DeviceId,
+    pub actor: A,
+    pub assessment: Option<&'a ProtectionAssessment>,
+}
+
+impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
+    /// Opens SQLCipher with the session DEK, unwraps or provisions the ML-DSA-65 seed, and
+    /// moves the software signer through `wrap_mldsa` (e.g., into an OS-locked key page).
+    pub fn open_with_mldsa_builder<V, F>(
+        session: &mut V,
+        open: MldsaGuardOpen<'_, A>,
+        entropy: &mut impl EntropyPort,
+        now: MonotonicMicros,
+        wrap_mldsa: F,
+    ) -> Result<Self, DomainError>
+    where
+        V: VaultSessionPort,
+        F: FnOnce(SoftwareMldsa65DeviceSigner) -> Result<M, DomainError>,
+    {
+        let MldsaGuardOpen {
+            path,
+            device_id,
+            actor,
+            assessment,
+        } = open;
+        if session.take_key_wipe_request() {
+            drop(actor);
+            return Err(DomainError::VaultLocked);
+        }
+        let opened = session.with_dek(now, |dek| {
+            let db = LocalDb::open(path, dek)?;
+            ensure_or_verify_device_id_with_policy(&db, &device_id, assessment)?;
+            let raw_mldsa = load_or_provision_mldsa_signer(&db, dek, &device_id, entropy)?;
+            Ok::<(LocalDb, SoftwareMldsa65DeviceSigner), DomainError>((db, raw_mldsa))
+        });
+        let (db, raw_mldsa) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) | Err(err) => {
+                drop(actor);
+                return Err(err);
+            }
+        };
+        let mldsa = match wrap_mldsa(raw_mldsa) {
+            Ok(m) => m,
+            Err(err) => {
+                drop(db);
+                drop(actor);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            device_id,
+            db: Some(db),
+            actor: Some(actor),
+            mldsa: Some(mldsa),
+        })
+    }
+}
+
 impl<A: ActorSignerPort> GuardedDb<A, SoftwareMldsa65DeviceSigner> {
     /// Opens SQLCipher with the session DEK and loads or provisions the DEK-wrapped ML-DSA-65 seed.
     pub fn open_with_dek_mldsa<V: VaultSessionPort>(
@@ -790,30 +853,18 @@ impl<A: ActorSignerPort> GuardedDb<A, SoftwareMldsa65DeviceSigner> {
         entropy: &mut impl EntropyPort,
         now: MonotonicMicros,
     ) -> Result<Self, DomainError> {
-        if session.take_key_wipe_request() {
-            drop(actor);
-            return Err(DomainError::VaultLocked);
-        }
-        let opened = session.with_dek(now, |dek| {
-            let db = LocalDb::open(path, dek)?;
-            ensure_or_verify_device_id_with_policy(&db, &device_id, assessment)?;
-            let mldsa = load_or_provision_mldsa_signer(&db, dek, &device_id, entropy)?;
-            Ok::<(LocalDb, SoftwareMldsa65DeviceSigner), DomainError>((db, mldsa))
-        });
-        let (db, mldsa) = match opened {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) | Err(err) => {
-                drop(actor);
-                return Err(err);
-            }
-        };
-        Ok(Self {
-            path: path.to_path_buf(),
-            device_id,
-            db: Some(db),
-            actor: Some(actor),
-            mldsa: Some(mldsa),
-        })
+        GuardedDb::open_with_mldsa_builder(
+            session,
+            MldsaGuardOpen {
+                path,
+                device_id,
+                actor,
+                assessment,
+            },
+            entropy,
+            now,
+            Ok,
+        )
     }
 
     /// Re-opens SQLCipher after PIN re-entry and unwraps the persisted ML-DSA-65 seed.

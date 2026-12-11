@@ -32,13 +32,16 @@ use atago_core::pos_m1::{
     POS_M1_SCHEMA_VERSION,
 };
 use atago_core::signature::validate_ed25519_enrollment_key;
-use atago_core::signer::{
-    ActorSignerPort, DeviceSignerPort, SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner,
-};
+use atago_core::signer::{ActorSignerPort, DeviceSignerPort, SoftwareEd25519ActorSigner};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_gate::SubmitPinOutcome;
-use atago_core::vault_policy::ProtectionLevel;
-use atago_vault_sql::guarded::GuardedDb;
+use atago_core::vault_policy::{ProtectionAssessment, ProtectionLevel};
+use atago_core::vault_unlock::VaultSessionPort;
+use atago_vault_platform::{
+    DynSecretMemoryLocker, LockedActorSigner, LockedMldsa65DeviceSigner, MemlockStatus,
+    OsSecretMemoryLocker, SharedLockedKeyPage,
+};
+use atago_vault_sql::guarded::{GuardedDb, MldsaGuardOpen};
 use atago_vault_sql::projection::{
     LocalCatalogCacheRow, LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent,
 };
@@ -88,6 +91,51 @@ enum CatalogBase {
 }
 
 type CatalogLabelMap = BTreeMap<ItemId, (Option<String>, String)>;
+pub(crate) type EngineGuard = GuardedDb<
+    LockedActorSigner<DynSecretMemoryLocker>,
+    LockedMldsa65DeviceSigner<DynSecretMemoryLocker>,
+>;
+
+struct PageBackedVaultSession<'a> {
+    vault: &'a mut DiskVault<StdIo>,
+    key_page: &'a SharedLockedKeyPage<DynSecretMemoryLocker>,
+}
+
+impl VaultSessionPort for PageBackedVaultSession<'_> {
+    fn with_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        self.vault.require_unlocked(now)?;
+        self.key_page.with_dek(f)
+    }
+
+    fn state(&mut self, now: MonotonicMicros) -> LockState {
+        self.vault.state(now)
+    }
+
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        self.vault.require_unlocked(now)
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        self.vault.touch(now)
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        self.vault.lock_on_shift_change();
+        self.key_page.zeroize_and_unlock();
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        let signal = self.vault.take_key_wipe_request();
+        if signal {
+            self.key_page.zeroize_and_unlock();
+        }
+        signal
+    }
+}
 
 enum ActiveSession {
     Cashier(Session<Cashier>),
@@ -146,7 +194,8 @@ impl ActiveSession {
 }
 
 struct UnlockedGuardOutcome {
-    guard: GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+    guard: EngineGuard,
+    key_page: SharedLockedKeyPage<DynSecretMemoryLocker>,
     actor_id: ActorId,
     actor_pub: [u8; ED25519_PUBKEY_LEN],
     protection_level: ProtectionLevel,
@@ -185,7 +234,9 @@ where
     time_source: T,
     store: FilePinStateStore<StdIo>,
     vault: DiskVault<StdIo>,
-    guard: Option<GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>>,
+    secret_locker: DynSecretMemoryLocker,
+    key_page: Option<SharedLockedKeyPage<DynSecretMemoryLocker>>,
+    guard: Option<EngineGuard>,
     active_session: Option<ActiveSession>,
     last_lock_reason: Option<SessionLockReason>,
     session_epoch: u64,
@@ -260,6 +311,8 @@ where
             time_source,
             store,
             vault,
+            secret_locker: Arc::new(OsSecretMemoryLocker),
+            key_page: None,
             guard: None,
             active_session: None,
             last_lock_reason: initial_reason,
@@ -282,6 +335,22 @@ where
     /// Shares the registry the handle registers LAN sessions in, so a vault lock can close them.
     pub fn set_lan_session_registry(&mut self, registry: LanSessionRegistry) {
         self.lan_registry = registry;
+    }
+
+    /// Overrides the OS secret memory locker used for subsequent vault unlocks (tests / platform HAL).
+    pub fn set_secret_memory_locker(&mut self, locker: DynSecretMemoryLocker) {
+        self.secret_locker = locker;
+    }
+
+    /// Builder variant overriding the OS secret memory locker before unlocking.
+    pub fn with_secret_memory_locker(mut self, locker: DynSecretMemoryLocker) -> Self {
+        self.secret_locker = locker;
+        self
+    }
+
+    /// Current RAM key-page locking status while unlocked, or `None` when locked.
+    pub fn memlock_status(&self) -> Option<MemlockStatus> {
+        self.key_page.as_ref().map(SharedLockedKeyPage::status)
     }
 
     /// Public ML-DSA-65 device key (public half only). Fails closed while the vault is locked.
@@ -365,7 +434,16 @@ where
         let now = MonotonicMicros(now_u64);
         self.active_session.as_ref()?;
         let state = if let Some(guard) = self.guard.as_mut() {
-            guard.sync_lock(&mut self.vault, now)
+            match self.key_page.as_ref() {
+                Some(page) => {
+                    let mut page_session = PageBackedVaultSession {
+                        vault: &mut self.vault,
+                        key_page: page,
+                    };
+                    guard.sync_lock(&mut page_session, now)
+                }
+                None => guard.sync_lock(&mut self.vault, now),
+            }
         } else {
             self.vault.state(now)
         };
@@ -386,7 +464,16 @@ where
     /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.
     pub fn lock_shift_change(&mut self) -> DispatchOutput {
         if let Some(guard) = self.guard.as_mut() {
-            guard.lock_on_shift_change(&mut self.vault);
+            match self.key_page.as_ref() {
+                Some(page) => {
+                    let mut page_session = PageBackedVaultSession {
+                        vault: &mut self.vault,
+                        key_page: page,
+                    };
+                    guard.lock_on_shift_change(&mut page_session);
+                }
+                None => guard.lock_on_shift_change(&mut self.vault),
+            }
         } else {
             self.vault.lock_on_shift_change();
         }
@@ -867,32 +954,7 @@ where
         );
         match outcome {
             Ok((SubmitPinOutcome::Unlocked, assessment)) => {
-                let actor_id = actor_signer.actor_id();
-                let actor_pub = actor_signer.public_key_bytes();
-                let guard = match GuardedDb::open_with_dek_mldsa_policy(
-                    &self.config.db_path,
-                    &mut self.vault,
-                    self.config.device_id,
-                    actor_signer,
-                    &assessment,
-                    &mut self.entropy,
-                    now,
-                ) {
-                    Ok(g) => g,
-                    Err(err) => {
-                        self.fail_closed_vault_reset();
-                        return Err(ClientEngineError::from(err));
-                    }
-                };
-                let protection_label = (assessment.level == ProtectionLevel::Software)
-                    .then(|| "perlindungan kasual".to_owned());
-                Ok(UnlockedGuardOutcome {
-                    guard,
-                    actor_id,
-                    actor_pub,
-                    protection_level: assessment.level,
-                    protection_label,
-                })
+                self.build_locked_guard_outcome(actor_signer, &assessment, now)
             }
             Ok((SubmitPinOutcome::Rejected { remaining }, _)) => {
                 Err(ClientEngineError::InvalidPin { remaining })
@@ -910,18 +972,101 @@ where
         }
     }
 
+    fn build_locked_guard_outcome(
+        &mut self,
+        actor_signer: SoftwareEd25519ActorSigner,
+        assessment: &ProtectionAssessment,
+        now: MonotonicMicros,
+    ) -> Result<UnlockedGuardOutcome, ClientEngineError> {
+        let actor_id = actor_signer.actor_id();
+        let actor_pub = actor_signer.public_key_bytes();
+        let (_, actor_seed) = actor_signer.into_parts();
+        let dek = match self.vault.take_dek_for_locked_page(now) {
+            Ok(d) => d,
+            Err(err) => {
+                self.fail_closed_vault_reset();
+                return Err(ClientEngineError::from(err));
+            }
+        };
+        let (key_page, locked_actor) = match populate_locked_key_page(
+            Arc::clone(&self.secret_locker),
+            dek,
+            actor_id,
+            actor_seed,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.fail_closed_vault_reset();
+                return Err(ClientEngineError::from(err));
+            }
+        };
+        let guard = self.open_guard_on_locked_page(&key_page, locked_actor, assessment, now)?;
+        let protection_label = (assessment.level == ProtectionLevel::Software)
+            .then(|| "perlindungan kasual".to_owned());
+        Ok(UnlockedGuardOutcome {
+            guard,
+            key_page,
+            actor_id,
+            actor_pub,
+            protection_level: assessment.level,
+            protection_label,
+        })
+    }
+
+    fn open_guard_on_locked_page(
+        &mut self,
+        key_page: &SharedLockedKeyPage<DynSecretMemoryLocker>,
+        locked_actor: LockedActorSigner<DynSecretMemoryLocker>,
+        assessment: &ProtectionAssessment,
+        now: MonotonicMicros,
+    ) -> Result<EngineGuard, ClientEngineError> {
+        let mut page_session = PageBackedVaultSession {
+            vault: &mut self.vault,
+            key_page,
+        };
+        let open = MldsaGuardOpen {
+            path: &self.config.db_path,
+            device_id: self.config.device_id,
+            actor: locked_actor,
+            assessment: Some(assessment),
+        };
+        match GuardedDb::open_with_mldsa_builder(
+            &mut page_session,
+            open,
+            &mut self.entropy,
+            now,
+            |raw_mldsa| {
+                let (dev_id, mldsa_seed, mldsa_pub) = raw_mldsa.into_parts();
+                key_page.store_mldsa_signer(dev_id, mldsa_seed, mldsa_pub)
+            },
+        ) {
+            Ok(guard) => Ok(guard),
+            Err(err) => {
+                key_page.zeroize_and_unlock();
+                self.fail_closed_vault_reset();
+                Err(ClientEngineError::from(err))
+            }
+        }
+    }
+
     fn finish_unlock_session(
         &mut self,
-        mut guard: GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        mut guard: EngineGuard,
+        key_page: SharedLockedKeyPage<DynSecretMemoryLocker>,
         now: MonotonicMicros,
         session: ActiveSession,
     ) -> Result<(), ClientEngineError> {
         if let Err(err) = self.rebuild_projection_with_guard(&mut guard, now) {
             guard.lock_on_shift_change(&mut self.vault);
             drop(guard);
+            key_page.zeroize_and_unlock();
             self.fail_closed_vault_reset();
             return Err(err);
         }
+        if let Some(prev_page) = self.key_page.take() {
+            prev_page.zeroize_and_unlock();
+        }
+        self.key_page = Some(key_page);
         self.guard = Some(guard);
         self.active_session = Some(session);
         self.last_lock_reason = None;
@@ -936,6 +1081,9 @@ where
             self.clear_ram_session(SessionLockReason::ShiftChange);
         } else {
             self.guard = None;
+            if let Some(page) = self.key_page.take() {
+                page.zeroize_and_unlock();
+            }
             self.active_session = None;
             self.cart.clear();
             self.last_receipt = None;
@@ -962,7 +1110,7 @@ where
             now_u64,
         ));
         self.session_epoch = next_epoch;
-        self.finish_unlock_session(unlocked.guard, now, session)
+        self.finish_unlock_session(unlocked.guard, unlocked.key_page, now, session)
     }
 
     fn handle_unlock_owner(
@@ -983,6 +1131,7 @@ where
         ) {
             unlocked.guard.lock_on_shift_change(&mut self.vault);
             drop(unlocked.guard);
+            unlocked.key_page.zeroize_and_unlock();
             self.fail_closed_vault_reset();
             return Err(err);
         }
@@ -996,7 +1145,7 @@ where
             now_u64,
         ));
         self.session_epoch = next_epoch;
-        self.finish_unlock_session(unlocked.guard, now, session)
+        self.finish_unlock_session(unlocked.guard, unlocked.key_page, now, session)
     }
 
     fn apply_downgrade_to_cashier(&mut self) -> Result<Session<Cashier>, ClientEngineError> {
@@ -1551,7 +1700,17 @@ where
         let Some(guard) = self.guard.as_mut() else {
             return Err(ClientEngineError::VaultLocked);
         };
-        if guard.sync_lock(&mut self.vault, now) == LockState::Locked {
+        let locked = match self.key_page.as_ref() {
+            Some(page) => {
+                let mut page_session = PageBackedVaultSession {
+                    vault: &mut self.vault,
+                    key_page: page,
+                };
+                guard.sync_lock(&mut page_session, now) == LockState::Locked
+            }
+            None => guard.sync_lock(&mut self.vault, now) == LockState::Locked,
+        };
+        if locked {
             let reason = self.detect_lock_reason(now.0);
             self.clear_ram_session(reason);
             return Err(ClientEngineError::SessionLocked(reason));
@@ -1631,7 +1790,7 @@ where
 
     fn rebuild_projection_with_guard(
         &mut self,
-        guard: &mut GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        guard: &mut EngineGuard,
         now: MonotonicMicros,
     ) -> Result<(), ClientEngineError> {
         match &self.catalog_base {
@@ -1732,7 +1891,7 @@ where
 
     fn is_sale_already_reversed_locally(
         &self,
-        guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
+        guard: &EngineGuard,
         parent_event_id: &EventId,
     ) -> Result<bool, ClientEngineError> {
         for entry in guard.list_outbox_entries()? {
@@ -1762,6 +1921,9 @@ where
     fn clear_ram_session(&mut self, reason: SessionLockReason) {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.guard = None;
+        if let Some(page) = self.key_page.take() {
+            page.zeroize_and_unlock();
+        }
         self.active_session = None;
         self.cart.clear();
         self.last_receipt = None;
@@ -1828,6 +1990,7 @@ where
                 .active_session
                 .as_ref()
                 .and_then(ActiveSession::protection_label),
+            memlock_status: self.memlock_status(),
             active_actor_id: self.active_session.as_ref().map(ActiveSession::actor_id),
             store_name: self.config.store_name.clone(),
             device_id: self.config.device_id,
@@ -1900,6 +2063,49 @@ where
             });
         }
         catalog
+    }
+}
+
+impl<S, P, D, E, T> Drop for ClientEngineCore<S, P, D, E, T>
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    fn drop(&mut self) {
+        self.guard = None;
+        self.active_session = None;
+        if let Some(page) = self.key_page.take() {
+            page.zeroize_and_unlock();
+        }
+    }
+}
+
+fn populate_locked_key_page(
+    locker: DynSecretMemoryLocker,
+    dek: Zeroizing<[u8; VAULT_DEK_LEN]>,
+    actor_id: ActorId,
+    actor_seed: Zeroizing<[u8; atago_core::constants::ED25519_SEED_LEN]>,
+) -> Result<
+    (
+        SharedLockedKeyPage<DynSecretMemoryLocker>,
+        LockedActorSigner<DynSecretMemoryLocker>,
+    ),
+    DomainError,
+> {
+    let page = SharedLockedKeyPage::new_locked(locker);
+    if let Err(err) = page.store_dek(dek) {
+        page.zeroize_and_unlock();
+        return Err(err);
+    }
+    match page.store_actor_signer(actor_id, actor_seed) {
+        Ok(actor) => Ok((page, actor)),
+        Err(err) => {
+            page.zeroize_and_unlock();
+            Err(err)
+        }
     }
 }
 
@@ -2028,9 +2234,7 @@ fn has_blocking_recovery(entries: &[OutboxEntry]) -> bool {
     })
 }
 
-fn build_outbox_summary(
-    guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
-) -> Result<OutboxSummaryView, ClientEngineError> {
+fn build_outbox_summary(guard: &EngineGuard) -> Result<OutboxSummaryView, ClientEngineError> {
     let entries = guard.list_outbox_entries()?;
     let mut summary = OutboxSummaryView::default();
     for e in entries {
@@ -2070,10 +2274,7 @@ fn build_outbox_summary(
     Ok(summary)
 }
 
-fn event_requires_step_up(
-    guard: &GuardedDb<SoftwareEd25519ActorSigner, SoftwareMldsa65DeviceSigner>,
-    event_id: &EventId,
-) -> bool {
+fn event_requires_step_up(guard: &EngineGuard, event_id: &EventId) -> bool {
     let Ok(Some(raw)) = guard.read_local_event_cbor(event_id) else {
         return false;
     };

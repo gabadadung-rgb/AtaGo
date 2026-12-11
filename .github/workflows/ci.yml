@@ -14,6 +14,16 @@ on:
   schedule:
     - cron: "0 3 * * 0"
   workflow_dispatch:
+    inputs:
+      kani_crate:
+        description: "Pilih crate untuk Formal Kani"
+        required: true
+        default: "atago-core"
+        type: choice
+        options:
+          - atago-core
+          - atago-projector
+          - all
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -139,16 +149,23 @@ jobs:
     name: "[B] Formal Kani Bounded Proofs"
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     needs: p1-core-and-fuzz
     steps:
       - uses: actions/checkout@v4
       - name: Run Kani on atago-core
+        if: github.event_name == 'schedule' || inputs.kani_crate == 'atago-core' || inputs.kani_crate == 'all'
         uses: model-checking/kani-github-action@v1
         with:
           args: "-p atago-core"
-      - name: Run Kani on atago-projector
+      - name: Run Kani on atago-projector (after core)
+        if: github.event_name == 'schedule' || inputs.kani_crate == 'all'
         run: cargo kani -p atago-projector
+      - name: Run Kani on atago-projector (only)
+        if: inputs.kani_crate == 'atago-projector'
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: "-p atago-projector"
 
   p2-android-gradle:
     name: P2 Android Kotlin & Robolectric

@@ -196,6 +196,7 @@ version = "0.1.0"
 dependencies = [
  "atago-core",
  "atago-vault-store",
+ "atago-zstd-frame",
  "ed25519-dalek",
  "rkyv",
  "rusqlite",

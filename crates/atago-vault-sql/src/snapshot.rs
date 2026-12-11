@@ -19,7 +19,9 @@ use zeroize::Zeroize;
 
 use crate::map_statement_error;
 
-pub const SNAPSHOT_FORMAT_VERSION: i64 = 1;
+pub const LEGACY_SNAPSHOT_FORMAT_VERSION: i64 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: i64 = 2;
+pub const CACHE_ZSTD_LEVEL: i32 = 3;
 /// Upper bound for one serialized snapshot, checked on both write and read.
 pub const MAX_SNAPSHOT_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
@@ -156,38 +158,83 @@ pub(crate) fn write_snapshot_blob(
     Ok(())
 }
 
+fn encode_raw_framed(mut raw: SnapshotBuf) -> Result<Vec<u8>, DomainError> {
+    if raw.len() > MAX_SNAPSHOT_BLOB_BYTES {
+        let len = raw.len();
+        raw.as_mut_slice().zeroize();
+        return Err(DomainError::InvalidLength {
+            field: SNAPSHOT_FIELD,
+            expected: MAX_SNAPSHOT_BLOB_BYTES,
+            actual: len,
+        });
+    }
+    let framed = atago_zstd_frame::compress_zstd_dict_or_plain(
+        &raw,
+        Some(atago_zstd_frame::DICT_ID_V1),
+        CACHE_ZSTD_LEVEL,
+    )
+    .map_err(|_| DomainError::DatabaseFailed);
+    raw.as_mut_slice().zeroize();
+    framed
+}
+
+fn encode_catalog_framed(snapshot: &CatalogSnapshot) -> Result<Vec<u8>, DomainError> {
+    let raw: SnapshotBuf =
+        rkyv::to_bytes::<RkyvError>(snapshot).map_err(|_| DomainError::DatabaseFailed)?;
+    encode_raw_framed(raw)
+}
+
+fn encode_owner_framed(snapshot: &OwnerSnapshot) -> Result<Vec<u8>, DomainError> {
+    let raw: SnapshotBuf =
+        rkyv::to_bytes::<RkyvError>(snapshot).map_err(|_| DomainError::DatabaseFailed)?;
+    encode_raw_framed(raw)
+}
+
 pub(crate) fn write_catalog_snapshot(
     conn: &Connection,
     snapshot: &CatalogSnapshot,
 ) -> Result<(), DomainError> {
-    let bytes: SnapshotBuf =
-        rkyv::to_bytes::<RkyvError>(snapshot).map_err(|_| DomainError::DatabaseFailed)?;
-    write_snapshot_blob(conn, SnapshotKind::Catalog, &bytes)
+    let mut framed = encode_catalog_framed(snapshot)?;
+    let res = write_snapshot_blob(conn, SnapshotKind::Catalog, &framed);
+    framed.zeroize();
+    res
 }
 
 pub(crate) fn write_owner_snapshot(
     conn: &Connection,
     snapshot: &OwnerSnapshot,
 ) -> Result<(), DomainError> {
-    let mut bytes: SnapshotBuf =
-        rkyv::to_bytes::<RkyvError>(snapshot).map_err(|_| DomainError::DatabaseFailed)?;
-    let written = write_snapshot_blob(conn, SnapshotKind::Owner, &bytes);
-    bytes.as_mut_slice().zeroize();
-    written
+    let mut framed = encode_owner_framed(snapshot)?;
+    let res = write_snapshot_blob(conn, SnapshotKind::Owner, &framed);
+    framed.zeroize();
+    res
 }
 
-fn copy_aligned(version: i64, blob: &[u8]) -> Result<SnapshotBuf, DomainError> {
-    if version != SNAPSHOT_FORMAT_VERSION || blob.len() > MAX_SNAPSHOT_BLOB_BYTES {
+fn decode_aligned(version: i64, blob: &[u8]) -> Result<SnapshotBuf, DomainError> {
+    if blob.len() > MAX_SNAPSHOT_BLOB_BYTES {
         return Err(DomainError::DatabaseCorrupt);
     }
-    let mut buf = SnapshotBuf::with_capacity(blob.len());
-    buf.extend_from_slice(blob);
+    let mut decoded = match version {
+        LEGACY_SNAPSHOT_FORMAT_VERSION => blob.to_vec(),
+        SNAPSHOT_FORMAT_VERSION => {
+            atago_zstd_frame::decompress_zstd_dict_or_plain_bounded(blob, MAX_SNAPSHOT_BLOB_BYTES)
+                .map_err(|_| DomainError::DatabaseCorrupt)?
+        }
+        _ => return Err(DomainError::DatabaseCorrupt),
+    };
+    if decoded.len() > MAX_SNAPSHOT_BLOB_BYTES {
+        decoded.zeroize();
+        return Err(DomainError::DatabaseCorrupt);
+    }
+    let mut buf = SnapshotBuf::with_capacity(decoded.len());
+    buf.extend_from_slice(&decoded);
+    decoded.zeroize();
     Ok(buf)
 }
 
 fn load_blob(conn: &Connection, kind: SnapshotKind) -> Result<Option<SnapshotBuf>, DomainError> {
     conn.query_row(kind.select_sql(), [], |row| {
-        Ok(copy_aligned(row.get(0)?, row.get_ref(1)?.as_blob()?))
+        Ok(decode_aligned(row.get(0)?, row.get_ref(1)?.as_blob()?))
     })
     .optional()
     .map_err(map_statement_error)?
@@ -214,4 +261,31 @@ pub(crate) fn read_owner_snapshot(
     let bytes = OwnerSnapshotBytes(buf);
     bytes.view()?;
     Ok(Some(bytes))
+}
+
+#[doc(hidden)]
+pub fn write_catalog_snapshot_for_test(
+    conn: &Connection,
+    s: &CatalogSnapshot,
+) -> Result<(), DomainError> {
+    write_catalog_snapshot(conn, s)
+}
+#[doc(hidden)]
+pub fn read_catalog_snapshot_for_test(
+    conn: &Connection,
+) -> Result<Option<CatalogSnapshotBytes>, DomainError> {
+    read_catalog_snapshot(conn)
+}
+#[doc(hidden)]
+pub fn write_owner_snapshot_for_test(
+    conn: &Connection,
+    s: &OwnerSnapshot,
+) -> Result<(), DomainError> {
+    write_owner_snapshot(conn, s)
+}
+#[doc(hidden)]
+pub fn read_owner_snapshot_for_test(
+    conn: &Connection,
+) -> Result<Option<OwnerSnapshotBytes>, DomainError> {
+    read_owner_snapshot(conn)
 }

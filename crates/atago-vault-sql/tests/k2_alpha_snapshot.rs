@@ -96,7 +96,7 @@ fn damaged_catalog_blob_is_rejected_and_healed_by_next_rebuild() {
 
     for damage in [
         "UPDATE catalog_snapshot_blob SET payload = x'00'",
-        "UPDATE catalog_snapshot_blob SET format_version = 2",
+        "UPDATE catalog_snapshot_blob SET format_version = 99",
     ] {
         gdb.rebuild_projection_cache(&mut session, t(1), &base, &BTreeSet::new())
             .unwrap();

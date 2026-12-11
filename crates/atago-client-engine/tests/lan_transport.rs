@@ -1135,3 +1135,252 @@ async fn k2_beta4_malformed_dictionary_list_aborts_the_session() -> Result<(), S
     );
     Ok(())
 }
+
+// K2-β4 B-2 (ADR-0164): `LanEnvelopeBatch` bodies use the dictionary negotiated in `lan_hello`.
+use atago_client_engine::constants::{LAN_COMPRESS_MIN_BODY_BYTES, LAN_FRAME_LENGTH_BYTES};
+use atago_client_engine::lan_transport::{decode_lan_frame_with_dict, encode_lan_frame_with_dict};
+use atago_zstd_frame::{compress_zstd_dict_or_plain, FRAME_MAGIC};
+
+const K2_BETA4_SESSION_ID: [u8; LAN_SESSION_ID_LEN] = [0x4Bu8; LAN_SESSION_ID_LEN];
+const K2_BETA4_SEQUENCE: u64 = 5;
+const K2_BETA4_TEST_ZSTD_LEVEL: i32 = 3;
+const K2_BETA4_FILL_BYTE: u8 = 0x42;
+/// Payload size well above the threshold, so the dictionary form is always smaller.
+const K2_BETA4_PAYLOAD_LEN: usize = 4 * LAN_COMPRESS_MIN_BODY_BYTES;
+/// CBOR byte-string head with a 4-byte length; not the shortest form for lengths below 2^16.
+const K2_BETA4_NON_SHORTEST_BYTES_HEAD: u8 = 0x5a;
+
+fn k2_beta4_compressible_body() -> Result<Vec<u8>, String> {
+    let payload = vec![K2_BETA4_FILL_BYTE; K2_BETA4_PAYLOAD_LEN];
+    encode(&CborValue::Map(vec![(
+        "envelopes",
+        CborValue::Bytes(&payload),
+    )]))
+    .map_err(|_| "test fixture encode failed".to_string())
+}
+
+fn k2_beta4_frame(kind: LanFrameKind, body_cbor: Vec<u8>) -> LanFrame {
+    LanFrame {
+        schema: 1,
+        protocol_version: LAN_PROTOCOL_VERSION,
+        session_id: K2_BETA4_SESSION_ID,
+        sequence: K2_BETA4_SEQUENCE,
+        kind,
+        body_cbor,
+    }
+}
+
+/// Length-prefixed `lan_envelope_batch` wire around `body` with no body validation, so a test
+/// can put bytes on the wire that the production encoder refuses to produce.
+fn k2_beta4_raw_envelope_batch_wire(body: &[u8]) -> Result<Vec<u8>, String> {
+    let outer = encode(&CborValue::Map(vec![
+        ("schema", CborValue::Uint(1)),
+        (
+            "protocol_version",
+            CborValue::Uint(u64::from(LAN_PROTOCOL_VERSION)),
+        ),
+        ("session_id", CborValue::Bytes(&K2_BETA4_SESSION_ID)),
+        ("sequence", CborValue::Uint(K2_BETA4_SEQUENCE)),
+        ("kind", CborValue::Text("lan_envelope_batch")),
+        ("body", CborValue::Bytes(body)),
+    ]))
+    .map_err(|_| "test fixture encode failed".to_string())?;
+    let length = u32::try_from(outer.len()).map_err(|_| "test wire too large".to_string())?;
+    let mut wire = Vec::with_capacity(LAN_FRAME_LENGTH_BYTES.saturating_add(outer.len()));
+    wire.extend_from_slice(&length.to_be_bytes());
+    wire.extend_from_slice(&outer);
+    Ok(wire)
+}
+
+fn k2_beta4_contains_frame_magic(wire: &[u8]) -> bool {
+    wire.windows(FRAME_MAGIC.len())
+        .any(|window| window == FRAME_MAGIC)
+}
+
+#[test]
+fn k2_beta4_envelope_batch_is_compressed_with_the_negotiated_dictionary() -> Result<(), String> {
+    let frame = k2_beta4_frame(
+        LanFrameKind::LanEnvelopeBatch,
+        k2_beta4_compressible_body()?,
+    );
+    let plain_wire = encode_lan_frame(&frame).map_err(|error| error.to_string())?;
+    let packed_wire =
+        encode_lan_frame_with_dict(&frame, Some(DICT_ID_V1)).map_err(|error| error.to_string())?;
+
+    assert!(packed_wire.len() < plain_wire.len());
+    assert!(k2_beta4_contains_frame_magic(&packed_wire));
+    assert!(!k2_beta4_contains_frame_magic(&plain_wire));
+    assert_eq!(
+        decode_lan_frame_with_dict(&packed_wire, Some(DICT_ID_V1)),
+        Ok(frame)
+    );
+    Ok(())
+}
+
+#[test]
+fn k2_beta4_without_dictionary_the_wire_matches_the_legacy_encoding() -> Result<(), String> {
+    let frame = k2_beta4_frame(
+        LanFrameKind::LanEnvelopeBatch,
+        k2_beta4_compressible_body()?,
+    );
+    let legacy_wire = encode_lan_frame(&frame).map_err(|error| error.to_string())?;
+
+    assert_eq!(
+        encode_lan_frame_with_dict(&frame, None),
+        Ok(legacy_wire.clone())
+    );
+    assert_eq!(
+        decode_lan_frame_with_dict(&legacy_wire, None),
+        Ok(frame.clone())
+    );
+    // Plain bodies stay valid after negotiation: bodies below the threshold are never wrapped.
+    assert_eq!(
+        decode_lan_frame_with_dict(&legacy_wire, Some(DICT_ID_V1)),
+        Ok(frame)
+    );
+    Ok(())
+}
+
+#[test]
+fn k2_beta4_other_frame_kinds_stay_plain_on_the_wire() -> Result<(), String> {
+    let frame = k2_beta4_frame(
+        LanFrameKind::LanBucketSummary,
+        k2_beta4_compressible_body()?,
+    );
+    assert_eq!(
+        encode_lan_frame_with_dict(&frame, Some(DICT_ID_V1)),
+        encode_lan_frame(&frame)
+    );
+    Ok(())
+}
+
+#[test]
+fn k2_beta4_compressed_wire_without_negotiated_dictionary_is_rejected() -> Result<(), String> {
+    let frame = k2_beta4_frame(
+        LanFrameKind::LanEnvelopeBatch,
+        k2_beta4_compressible_body()?,
+    );
+    let packed_wire =
+        encode_lan_frame_with_dict(&frame, Some(DICT_ID_V1)).map_err(|error| error.to_string())?;
+
+    assert_eq!(
+        decode_lan_frame(&packed_wire),
+        Err(LanTransportError::InvalidFrame)
+    );
+    assert_eq!(
+        decode_lan_frame_with_dict(&packed_wire, None),
+        Err(LanTransportError::InvalidFrame)
+    );
+    Ok(())
+}
+
+#[test]
+fn k2_beta4_non_canonical_decompressed_body_is_rejected() -> Result<(), String> {
+    // Positive control: the raw wire builder yields a frame the decoder accepts.
+    let canonical = k2_beta4_compressible_body()?;
+    let expected = k2_beta4_frame(LanFrameKind::LanEnvelopeBatch, canonical.clone());
+    let packed_canonical =
+        compress_zstd_dict_or_plain(&canonical, Some(DICT_ID_V1), K2_BETA4_TEST_ZSTD_LEVEL)
+            .map_err(|_| "test fixture compress failed".to_string())?;
+    let control_wire = k2_beta4_raw_envelope_batch_wire(&packed_canonical)?;
+    assert_eq!(
+        decode_lan_frame_with_dict(&control_wire, Some(DICT_ID_V1)),
+        Ok(expected)
+    );
+
+    let payload_len =
+        u32::try_from(K2_BETA4_PAYLOAD_LEN).map_err(|_| "test payload too large".to_string())?;
+    let mut non_canonical = vec![K2_BETA4_NON_SHORTEST_BYTES_HEAD];
+    non_canonical.extend_from_slice(&payload_len.to_be_bytes());
+    non_canonical.resize(
+        non_canonical.len().saturating_add(K2_BETA4_PAYLOAD_LEN),
+        K2_BETA4_FILL_BYTE,
+    );
+    let packed =
+        compress_zstd_dict_or_plain(&non_canonical, Some(DICT_ID_V1), K2_BETA4_TEST_ZSTD_LEVEL)
+            .map_err(|_| "test fixture compress failed".to_string())?;
+    assert!(packed.starts_with(&FRAME_MAGIC));
+    let wire = k2_beta4_raw_envelope_batch_wire(&packed)?;
+
+    assert_eq!(
+        decode_lan_frame_with_dict(&wire, Some(DICT_ID_V1)),
+        Err(LanTransportError::InvalidFrame)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn k2_beta4_new_peers_exchange_compressible_envelope_batches() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut session_a, mut session_b) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+    let (a_hello, b_hello) = tokio::join!(session_a.exchange_hello(), session_b.exchange_hello());
+    a_hello.map_err(|error| error.to_string())?;
+    b_hello.map_err(|error| error.to_string())?;
+    assert_eq!(session_a.negotiated_dict_id(), Some(DICT_ID_V1));
+    assert_eq!(session_b.negotiated_dict_id(), Some(DICT_ID_V1));
+    let body = k2_beta4_compressible_body()?;
+
+    let (a_result, b_result) = tokio::join!(
+        session_a.exchange_body(LanFrameKind::LanEnvelopeBatch, body.clone()),
+        session_b.exchange_body(LanFrameKind::LanEnvelopeBatch, body.clone())
+    );
+    for received in [a_result, b_result] {
+        let received = received.map_err(|error| error.to_string())?;
+        assert_eq!(received.kind, LanFrameKind::LanEnvelopeBatch);
+        assert_eq!(received.body_cbor, body);
+    }
+
+    let (send_result, receive_result) = tokio::join!(
+        session_a.send_body(LanFrameKind::LanEnvelopeBatch, body.clone()),
+        session_b.receive()
+    );
+    send_result.map_err(|error| error.to_string())?;
+    let received = receive_result.map_err(|error| error.to_string())?;
+    assert_eq!(received.kind, LanFrameKind::LanEnvelopeBatch);
+    assert_eq!(received.body_cbor, body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn k2_beta4_peer_without_dictionary_receives_plain_envelope_batches() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    // `client` plays an old build: legacy empty hello, so its own `negotiated_dict_id` stays
+    // `None` and its `receive()` rejects any dictionary frame.
+    let legacy_hello = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    let (server_result, legacy_received) = tokio::join!(server.exchange_hello(), async {
+        client
+            .send(legacy_hello)
+            .await
+            .map_err(|error| error.to_string())?;
+        client.receive().await.map_err(|error| error.to_string())
+    });
+    server_result.map_err(|error| error.to_string())?;
+    legacy_received?;
+    assert_eq!(server.negotiated_dict_id(), None);
+    let body = k2_beta4_compressible_body()?;
+
+    let (send_result, receive_result) = tokio::join!(
+        server.send_body(LanFrameKind::LanEnvelopeBatch, body.clone()),
+        client.receive()
+    );
+    send_result.map_err(|error| error.to_string())?;
+    let received = receive_result.map_err(|error| error.to_string())?;
+    assert_eq!(received.kind, LanFrameKind::LanEnvelopeBatch);
+    assert_eq!(received.body_cbor, body);
+    Ok(())
+}

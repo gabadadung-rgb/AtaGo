@@ -19,6 +19,7 @@
 pub mod constants;
 pub mod engine_core;
 pub mod error;
+pub mod lan_body_codec;
 pub mod lan_bucket;
 pub mod lan_bucket_build;
 pub mod lan_bucket_sync;

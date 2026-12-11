@@ -140,3 +140,12 @@ pub const HIGH_VALUE_ROSTER_MAX_AGE_DAYS: u64 = 14;
 
 /// Canonical capability certificate action required to open a `Session<Owner>` (`SAD §4.7`, `K1`).
 pub const OWNER_HPP_CAPABILITY_ACTION: &str = "owner_hpp_read";
+
+/// Smallest `LanEnvelopeBatch` body that is dictionary-compressed on the LAN wire (ADR-0164 B-2).
+pub const LAN_COMPRESS_MIN_BODY_BYTES: usize = 256;
+
+/// Zstd level for LAN frame bodies; same level as Jalur A (K2-β2).
+pub const LAN_ZSTD_LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
+
+/// Upper bound on a decompressed LAN frame body, checked before allocation (ADR-0164 §10).
+pub const LAN_MAX_DECOMPRESSED_BODY_BYTES: usize = LAN_MAX_FRAME_BYTES;

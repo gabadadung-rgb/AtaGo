@@ -34,6 +34,7 @@ use crate::constants::{
     LAN_MAX_FRAME_BYTES, LAN_PROTOCOL_VERSION, LAN_READ_TIMEOUT_SECS, LAN_SESSION_ID_LEN,
     LAN_TLS13_GROUPS, LAN_WRITE_TIMEOUT_SECS, STRICT_TLS13_CIPHERSUITES,
 };
+use crate::lan_body_codec::{unwrap_body_from_wire, wrap_body_for_wire};
 use crate::lan_certificate::{
     parse_lan_certificate, verify_stored_lan_certificate, LanCertificateError,
     LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
@@ -356,8 +357,18 @@ pub fn lan_session_is_idle(last_activity: Instant, now: Instant) -> bool {
 }
 
 pub fn encode_lan_frame(frame: &LanFrame) -> Result<Vec<u8>, LanTransportError> {
+    encode_lan_frame_with_dict(frame, None)
+}
+
+pub fn encode_lan_frame_with_dict(
+    frame: &LanFrame,
+    dict_id: Option<u32>,
+) -> Result<Vec<u8>, LanTransportError> {
     validate_frame(frame)?;
-    let cbor = encode_lan_frame_cbor(frame).map_err(|_| LanTransportError::InvalidFrame)?;
+    let wire_body = wrap_body_for_wire(&frame.kind, &frame.body_cbor, dict_id)
+        .map_err(|_| LanTransportError::InvalidFrame)?;
+    let cbor =
+        encode_lan_frame_cbor(frame, &wire_body).map_err(|_| LanTransportError::InvalidFrame)?;
     if cbor.len() > LAN_MAX_FRAME_BYTES {
         return Err(LanTransportError::FrameTooLarge);
     }
@@ -369,6 +380,13 @@ pub fn encode_lan_frame(frame: &LanFrame) -> Result<Vec<u8>, LanTransportError> 
 }
 
 pub fn decode_lan_frame(wire: &[u8]) -> Result<LanFrame, LanTransportError> {
+    decode_lan_frame_with_dict(wire, None)
+}
+
+pub fn decode_lan_frame_with_dict(
+    wire: &[u8],
+    dict_id: Option<u32>,
+) -> Result<LanFrame, LanTransportError> {
     if wire.len() < LAN_FRAME_LENGTH_BYTES {
         return Err(LanTransportError::FrameLengthInvalid);
     }
@@ -387,7 +405,7 @@ pub fn decode_lan_frame(wire: &[u8]) -> Result<LanFrame, LanTransportError> {
     if LAN_FRAME_LENGTH_BYTES.saturating_add(length) != wire.len() {
         return Err(LanTransportError::FrameLengthInvalid);
     }
-    decode_lan_frame_cbor(body)
+    decode_lan_frame_cbor(body, dict_id)
 }
 
 fn validate_frame(frame: &LanFrame) -> Result<(), LanTransportError> {
@@ -406,7 +424,7 @@ fn validate_frame(frame: &LanFrame) -> Result<(), LanTransportError> {
     Ok(())
 }
 
-fn encode_lan_frame_cbor(frame: &LanFrame) -> Result<Vec<u8>, DomainError> {
+fn encode_lan_frame_cbor(frame: &LanFrame, wire_body: &[u8]) -> Result<Vec<u8>, DomainError> {
     let kind = lan_frame_kind_text(frame.kind.clone());
     let root = CborValue::Map(vec![
         ("schema", CborValue::Uint(frame.schema)),
@@ -417,7 +435,7 @@ fn encode_lan_frame_cbor(frame: &LanFrame) -> Result<Vec<u8>, DomainError> {
         ("session_id", CborValue::Bytes(frame.session_id.as_slice())),
         ("sequence", CborValue::Uint(frame.sequence)),
         ("kind", CborValue::Text(kind)),
-        ("body", CborValue::Bytes(frame.body_cbor.as_slice())),
+        ("body", CborValue::Bytes(wire_body)),
     ]);
     encode(&root)
 }
@@ -434,7 +452,7 @@ fn lan_frame_kind_text(kind: LanFrameKind) -> &'static str {
     }
 }
 
-fn decode_lan_frame_cbor(body: &[u8]) -> Result<LanFrame, LanTransportError> {
+fn decode_lan_frame_cbor(body: &[u8], dict_id: Option<u32>) -> Result<LanFrame, LanTransportError> {
     let root = decode_deterministic(body).map_err(|_| LanTransportError::InvalidFrame)?;
     let CborValue::Map(entries) = root else {
         return Err(LanTransportError::InvalidFrame);
@@ -455,9 +473,10 @@ fn decode_lan_frame_cbor(body: &[u8]) -> Result<LanFrame, LanTransportError> {
     let sequence =
         cbor_u64(entries.as_slice(), "sequence").ok_or(LanTransportError::InvalidFrame)?;
     let kind = cbor_kind(entries.as_slice()).ok_or(LanTransportError::FrameKindInvalid)?;
-    let body_cbor = cbor_bytes(entries.as_slice(), "body")
-        .ok_or(LanTransportError::InvalidFrame)?
-        .to_vec();
+    let wire_body =
+        cbor_bytes(entries.as_slice(), "body").ok_or(LanTransportError::InvalidFrame)?;
+    let body_cbor = unwrap_body_from_wire(&kind, wire_body, dict_id)
+        .map_err(|_| LanTransportError::InvalidFrame)?;
     let frame = LanFrame {
         schema,
         protocol_version,
@@ -643,7 +662,7 @@ impl LanSession {
             return Err(LanTransportError::InvalidFrame);
         }
         let is_initial_hello = frame.kind == LanFrameKind::LanHello && frame.sequence == 0;
-        let wire = encode_lan_frame(&frame)?;
+        let wire = encode_lan_frame_with_dict(&frame, self.negotiated_dict_id)?;
         write_lan_wire(&mut self.tls, &wire).await?;
         self.next_send = self
             .next_send
@@ -688,7 +707,9 @@ impl LanSession {
 
     pub async fn receive(&mut self) -> Result<LanFrame, LanTransportError> {
         self.ensure_open()?;
-        let frame = read_lan_frame_or_close(&mut self.tls, &self.close_notify).await?;
+        let frame =
+            read_lan_frame_or_close(&mut self.tls, &self.close_notify, self.negotiated_dict_id)
+                .await?;
         // The peer may have lost authorization while this read was waiting; drop its frame.
         self.ensure_open()?;
         self.validate_peer_frame_identity(&frame)?;
@@ -747,12 +768,13 @@ impl LanSession {
         if frame.session_id != self.local_session_id || frame.sequence != self.next_send {
             return Err(LanTransportError::SessionIdentityMismatch);
         }
-        let wire = encode_lan_frame(&frame)?;
+        let dict_id = self.negotiated_dict_id;
+        let wire = encode_lan_frame_with_dict(&frame, dict_id)?;
         let (send_result, receive_result) = {
             let (mut reader, mut writer) = tokio::io::split(&mut self.tls);
             tokio::join!(
                 write_lan_wire(&mut writer, &wire),
-                read_lan_frame_or_close(&mut reader, &self.close_notify)
+                read_lan_frame_or_close(&mut reader, &self.close_notify, dict_id)
             )
         };
         send_result?;
@@ -812,7 +834,10 @@ where
     .map_err(|_| LanTransportError::Io)
 }
 
-async fn read_lan_frame<R>(reader: &mut R) -> Result<LanFrame, LanTransportError>
+async fn read_lan_frame<R>(
+    reader: &mut R,
+    dict_id: Option<u32>,
+) -> Result<LanFrame, LanTransportError>
 where
     R: AsyncRead + Unpin,
 {
@@ -823,7 +848,7 @@ where
     validate_lan_frame_length(length)?;
     let mut body = vec![0u8; length];
     read_lan_bytes(reader, &mut body).await?;
-    decode_lan_frame_cbor(&body)
+    decode_lan_frame_cbor(&body, dict_id)
 }
 
 async fn read_lan_bytes<R>(reader: &mut R, target: &mut [u8]) -> Result<(), LanTransportError>
@@ -1154,12 +1179,13 @@ fn verify_lan_post_handshake(tls: &TokioSslStream<TcpStream>) -> Result<(), LanT
 async fn read_lan_frame_or_close<R>(
     reader: &mut R,
     close: &Notify,
+    dict_id: Option<u32>,
 ) -> Result<LanFrame, LanTransportError>
 where
     R: AsyncRead + Unpin,
 {
     tokio::select! {
-        frame = read_lan_frame(reader) => frame,
+        frame = read_lan_frame(reader, dict_id) => frame,
         () = close.notified() => Err(LanTransportError::SessionClosed),
     }
 }

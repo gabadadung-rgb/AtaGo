@@ -393,5 +393,44 @@ else
   tail -n 12 "$dir/all_features.log" | sed 's/^/        | /'
 fi
 
+echo "== kasus atago-core bebas rkyv (ADR-0164 K2-gamma)"
+
+rkyv_matcher_case() { # rkyv_matcher_case <name> <want-code> <text>
+  local name=$1 want=$2 text=$3 got=0
+  if ! grep -q 'tree_has_forbidden_rkyv' "$GATE_SCRIPT"; then
+    record "$name (fungsi tree_has_forbidden_rkyv belum ada)" bad
+    return 0
+  fi
+  bash -c 'source "$1" && tree_has_forbidden_rkyv "$2"' _ "$GATE_SCRIPT" "$text" >/dev/null 2>&1 || got=$?
+  if [[ $got == "$want" ]]; then
+    record "$name" ok
+  else
+    record "$name (diharapkan $want, didapat $got)" bad
+  fi
+}
+
+rkyv_matcher_case "rkyv terdeteksi pada graf core" 0 $'atago-core v0.1.0 (/w/crates/atago-core)\nrkyv v0.8.18'
+rkyv_matcher_case "rkyv_derive terdeteksi pada graf core" 0 $'atago-core v0.1.0 (/w/crates/atago-core)\nrkyv_derive v0.8.18 (proc-macro)'
+rkyv_matcher_case "graf core bersih tanpa rkyv" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\nblake3 v1.8.7'
+rkyv_matcher_case "nama mirip rkyv-extra bukan rkyv" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\nrkyv-extra v0.1.0'
+rkyv_matcher_case "keluaran kosong tidak dipercaya (rkyv)" 2 ""
+rkyv_matcher_case "tanpa baris atago-core tidak dipercaya (rkyv)" 2 "blake3 v1.8.7"
+
+dir=$(new_copy)
+replace_once "$dir/crates/atago-core/Cargo.toml" $'[dependencies]\n' \
+  $'[dependencies]\nrkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }\n'
+refresh_lock "$dir"
+expect_gate "rkyv di [dependencies] atago-core gagal" "$dir" 1 --fast
+expect_log "rkyv di [dependencies] mencetak GAGAL" "$dir" "rkyv"
+
+dir=$(new_copy)
+replace_once "$dir/crates/atago-core/Cargo.toml" $'[features]\n' \
+  $'[features]\nrkyv-leak = ["dep:rkyv"]\n'
+replace_once "$dir/crates/atago-core/Cargo.toml" $'[dependencies]\n' \
+  $'[dependencies]\nrkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"], optional = true }\n'
+refresh_lock "$dir"
+expect_gate "rkyv opsional di balik fitur atago-core gagal (--all-features)" "$dir" 1 --fast
+expect_log "rkyv opsional mencetak GAGAL" "$dir" "rkyv"
+
 echo "== ringkasan: lolos $passed, gagal $failed"
 ((failed == 0))

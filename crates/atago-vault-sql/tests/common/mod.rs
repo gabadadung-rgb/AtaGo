@@ -236,7 +236,8 @@ pub fn raw_execute(db: &TempDb, sql: &str) {
     inspect_execute_sql(&db.0, &DEK, sql).unwrap();
 }
 
-/// K2-alpha: the `rkyv` catalog blob must mirror the legacy `catalog_projection_cache` table.
+/// K2-gamma: the legacy `catalog_projection_cache` table must be absent and every item in the
+/// `rkyv` catalog blob must match the cashier lookup API.
 pub fn assert_blob_matches_cache(
     db: &TempDb,
     blob: &atago_vault_sql::snapshot::CatalogSnapshotBytes,
@@ -244,8 +245,15 @@ pub fn assert_blob_matches_cache(
 ) {
     let items = &blob.view().unwrap().items;
     assert_eq!(
-        count_rows(db, "catalog_projection_cache"),
-        items.len().to_string()
+        inspect_query_text(
+            &db.0,
+            &DEK,
+            "SELECT CAST(count(*) AS TEXT) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'catalog_projection_cache'",
+        )
+        .unwrap()
+        .as_deref(),
+        Some("0")
     );
     for item in items.iter() {
         let row = lookup(&ItemId::from_bytes(item.item_id)).unwrap();

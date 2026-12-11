@@ -594,10 +594,17 @@ fn merged_fold_applies_strict_lww_across_local_and_peer() {
     assert_eq!(row.item_name.as_deref(), Some("Nama Lokal"));
     assert_eq!(row.selling_price_minor, Some(55_000));
 
-    let ddl = inspect_query_text(
+    let legacy_ddl = inspect_query_text(
         &tmp.0,
         &DEK,
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'catalog_projection_cache'",
+    )
+    .unwrap();
+    assert!(legacy_ddl.is_none());
+    let ddl = inspect_query_text(
+        &tmp.0,
+        &DEK,
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'catalog_snapshot_blob'",
     )
     .unwrap()
     .unwrap();

@@ -20,7 +20,7 @@ use atago_core::pos_m1::{
     parse_sale_payload, parse_sale_reversal_payload, verify_reversal_matches_parent_sale,
     DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Transaction, TransactionBehavior};
 
 use crate::record::verify_tx_device_id;
 use crate::recovery::OutboxStatus;
@@ -48,7 +48,7 @@ pub struct LwwCatalogSnapshotItem {
     pub is_active_wm: LwwWatermark,
 }
 
-/// Materialized local catalog & stock row persisted in SQLCipher `catalog_projection_cache`.
+/// Materialized local catalog & stock row read from `catalog_snapshot_blob` (`rkyv` + Zstd Dict).
 /// Strictly omits `cost_price_minor`, `margin_minor`, and `payout_minor` (`SAD §8.2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalCatalogCacheRow {
@@ -652,30 +652,6 @@ fn fold_merged_events(
     Ok(report)
 }
 
-fn write_projection_cache_rows(tx: &Transaction<'_>, state: &FoldState) -> Result<(), DomainError> {
-    tx.execute("DELETE FROM catalog_projection_cache", [])
-        .map_err(map_statement_error)?;
-    for item in state.items.values() {
-        let row = &item.row;
-        tx.execute(
-            "INSERT INTO catalog_projection_cache ( \
-                item_id, sku, item_name, selling_price_minor, stock_qty_scaled, oversell_flag, is_active \
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                row.item_id.as_bytes().as_slice(),
-                row.sku.as_deref(),
-                row.item_name.as_deref(),
-                row.selling_price_minor,
-                row.stock_qty_scaled,
-                i64::from(row.oversell_flag),
-                i64::from(row.is_active),
-            ],
-        )
-        .map_err(map_statement_error)?;
-    }
-    Ok(())
-}
-
 /// Builds the cashier-safe snapshot in `item_id` order (`BTreeMap` iteration).
 fn catalog_snapshot_of(state: &FoldState) -> CatalogSnapshot {
     let items = state
@@ -708,7 +684,6 @@ fn fold_local_events_and_write_cache(
         snapshot_items_loaded,
         skip_known_sales_and_seen,
     )?;
-    write_projection_cache_rows(tx, state)?;
     write_catalog_snapshot(tx, &catalog_snapshot_of(state))?;
     Ok(report)
 }
@@ -850,104 +825,4 @@ pub(crate) fn rebuild_catalog_projection_cache_from_epoch_lww(
     )?;
     tx.commit().map_err(map_statement_error)?;
     Ok(report)
-}
-
-pub(crate) fn read_catalog_cache_item(
-    db: &LocalDb,
-    item_id: &ItemId,
-) -> Result<Option<LocalCatalogCacheRow>, DomainError> {
-    type RawRow = (
-        Vec<u8>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        i64,
-        i64,
-        i64,
-    );
-    let row: Option<RawRow> = db
-        .conn
-        .query_row(
-            "SELECT item_id, sku, item_name, selling_price_minor, stock_qty_scaled, oversell_flag, is_active \
-             FROM catalog_projection_cache WHERE item_id = ?1",
-            params![item_id.as_bytes().as_slice()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(map_statement_error)?;
-
-    match row {
-        None => Ok(None),
-        Some((raw_id, sku, item_name, price, stock, oversell, active)) => {
-            let id_arr = <[u8; UUID_LEN]>::try_from(raw_id.as_slice())
-                .map_err(|_| DomainError::DatabaseCorrupt)?;
-            Ok(Some(LocalCatalogCacheRow {
-                item_id: ItemId::from_bytes(id_arr),
-                sku,
-                item_name,
-                selling_price_minor: price,
-                stock_qty_scaled: stock,
-                oversell_flag: oversell != 0,
-                is_active: active != 0,
-            }))
-        }
-    }
-}
-
-pub(crate) fn list_active_complete_catalog_cache(
-    db: &LocalDb,
-) -> Result<Vec<LocalCatalogCacheRow>, DomainError> {
-    let mut stmt = db
-        .conn
-        .prepare(
-            "SELECT item_id, sku, item_name, selling_price_minor, stock_qty_scaled, oversell_flag, is_active \
-             FROM catalog_projection_cache \
-             WHERE sku IS NOT NULL \
-               AND item_name IS NOT NULL \
-               AND selling_price_minor IS NOT NULL \
-               AND is_active = 1 \
-             ORDER BY item_id ASC",
-        )
-        .map_err(map_statement_error)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })
-        .map_err(map_statement_error)?;
-
-    let mut out = Vec::new();
-    for item in rows {
-        let (raw_id, sku, item_name, price, stock, oversell, active) =
-            item.map_err(map_statement_error)?;
-        let id_arr = <[u8; UUID_LEN]>::try_from(raw_id.as_slice())
-            .map_err(|_| DomainError::DatabaseCorrupt)?;
-        out.push(LocalCatalogCacheRow {
-            item_id: ItemId::from_bytes(id_arr),
-            sku,
-            item_name,
-            selling_price_minor: price,
-            stock_qty_scaled: stock,
-            oversell_flag: oversell != 0,
-            is_active: active != 0,
-        });
-    }
-    Ok(out)
 }

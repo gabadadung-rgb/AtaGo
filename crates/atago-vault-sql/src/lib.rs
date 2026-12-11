@@ -11,8 +11,10 @@
     clippy::fallible_impl_from
 )]
 
+pub(crate) mod catalog_read;
 pub mod guarded;
 pub mod lan_bucket_rows;
+pub(crate) mod legacy_catalog_migration;
 pub mod peer_roster;
 pub mod peer_store;
 pub mod projection;
@@ -125,7 +127,6 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_EVENTS,
         schema::CREATE_OUTBOX,
         schema::CREATE_CACHE,
-        schema::CREATE_CATALOG_CACHE,
         schema::CREATE_PEER_EVENTS,
         schema::INDEX_PEER_EVENTS_OCCURRED_AT,
         schema::INDEX_EVENTS_CREATED_AT,
@@ -141,7 +142,8 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }
-    migrate_outbox_columns(conn)
+    migrate_outbox_columns(conn)?;
+    legacy_catalog_migration::drop_legacy_catalog_cache(conn)
 }
 
 fn migrate_outbox_columns(conn: &Connection) -> Result<(), DomainError> {

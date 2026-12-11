@@ -54,17 +54,9 @@ pub const TRIGGER_NO_DELETE: &str = "
     END;
 ";
 
-pub const CREATE_CATALOG_CACHE: &str = "
-    CREATE TABLE IF NOT EXISTS catalog_projection_cache (
-        item_id             BLOB PRIMARY KEY,
-        sku                 TEXT,
-        item_name           TEXT,
-        selling_price_minor INTEGER,
-        stock_qty_scaled    INTEGER NOT NULL DEFAULT 0,
-        oversell_flag       INTEGER NOT NULL DEFAULT 0,
-        is_active           INTEGER NOT NULL DEFAULT 1
-    );
-";
+/// Legacy catalog projection table retired in K2-gamma (ADR-0164 §15).
+pub const LEGACY_CATALOG_CACHE_TABLE: &str = "catalog_projection_cache";
+pub const DROP_LEGACY_CATALOG_CACHE: &str = "DROP TABLE IF EXISTS catalog_projection_cache;";
 
 /// Verified peer events replicated over LAN P2P (ADR-0142 decision 4). Never mixed into
 /// `local_events` and never part of this device's own `device_prev_hash` chain.

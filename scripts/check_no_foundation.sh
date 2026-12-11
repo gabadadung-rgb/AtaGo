@@ -16,6 +16,8 @@ readonly DEFAULT_GUARDED_PACKAGE="atago-core"
 readonly ADMIT_FORBIDDEN_FEATURE="insecure-test-seal-key"
 readonly ADMIT_GUARDED_PACKAGE="atago-admit"
 readonly GUARD_FEATURE="forbid-test-features"
+readonly FORBIDDEN_CORE_RKYV_PATTERN='^(rkyv|rkyv_derive) v[0-9]'
+readonly CORE_TREE_HEADER_PATTERN="^${DEFAULT_GUARDED_PACKAGE} v[0-9]"
 readonly TREE_FORMAT='{p} {f}'
 readonly EXIT_GATE_FAILED=1
 readonly EXIT_USAGE=2
@@ -303,6 +305,57 @@ self_test_graph() {
   self_test_one_graph "$ADMIT_GUARDED_PACKAGE" "$ADMIT_FORBIDDEN_FEATURE" || return "$EXIT_GATE_FAILED"
 }
 
+tree_has_forbidden_rkyv() {
+  local text=$1
+  if ! grep -qE -- "$CORE_TREE_HEADER_PATTERN" <<<"$text"; then
+    return 2
+  fi
+  if grep -qE -- "$FORBIDDEN_CORE_RKYV_PATTERN" <<<"$text"; then
+    return 0
+  fi
+  return 1
+}
+
+expect_rkyv_matcher() {
+  local label=$1 want=$2 text=$3 got=0
+  tree_has_forbidden_rkyv "$text" || got=$?
+  if ((got != want)); then
+    fail "uji diri pencocok rkyv '$label': diharapkan kode $want, didapat $got."
+    return 1
+  fi
+}
+
+self_test_rkyv_matcher() {
+  local core="atago-core v0.1.0 (/w/crates/atago-core)"
+  expect_rkyv_matcher "rkyv aktif" 0 "$core"$'\n'"rkyv v0.8.18" || return 1
+  expect_rkyv_matcher "rkyv_derive aktif" 0 "$core"$'\n'"rkyv_derive v0.8.18 (proc-macro)" || return 1
+  expect_rkyv_matcher "bersih" 1 "$core"$'\n'"blake3 v1.8.7" || return 1
+  expect_rkyv_matcher "nama mirip" 1 "$core"$'\n'"rkyv-extra v0.1.0" || return 1
+  expect_rkyv_matcher "kosong" 2 "" || return 1
+  expect_rkyv_matcher "tanpa core" 2 "blake3 v1.8.7" || return 1
+}
+
+check_core_no_rkyv() {
+  local text status=0
+  echo "== audit atago-core bebas rkyv (normal dan build, --all-features, semua target)"
+  if ! text=$(cargo tree --locked -p "$DEFAULT_GUARDED_PACKAGE" --all-features --edges normal,build --target all --prefix none --format '{p}'); then
+    fail "cargo tree gagal saat memeriksa isolasi rkyv pada ${DEFAULT_GUARDED_PACKAGE}."
+    return "$EXIT_GATE_FAILED"
+  fi
+  tree_has_forbidden_rkyv "$text" || status=$?
+  case $status in
+    0)
+      fail "${DEFAULT_GUARDED_PACKAGE} tidak boleh bergantung pada rkyv (ADR-0164 K2-gamma)."
+      return "$EXIT_GATE_FAILED"
+      ;;
+    1) return 0 ;;
+    *)
+      fail "keluaran cargo tree untuk audit rkyv ${DEFAULT_GUARDED_PACKAGE} tidak dapat dipercaya."
+      return "$EXIT_GATE_FAILED"
+      ;;
+  esac
+}
+
 run_build_and_lint() {
   local v
   local -a unset_args=()
@@ -339,10 +392,12 @@ main() {
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
   check_rustflags_clean || return "$EXIT_GATE_FAILED"
   self_test_matcher || return "$EXIT_GATE_FAILED"
+  self_test_rkyv_matcher || return "$EXIT_GATE_FAILED"
   check_production_graph || return "$EXIT_GATE_FAILED"
   check_workspace_feature_manifests || return "$EXIT_GATE_FAILED"
   check_all_features_propagation || return "$EXIT_GATE_FAILED"
   self_test_graph || return "$EXIT_GATE_FAILED"
+  check_core_no_rkyv || return "$EXIT_GATE_FAILED"
   if ((fast == 0)); then
     run_build_and_lint || return "$EXIT_GATE_FAILED"
   fi

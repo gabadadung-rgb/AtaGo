@@ -241,13 +241,18 @@ fn load_blob(conn: &Connection, kind: SnapshotKind) -> Result<Option<SnapshotBuf
     .transpose()
 }
 
+pub(crate) fn load_catalog_snapshot_bytes(
+    conn: &Connection,
+) -> Result<Option<CatalogSnapshotBytes>, DomainError> {
+    Ok(load_blob(conn, SnapshotKind::Catalog)?.map(CatalogSnapshotBytes))
+}
+
 pub(crate) fn read_catalog_snapshot(
     conn: &Connection,
 ) -> Result<Option<CatalogSnapshotBytes>, DomainError> {
-    let Some(buf) = load_blob(conn, SnapshotKind::Catalog)? else {
+    let Some(bytes) = load_catalog_snapshot_bytes(conn)? else {
         return Ok(None);
     };
-    let bytes = CatalogSnapshotBytes(buf);
     bytes.view()?;
     Ok(Some(bytes))
 }

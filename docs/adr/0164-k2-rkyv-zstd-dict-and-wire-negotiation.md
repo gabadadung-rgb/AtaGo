@@ -1,6 +1,6 @@
 # ADR-0164: K2-α — Fondasi Cache Zero-Copy `rkyv` 0.8.18
 
-- **Status:** Diterima untuk K2-α langkah 1–2 dan seluruh K2-β langkah 1–4 (termasuk B-1 dan B-2); K2-γ belum dikerjakan.
+- **Status:** Diterima dan selesai penuh untuk seluruh K2 (`K2-α` langkah 1–2, `K2-β` langkah 1–4 termasuk B-1 dan B-2, serta `K2-γ`).
 - **Tanggal:** 2026-12-11
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §3.1, §6.1, §7.1; `ROADMAP.md` §2.1 (K2); ADR-0162; ADR-0163; `CLAUDE.md`.
 - **Basis commit:** `8fe7b5a` (K1).
@@ -270,3 +270,50 @@ Setelah irisan B-1 menyepakati `negotiated_dict_id` di `lan_hello`, irisan B-2 m
 - Peer lama disimulasikan dengan sapaan `{}` dan `negotiated_dict_id == None`; interoperabilitas dengan biner rilis lama belum diuji.
 - Penghematan byte di jaringan Wi-Fi LAN multi-perangkat fisik dan arsitektur ARM belum diukur.
 - Tinjauan musuh adalah tinjauan mandiri, bukan audit keamanan independen.
+
+## 15. Hasil K2-γ (Migrasi Final, Penghapusan Tabel Lama, & Penutupan K2)
+
+### Konteks
+Setelah `K2-α` (fondasi BLOB `rkyv`) dan `K2-β` (kompresi Zstd Dictionary pada halaman cache, Jalur A, dan LAN P2P) selesai, irisan `K2-γ` menutup item **K2** (`ROADMAP.md` §2.1) dengan: (1) mengalihkan seluruh jalur baca katalog kasir ke `catalog_snapshot_blob`, (2) menghentikan tulis ganda dan menghapus (`DROP`) tabel SQLCipher lama `catalog_projection_cache` beserta migrasi satu kali bagi vault lama, (3) memverifikasi regresi `atago-sim`, dan (4) menegakkan pagar isolasi `rkyv` dari `atago-core` di `scripts/check_no_foundation.sh`.
+
+### Keputusan
+1. **Pengalihan jalur baca kasir (`crates/atago-vault-sql/src/catalog_read.rs`):** `GuardedDb::catalog_cache_item` dan `GuardedDb::active_cashier_catalog_cache` mempertahankan signature publiknya, tetapi implementasinya dipindah sepenuhnya ke `catalog_snapshot_blob`. Helper internal `snapshot::load_catalog_snapshot_bytes` memuat buffer sekali sehingga setiap pemuatan menjalankan validator aman `rkyv::access` tepat **satu kali** (0 `unsafe`), dengan filter item aktif & lengkap (`sku`, `item_name`, `selling_price_minor` ada dan `is_active = true`) terurut menaik menurut `item_id`.
+2. **Penghentian tulis ganda & penghapusan DDL lama:** `CREATE_CATALOG_CACHE`, `write_projection_cache_rows`, `read_catalog_cache_item`, dan `list_active_complete_catalog_cache` dihapus. `fold_local_events_and_write_cache` kini hanya menulis `catalog_snapshot_blob` (format v2 `rkyv` + Zstd Dict v1). `atago-client-engine` tidak memerlukan perubahan kode.
+3. **Migrasi satu kali vault lama (`crates/atago-vault-sql/src/legacy_catalog_migration.rs`):** Dijalankan di akhir `apply_schema` dalam transaksi `IMMEDIATE`:
+   - Bila `catalog_projection_cache` tidak ada → *no-op*.
+   - Bila ada dan `catalog_snapshot_blob` sudah memuat BLOB sah → BLOB dipertahankan identik byte-per-byte.
+   - Bila ada tetapi BLOB belum ada atau rusak → seluruh baris tabel lama (`ORDER BY item_id ASC`) dikonversi menjadi `CatalogSnapshot` v2 terkompresi kamus v1; bila terdapat baris rusak (`item_id` ≠ 16 byte), konversi dibatalkan agar vault tetap dapat dibuka (katalog dipulihkan pada *rebuild* berikutnya); bila hasil konversi melampaui `MAX_SNAPSHOT_BLOB_BYTES` (16 MiB), transaksi dibatalkan dengan `InvalidLength`.
+   - `DROP TABLE IF EXISTS catalog_projection_cache;` dieksekusi di dalam transaksi yang sama.
+4. **Pagar isolasi `rkyv` di `scripts/check_no_foundation.sh`:** Ditambahkan `tree_has_forbidden_rkyv`, `self_test_rkyv_matcher`, dan `check_core_no_rkyv` yang mengaudit `cargo tree --locked -p atago-core --all-features --edges normal,build --target all --prefix none --format '{p}'` pada mode penuh maupun `--fast`, gagal tertutup bila keluaran tidak memuat `atago-core` atau mengandung `rkyv` / `rkyv_derive`.
+5. **Keputusan atas 4 catatan tertunda `ADR-0164`:**
+   - **Siklus hidup `owner_snapshot_blob` (§9 & §11):** tetap di luar `K2-γ` (irisan tersendiri dengan ADR sendiri) agar tidak mengimprovisasi aturan yang belum ditetapkan `SAD v0.5.0` §8.2 maupun membalik kontrak uji `typestate_zero_hpp`.
+   - **Validasi ulang `view()` (§9):** diatasi sebagian di `K2-γ` — jalur baca kasir baru memvalidasi tepat 1x per pemuatan, sedangkan API publik `CatalogSnapshotBytes::view()` dipertahankan agar bebas `unsafe`.
+   - **Duplikasi pengurai `dict_id` (`lan_hello.rs` vs `wire_client.rs`, §13):** tetap di luar `K2-γ` (perbedaan semantik byte string kosong perlu diputuskan sebagai kontrak terpisah).
+   - **Optimasi Zstd (`with_prepared_dictionary` & alokasi buffer zstd standar, §10):** dikonfirmasi tetap di luar `K2-γ`.
+
+### Alternatif yang Ditolak
+1. **Langsung `DROP TABLE catalog_projection_cache` tanpa konversi:** lebih sederhana, tetapi vault lama yang belum pernah di-*rebuild* sejak `K2-α` akan menampilkan katalog kosong saat offline hingga *rebuild* berikutnya.
+2. **Gagal membuka vault (`DatabaseCorrupt`) bila satu baris tabel lama rusak saat migrasi:** mengunci seluruh vault termasuk *outbox* hanya karena tabel cache lama yang bukan sumber kebenaran (`SAD §6.1`).
+3. **Menghapus atau mengubah signature `GuardedDb::catalog_cache_item` / `active_cashier_catalog_cache`:** memaksa perubahan luas di `atago-client-engine` dan seluruh uji tanpa manfaat fungsional.
+4. **Menambahkan `rkyv::access_unchecked` atau struct referensi-diri untuk `view()`:** melanggar `#![forbid(unsafe_code)]`.
+
+### Konsekuensi
+- **Berubah:** `crates/atago-vault-sql/src/{schema.rs,lib.rs,snapshot.rs,projection.rs,guarded.rs}`, berkas baru `crates/atago-vault-sql/src/{catalog_read.rs,legacy_catalog_migration.rs}`, uji baru `crates/atago-vault-sql/tests/k2_gamma_legacy_cache_migration.rs`, adaptasi 4 uji lama yang sebelumnya menanyakan tabel lama (`tests/common/mod.rs`, `tests/lan_merged_projection.rs`, `tests/fase10a_lww_cache.rs`, `tests/k2_alpha_snapshot.rs` — atas persetujuan pengguna, tanpa melonggarkan ekspektasi nilai), `scripts/check_no_foundation.sh`, `scripts/test_check_no_foundation.sh`, `ROADMAP.md`, dan ADR ini.
+- **Tidak berubah:** `atago-core`, kontrak byte `SAD §4`, Vektor Emas `001`–`004`, `atago_core::admit()`, `append_only_ledger.payload`, migrasi SQL PostgreSQL, `deny.toml`, `scripts/gates.sh`, `scripts/check_deny.sh`, `atago-zstd-frame`, `atago-client-engine`, LAN/Jalur A.
+
+### Bukti
+- **Test-First (Red → Green):**
+  - `k2_gamma_legacy_cache_migration`: 1 lulus, 8 gagal sebelum implementasi → **9 lulus, 0 gagal** sesudah implementasi.
+  - `scripts/test_check_no_foundation.sh`: 52 lulus, 10 gagal sebelum penambahan pagar `rkyv` → **62 lulus, 0 gagal** sesudah penambahan pagar `rkyv`.
+- `cargo test -p atago-vault-sql`: seluruh unit test, integration test (termasuk `k2_gamma_legacy_cache_migration`, `k2_alpha_snapshot`, `k2_beta2_cache_dict`, `fase10a_lww_cache`, `lan_merged_projection`, `pos_m1_cache`), dan dok-uji `compile_fail` Zero-HPP lulus 100%.
+- `cargo test -p atago-sim`: 2/2 lulus (`sad_section9_all_scenarios_pass` dan determinisme lintas seed).
+- `scripts/check_deny.sh` (`advisories ok, bans ok, licenses ok, sources ok`) dan `scripts/test_check_deny.sh` (68/68) lulus.
+- 2026-12-12: `./scripts/gates.sh` penuh lulus **13/13 (`OK gates`, 0 peringatan)**.
+
+### Batas Bukti
+- **Alokasi heap pada jalur baca:** tidak ada klaim "0 alokasi *heap*" (sejalan dengan §9). Setiap pemanggilan `catalog_cache_item` / `active_cashier_catalog_cache` memuat dan mendekompresi BLOB ke satu `AlignedVec`, memvalidasinya tepat 1x via `rkyv::access`, lalu membangun `LocalCatalogCacheRow` (`String` milik sendiri). Cache RAM antar pemanggilan pada `GuardedDb` belum ada dan berada di luar cakupan K2.
+- **Siklus hidup `owner_snapshot_blob`:** tetap berada di disk setelah turun ke `Session<Cashier>` / vault terkunci dan tidak dimuat otomatis ke `Session<Owner>` (irisan terpisah dengan ADR sendiri).
+- **Duplikasi pengurai `dict_id` & optimasi Zstd:** `lan_hello.rs` vs `wire_client.rs`, `with_prepared_dictionary`, dan alokasi buffer jalur zstd standar tetap berada di luar cakupan K2.
+- **Ruang disk pasca-`DROP`:** halaman tabel lama pada *freelist* SQLCipher tetap terenkripsi DEK dan tidak dinolkan secara eksplisit; pemadatan berkas (`PRAGMA auto_vacuum = INCREMENTAL`) dikerjakan di K3.
+- **Lingkungan uji:** pengujian berjalan pada satu mesin x86_64 dengan vault uji, belum pada perangkat ARM maupun keystore perangkat keras fisik.
+- **Audit musuh:** tinjauan Tahap 4 adalah tinjauan mandiri pengembang, bukan audit keamanan independen.

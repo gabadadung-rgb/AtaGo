@@ -84,10 +84,17 @@ fn lww_out_of_order_tie_break_and_strict_zero_hpp_in_sqlcipher() {
     )
     .unwrap();
 
+    let legacy_table = inspect_query_text(
+        &tmp.0,
+        &DEK,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'catalog_projection_cache'",
+    )
+    .unwrap();
+    assert!(legacy_table.is_none());
     let cols = inspect_query_text(
         &tmp.0,
         &DEK,
-        "SELECT group_concat(name, ',') FROM pragma_table_info('catalog_projection_cache')",
+        "SELECT group_concat(name, ',') FROM pragma_table_info('catalog_snapshot_blob')",
     )
     .unwrap()
     .unwrap();

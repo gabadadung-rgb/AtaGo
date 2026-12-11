@@ -189,7 +189,7 @@ fn locked_vault_refuses_owner_blob_access() {
 }
 
 #[test]
-fn failed_blob_write_rolls_back_the_legacy_table_in_the_same_transaction() {
+fn failed_blob_write_preserves_previous_catalog_snapshot() {
     let fx = fixture().unwrap();
     let mut session = fx.unlocked_session().unwrap();
     let tmp = TempDb::new("k2a_atomic");
@@ -207,7 +207,13 @@ fn failed_blob_write_rolls_back_the_legacy_table_in_the_same_transaction() {
         100_000
     );
 
-    inspect_execute_sql(&tmp.0, &DEK, "DROP TABLE catalog_snapshot_blob").unwrap();
+    inspect_execute_sql(
+        &tmp.0,
+        &DEK,
+        "CREATE TRIGGER fail_catalog_blob_write BEFORE INSERT ON catalog_snapshot_blob \
+         BEGIN SELECT RAISE(ABORT, 'injected_blob_failure'); END;",
+    )
+    .unwrap();
     let after = [catalog_item(0x11, 7_000, true)];
     assert!(gdb
         .rebuild_projection_cache(&mut session, t(2), &after, &BTreeSet::new())

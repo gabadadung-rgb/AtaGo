@@ -21,6 +21,7 @@ use atago_core::signer::{
 use atago_core::vault_policy::ProtectionAssessment;
 use atago_core::vault_unlock::VaultSessionPort;
 
+use crate::catalog_read::{find_catalog_row, list_active_complete_rows};
 use crate::lan_bucket_rows::{for_each_lan_bucket_row, LanBucketRow, LanBucketRowsError};
 use crate::peer_roster::{
     load_store_roster, read_peer_device_head, save_store_roster, RosterSaveOutcome,
@@ -32,11 +33,11 @@ use crate::peer_store::{
     VerifiedPeerStoreInput,
 };
 use crate::projection::{
-    list_active_complete_catalog_cache, read_catalog_cache_item, rebuild_catalog_projection_cache,
-    rebuild_catalog_projection_cache_from_epoch, rebuild_catalog_projection_cache_from_epoch_lww,
-    rebuild_catalog_projection_cache_with_lww, CatalogCacheEpochCheckpoint,
-    CatalogCacheSnapshotItem, LocalCatalogCacheRow, LwwCatalogEpochCheckpoint,
-    LwwCatalogSnapshotItem, LwwServerTailEvent, RebuildCacheReport, ServerTailEvent,
+    rebuild_catalog_projection_cache, rebuild_catalog_projection_cache_from_epoch,
+    rebuild_catalog_projection_cache_from_epoch_lww, rebuild_catalog_projection_cache_with_lww,
+    CatalogCacheEpochCheckpoint, CatalogCacheSnapshotItem, LocalCatalogCacheRow,
+    LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent, RebuildCacheReport,
+    ServerTailEvent,
 };
 use crate::record::{
     ensure_or_verify_device_id_with_policy, load_existing_mldsa_signer,
@@ -481,9 +482,9 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(updated)
     }
 
-    /// Rebuilds the local `catalog_projection_cache` via deterministic full-fold over a server
+    /// Rebuilds the local `catalog_snapshot_blob` via deterministic full-fold over a server
     /// snapshot plus local `{ACKED, PENDING, SENT}` events, excluding rejected, superseded,
-    /// recovery-pending, and unreleased quarantined events (ADR-0121 Irisan E).
+    /// recovery-pending, and unreleased quarantined events (ADR-0121 Irisan E, ADR-0164 §15).
     pub fn rebuild_projection_cache<V: VaultSessionPort>(
         &mut self,
         session: &mut V,
@@ -513,9 +514,9 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(report)
     }
 
-    /// Rebuilds the local `catalog_projection_cache` from a verified server epoch checkpoint,
+    /// Rebuilds the local `catalog_snapshot_blob` from a verified server epoch checkpoint,
     /// server tail events (`seq > checkpoint.last_server_seq`), and uncompacted local events
-    /// (ADR-0134 Fase 9D-2).
+    /// (ADR-0134 Fase 9D-2, ADR-0164 §15).
     pub fn rebuild_projection_cache_from_epoch<V: VaultSessionPort>(
         &mut self,
         session: &mut V,
@@ -547,7 +548,7 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(report)
     }
 
-    /// Rebuilds the local `catalog_projection_cache` with per-attribute LWW watermarks (`ADR-0135`).
+    /// Rebuilds the local `catalog_snapshot_blob` with per-attribute LWW watermarks (`ADR-0135`, `ADR-0164` §15).
     pub fn rebuild_projection_cache_with_lww<V: VaultSessionPort>(
         &mut self,
         session: &mut V,
@@ -577,8 +578,8 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(report)
     }
 
-    /// Rebuilds the local `catalog_projection_cache` from an LWW-aware epoch checkpoint,
-    /// server tail with timestamps, and local outbox events (`ADR-0135`).
+    /// Rebuilds the local `catalog_snapshot_blob` from an LWW-aware epoch checkpoint,
+    /// server tail with timestamps, and local outbox events (`ADR-0135`, `ADR-0164` §15).
     pub fn rebuild_projection_cache_from_epoch_lww<V: VaultSessionPort>(
         &mut self,
         session: &mut V,
@@ -610,19 +611,19 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(report)
     }
 
-    /// Reads one item from the materialized local `catalog_projection_cache`.
+    /// Reads one item from the materialized local `catalog_snapshot_blob` (ADR-0164 §15).
     pub fn catalog_cache_item(
         &self,
         item_id: &ItemId,
     ) -> Result<Option<LocalCatalogCacheRow>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        read_catalog_cache_item(db, item_id)
+        find_catalog_row(&db.conn, item_id)
     }
 
     /// Lists active, complete catalog items (`sku`, `item_name`, `selling_price_minor` present).
     pub fn active_cashier_catalog_cache(&self) -> Result<Vec<LocalCatalogCacheRow>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        list_active_complete_catalog_cache(db)
+        list_active_complete_rows(&db.conn)
     }
 
     /// Reads the `rkyv` catalog snapshot written by the last rebuild (ADR-0164).

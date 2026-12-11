@@ -159,3 +159,10 @@ K2-β menambahkan kompresi Zstd Dictionary pada halaman cache dan bingkai jaring
 - Kamus tersusun dari potongan sampel sintetis, termasuk potongan tanda tangan dan id uji. Kamus tidak memuat kunci privat karena benih kunci tidak ada di dalam amplop.
 - Pembangkit sampel berada di berkas uji peer-verify yang topiknya berbeda; bagian itu ditandai komentar.
 - Audit musuh (CLAUDE.md Tahap 4) atas langkah ini adalah tinjauan mandiri pengembang, bukan bukti mesin maupun audit independen; butir-butir di atas adalah hasilnya.
+
+
+## 11. Hasil K2-β Langkah 2 (β2: Kamus untuk Halaman Cache)
+
+- **Keputusan:** `atago-vault-sql` memakai `atago-zstd-frame` (`DICT_ID_V1`, level 3, batas 16 MiB) pada `catalog_snapshot_blob` dan `owner_snapshot_blob` dengan `SNAPSHOT_FORMAT_VERSION = 2`. Baris lama `format_version = 1` tetap dibaca tanpa menebak dari byte awal. Buffer sementara Owner di-`zeroize`. Pemuatan otomatis dan penghapusan blob Owner tetap dipisah dari β2.
+- **Uji & temuan:** `k2_alpha_snapshot` awalnya gagal 1/6 karena menguji versi tidak sah dengan `format_version = 2`; atas persetujuan pengguna, mutasi uji diubah menjadi `format_version = 99` dan lulus 6/6. Dok-uji `compile_fail` Zero-HPP lulus 1/1.
+- **Bukti:** Gerbang penuh `./scripts/gates.sh` lulus `13/13` (`OK gates`); `check_secrets.sh --staged` lulus; commit kode `0acf81b`.

@@ -16,6 +16,7 @@ use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::ED25519_SEED_LEN;
 use atago_core::error::DomainError;
 use atago_core::ids::DeviceId;
+use atago_zstd_frame::{negotiate_dict_id, supported_dict_ids};
 use openssl::pkey::{Id, PKey, Private};
 use openssl::rand::rand_bytes;
 use openssl::ssl::{
@@ -37,6 +38,7 @@ use crate::lan_certificate::{
     parse_lan_certificate, verify_stored_lan_certificate, LanCertificateError,
     LanCertificateIdentity, LanRosterVerifier, LanVerifiedSessionIdentity,
 };
+use crate::lan_hello::{decode_hello_body, encode_hello_body};
 use crate::peer_roster::{StoreRosterSnapshot, StoredStoreRoster};
 use tokio::sync::Notify;
 
@@ -548,6 +550,7 @@ pub struct LanSession {
     close_notify: Arc<Notify>,
     roster_exchanged: bool,
     last_activity: Instant,
+    negotiated_dict_id: Option<u32>,
 }
 
 impl LanSession {
@@ -557,6 +560,12 @@ impl LanSession {
 
     pub fn peer_address(&self) -> IpAddr {
         self.peer_address
+    }
+
+    /// Zstd dictionary id agreed in the hello exchange; `None` means no compression
+    /// (legacy peer or no shared dictionary, `ADR-0164` §13). Lives only as long as the session.
+    pub fn negotiated_dict_id(&self) -> Option<u32> {
+        self.negotiated_dict_id
     }
 
     fn touch_activity(&mut self) {
@@ -646,8 +655,8 @@ impl LanSession {
     }
 
     pub async fn exchange_hello(&mut self) -> Result<(), LanTransportError> {
-        let body_cbor =
-            encode(&CborValue::Map(Vec::new())).map_err(|_| LanTransportError::InvalidFrame)?;
+        let body_cbor = encode_hello_body(&supported_dict_ids())
+            .map_err(|_| LanTransportError::InvalidFrame)?;
         let frame = LanFrame {
             schema: LAN_FRAME_SCHEMA_V1,
             protocol_version: LAN_PROTOCOL_VERSION,
@@ -671,6 +680,9 @@ impl LanSession {
         if peer_frame.kind != LanFrameKind::LanHello {
             return Err(LanTransportError::FrameKindInvalid);
         }
+        let peer_dict_ids = decode_hello_body(&peer_frame.body_cbor)
+            .map_err(|_| LanTransportError::InvalidFrame)?;
+        self.negotiated_dict_id = negotiate_dict_id(&supported_dict_ids(), &peer_dict_ids);
         Ok(())
     }
 
@@ -1102,6 +1114,7 @@ fn new_lan_session(
         close_notify: Arc::new(Notify::new()),
         roster_exchanged: false,
         last_activity: Instant::now(),
+        negotiated_dict_id: None,
     })
 }
 

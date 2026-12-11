@@ -24,6 +24,7 @@ pub mod lan_bucket_build;
 pub mod lan_bucket_sync;
 pub mod lan_certificate;
 pub mod lan_frames;
+pub mod lan_hello;
 pub mod lan_registry;
 pub mod lan_runtime;
 pub mod lan_transport;

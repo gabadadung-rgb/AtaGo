@@ -1038,3 +1038,100 @@ async fn lan_session_exchanges_hello_bilaterally() -> Result<(), String> {
     b_result.map_err(|error| error.to_string())?;
     Ok(())
 }
+
+// K2-β4 (ADR-0164 §13): zstd dictionary negotiation in the LAN hello exchange.
+use atago_client_engine::lan_hello::decode_hello_body;
+use atago_core::cbor::{encode, CborValue};
+use atago_zstd_frame::{supported_dict_ids, DICT_ID_V1};
+
+#[tokio::test]
+async fn k2_beta4_new_peers_negotiate_the_shared_dictionary() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut session_a, mut session_b) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+    assert_eq!(session_a.negotiated_dict_id(), None);
+    assert_eq!(session_b.negotiated_dict_id(), None);
+
+    let (a_result, b_result) = tokio::join!(session_a.exchange_hello(), session_b.exchange_hello());
+    a_result.map_err(|error| error.to_string())?;
+    b_result.map_err(|error| error.to_string())?;
+
+    assert_eq!(session_a.negotiated_dict_id(), Some(DICT_ID_V1));
+    assert_eq!(session_b.negotiated_dict_id(), Some(DICT_ID_V1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn k2_beta4_legacy_peer_hello_negotiates_no_dictionary() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    // `client` plays an old build: its hello body is the legacy empty map and it never reads
+    // the body of the peer's hello beyond canonical-CBOR validation done by `receive()`.
+    let legacy_hello = frame(
+        client.local_session_id(),
+        LAN_PROTOCOL_VERSION,
+        0,
+        LanFrameKind::LanHello,
+    );
+    let (server_result, legacy_received) = tokio::join!(server.exchange_hello(), async {
+        client
+            .send(legacy_hello)
+            .await
+            .map_err(|error| error.to_string())?;
+        client.receive().await.map_err(|error| error.to_string())
+    });
+    server_result.map_err(|error| error.to_string())?;
+
+    let received = legacy_received?;
+    assert_eq!(received.kind, LanFrameKind::LanHello);
+    assert_eq!(
+        decode_hello_body(&received.body_cbor),
+        Ok(supported_dict_ids())
+    );
+    assert_eq!(server.negotiated_dict_id(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn k2_beta4_malformed_dictionary_list_aborts_the_session() -> Result<(), String> {
+    let a = device_material(DEVICE_A, SEED_A)?;
+    let b = device_material(DEVICE_B, SEED_B)?;
+    let devices = both_devices(&a, &b);
+    let verifier_a = verifier_for(TEST_TENANT, devices.clone());
+    let verifier_b = verifier_for(TEST_TENANT, devices);
+    let (mut server, mut client) = connect_pair(&a, &b, verifier_a, verifier_b).await?;
+
+    let reserved_id_list = [0u8; 4];
+    let body_cbor = encode(&CborValue::Map(vec![(
+        "supported_dict_ids",
+        CborValue::Bytes(&reserved_id_list),
+    )]))
+    .map_err(|_| "test fixture encode failed".to_string())?;
+    let hostile_hello = LanFrame {
+        schema: 1,
+        protocol_version: LAN_PROTOCOL_VERSION,
+        session_id: client.local_session_id(),
+        sequence: 0,
+        kind: LanFrameKind::LanHello,
+        body_cbor,
+    };
+    let (server_result, send_result) =
+        tokio::join!(server.exchange_hello(), client.send(hostile_hello));
+    send_result.map_err(|error| error.to_string())?;
+
+    assert_eq!(server_result, Err(LanTransportError::InvalidFrame));
+    assert_eq!(server.negotiated_dict_id(), None);
+    assert_eq!(
+        server.receive().await,
+        Err(LanTransportError::SessionClosed)
+    );
+    Ok(())
+}

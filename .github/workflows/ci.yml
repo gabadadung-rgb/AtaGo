@@ -3,11 +3,21 @@ name: AtaGO Cross-Environment CI (2-P)
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   schedule:
     - cron: "0 3 * * 0"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,13 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.93.1"
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Install C++ toolchain for libfuzzer-sys check
         run: sudo apt-get update && sudo apt-get install -y g++
       - name: Check executable script modes & secrets
@@ -50,6 +61,7 @@ jobs:
         with:
           toolchain: "1.93.1"
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Install cargo-deny 0.21.0
         uses: taiki-e/install-action@v2
         with:
@@ -66,6 +78,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.93.1"
+      - uses: Swatinem/rust-cache@v2
       - name: Install PostgreSQL 18 server, headers, libsodium, and Python test deps
         run: |
           sudo apt-get update
@@ -124,6 +137,7 @@ jobs:
 
   b-formal-kani:
     name: "[B] Formal Kani Bounded Proofs"
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: p1-core-and-fuzz

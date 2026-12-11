@@ -199,3 +199,41 @@ K2-β menambahkan kompresi Zstd Dictionary pada halaman cache dan bingkai jaring
 - Belum diuji pada perangkat ARM.
 - Handshake LAN (β4) belum dikerjakan.
 - Tinjauan musuh adalah tinjauan mandiri, bukan audit independen.
+
+## 13. Hasil K2-β Langkah 4, Irisan B-1 (Kamus di Sapaan LAN)
+
+### Konteks
+β4 membawa negosiasi kamus ke sinkronisasi LAN. Irisan B-1 hanya menangani isi bingkai `lan_hello`: setiap sisi mengumumkan `dict_id` yang didukungnya dan sesi menyimpan hasil negosiasi. Pemakaian hasil itu pada bingkai LAN berada di irisan B-2.
+
+### Keputusan
+1. Modul baru `crates/atago-client-engine/src/lan_hello.rs` dengan `encode_hello_body(&[u32]) -> Result<Vec<u8>, LanHelloError>` dan `decode_hello_body(&[u8]) -> Result<Vec<u32>, LanHelloError>`. Pesan galatnya tidak memuat isi bingkai.
+2. Badan sapaan lama, map CBOR kosong `{}` (byte `a0`), tetap sah dan berarti tanpa kamus. Build baru menambahkan satu kunci `supported_dict_ids` berisi byte string `u32_le` yang dirapatkan, bentuk yang sama dengan β3 (§12). Daftar lokal kosong dikodekan sebagai `{}`.
+3. `LAN_PROTOCOL_VERSION` tidak dinaikkan.
+4. Pengurai bersifat *fail-closed*. CBOR wajib deterministik dan sama byte dengan hasil kode ulang. Map hanya boleh kosong atau berisi tepat satu kunci tersebut. Byte string tidak boleh kosong, panjangnya wajib kelipatan 4 dan paling banyak `MAX_PEER_DICT_IDS` id, dan tidak boleh memuat `dict_id = 0`. Pelanggaran membuat `exchange_hello` gagal dengan `InvalidFrame` dan sesi ditutup.
+5. `LanSession` menyimpan `negotiated_dict_id: Option<u32>` hasil `negotiate_dict_id`, hanya di memori selama sesi hidup. Nilai awalnya `None`.
+
+### Alternatif yang Ditolak
+1. Menaikkan `LAN_PROTOCOL_VERSION`: `receive()` menolak bingkai yang versinya berbeda, sehingga sesi dengan peer lama terputus.
+2. Mengabaikan daftar yang rusak lalu turun ke tanpa kamus: menyembunyikan cacat pada peer, alasan yang sama dengan §12 alternatif 2.
+
+### Konsekuensi
+- Berubah (hanya `atago-client-engine`): `src/lan_transport.rs` (`exchange_hello` mengirim dan membaca daftar, field dan accessor `negotiated_dict_id`), `src/lib.rs` (modul), `src/lan_hello.rs` (baru), `tests/lan_transport.rs` (3 uji baru di akhir berkas), dan `tests/k2_beta4_lan_hello_codec.rs` (baru).
+- `lan_runtime.rs` memanggil `exchange_hello`, sehingga sejak B-1 setiap sapaan LAN dari build baru membawa `supported_dict_ids`. Bingkai LAN belum dikompresi dengan kamus.
+- Tidak berubah: kontrak byte SAD §4, Vektor Emas 001–004, `admit()`, migrasi SQL, crate lain, dan uji lama.
+
+### Bukti
+- `k2_beta4_lan_hello_codec` lulus 10/10; `lan_transport` lulus 25/25, termasuk 3 uji baru (dua peer baru sepakat `DICT_ID_V1`, peer lama menghasilkan `None`, daftar berisi `dict_id = 0` menutup sesi).
+- 2026-12-11: `./scripts/gates.sh` penuh lulus 13/13 (`OK gates`) pada pohon kerja B-1 di atas `998d682`, setelah `cargo clean`; `check_secrets.sh --staged` lulus; commit kode `b8f2cc3`.
+- Pemeriksaan terpisah di sandbox: `cargo fmt --check` dan clippy `-D warnings` bersih untuk `atago-client-engine`. Uji bertransport TLS tidak dapat dijalankan di sana (OpenSSL 3.0.13 tanpa `X25519MLKEM768`).
+
+### Catatan Lingkungan
+- Percobaan gerbang pertama gagal pada `fuzz_targets_smoke` (`atago-core`) dan `binary_cli` (`atago-admit`), dua crate yang tidak bergantung pada perubahan B-1. Penyebabnya, folder `target` repo memuat hasil kompilasi uji klon bersih §12 (`~/.atago-clean.*`, yang memakai `target` repo lewat `CARGO_TARGET_DIR` atau tautan). Kedua uji membaca `env!("CARGO_MANIFEST_DIR")` yang tertanam saat kompilasi, sehingga mencari berkas di folder klon yang sudah dihapus.
+- Bukti: sebelum dibersihkan, 239 berkas dep-info di `target/debug/deps` menyebut `.atago-clean`, termasuk milik kedua uji itu; sesudah `cargo clean` jumlahnya 0 dan gerbang lulus 13/13. Tidak ada uji, gerbang, atau skrip yang diubah.
+- Uji klon bersih berikutnya perlu memakai folder `target` sendiri agar tidak mencemari cache build repo.
+
+### Batas Bukti
+- Peer lama ditirukan di dalam uji dengan mengirim sapaan `{}` secara manual; interoperabilitas dengan biner rilis lama belum diuji. Klaim bahwa build lama menerima kunci tambahan bersandar pada kode `998d682`, yang tidak membaca isi badan sapaan selain validasi CBOR kanonik di `receive()`.
+- `negotiated_dict_id` belum dipakai jalur mana pun; pemakaiannya dan *fallback*-nya berada di B-2, yang rencananya belum disetujui.
+- Pengurai daftar `dict_id` kini ada di dua tempat dengan aturan yang hampir sama (`lan_hello.rs` dan `wire_client.rs` dari β3). Bedanya, pengurai LAN menolak byte string kosong, sedangkan pengurai Jalur A menerimanya sebagai daftar kosong. Penyatuan belum dikerjakan karena berada di luar cakupan B-1.
+- Uji bertransport TLS hanya dijalankan di satu mesin x86_64; belum pada perangkat ARM.
+- Tinjauan musuh adalah tinjauan mandiri, bukan audit independen.

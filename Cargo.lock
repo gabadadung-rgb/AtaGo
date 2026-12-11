@@ -97,12 +97,14 @@ dependencies = [
  "atago-vault-platform",
  "atago-vault-sql",
  "atago-vault-store",
+ "atago-zstd-frame",
  "axum",
  "blake3",
  "bytes",
  "ed25519-dalek",
  "http",
  "openssl",
+ "rkyv",
  "tokio",
  "tokio-openssl",
  "zeroize",
@@ -219,6 +221,14 @@ dependencies = [
 [[package]]
 name = "atago-win-cng-sys"
 version = "0.1.0"
+
+[[package]]
+name = "atago-zstd-frame"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "zstd",
+]
 
 [[package]]
 name = "atomic-waker"

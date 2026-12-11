@@ -18,6 +18,8 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 zstd = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
+atago-zstd-frame = { path = "../atago-zstd-frame", version = "0.1.0" }
+rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }
 bytes = "1.12.2"
 http = "1.5.0"
 atago-server = { path = "../atago-server", version = "0.1.0" }

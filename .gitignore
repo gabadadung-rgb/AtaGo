@@ -4,6 +4,8 @@
 *.gguf
 *.safetensors
 *.bin
+# ADR-0164 §10: kamus zstd v1 adalah aset sumber dan wajib dilacak
+!crates/atago-zstd-frame/assets/*.bin
 ai-assets/models/
 ai-assets/runs/
 __pycache__/

@@ -1,6 +1,6 @@
 # ADR-0164: K2-α — Fondasi Cache Zero-Copy `rkyv` 0.8.18
 
-- **Status:** Diterima untuk K2-α langkah 1; K2-α langkah 2, K2-β, dan K2-γ belum dikerjakan.
+- **Status:** Diterima untuk K2-α langkah 1–2 dan K2-β langkah 1 (β1); K2-β langkah 2–4 dan K2-γ belum dikerjakan.
 - **Tanggal:** 2026-12-11
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §3.1, §6.1, §7.1; `ROADMAP.md` §2.1 (K2); ADR-0162; ADR-0163; `CLAUDE.md`.
 - **Basis commit:** `8fe7b5a` (K1).
@@ -94,3 +94,68 @@ HPP kini dapat tersimpan di SQLCipher yang dibuka dengan DEK yang sama dengan se
 - Pagar tipe Zero-HPP hanya berlaku di `atago-client-engine`; pemanggil langsung `GuardedDb` di crate lain tidak terhalang oleh tipe.
 - Uji berjalan di mesin pengembangan ini dengan vault uji, bukan pada perangkat keras keystore maupun arsitektur ARM.
 - Audit musuh (CLAUDE.md Tahap 4) atas langkah ini adalah tinjauan mandiri oleh pengembang, bukan bukti mesin maupun audit independen; butir-butir di atas adalah hasilnya.
+
+## 10. Hasil K2-β Langkah 1 (β1: Kodek Bingkai dan Kamus v1)
+
+### Konteks
+K2-β menambahkan kompresi Zstd Dictionary pada halaman cache dan bingkai jaringan, dengan `dict_id` eksplisit dan *fallback* ke zstd standar (SAD v0.5.0 §0.0, §6.1, §7.1). Irisan β1 hanya membangun kodek netral, kamus v1, dan buktinya; belum ada jalur produksi yang memakainya. Acuan irisan ini adalah SAD v0.5.0 (CLAUDE.md masih menunjuk v0.4.7).
+
+### Keputusan
+1. Crate baru `crates/atago-zstd-frame` dengan `#![forbid(unsafe_code)]` dan pagar `deny` CLAUDE.md §3, serta satu dependensi `zstd = { version = "0.13.6", default-features = false }`. Crate ini tidak bergantung pada `atago-core`, `atago-vault-sql`, maupun `atago-client-engine`, sehingga server dan `atago-vault-sql` (β2) dapat memakainya tanpa siklus.
+2. Format bingkai: `AGZ\x01` || `dict_id: u32_le` || `uncompressed_len: u32_le` || frame zstd berkamus (header 12 byte). Masukan yang tidak diawali `AGZ\x01` diperlakukan sebagai zstd standar. `dict_id = 0` dicadangkan dan selalu ditolak.
+3. API publik: `negotiate_dict_id(mine, peer) -> Option<u32>` (id bersama terbesar; `None` berarti zstd standar), `ZSTD_DICTS`, `supported_dict_ids()`, `DICT_ID_V1 = 1`, `compress_zstd_dict_or_plain(raw, dict_id, level)`, `decompress_zstd_dict_or_plain_bounded(input, max_uncompressed)`, dan `FRAME_ABSOLUTE_MAX_UNCOMPRESSED_BYTES = 16 MiB` (sama dengan `MAX_SNAPSHOT_BLOB_BYTES`).
+4. Urutan pemeriksaan decoder: batas efektif `min(max_uncompressed, 16 MiB)`; header (terpotong, magic, id 0); panjang di header terhadap batas sebelum ada alokasi; keberadaan kamus di registri; dekompresi dengan kapasitas sama dengan panjang header; panjang hasil harus sama persis.
+5. Kamus v1 berada di `crates/atago-zstd-frame/assets/dict_v1.bin`: 32.768 byte, ID internal zstd 32768 (rentang privat), BLAKE3 berawalan `69c7c8ca4a42bca3`; nilai lengkap 32 byte dikunci oleh uji `dict_v1_bytes_are_locked_by_blake3` (konstanta `DICT_V1_BLAKE3` di `crates/atago-zstd-frame/tests/dict_registry.rs`). Kamus dilatih dengan `scripts/train_zstd_dict_v1.sh` (`zstd --train -T1 --maxdict=32768 --dictID=32768`, CLI v1.5.7).
+6. Sampel latih sepenuhnya sintetis dan dibentuk oleh pengode produksi: halaman rkyv `CatalogSnapshot`/`OwnerSnapshot`, badan ingest `encode_ingest_request_from_stored`, dan batch `encode_envelope_batch`, dengan amplop dari `guard.record` yang ditandatangani Ed25519 dan ML-DSA-65 asli (bukan nol). Komposisi: 300 katalog, 300 Owner, 30 ingest, 30 LAN; sampel jaringan paling banyak 25 event agar tidak terpotong batas baca 128 KiB `zstd --train`. Pembangkit berada di `crates/atago-client-engine/tests/peer_verify_and_ingest.rs` (uji `#[ignore]` `dict_samples_write_training_set`) dan memakai fixture yang sudah ada.
+7. Kamus pertama (komposisi 300/100/40/60) diganti sebelum rilis karena memperbesar halaman Owner kecil (230 B dibanding 221 B zstd standar). Kamus itu tidak pernah di-commit maupun dirilis, sehingga aturan bahwa kamus yang terbit tidak boleh dihapus belum berlaku.
+8. Lokasi kamus menyimpang dari teks ROADMAP (`crates/atago-client-engine/assets/`) karena kodek dibuat netral. ROADMAP mencatat lokasi sebenarnya.
+9. `atago-server` dinaikkan dari `zstd 0.13.3` ke `0.13.6` (manifest saja; `Cargo.lock` sudah mengunci 0.13.6).
+10. `scripts/check_deny.sh`: `atago-zstd-frame` ditambahkan ke `LOCAL_UNLICENSED`, mengikuti pola 14 crate workspace lain (semua `publish = false` tanpa medan `license`). Pemeriksaan paket registry tidak berubah. Perubahan ini disetujui pengguna.
+11. `.gitignore`: aturan `*.bin` (baris 6) mengabaikan `dict_v1.bin`, sehingga `git add` pada folder crate melewatinya tanpa pesan galat dan commit tidak dapat dikompilasi pada klon bersih (`include_bytes!`). Ditambahkan pengecualian `!crates/atago-zstd-frame/assets/*.bin` tepat setelah aturan itu; berkas `.bin` lain tetap diabaikan. Perubahan ini disetujui pengguna.
+
+### Alternatif yang Ditolak
+1. Modul kodek di `atago-client-engine`: server dan `atago-vault-sql` harus bergantung pada engine klien.
+2. Pembangkit sampel di `atago-sim`: crate itu tidak bergantung pada pembentuk badan ingest dan LAN, sehingga sampel harus meniru format.
+3. Pembangkit sebagai `examples/`: perlu menyalin sekitar 200 baris fixture.
+4. Amplop berisi byte isian (pola uji `lan_frames.rs`): kamus akan mempelajari pola yang tidak ada di produksi.
+5. Hash acuan dihitung oleh kode yang diuji: penguncian menjadi melingkar.
+6. Penguncian dengan SHA-256: menambah dependensi `sha2`.
+7. Menghapus medan ID kamus di frame zstd (`dictIDFlag = 0`) untuk menghemat 4 byte: frame berkamus yang kehilangan header dapat didekode tanpa kamus tanpa terdeteksi.
+8. Mengecualikan BLOB Owner dari kamus: tidak diperlukan setelah pelatihan ulang.
+
+### Konsekuensi
+- Berubah: `Cargo.toml` (anggota), `Cargo.lock` (entri crate baru dan dependensi tambahan, tanpa paket baru), `crates/atago-zstd-frame/**` (baru), `crates/atago-client-engine/Cargo.toml` (dev-dependency `rkyv` dan `atago-zstd-frame`), `crates/atago-client-engine/tests/peer_verify_and_ingest.rs` (tambahan setelah baris 993; 993 baris lama tidak berubah), `crates/atago-server/Cargo.toml`, `scripts/train_zstd_dict_v1.sh` (baru), `scripts/check_deny.sh` (satu nama), `.gitignore` (satu pengecualian untuk `crates/atago-zstd-frame/assets/*.bin`), `ROADMAP.md`, dan ADR ini.
+- Tidak berubah: kode produksi crate yang sudah ada, kontrak byte SAD §4, Vektor Emas 001–004, `admit()`, migrasi SQL, `deny.toml`, `append_only_ledger.payload`, serta jalur zstd yang sedang dipakai klien dan server.
+
+### Bukti
+- `cargo test -p atago-zstd-frame`: 8 (header) + 14 (negosiasi dan registri) + 17 (kodek) lulus. Semua uji ditulis lebih dulu dan terbukti merah sebelum implementasi.
+- Uji `dict_samples_*` dan `dict_v1_*` di `atago-client-engine`: 7 lulus, 1 ignored.
+- Frame berkamus yang headernya dibuang ditolak libzstd 1.6.0 (`decoder_rejects_dict_frame_without_header`).
+- Kamus buatan CLI 1.5.7 dimuat dan dipakai bolak-balik oleh libzstd 1.6.0 (`zstd-sys 2.2.0+zstd.1.6.0`).
+- Pengukuran pada data uji terpisah (barang mulai indeks 10.000.000, event mulai 1.000.000; level 3; total frame termasuk header 12 B):
+
+| Sampel | Kamus v1 | Zstd standar | Hemat |
+|---|---|---|---|
+| Katalog 5 barang | 243 B | 306 B | 20,6% |
+| Owner 5 barang | 191 B | 221 B | 13,6% |
+| Katalog 40 barang | 1.594 B | 1.649 B | 3,3% |
+| Owner 40 barang | 1.218 B | 1.247 B | 2,3% |
+| Ingest 1 event | 3.816 B | 4.058 B | 6,0% |
+| Ingest 5 event | 18.497 B | 18.815 B | 1,7% |
+| LAN 1 event | 3.798 B | 4.077 B | 6,8% |
+
+- `scripts/check_deny.sh`: OK. `scripts/test_check_deny.sh`: 68 lolos, 0 gagal.
+- 2026-12-11: `./scripts/gates.sh` penuh: lulus 13/13 gerbang (kode keluar 0) pada pohon kerja K2-β langkah 1.
+
+### Batas Bukti
+- Kodek belum dipakai jalur produksi mana pun. Integrasi halaman cache (β2), `supported_dict_ids` di `/v1/sync/status` dan Jalur A (β3), serta handshake LAN (β4) belum dikerjakan.
+- Penghematan diukur pada data sintetis. Nama barang berasal dari kosakata yang sama dengan data latih, sehingga angka katalog cenderung optimis. Pengukuran dilakukan di satu mesin x86_64 dan hanya pada level 3. Manfaat kamus menurun tajam pada data besar (40 barang: 2–3%).
+- Jalur zstd standar mengalokasikan buffer sebesar batas efektif sebelum dekompresi (`Decompressor::decompress` zstd 0.13.6; `upper_bound` selalu `None` tanpa fitur `experimental`). Perilaku ini sama dengan jalur sekarang; perbaikan lewat pembacaan *content size* ditunda ke irisan tersendiri.
+- Kodek tidak membatasi ukuran masukan terkompresi; batas `MAX_ZSTD_COMPRESSED_BYTES` tetap tanggung jawab pemanggil.
+- Setiap panggilan membuat konteks zstd baru dan memuat ulang kamus 32 KiB. Biaya ini belum diukur; kamus siap pakai (`with_prepared_dictionary`) dipertimbangkan bila β2/β3 menunjukkan biayanya berarti.
+- Daftar `peer` di `negotiate_dict_id` dapat berasal dari jaringan; panjangnya wajib dibatasi saat parsing di β3/β4.
+- Kesamaan byte kamus antar-pelatihan belum dibuktikan karena pelatihan ulang dengan komposisi yang sama tidak dijalankan. Acuannya adalah berkas yang di-commit beserta hash BLAKE3-nya.
+- Hash acuan dihitung dengan program kecil berbasis crate `blake3 1.8.7` secara luring (diuji dengan vektor resmi masukan kosong), bukan `b3sum`, karena mesin sempat luring. Keduanya memakai implementasi yang sama; independensinya terletak pada jalur data (berkas dibaca dari disk, sedangkan uji membaca lewat `include_bytes!`).
+- Kamus tersusun dari potongan sampel sintetis, termasuk potongan tanda tangan dan id uji. Kamus tidak memuat kunci privat karena benih kunci tidak ada di dalam amplop.
+- Pembangkit sampel berada di berkas uji peer-verify yang topiknya berbeda; bagian itu ditandai komentar.
+- Audit musuh (CLAUDE.md Tahap 4) atas langkah ini adalah tinjauan mandiri pengembang, bukan bukti mesin maupun audit independen; butir-butir di atas adalah hasilnya.

@@ -991,3 +991,545 @@ fn standard_roster_30d_soft_warnings_high_value_14d_and_local_sales_never_blocke
     ));
     Ok(())
 }
+
+// ===== K2-β zstd dictionary training samples (ADR-0164) =====
+// Synthetic, deterministic samples produced by production encoders only. No real
+// tenant data: the trained dictionary ships inside every client binary.
+
+use atago_client_engine::lan_frames::{
+    decode_envelope_batch, encode_envelope_batch, LanEnvelopeBatch,
+};
+use atago_client_engine::wire_client::encode_ingest_request_from_stored;
+use atago_vault_sql::recovery::StoredOutboxEnvelope;
+use atago_vault_sql::snapshot::{
+    ArchivedCatalogSnapshot, ArchivedOwnerSnapshot, CatalogItem, CatalogSnapshot, OwnerCostRecord,
+    OwnerSnapshot,
+};
+
+const DICT_SAMPLE_DEVICE: [u8; 16] = [0x61u8; 16];
+const DICT_SAMPLE_DEV_SEED: [u8; 32] = [0x62u8; 32];
+const DICT_SAMPLE_ACTOR_SEED: [u8; 32] = [0x63u8; 32];
+const DICT_SAMPLE_ENTROPY_SEED: u8 = 0x64;
+const DICT_SAMPLES_DIR_ENV: &str = "ATAGO_DICT_SAMPLES_DIR";
+/// Jalur A batch limit (SAD v0.5.0 §7.1).
+const DICT_MAX_INGEST_EVENTS: usize = 250;
+/// LAN envelope batch limit (existing LAN frame contract).
+const DICT_MAX_LAN_EVENTS: usize = 64;
+
+const DICT_RECORD_NOW: MonotonicMicros = MonotonicMicros(2_000_000);
+const DICT_CERT_BACKDATE_US: i64 = 10_000_000;
+const DICT_CERT_VALID_DAYS: i64 = 60;
+const DICT_SAMPLE_EVENT_SPACING_US: i64 = 30_000_000;
+const DICT_PRICE_BASE_MINOR: u64 = 1_000;
+const DICT_PRICE_STEP_MINOR: u64 = 500;
+const DICT_PRICE_STEPS: u64 = 200;
+const DICT_MARGIN_DIVISOR: i64 = 5;
+const DICT_MAX_STOCK_UNITS: u64 = 500;
+const DICT_MAX_QTY_UNITS: u64 = 5;
+const DICT_MAX_SALE_LINES: u64 = 8;
+const DICT_SALE_ITEM_POOL: u64 = 500;
+const DICT_OVERSELL_EVERY: u64 = 17;
+const DICT_INACTIVE_EVERY: u64 = 23;
+const DICT_PAGE_ITEM_STRIDE: usize = 1_000;
+const DICT_TAG_ITEM: u64 = 1;
+const DICT_TAG_EVENT: u64 = 2;
+const DICT_TAG_DEBIT: u64 = 3;
+const DICT_TAG_CREDIT: u64 = 4;
+const DICT_TAG_STOCK: u64 = 5;
+const DICT_TAG_ROTATE: u32 = 17;
+
+const DICT_TRAIN_EVENT_POOL: usize = 2_000;
+const DICT_TRAIN_CATALOG_PAGES: usize = 300;
+const DICT_TRAIN_OWNER_PAGES: usize = 300;
+const DICT_TRAIN_MAX_PAGE_ITEMS: usize = 400;
+const DICT_TRAIN_INGEST_BODIES: usize = 30;
+const DICT_TRAIN_LAN_BATCHES: usize = 30;
+/// Max events per training network sample: 25 x ~4.55 KB stays under the
+/// 131_072-byte per-sample load limit of `zstd --train`, so samples are not cut.
+const DICT_TRAIN_MAX_NET_EVENTS: usize = 25;
+
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_MUL_A: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_MUL_B: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_A: u32 = 30;
+const SPLITMIX_SHIFT_B: u32 = 27;
+const SPLITMIX_SHIFT_C: u32 = 31;
+
+const DICT_SKU_PREFIXES: [&str; 6] = ["BRS", "MNY", "GLA", "TLR", "MIE", "SBN"];
+const DICT_NAME_WORDS: [&str; 12] = [
+    "Beras",
+    "Minyak Goreng",
+    "Gula Pasir",
+    "Telur Ayam",
+    "Mie Instan",
+    "Sabun Mandi",
+    "Kopi Bubuk",
+    "Teh Celup",
+    "Susu Kental",
+    "Kecap Manis",
+    "Tepung Terigu",
+    "Air Mineral",
+];
+const DICT_NAME_SIZES: [&str; 5] = ["250 g", "500 g", "1 kg", "1 L", "5 kg"];
+
+type DictResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn dict_dbg_err<E: std::fmt::Debug>(err: E) -> Box<dyn std::error::Error> {
+    format!("{err:?}").into()
+}
+
+fn dict_mix(seed: u64) -> u64 {
+    let mut x = seed.wrapping_add(SPLITMIX_GAMMA);
+    x = (x ^ (x >> SPLITMIX_SHIFT_A)).wrapping_mul(SPLITMIX_MUL_A);
+    x = (x ^ (x >> SPLITMIX_SHIFT_B)).wrapping_mul(SPLITMIX_MUL_B);
+    x ^ (x >> SPLITMIX_SHIFT_C)
+}
+
+fn dict_id16(tag: u64, n: u64) -> [u8; 16] {
+    let hi = dict_mix(n ^ tag.rotate_left(DICT_TAG_ROTATE));
+    let lo = dict_mix(hi ^ tag);
+    ((u128::from(hi) << u64::BITS) | u128::from(lo)).to_be_bytes()
+}
+
+fn dict_pick<'a>(list: &[&'a str], i: usize) -> &'a str {
+    i.checked_rem(list.len())
+        .and_then(|k| list.get(k))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn dict_price_minor(n: u64) -> u64 {
+    DICT_PRICE_BASE_MINOR + (dict_mix(n) % DICT_PRICE_STEPS) * DICT_PRICE_STEP_MINOR
+}
+
+/// Bounded by the price constants (max 100_500), so the conversion cannot fail.
+fn dict_price_minor_i64(n: u64) -> i64 {
+    i64::try_from(dict_price_minor(n)).unwrap_or(0)
+}
+
+fn dict_catalog_item(i: usize) -> CatalogItem {
+    let n = u64::try_from(i).unwrap_or(u64::MAX);
+    let prefix = dict_pick(&DICT_SKU_PREFIXES, i);
+    let word = dict_pick(&DICT_NAME_WORDS, i);
+    let size = dict_pick(&DICT_NAME_SIZES, i / DICT_NAME_WORDS.len());
+    let units = dict_mix(n ^ DICT_TAG_STOCK) % DICT_MAX_STOCK_UNITS;
+    CatalogItem {
+        item_id: dict_id16(DICT_TAG_ITEM, n),
+        sku: Some(format!("{prefix}-{i:05}")),
+        item_name: Some(format!("{word} {size}")),
+        selling_price_minor: Some(dict_price_minor_i64(n)),
+        stock_qty_scaled: i64::try_from(units * QTY_SCALE).unwrap_or(0),
+        oversell_flag: n % DICT_OVERSELL_EVERY == 0,
+        is_active: n % DICT_INACTIVE_EVERY != 0,
+    }
+}
+
+fn dict_owner_record(i: usize) -> OwnerCostRecord {
+    let n = u64::try_from(i).unwrap_or(u64::MAX);
+    let sell = dict_price_minor_i64(n);
+    let cost = sell - sell / DICT_MARGIN_DIVISOR;
+    let offset = i64::try_from(i).unwrap_or(0);
+    OwnerCostRecord {
+        item_id: dict_id16(DICT_TAG_ITEM, n),
+        cost_price_minor: Some(cost),
+        selling_price_minor: Some(sell),
+        margin_minor: Some(sell - cost),
+        payout_minor: 0,
+        cost_hlc_us: BASE_NOW_US
+            .saturating_add(offset.saturating_mul(DICT_SAMPLE_EVENT_SPACING_US)),
+    }
+}
+
+fn dict_sample_catalog_pages(sizes: &[usize]) -> DictResult<Vec<Vec<u8>>> {
+    let mut pages = Vec::with_capacity(sizes.len());
+    for (page, &size) in sizes.iter().enumerate() {
+        let start = page.saturating_mul(DICT_PAGE_ITEM_STRIDE);
+        let snap = CatalogSnapshot {
+            items: (start..start.saturating_add(size))
+                .map(dict_catalog_item)
+                .collect(),
+        };
+        pages.push(rkyv::to_bytes::<rkyv::rancor::Error>(&snap)?.to_vec());
+    }
+    Ok(pages)
+}
+
+fn dict_sample_owner_pages(sizes: &[usize]) -> DictResult<Vec<Vec<u8>>> {
+    let mut pages = Vec::with_capacity(sizes.len());
+    for (page, &size) in sizes.iter().enumerate() {
+        let start = page.saturating_mul(DICT_PAGE_ITEM_STRIDE);
+        let snap = OwnerSnapshot {
+            items: (start..start.saturating_add(size))
+                .map(dict_owner_record)
+                .collect(),
+        };
+        pages.push(rkyv::to_bytes::<rkyv::rancor::Error>(&snap)?.to_vec());
+    }
+    Ok(pages)
+}
+
+fn dict_sale_body(n: u64) -> Result<Vec<u8>, DomainError> {
+    let lines = 1 + dict_mix(n) % DICT_MAX_SALE_LINES;
+    let base = dict_mix(n ^ DICT_TAG_ITEM) % DICT_SALE_ITEM_POOL;
+    let mut items = Vec::new();
+    for k in 0..lines {
+        let item_n = (base + k) % DICT_SALE_ITEM_POOL;
+        let qty_scaled = (1 + dict_mix(item_n ^ n) % DICT_MAX_QTY_UNITS) * QTY_SCALE;
+        items.push(SaleItemLine::from_qty_and_price(
+            ItemId::from_bytes(dict_id16(DICT_TAG_ITEM, item_n)),
+            qty_scaled,
+            dict_price_minor(item_n),
+        )?);
+    }
+    encode_sale_body(&SaleSpec {
+        actor_id: ActorId::from_bytes(ACTOR_B),
+        items,
+        journal_ids: SaleJournalIds {
+            debit_cash_entry_id: dict_id16(DICT_TAG_DEBIT, n),
+            credit_sales_entry_id: dict_id16(DICT_TAG_CREDIT, n),
+        },
+    })
+}
+
+fn dict_sample_open_fixture() -> Result<DeviceFixture, DomainError> {
+    open_device_fixture(
+        DICT_SAMPLE_DEVICE,
+        DICT_SAMPLE_DEV_SEED,
+        ACTOR_B,
+        DICT_SAMPLE_ACTOR_SEED,
+        DICT_SAMPLE_ENTROPY_SEED,
+    )
+}
+
+fn dict_sample_record_sales(fx: &mut DeviceFixture, count: usize) -> Result<(), DomainError> {
+    dict_sample_record_sales_from(fx, 0, count)
+}
+
+/// Records `count` synthetic sales with event indices `first..first + count`.
+/// Event ids use the absolute index; timestamps use the relative index so they
+/// stay inside the certificate validity window.
+fn dict_sample_record_sales_from(
+    fx: &mut DeviceFixture,
+    first: usize,
+    count: usize,
+) -> Result<(), DomainError> {
+    for i in first..first.saturating_add(count) {
+        let n = u64::try_from(i).map_err(|_| DomainError::InvalidTimestamp)?;
+        let offset =
+            i64::try_from(i.saturating_sub(first)).map_err(|_| DomainError::InvalidTimestamp)?;
+        let body = dict_sale_body(n)?;
+        let win = CertValidityWindow::new(
+            BASE_NOW_US - DICT_CERT_BACKDATE_US,
+            BASE_NOW_US + DICT_CERT_VALID_DAYS * MICROS_PER_DAY,
+        )?;
+        let _ = fx.guard.record(
+            &mut fx.vault,
+            &fx.dev_signer,
+            &mut fx.entropy,
+            DICT_RECORD_NOW,
+            &SignedRecordInput {
+                event_id: EventId::from_bytes(dict_id16(DICT_TAG_EVENT, n)),
+                schema: POS_M1_SCHEMA_VERSION,
+                event_type: EVENT_TYPE_SALE,
+                body_cbor: &body,
+                occurred_at_micros: BASE_NOW_US
+                    .saturating_add(offset.saturating_mul(DICT_SAMPLE_EVENT_SPACING_US)),
+                cert_validity: win,
+                step_up: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Rolling windows over `envs`; wraps to the start when a window would overflow.
+fn dict_sample_batches<F>(
+    envs: &[StoredOutboxEnvelope],
+    sizes: &[usize],
+    max_events: usize,
+    mut encode_window: F,
+) -> DictResult<Vec<Vec<u8>>>
+where
+    F: FnMut(&[StoredOutboxEnvelope]) -> DictResult<Vec<u8>>,
+{
+    let mut out = Vec::with_capacity(sizes.len());
+    let mut start = 0usize;
+    for &size in sizes {
+        if size == 0 || size > max_events || size > envs.len() {
+            return Err("ukuran batch sampel tidak sah".into());
+        }
+        let begin = if start.saturating_add(size) <= envs.len() {
+            start
+        } else {
+            0
+        };
+        let end = begin.saturating_add(size);
+        let window = envs.get(begin..end).ok_or("jendela sampel di luar batas")?;
+        out.push(encode_window(window)?);
+        start = end;
+    }
+    Ok(out)
+}
+
+fn dict_sample_ingest_bodies(
+    envs: &[StoredOutboxEnvelope],
+    sizes: &[usize],
+) -> DictResult<Vec<Vec<u8>>> {
+    dict_sample_batches(envs, sizes, DICT_MAX_INGEST_EVENTS, |window| {
+        encode_ingest_request_from_stored(window).map_err(dict_dbg_err)
+    })
+}
+
+fn dict_sample_lan_batches(
+    envs: &[StoredOutboxEnvelope],
+    sizes: &[usize],
+) -> DictResult<Vec<Vec<u8>>> {
+    dict_sample_batches(envs, sizes, DICT_MAX_LAN_EVENTS, |window| {
+        let batch = LanEnvelopeBatch {
+            envelopes: window.iter().map(|env| env.envelope_cbor.clone()).collect(),
+            is_final: false,
+        };
+        encode_envelope_batch(&batch).map_err(dict_dbg_err)
+    })
+}
+
+fn dict_sample_sizes(count: usize, max: usize) -> Vec<usize> {
+    let bound = u64::try_from(max).unwrap_or(1).max(1);
+    (0..count)
+        .map(|i| {
+            let n = u64::try_from(i).unwrap_or(0);
+            1 + usize::try_from(dict_mix(n) % bound).unwrap_or(0)
+        })
+        .collect()
+}
+
+fn dict_sample_write_all(
+    dir: &std::path::Path,
+    prefix: &str,
+    samples: &[Vec<u8>],
+) -> DictResult<()> {
+    for (i, sample) in samples.iter().enumerate() {
+        std::fs::write(dir.join(format!("{prefix}_{i:04}.bin")), sample)?;
+    }
+    Ok(())
+}
+
+fn dict_aligned(page: &[u8]) -> rkyv::util::AlignedVec {
+    let mut buf = rkyv::util::AlignedVec::new();
+    buf.extend_from_slice(page);
+    buf
+}
+
+fn dict_mldsa_sig_is_nonzero(envelope_cbor: &[u8]) -> Result<bool, DomainError> {
+    let CborValue::Map(entries) = decode_deterministic(envelope_cbor)? else {
+        return Err(DomainError::MalformedCbor);
+    };
+    let sig = entries.iter().find_map(|(k, v)| match v {
+        CborValue::Bytes(b) if *k == KEY_SIG_MLDSA65 => Some(*b),
+        _ => None,
+    });
+    Ok(sig.is_some_and(|s| s.len() == MLDSA65_SIG_LEN && s.iter().any(|b| *b != 0)))
+}
+
+#[test]
+fn dict_samples_catalog_pages_pass_rkyv_validation() -> DictResult<()> {
+    let sizes = [1usize, 7, 40];
+    let pages = dict_sample_catalog_pages(&sizes)?;
+    assert_eq!(pages.len(), sizes.len());
+    for (page, size) in pages.iter().zip(sizes) {
+        let buf = dict_aligned(page);
+        let view = rkyv::access::<ArchivedCatalogSnapshot, rkyv::rancor::Error>(&buf)?;
+        assert_eq!(view.items.len(), size);
+    }
+    Ok(())
+}
+
+#[test]
+fn dict_samples_owner_pages_pass_rkyv_validation() -> DictResult<()> {
+    let sizes = [1usize, 9];
+    let pages = dict_sample_owner_pages(&sizes)?;
+    assert_eq!(pages.len(), sizes.len());
+    for (page, size) in pages.iter().zip(sizes) {
+        let buf = dict_aligned(page);
+        let view = rkyv::access::<ArchivedOwnerSnapshot, rkyv::rancor::Error>(&buf)?;
+        assert_eq!(view.items.len(), size);
+    }
+    Ok(())
+}
+
+#[test]
+fn dict_samples_pages_are_deterministic() -> DictResult<()> {
+    let sizes = [3usize, 11];
+    let catalog = dict_sample_catalog_pages(&sizes)?;
+    assert!(!catalog.is_empty());
+    assert_eq!(catalog, dict_sample_catalog_pages(&sizes)?);
+    let owner = dict_sample_owner_pages(&sizes)?;
+    assert!(!owner.is_empty());
+    assert_eq!(owner, dict_sample_owner_pages(&sizes)?);
+    Ok(())
+}
+
+#[test]
+fn dict_samples_ingest_bodies_carry_real_mldsa_signatures() -> DictResult<()> {
+    let mut fx = dict_sample_open_fixture().map_err(dict_dbg_err)?;
+    dict_sample_record_sales(&mut fx, 12).map_err(dict_dbg_err)?;
+    let envs = fx
+        .guard
+        .list_pending_envelopes(DICT_MAX_INGEST_EVENTS)
+        .map_err(dict_dbg_err)?;
+    assert_eq!(envs.len(), 12);
+    for env in &envs {
+        assert!(dict_mldsa_sig_is_nonzero(&env.envelope_cbor).map_err(dict_dbg_err)?);
+    }
+    let sizes = [1usize, 5, 12];
+    let bodies = dict_sample_ingest_bodies(&envs, &sizes)?;
+    assert_eq!(bodies.len(), sizes.len());
+    for body in &bodies {
+        let _root = decode_deterministic(body).map_err(dict_dbg_err)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dict_samples_lan_batches_round_trip_within_limit() -> DictResult<()> {
+    let mut fx = dict_sample_open_fixture().map_err(dict_dbg_err)?;
+    dict_sample_record_sales(&mut fx, DICT_MAX_LAN_EVENTS).map_err(dict_dbg_err)?;
+    let envs = fx
+        .guard
+        .list_pending_envelopes(DICT_MAX_LAN_EVENTS)
+        .map_err(dict_dbg_err)?;
+    let sizes = [1usize, DICT_MAX_LAN_EVENTS];
+    let batches = dict_sample_lan_batches(&envs, &sizes)?;
+    assert_eq!(batches.len(), sizes.len());
+    for (bytes, size) in batches.iter().zip(sizes) {
+        let decoded = decode_envelope_batch(bytes).map_err(dict_dbg_err)?;
+        assert_eq!(decoded.envelopes.len(), size);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "writes zstd dictionary training samples; run via scripts/train_zstd_dict_v1.sh"]
+fn dict_samples_write_training_set() -> DictResult<()> {
+    let raw_dir =
+        std::env::var_os(DICT_SAMPLES_DIR_ENV).ok_or("ATAGO_DICT_SAMPLES_DIR belum diatur")?;
+    let dir = PathBuf::from(raw_dir);
+    std::fs::create_dir_all(&dir)?;
+    let page_sizes = dict_sample_sizes(DICT_TRAIN_CATALOG_PAGES, DICT_TRAIN_MAX_PAGE_ITEMS);
+    dict_sample_write_all(&dir, "catalog", &dict_sample_catalog_pages(&page_sizes)?)?;
+    let owner_sizes = dict_sample_sizes(DICT_TRAIN_OWNER_PAGES, DICT_TRAIN_MAX_PAGE_ITEMS);
+    dict_sample_write_all(&dir, "owner", &dict_sample_owner_pages(&owner_sizes)?)?;
+    let mut fx = dict_sample_open_fixture().map_err(dict_dbg_err)?;
+    dict_sample_record_sales(&mut fx, DICT_TRAIN_EVENT_POOL).map_err(dict_dbg_err)?;
+    let envs = fx
+        .guard
+        .list_pending_envelopes(DICT_TRAIN_EVENT_POOL)
+        .map_err(dict_dbg_err)?;
+    if envs.len() != DICT_TRAIN_EVENT_POOL {
+        return Err("jumlah amplop sampel tidak sesuai".into());
+    }
+    let ingest_sizes = dict_sample_sizes(DICT_TRAIN_INGEST_BODIES, DICT_TRAIN_MAX_NET_EVENTS);
+    dict_sample_write_all(
+        &dir,
+        "ingest",
+        &dict_sample_ingest_bodies(&envs, &ingest_sizes)?,
+    )?;
+    let lan_sizes = dict_sample_sizes(DICT_TRAIN_LAN_BATCHES, DICT_TRAIN_MAX_NET_EVENTS);
+    dict_sample_write_all(&dir, "lan", &dict_sample_lan_batches(&envs, &lan_sizes)?)
+}
+
+// ----- K2-β dictionary effectiveness on held-out samples (ADR-0164) -----
+// Held-out data uses item and event indices far outside the training ranges.
+// Item names come from the same synthetic word list as training, so catalog
+// numbers are optimistic versus real stores; structure gains are what generalise.
+
+use atago_zstd_frame::{compress_zstd_dict_or_plain, DICT_ID_V1};
+
+/// Mirrors DEFAULT_ZSTD_LEVEL used on the transport path.
+const DICT_MEASURE_LEVEL: i32 = 3;
+const DICT_HELDOUT_ITEM_BASE: usize = 10_000_000;
+const DICT_HELDOUT_EVENT_BASE: usize = 1_000_000;
+const DICT_HELDOUT_EVENTS: usize = 5;
+const DICT_HELDOUT_PAGE_SIZES: [usize; 2] = [5, 40];
+const DICT_HELDOUT_INGEST_SIZES: [usize; 2] = [1, 5];
+const DICT_HELDOUT_LAN_SIZES: [usize; 1] = [1];
+
+fn dict_heldout_catalog_page(size: usize) -> DictResult<Vec<u8>> {
+    let end = DICT_HELDOUT_ITEM_BASE.saturating_add(size);
+    let snap = CatalogSnapshot {
+        items: (DICT_HELDOUT_ITEM_BASE..end)
+            .map(dict_catalog_item)
+            .collect(),
+    };
+    Ok(rkyv::to_bytes::<rkyv::rancor::Error>(&snap)?.to_vec())
+}
+
+fn dict_heldout_owner_page(size: usize) -> DictResult<Vec<u8>> {
+    let end = DICT_HELDOUT_ITEM_BASE.saturating_add(size);
+    let snap = OwnerSnapshot {
+        items: (DICT_HELDOUT_ITEM_BASE..end)
+            .map(dict_owner_record)
+            .collect(),
+    };
+    Ok(rkyv::to_bytes::<rkyv::rancor::Error>(&snap)?.to_vec())
+}
+
+/// Returns (dictionary frame length incl. 12-byte header, plain zstd frame length).
+fn dict_frame_lens(raw: &[u8]) -> DictResult<(usize, usize)> {
+    let dict = compress_zstd_dict_or_plain(raw, Some(DICT_ID_V1), DICT_MEASURE_LEVEL)?;
+    let plain = compress_zstd_dict_or_plain(raw, None, DICT_MEASURE_LEVEL)?;
+    Ok((dict.len(), plain.len()))
+}
+
+#[test]
+fn dict_v1_shrinks_heldout_cache_pages() -> DictResult<()> {
+    for size in DICT_HELDOUT_PAGE_SIZES {
+        let pages = [
+            ("catalog", dict_heldout_catalog_page(size)?),
+            ("owner", dict_heldout_owner_page(size)?),
+        ];
+        for (kind, page) in &pages {
+            let (dict, plain) = dict_frame_lens(page)?;
+            eprintln!(
+                "ukur {kind} {size} barang: mentah {} B, kamus {dict} B, zstd biasa {plain} B",
+                page.len()
+            );
+            assert!(
+                dict < plain,
+                "{kind} {size}: kamus {dict} B >= zstd biasa {plain} B"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dict_v1_heldout_network_frames_report_sizes() -> DictResult<()> {
+    let mut fx = dict_sample_open_fixture().map_err(dict_dbg_err)?;
+    dict_sample_record_sales_from(&mut fx, DICT_HELDOUT_EVENT_BASE, DICT_HELDOUT_EVENTS)
+        .map_err(dict_dbg_err)?;
+    let envs = fx
+        .guard
+        .list_pending_envelopes(DICT_HELDOUT_EVENTS)
+        .map_err(dict_dbg_err)?;
+    assert_eq!(envs.len(), DICT_HELDOUT_EVENTS);
+    let ingest = dict_sample_ingest_bodies(&envs, &DICT_HELDOUT_INGEST_SIZES)?;
+    let lan = dict_sample_lan_batches(&envs, &DICT_HELDOUT_LAN_SIZES)?;
+    let labelled = ingest
+        .iter()
+        .zip(DICT_HELDOUT_INGEST_SIZES)
+        .map(|(body, n)| ("ingest", n, body))
+        .chain(
+            lan.iter()
+                .zip(DICT_HELDOUT_LAN_SIZES)
+                .map(|(body, n)| ("lan", n, body)),
+        );
+    for (kind, events, body) in labelled {
+        let (dict, plain) = dict_frame_lens(body)?;
+        eprintln!(
+            "ukur {kind} {events} event: mentah {} B, kamus {dict} B, zstd biasa {plain} B",
+            body.len()
+        );
+    }
+    Ok(())
+}

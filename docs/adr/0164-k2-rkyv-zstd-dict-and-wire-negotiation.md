@@ -1,6 +1,6 @@
 # ADR-0164: K2-α — Fondasi Cache Zero-Copy `rkyv` 0.8.18
 
-- **Status:** Diterima untuk K2-α langkah 1–2 dan K2-β langkah 1–3; K2-β langkah 4 dan K2-γ belum dikerjakan.
+- **Status:** Diterima untuk K2-α langkah 1–2, K2-β langkah 1–3, dan K2-β langkah 4 irisan B-1; irisan B-2 dan K2-γ belum dikerjakan.
 - **Tanggal:** 2026-12-11
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §3.1, §6.1, §7.1; `ROADMAP.md` §2.1 (K2); ADR-0162; ADR-0163; `CLAUDE.md`.
 - **Basis commit:** `8fe7b5a` (K1).

@@ -1,6 +1,6 @@
 # ADR-0164: K2-α — Fondasi Cache Zero-Copy `rkyv` 0.8.18
 
-- **Status:** Diterima untuk K2-α langkah 1–2 dan K2-β langkah 1 (β1); K2-β langkah 2–4 dan K2-γ belum dikerjakan.
+- **Status:** Diterima untuk K2-α langkah 1–2 dan K2-β langkah 1–3; K2-β langkah 4 dan K2-γ belum dikerjakan.
 - **Tanggal:** 2026-12-11
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §3.1, §6.1, §7.1; `ROADMAP.md` §2.1 (K2); ADR-0162; ADR-0163; `CLAUDE.md`.
 - **Basis commit:** `8fe7b5a` (K1).
@@ -166,3 +166,36 @@ K2-β menambahkan kompresi Zstd Dictionary pada halaman cache dan bingkai jaring
 - **Keputusan:** `atago-vault-sql` memakai `atago-zstd-frame` (`DICT_ID_V1`, level 3, batas 16 MiB) pada `catalog_snapshot_blob` dan `owner_snapshot_blob` dengan `SNAPSHOT_FORMAT_VERSION = 2`. Baris lama `format_version = 1` tetap dibaca tanpa menebak dari byte awal. Buffer sementara Owner di-`zeroize`. Pemuatan otomatis dan penghapusan blob Owner tetap dipisah dari β2.
 - **Uji & temuan:** `k2_alpha_snapshot` awalnya gagal 1/6 karena menguji versi tidak sah dengan `format_version = 2`; atas persetujuan pengguna, mutasi uji diubah menjadi `format_version = 99` dan lulus 6/6. Dok-uji `compile_fail` Zero-HPP lulus 1/1.
 - **Bukti:** Gerbang penuh `./scripts/gates.sh` lulus `13/13` (`OK gates`); `check_secrets.sh --staged` lulus; commit kode `0acf81b`.
+
+## 12. Hasil K2-β Langkah 3 (β3: Negosiasi Kamus di Jalur A)
+
+### Keputusan
+1. Balasan `/v1/sync/status` membawa `supported_dict_ids`: byte string CBOR berisi `u32_le` yang dirapatkan. `schema` balasan tetap 1.
+2. Kamus hanya dipakai pada arah permintaan klien ke server. Sebelum ada balasan status yang memuat kamus bersama, klien mengirim zstd standar. Hasil negosiasi disimpan di memori proses, tidak di disk.
+3. Server menerima bingkai `AGZ\x01` maupun zstd standar pada rute ingest, status, dan roster.
+4. Bila permintaan berkamus ditolak dengan HTTP 400 `INVALID_COMPRESSION` (misalnya server diturunkan versinya), klien menghapus hasil negosiasi dan mengulang sekali dengan zstd standar.
+5. Batas daftar `dict_id` adalah 64, didefinisikan satu kali sebagai `MAX_DICT_ID_LIST_LEN` di `atago-zstd-frame`.
+6. Daftar yang tidak sah (`dict_id = 0`, panjang bukan kelipatan 4, lebih dari 64, atau tipe CBOR salah) menolak seluruh balasan status (*fail-closed*). Balasan tanpa field tersebut tetap diterima dan memakai zstd standar.
+7. `Content-Encoding` tetap `zstd` walaupun isinya bingkai `AGZ\x01`; penerima membedakannya dari magic.
+8. `append_only_ledger.payload` tetap CBOR deterministik mentah.
+
+### Alternatif yang Ditolak
+1. Nilai `Content-Encoding` baru untuk bingkai kamus: mengubah kontrak wire.
+2. Mengabaikan daftar yang rusak lalu turun ke zstd standar: menyembunyikan cacat pada balasan server.
+
+### Konsekuensi
+- Berubah: `atago-server` (`wire_cbor.rs`, `zstd_codec.rs`), `atago-client-engine` (`wire_client.rs`, `constants.rs`), `atago-zstd-frame` (`lib.rs`), manifest kedua crate pertama, `Cargo.lock`, dan dua berkas uji baru. `atago-zstd-frame` kini dependensi produksi klien dan server.
+- Inspektor bingkai di edge (E1) kelak harus mengenali magic `AGZ\x01` di balik `Content-Encoding: zstd`.
+
+### Bukti
+- Uji baru: `k2_beta3_wire_negotiation` (3) dan `k2_beta3_jalur_a_dict` (4).
+- 2026-12-11: `./scripts/gates.sh` penuh lulus 13/13; `check_secrets.sh --staged` lulus; commit kode `c0b5ee1`.
+- 2026-12-11: uji klon bersih `c0b5ee1` lulus secara luring: `cargo test --locked --offline -p atago-core --features foundation-ed25519` dan `cargo test --locked --offline --workspace --exclude atago-core`. Folder `target` klon ditautkan ke cache build repo.
+
+### Batas Bukti
+- Uji klien memakai server tiruan dan uji server memakai konektor tiruan; belum ada uji ujung ke ujung dengan `atago-server` dan PostgreSQL sungguhan untuk jalur kamus.
+- Interoperabilitas dengan biner klien atau server rilis lama belum diuji; perilaku lama ditirukan di dalam uji.
+- Penghematan byte pada lalu lintas produksi belum diukur.
+- Belum diuji pada perangkat ARM.
+- Handshake LAN (β4) belum dikerjakan.
+- Tinjauan musuh adalah tinjauan mandiri, bukan audit independen.

@@ -1,6 +1,6 @@
 # ADR-0164: K2-α — Fondasi Cache Zero-Copy `rkyv` 0.8.18
 
-- **Status:** Diterima untuk K2-α langkah 1–2, K2-β langkah 1–3, dan K2-β langkah 4 irisan B-1; irisan B-2 dan K2-γ belum dikerjakan.
+- **Status:** Diterima untuk K2-α langkah 1–2 dan seluruh K2-β langkah 1–4 (termasuk B-1 dan B-2); K2-γ belum dikerjakan.
 - **Tanggal:** 2026-12-11
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §3.1, §6.1, §7.1; `ROADMAP.md` §2.1 (K2); ADR-0162; ADR-0163; `CLAUDE.md`.
 - **Basis commit:** `8fe7b5a` (K1).
@@ -237,3 +237,36 @@ K2-β menambahkan kompresi Zstd Dictionary pada halaman cache dan bingkai jaring
 - Pengurai daftar `dict_id` kini ada di dua tempat dengan aturan yang hampir sama (`lan_hello.rs` dan `wire_client.rs` dari β3). Bedanya, pengurai LAN menolak byte string kosong, sedangkan pengurai Jalur A menerimanya sebagai daftar kosong. Penyatuan belum dikerjakan karena berada di luar cakupan B-1.
 - Uji bertransport TLS hanya dijalankan di satu mesin x86_64; belum pada perangkat ARM.
 - Tinjauan musuh adalah tinjauan mandiri, bukan audit independen.
+
+## 14. Hasil K2-β Langkah 4, Irisan B-2 (Pemakaian Kamus pada Bingkai LAN)
+
+### Konteks
+Setelah irisan B-1 menyepakati `negotiated_dict_id` di `lan_hello`, irisan B-2 memakai hasil negosiasi tersebut untuk mengompresi badan bingkai `LanEnvelopeBatch` di kawat LAN, tetap mempertahankan kompatibilitas mundur dengan peer lama (tanpa kamus) serta penolakan *fail-closed* terhadap bingkai kamus yang tidak sah.
+
+### Keputusan
+1. Modul baru `crates/atago-client-engine/src/lan_body_codec.rs` dengan `wrap_body_for_wire` dan `unwrap_body_from_wire` serta tipe galat `LanBodyError::InvalidBody` (pesan galat tidak pernah memuat byte isi bingkai).
+2. Konstanta bernama di `crates/atago-client-engine/src/constants.rs`: `LAN_COMPRESS_MIN_BODY_BYTES = 256`, `LAN_ZSTD_LEVEL = DEFAULT_ZSTD_LEVEL`, dan `LAN_MAX_DECOMPRESSED_BODY_BYTES = LAN_MAX_FRAME_BYTES`.
+3. Hanya `LanFrameKind::LanEnvelopeBatch` berukuran `>= LAN_COMPRESS_MIN_BODY_BYTES` yang dikompresi dengan kamus hasil negosiasi (`AGZ\x01`), dan bentuk terkompresi hanya dipakai bila ukurannya benar-benar lebih kecil daripada body polos; bila tidak lebih kecil, buffer sementara di-`zeroize()` dan body polos dikirim apa adanya.
+4. Dekoder bersifat *fail-closed*: bingkai berawalan `AGZ\x01` ditolak bila `negotiated_dict_id` adalah `None`, bila jenis bingkai bukan `LanEnvelopeBatch`, bila `dict_id` header berbeda dari `negotiated_dict_id` atau bernilai `0`, atau bila dekompresi melampaui `LAN_MAX_DECOMPRESSED_BODY_BYTES` (diperiksa sebelum alokasi). Body polos tetap diterima setelah negosiasi (misalnya untuk body di bawah ambang batas).
+5. `lan_transport.rs` menambahkan `encode_lan_frame_with_dict` dan `decode_lan_frame_with_dict`; fungsi lama `encode_lan_frame` dan `decode_lan_frame` mendelegasikan dengan `None`. Validasi CBOR deterministik/kanonik (`validate_frame`) dijalankan sebelum pembungkusan pada pengiriman dan sesudah pembukaan (`unwrap_body_from_wire`) pada penerimaan. `LanBodyError` dipetakan ke `LanTransportError::InvalidFrame`.
+6. `LanSession::send`, `receive`, dan `exchange_frame` (beserta `read_lan_frame_or_close` / `read_lan_frame`) meneruskan `self.negotiated_dict_id`, sehingga seluruh pengiriman `LanEnvelopeBatch` (termasuk `lan_bucket_sync`) otomatis memakai kamus ternegosiasi.
+
+### Alternatif yang Ditolak
+1. Mengompresi semua jenis bingkai LAN (termasuk `LanHello` dan bingkai kontrol kecil): menambah kompleksitas dan tidak efektif untuk pesan pendek.
+2. Menyimpan kodek pembungkus langsung di dalam `lan_transport.rs`: melanggar pemisahan tanggung jawab (`CLAUDE.md` §2) dan mempersulit pengujian unit terisolasi terhadap batas header/panjang.
+
+### Konsekuensi
+- Berubah (hanya `atago-client-engine`): `src/constants.rs`, `src/lib.rs`, `src/lan_body_codec.rs` (baru), `src/lan_transport.rs`, `tests/k2_beta4_lan_body_codec.rs` (baru), dan `tests/lan_transport.rs` (7 uji baru di akhir berkas).
+- Tidak berubah: kontrak byte SAD §4, Vektor Emas `001`–`004`, `atago_core::admit()`, `append_only_ledger.payload`, migrasi SQL, dan crate lain.
+
+### Bukti
+- `cargo test -p atago-client-engine --test k2_beta4_lan_body_codec`: 15 lulus, 0 gagal.
+- `cargo test -p atago-client-engine --test lan_transport`: 32 lulus (25 lama + 7 baru), 0 gagal; 5 uji sinkron terbukti merah (`E0432`) sebelum implementasi `lan_transport.rs`.
+- `cargo clippy -p atago-client-engine --all-targets -- -D warnings`: 0 peringatan.
+- 2026-12-12: `./scripts/gates.sh` penuh lulus 13/13 (`OK gates`).
+
+### Batas Bukti
+- Dua uji TLS ujung-ke-ujung tidak menginspeksi byte terenkripsi di kawat secara langsung; bukti bahwa bingkai benar-benar terkompresi (`AGZ\x01`, lebih kecil) dan penolakan CBOR non-kanonik pasca-dekompresi bertumpu pada 5 uji sinkron `encode_lan_frame_with_dict` / `decode_lan_frame_with_dict` yang dipanggil oleh `LanSession`.
+- Peer lama disimulasikan dengan sapaan `{}` dan `negotiated_dict_id == None`; interoperabilitas dengan biner rilis lama belum diuji.
+- Penghematan byte di jaringan Wi-Fi LAN multi-perangkat fisik dan arsitektur ARM belum diukur.
+- Tinjauan musuh adalah tinjauan mandiri, bukan audit keamanan independen.

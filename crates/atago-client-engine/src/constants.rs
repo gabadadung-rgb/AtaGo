@@ -31,6 +31,9 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Default zstd compression level matching `atago-server`.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
+/// Maximum number of peer zstd dictionary ids accepted when parsing `/v1/sync/status` (ADR-0164 §10).
+pub use atago_zstd_frame::MAX_DICT_ID_LIST_LEN as MAX_PEER_DICT_IDS;
+
 /// Jalur A endpoint routes (`atago-server::http_transport`).
 pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
 pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";

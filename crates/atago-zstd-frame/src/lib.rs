@@ -32,6 +32,9 @@ pub const FRAME_MAGIC: [u8; 4] = *b"AGZ\x01";
 /// Reserved dictionary id; never valid on the wire.
 pub const DICT_ID_RESERVED: u32 = 0;
 
+/// Upper bound on dictionary ids in one advertised or parsed peer list (ADR-0164 §10).
+pub const MAX_DICT_ID_LIST_LEN: usize = 64;
+
 pub(crate) const MAGIC_FIELD_LEN: usize = FRAME_MAGIC.len();
 pub(crate) const DICT_ID_FIELD_LEN: usize = core::mem::size_of::<u32>();
 pub(crate) const UNCOMPRESSED_LEN_FIELD_LEN: usize = core::mem::size_of::<u32>();

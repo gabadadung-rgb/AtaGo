@@ -2,6 +2,7 @@
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
 use atago_core::constants::UUID_LEN;
+use atago_zstd_frame::{supported_dict_ids, DICT_ID_RESERVED};
 
 use crate::api_error::{ensure_batch_bounds, ServerError};
 use crate::protocol::{
@@ -37,6 +38,10 @@ const KEY_ERROR_CODE: &str = "error_code";
 const KEY_MESSAGE: &str = "message";
 /// CBOR reply key carrying server Unix UTC microseconds (ADR-0121).
 pub const KEY_SERVER_NOW_MICROS: &str = "server_now_micros";
+/// CBOR reply key carrying packed `u32_le` zstd dictionary ids supported by the server (K2-β3).
+pub const KEY_SUPPORTED_DICT_IDS: &str = "supported_dict_ids";
+/// Upper bound on advertised dictionary ids per status reply (ADR-0164 §10).
+pub use atago_zstd_frame::MAX_DICT_ID_LIST_LEN as MAX_SUPPORTED_DICT_IDS;
 
 const STATUS_TEXT_ACKED: &str = "ACKED";
 const STATUS_TEXT_REJECTED: &str = "REJECTED";
@@ -222,8 +227,31 @@ fn status_row_entries<'a>(
     }
 }
 
-/// Encodes a `SyncStatusReply` into deterministic CBOR bytes.
+fn pack_dict_ids(dict_ids: &[u32]) -> Result<Vec<u8>, ServerError> {
+    if dict_ids.len() > MAX_SUPPORTED_DICT_IDS {
+        return Err(ServerError::InternalServerError);
+    }
+    let mut packed = Vec::with_capacity(dict_ids.len().saturating_mul(core::mem::size_of::<u32>()));
+    for &id in dict_ids {
+        if id == DICT_ID_RESERVED {
+            return Err(ServerError::InternalServerError);
+        }
+        packed.extend_from_slice(&id.to_le_bytes());
+    }
+    Ok(packed)
+}
+
+/// Encodes a `SyncStatusReply` into deterministic CBOR bytes advertising active server dictionaries.
 pub fn encode_status_response(reply: &SyncStatusReply) -> Result<Vec<u8>, ServerError> {
+    encode_status_response_with_dicts(reply, &supported_dict_ids())
+}
+
+/// Encodes a `SyncStatusReply` with an explicit `supported_dict_ids` list (packed `u32_le`).
+pub fn encode_status_response_with_dicts(
+    reply: &SyncStatusReply,
+    dict_ids: &[u32],
+) -> Result<Vec<u8>, ServerError> {
+    let packed_dicts = pack_dict_ids(dict_ids)?;
     let mut rows = Vec::with_capacity(reply.statuses.len());
     for entry in &reply.statuses {
         rows.push(status_row_entries(&entry.event_id, entry.status));
@@ -238,6 +266,7 @@ pub fn encode_status_response(reply: &SyncStatusReply) -> Result<Vec<u8>, Server
         ),
         (KEY_STATUSES, CborValue::MapList(rows)),
         (KEY_SERVER_NOW_MICROS, CborValue::Uint(server_now)),
+        (KEY_SUPPORTED_DICT_IDS, CborValue::Bytes(&packed_dicts)),
     ];
     if let Some(ts) = reply.horizon.last_accepted_occurred_at {
         let ts_u64 = u64::try_from(ts).map_err(|_| ServerError::InvalidDatabaseValue)?;

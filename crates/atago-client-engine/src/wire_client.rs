@@ -1,5 +1,7 @@
 //! Jalur A HTTPS CBOR + `zstd` client (`POST /v1/sync/ingest`, `POST /v1/sync/status`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use atago_core::cbor::{decode_deterministic, encode, CborValue};
@@ -14,6 +16,9 @@ use atago_vault_sql::peer_roster::StoreRosterSnapshot;
 use atago_vault_sql::recovery::{
     DeviceHorizon, StoredOutboxEnvelope, SyncEventStatus, SyncStatusEntry, SyncStatusReply,
 };
+use atago_zstd_frame::{
+    compress_zstd_dict_or_plain, negotiate_dict_id, supported_dict_ids, DICT_ID_RESERVED,
+};
 use openssl::ssl::SslConnector;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -22,8 +27,8 @@ use zeroize::Zeroizing;
 
 use crate::constants::{
     CONTENT_ENCODING_ZSTD, DEFAULT_ZSTD_LEVEL, HEADER_DEVICE_ID, HEADER_TENANT_ID,
-    MAX_HTTP_RESPONSE_BYTES, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES, MEDIA_TYPE_CBOR,
-    ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+    MAX_HTTP_RESPONSE_BYTES, MAX_PEER_DICT_IDS, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES,
+    MEDIA_TYPE_CBOR, ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
 };
 use crate::error::ClientEngineError;
 use crate::spki_tls::{
@@ -47,10 +52,14 @@ const KEY_STATUS: &str = "status";
 const KEY_REJECT_CODE: &str = "reject_code";
 const KEY_ERROR_CODE: &str = "error_code";
 const KEY_MESSAGE: &str = "message";
+const KEY_SUPPORTED_DICT_IDS: &str = "supported_dict_ids";
+const DICT_ID_WIRE_BYTES: usize = core::mem::size_of::<u32>();
+const SERVER_ERR_INVALID_COMPRESSION: &str = "INVALID_COMPRESSION";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 const HTTP_IO_BUF_BYTES: usize = 8 * 1024;
 const HTTP_STATUS_OK: u16 = 200;
+const HTTP_STATUS_BAD_REQUEST: u16 = 400;
 
 /// Parsed reply from `POST /v1/sync/ingest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +85,7 @@ pub struct JalurASyncClient {
     bearer_session_id: Zeroizing<String>,
     tenant_hex: String,
     device_hex: String,
+    negotiated_dict_id: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for JalurASyncClient {
@@ -84,6 +94,7 @@ impl std::fmt::Debug for JalurASyncClient {
             .field("endpoint", &self.endpoint)
             .field("spki_pins", &self.spki_pins)
             .field("bearer_session_id", &"<redacted>")
+            .field("negotiated_dict_id", &self.negotiated_dict_id())
             .finish()
     }
 }
@@ -106,7 +117,19 @@ impl JalurASyncClient {
             bearer_session_id: cfg.bearer_session_id.clone(),
             tenant_hex: encode_hex_lower(tenant_id),
             device_hex: encode_hex_lower(device_id.as_bytes()),
+            negotiated_dict_id: Arc::new(AtomicU32::new(DICT_ID_RESERVED)),
         })
+    }
+
+    /// Returns the currently negotiated zstd dictionary id, or `None` for plain zstd.
+    pub fn negotiated_dict_id(&self) -> Option<u32> {
+        let raw = self.negotiated_dict_id.load(Ordering::Acquire);
+        (raw != DICT_ID_RESERVED).then_some(raw)
+    }
+
+    fn set_negotiated_dict_id(&self, dict_id: Option<u32>) {
+        let val = dict_id.unwrap_or(DICT_ID_RESERVED);
+        self.negotiated_dict_id.store(val, Ordering::Release);
     }
 
     /// Uploads a batch (`1..=250`) of stored local envelopes compressed with zstd to `/v1/sync/ingest`.
@@ -139,7 +162,10 @@ impl JalurASyncClient {
             (KEY_EVENT_IDS, CborValue::Bytes(&packed)),
         ]))?;
         let resp_bytes = self.post_zstd_cbor(ROUTE_SYNC_STATUS, &body_cbor).await?;
-        decode_status_response(&resp_bytes)
+        let (reply, peer_dicts) = decode_status_response_with_dicts(&resp_bytes)?;
+        let negotiated = negotiate_dict_id(&supported_dict_ids(), &peer_dicts);
+        self.set_negotiated_dict_id(negotiated);
+        Ok(reply)
     }
 
     /// Fetches `/v1/sync/roster`, treating transport or HTTP rejections as soft unavailability.
@@ -165,7 +191,33 @@ impl JalurASyncClient {
         route: &str,
         raw_cbor: &[u8],
     ) -> Result<Vec<u8>, ClientEngineError> {
-        let compressed = zstd::bulk::compress(raw_cbor, DEFAULT_ZSTD_LEVEL)
+        let initial_dict = self.negotiated_dict_id();
+        let (status, body_bytes) = self
+            .send_zstd_cbor_once(route, raw_cbor, initial_dict)
+            .await?;
+        if status == HTTP_STATUS_OK {
+            return Ok(body_bytes);
+        }
+        let err = parse_error_response(status, &body_bytes);
+        if initial_dict.is_some() && is_dict_compression_rejection(&err) {
+            self.set_negotiated_dict_id(None);
+            let (retry_status, retry_body) =
+                self.send_zstd_cbor_once(route, raw_cbor, None).await?;
+            if retry_status == HTTP_STATUS_OK {
+                return Ok(retry_body);
+            }
+            return Err(parse_error_response(retry_status, &retry_body));
+        }
+        Err(err)
+    }
+
+    async fn send_zstd_cbor_once(
+        &self,
+        route: &str,
+        raw_cbor: &[u8],
+        dict_id: Option<u32>,
+    ) -> Result<(u16, Vec<u8>), ClientEngineError> {
+        let compressed = compress_zstd_dict_or_plain(raw_cbor, dict_id, DEFAULT_ZSTD_LEVEL)
             .map_err(|_| ClientEngineError::PayloadTooLarge)?;
         if compressed.len() > MAX_ZSTD_COMPRESSED_BYTES {
             return Err(ClientEngineError::PayloadTooLarge);
@@ -178,10 +230,7 @@ impl JalurASyncClient {
             .await?;
         let (status, body_bytes) = read_http_response(&mut tls_stream).await?;
         let _ = tls_stream.shutdown().await;
-        if status != HTTP_STATUS_OK {
-            return Err(parse_error_response(status, &body_bytes));
-        }
-        Ok(body_bytes)
+        Ok((status, body_bytes))
     }
 
     async fn write_http_post(
@@ -673,7 +722,63 @@ fn decode_ingest_response(raw: &[u8]) -> Result<ClientIngestOutcome, ClientEngin
     })
 }
 
-fn decode_status_response(raw: &[u8]) -> Result<SyncStatusReply, ClientEngineError> {
+fn is_dict_compression_rejection(err: &ClientEngineError) -> bool {
+    matches!(
+        err,
+        ClientEngineError::ServerRejectedHttp { status, code, .. }
+            if *status == HTTP_STATUS_BAD_REQUEST && code == SERVER_ERR_INVALID_COMPRESSION
+    )
+}
+
+fn parse_supported_dict_ids(
+    entries: &[(&str, CborValue<'_>)],
+) -> Result<Vec<u32>, ClientEngineError> {
+    let raw = match find_val(entries, KEY_SUPPORTED_DICT_IDS) {
+        None => return Ok(Vec::new()),
+        Some(CborValue::Bytes(bytes)) => *bytes,
+        Some(_) => return Err(ClientEngineError::InvalidServerResponse),
+    };
+    let max_bytes = MAX_PEER_DICT_IDS.saturating_mul(DICT_ID_WIRE_BYTES);
+    if raw.len() > max_bytes {
+        return Err(ClientEngineError::InvalidServerResponse);
+    }
+    let (chunks, remainder) = raw.as_chunks::<DICT_ID_WIRE_BYTES>();
+    if !remainder.is_empty() {
+        return Err(ClientEngineError::InvalidServerResponse);
+    }
+    let mut ids = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let id = u32::from_le_bytes(*chunk);
+        if id == DICT_ID_RESERVED {
+            return Err(ClientEngineError::InvalidServerResponse);
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn decode_status_horizon(
+    entries: &[(&str, CborValue<'_>)],
+) -> Result<DeviceHorizon, ClientEngineError> {
+    let head_raw: [u8; HASH_LEN] = req_bytes(entries, KEY_DEVICE_HEAD_HASH)?
+        .try_into()
+        .map_err(|_| ClientEngineError::InvalidServerResponse)?;
+    let last_accepted_occurred_at = match find_val(entries, KEY_LAST_ACCEPTED_OCCURRED_AT) {
+        Some(CborValue::Uint(v)) => {
+            Some(i64::try_from(*v).map_err(|_| ClientEngineError::InvalidServerResponse)?)
+        }
+        None => None,
+        Some(_) => return Err(ClientEngineError::InvalidServerResponse),
+    };
+    Ok(DeviceHorizon {
+        device_head_hash: Hash32::from_bytes(head_raw),
+        last_accepted_occurred_at,
+    })
+}
+
+fn decode_status_response_with_dicts(
+    raw: &[u8],
+) -> Result<(SyncStatusReply, Vec<u32>), ClientEngineError> {
     let root = decode_deterministic(raw).map_err(|_| ClientEngineError::InvalidServerResponse)?;
     let CborValue::Map(entries) = root else {
         return Err(ClientEngineError::InvalidServerResponse);
@@ -681,16 +786,8 @@ fn decode_status_response(raw: &[u8]) -> Result<SyncStatusReply, ClientEngineErr
     if req_u64(&entries, KEY_SCHEMA)? != WIRE_SCHEMA_V1 {
         return Err(ClientEngineError::InvalidServerResponse);
     }
-    let head_raw: [u8; HASH_LEN] = req_bytes(&entries, KEY_DEVICE_HEAD_HASH)?
-        .try_into()
-        .map_err(|_| ClientEngineError::InvalidServerResponse)?;
-    let last_accepted_occurred_at = match find_val(&entries, KEY_LAST_ACCEPTED_OCCURRED_AT) {
-        Some(CborValue::Uint(v)) => {
-            Some(i64::try_from(*v).map_err(|_| ClientEngineError::InvalidServerResponse)?)
-        }
-        None => None,
-        Some(_) => return Err(ClientEngineError::InvalidServerResponse),
-    };
+    let peer_dicts = parse_supported_dict_ids(&entries)?;
+    let horizon = decode_status_horizon(&entries)?;
     let server_now_micros = i64::try_from(req_u64(&entries, KEY_SERVER_NOW_MICROS)?)
         .map_err(|_| ClientEngineError::InvalidServerResponse)?;
 
@@ -704,14 +801,12 @@ fn decode_status_response(raw: &[u8]) -> Result<SyncStatusReply, ClientEngineErr
     for row in status_rows {
         statuses.push(decode_status_row(row)?);
     }
-    Ok(SyncStatusReply {
-        horizon: DeviceHorizon {
-            device_head_hash: Hash32::from_bytes(head_raw),
-            last_accepted_occurred_at,
-        },
+    let reply = SyncStatusReply {
+        horizon,
         statuses,
         server_now_micros,
-    })
+    };
+    Ok((reply, peer_dicts))
 }
 
 fn decode_status_row(row: &[(&str, CborValue<'_>)]) -> Result<SyncStatusEntry, ClientEngineError> {

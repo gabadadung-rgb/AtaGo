@@ -150,6 +150,7 @@ dependencies = [
  "atago-admit",
  "atago-core",
  "atago-wasm",
+ "atago-zstd-frame",
  "axum",
  "bytes",
  "ed25519-dalek",

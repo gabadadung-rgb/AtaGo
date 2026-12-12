@@ -15,6 +15,10 @@ pub const OPPORTUNISTIC_TLS13_GROUPS: &str = "X25519MLKEM768:X25519";
 /// Default vault idle timeout in seconds (300s = 5 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = IDLE_LOCK_TIMEOUT_SECS;
 
+/// Minimum monotonic interval between SQLCipher storage-maintenance steps (60 seconds,
+/// `SAD §6.1` item 4, `ADR-0165` K3-beta).
+pub const STORAGE_MAINTENANCE_MIN_INTERVAL_MICROS: u64 = 60_000_000;
+
 /// Minimum and maximum leaf SPKI pins accepted per endpoint.
 pub const MIN_SPKI_PIN_COUNT: usize = 2;
 pub const MAX_SPKI_PIN_COUNT: usize = 16;

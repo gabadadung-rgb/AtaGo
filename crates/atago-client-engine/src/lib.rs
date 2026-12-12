@@ -38,6 +38,7 @@ pub mod peer_verify;
 pub mod receipt;
 pub mod session;
 pub mod spki_tls;
+mod storage_maintenance;
 pub mod types;
 pub mod wire_client;
 pub mod worker;

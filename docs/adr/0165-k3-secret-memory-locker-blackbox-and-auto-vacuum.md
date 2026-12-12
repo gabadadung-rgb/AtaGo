@@ -1,6 +1,6 @@
 # ADR-0165: K3 — RAM Key Locking (`SecretMemoryLocker`), `SQLCipher auto_vacuum = INCREMENTAL`, & *Blackbox Ring Buffer*
 
-- **Status:** Dalam Pengerjaan Bertahap — **`K3-α` Diterima & Diverifikasi**; `K3-β` dan `K3-γ` terjadwal menyusul.
+- **Status:** Dalam Pengerjaan Bertahap — **`K3-α` dan `K3-β` Diterima & Diverifikasi**; `K3-γ` terjadwal menyusul.
 - **Tanggal:** 2026-12-12
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §2.1, §6.1, §9, §10, §12; `ROADMAP.md` §2.1 (`K3`); `ADR-0162`; `ADR-0139`; `CLAUDE.md`.
 - **Basis commit:** `d71f8dd` (`K2-γ`).
@@ -74,3 +74,46 @@ Sesuai persetujuan eksekusi bertahap, bagian di bawah ini mencatat keputusan dan
 - Pengujian `mlock` nyata berjalan pada host Linux x86_64 (`PAGESIZE = 4096`, `RLIMIT_MEMLOCK = 8192 KiB`). Jalur `VirtualLock`/`VirtualUnlock` Windows dan halaman `16 KiB` pada perangkat fisik ARM64 (Android/iOS) diverifikasi secara statis & terstruktur, belum dijalankan pada perangkat keras fisik tersebut (`ROADMAP.md §6 #1`).
 - Kunci sementara internal pustaka kriptografi/SQLCipher selama panggilan `LocalDb::open` atau `SigningKey::from_bytes` dikelola oleh pustaka hulu (`SQLCipher`, `ml-dsa` dengan fitur `zeroize`, `ed25519-dalek`); `K3-α` mengunci dan menolkan halaman pemegang DEK, benih Ed25519 aktor, dan benih ML-DSA-65 perangkat selama sesi aktif.
 - `K3-β` (`SQLCipher PRAGMA auto_vacuum = INCREMENTAL`) dan `K3-γ` (*Blackbox Ring Buffer* 1–2 MiB terenkripsi + penutupan K3) belum dikerjakan pada sub-irisan ini.
+
+---
+
+## 7. Keputusan (`K3-β`)
+
+1. **Penyiapan mode pada `LocalDb::open` (`crates/atago-vault-sql/src/vacuum.rs`):** setelah kunci terverifikasi dan sebelum tabel pertama dibuat, berkas baru (`page_count = 0`) langsung diberi `PRAGMA auto_vacuum = INCREMENTAL`. Setelah `apply_schema` (termasuk `DROP` `K2-γ`), mode dibaca ulang: `INCREMENTAL` tidak diapa-apakan; `FULL` cukup dialihkan dengan pragma; `NONE` (vault pra-K3) dibangun ulang **satu kali** dengan `VACUUM;` di luar transaksi lalu diverifikasi `== INCREMENTAL`. Pembukaan berikutnya tidak menjalankan `VACUUM` penuh lagi.
+2. **Fail-soft yang terlihat:** kegagalan `VACUUM` selain `DatabaseCorrupt` (misalnya disk penuh atau berkas sibuk) tidak menggagalkan pembukaan sesi; hasilnya dicatat sebagai `AutoVacuumOutcome::Deferred`, dicoba ulang pada pembukaan berikutnya, dan dapat dibaca melalui `GuardedDb::auto_vacuum_outcome()`. `DatabaseCorrupt` tetap *fail-closed*.
+3. **Pemeliharaan berkala berbatas:** `GuardedDb::run_storage_maintenance(&self)` menjalankan satu langkah `PRAGMA incremental_vacuum(N)` hanya bila `freelist_count` mencapai `INCREMENTAL_VACUUM_FREELIST_THRESHOLD_PAGES` (256 halaman), dibatasi `INCREMENTAL_VACUUM_PAGES_PER_STEP` (128 halaman). Metode ini tidak menerima sesi dan tidak menyentuh *idle timer*, sehingga *idle lock* 5 menit tetap berlaku; saat terkunci hasilnya `VaultLocked`.
+4. **Penyambungan di klien:** `ClientEngineCore::run_storage_maintenance_tick` (throttle `STORAGE_MAINTENANCE_MIN_INTERVAL_MICROS` = 60 detik, jam dari `TimeSource`, keputusan murni di `storage_maintenance::maintenance_due`) dipanggil pada cabang *tick* worker hanya bila `poll_lock_state` tidak mengunci sesi. Tidak pernah dijalankan di dalam jalur dispatch/`checkout` kasir.
+5. **Pengurasan baris pragma:** `incremental_vacuum` mengembalikan satu baris per halaman dan hanya membebaskan halaman saat barisnya dilangkahi; implementasi wajib menguras seluruh baris (`drain_incremental_vacuum`). Uji batas langkah gagal sebelum perbaikan ini dan lulus sesudahnya.
+6. **Invarian urutan rantai:** `local_events` dan `sync_outbox` memakai `rowid` implisit dan `recovery.rs` mengurutkan dengan `ORDER BY ... rowid`. Urutan dibuktikan tidak berubah oleh migrasi `VACUUM` lewat uji yang memakai SQL persis `recovery.rs`.
+
+## 8. Alternatif yang Ditolak (`K3-β`)
+
+1. **`VACUUM INTO` lalu *rename* atas berkas asli:** menambah risiko baru (kunci SQLCipher pada berkas keluaran, *rename* atas berkas terbuka di Windows, berkas sementara) lebih besar daripada risiko yang dihindari.
+2. **Sidik urutan `rowid` saat runtime sebelum/sesudah `VACUUM`:** `VACUUM` tidak dapat di-*rollback* setelah commit, sehingga hanya memberi rasa aman palsu; invarian dibuktikan oleh uji.
+3. **`VACUUM` penuh pada setiap pembukaan:** membebani kasir; pembangunan ulang cukup sekali karena mode persisten.
+4. **Menjalankan pemeliharaan di jalur dispatch/`checkout`:** melanggar prinsip *hot path* kasir tanpa hambatan.
+5. **Menambah varian `DomainError` baru:** akan menyentuh `atago-core`; varian yang ada (`DatabaseFailed`, `DatabaseUnavailable`, `DatabaseCorrupt`, `VaultLocked`) mencukupi.
+6. **Menampilkan `Deferred` di `AppViewState`:** mengubah kontrak UI/FFI; ditunda ke keputusan terpisah.
+
+## 9. Konsekuensi (`K3-β`)
+
+- **Berubah:** `crates/atago-vault-sql/src/{vacuum.rs,lib.rs,guarded.rs}`, `crates/atago-client-engine/src/{storage_maintenance.rs,constants.rs,engine_core.rs,lib.rs,worker.rs}`, uji baru `crates/atago-vault-sql/tests/k3_beta_auto_vacuum.rs`, uji tambahan pada `crates/atago-client-engine/tests/k3_alpha_memlock_session.rs`, `ROADMAP.md`, dan ADR ini.
+- **Tidak berubah:** `atago-core`, `atago_core::admit()`, kontrak byte Bagian 4, Vektor Emas `001`–`005`, migrasi SQL (PostgreSQL maupun skema lokal), `deny.toml`, `Cargo.toml`/`Cargo.lock`, `AppViewState`/`atago-ffi`, dan perilaku `K3-γ`.
+
+## 10. Bukti (`K3-β`)
+
+- `cargo test -p atago-vault-sql --test k3_beta_auto_vacuum`: **9/9 lulus** (berkas baru berstatus `INCREMENTAL` sebelum tabel pertama; vault `NONE` dibangun ulang sekali, freelist 0 dan ukuran menyusut; `FULL` beralih tanpa kehilangan urutan; urutan rantai dan outbox identik sebelum/sesudah; pembukaan kedua tidak menulis ulang berkas; DEK salah tidak mengubah berkas; berkas hasil tidak berawalan header *plaintext*; pemeliharaan berbatas ambang dan langkah serta menyusutkan berkas; pemeliharaan ditolak saat terkunci).
+- `cargo test -p atago-vault-sql`: seluruh uji lulus (tanpa regresi `K2`/`recovery`/`guarded_db`).
+- `cargo test -p atago-client-engine --lib storage_maintenance`: 4/4; `k3_alpha_memlock_session` 5/5 (termasuk uji bahwa *tick* tidak memperpanjang *idle lock*), `typestate_zero_hpp` 5/5, `cashier_flow_and_security` 2/2.
+- `cargo test -p atago-sim`: 2/2 lulus.
+- Seluruh **13/13 gerbang `scripts/gates.sh`** lulus pada perubahan aktif (`clippy` 0 peringatan, `uji check_deny` 68/68, `deny`: `advisories ok, bans ok, licenses ok, sources ok`).
+
+## 11. Batas Bukti (`K3-β`)
+
+- Durasi satu langkah `incremental_vacuum` (128 halaman) dan `VACUUM` pertama pada berkas lama besar belum diukur pada perangkat nyata RAM 3–4 GB; kebutuhan ruang disk sementara kira-kira sebesar berkas.
+- Jalur `Deferred` (disk penuh / `SQLITE_BUSY`) tidak diuji secara injeksi galat; hasilnya hanya dapat dibaca lewat `GuardedDb::auto_vacuum_outcome()` dan belum tampil di UI. Kegagalan satu langkah pemeliharaan di worker dicoba ulang pada interval berikutnya tanpa pemberitahuan ke UI.
+- Berkas sementara `VACUUM` diharapkan dienkripsi SQLCipher, tetapi isinya tidak dapat diaudit penuh; yang diuji hanya header berkas hasil.
+- Halaman yang dibebaskan tetap terenkripsi DEK dan tidak dinolkan secara eksplisit (sejalan dengan catatan `ADR-0164 §15`).
+- Angka 128 halaman / 256 halaman / 60 detik bukan dari SAD; ini keputusan implementasi yang dapat disetel lewat konstanta bernama.
+- Tidak diuji pada perangkat fisik ARM64 (halaman 16 KiB), Android/iOS, maupun Windows.
+- `K3-γ` (*Blackbox Ring Buffer*) belum dikerjakan.

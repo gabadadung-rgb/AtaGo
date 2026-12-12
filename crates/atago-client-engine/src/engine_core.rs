@@ -23,6 +23,9 @@ use atago_core::constants::{
 use atago_core::decision::RejectCode;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
+use atago_vault_sql::vacuum::VacuumStepReport;
+
+use crate::storage_maintenance::maintenance_due;
 use atago_core::ids::{ActorId, EventId, ItemId};
 use atago_core::pin_attempt_store::{PinAttemptStore, StoredPinState};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
@@ -248,6 +251,7 @@ where
     sync_client: Option<JalurASyncClient>,
     lan_roster_verifier: Option<Arc<DynamicRosterVerifier>>,
     lan_registry: LanSessionRegistry,
+    last_storage_maintenance_micros: Option<u64>,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -325,6 +329,7 @@ where
             sync_client,
             lan_roster_verifier: None,
             lan_registry: LanSessionRegistry::new(),
+            last_storage_maintenance_micros: None,
         })
     }
 
@@ -459,6 +464,27 @@ where
             session.touch_monotonic(now_u64);
         }
         None
+    }
+
+    /// Runs one bounded SQLCipher `incremental_vacuum` step (`SAD §6.1` item 4, `ADR-0165` K3-beta).
+    ///
+    /// Housekeeping for the worker tick, to be called right after `poll_lock_state` reported no
+    /// lock. It is inert while locked, never touches the idle timer, and is throttled by
+    /// `STORAGE_MAINTENANCE_MIN_INTERVAL_MICROS`. It never runs inside a sale commit.
+    pub fn run_storage_maintenance_tick(
+        &mut self,
+    ) -> Result<Option<VacuumStepReport>, ClientEngineError> {
+        let now_micros = self.time_source.now_monotonic_micros();
+        if self.active_session.is_none()
+            || !maintenance_due(self.last_storage_maintenance_micros, now_micros)
+        {
+            return Ok(None);
+        }
+        let Some(guard) = self.guard.as_ref() else {
+            return Ok(None);
+        };
+        self.last_storage_maintenance_micros = Some(now_micros);
+        Ok(guard.run_storage_maintenance()?)
     }
 
     /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.

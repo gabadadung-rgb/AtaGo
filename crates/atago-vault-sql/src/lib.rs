@@ -22,6 +22,7 @@ pub mod record;
 pub mod recovery;
 pub mod schema;
 pub mod snapshot;
+pub mod vacuum;
 
 use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
@@ -42,6 +43,7 @@ const SQLITE_NOTADB: i32 = 26;
 /// the database through `GuardedDb` with an active `VaultSession` and actor key.
 pub(crate) struct LocalDb {
     pub(crate) conn: Connection,
+    pub(crate) auto_vacuum: vacuum::AutoVacuumOutcome,
 }
 
 impl Drop for LocalDb {
@@ -55,8 +57,10 @@ impl LocalDb {
         let conn = Connection::open(path).map_err(map_open_error)?;
         apply_raw_key(&conn, dek)?;
         verify_readable(&conn)?;
+        let was_new = vacuum::prepare_new_file_auto_vacuum(&conn)?;
         apply_schema(&conn)?;
-        Ok(Self { conn })
+        let auto_vacuum = vacuum::settle_auto_vacuum(&conn, was_new)?;
+        Ok(Self { conn, auto_vacuum })
     }
 
     pub(crate) fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DomainError> {

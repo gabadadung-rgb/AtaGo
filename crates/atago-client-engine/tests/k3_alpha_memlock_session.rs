@@ -532,3 +532,38 @@ fn failed_owner_proof_and_pin_wipe_zeroize_and_unlock_key_page(
     assert_eq!(engine.memlock_status(), None);
     Ok(())
 }
+
+const K3B_TICK_BEFORE_EXPIRY_SECS: u64 = IDLE_LOCK_TIMEOUT_SECS - 1;
+const K3B_PAST_EXPIRY_SECS: u64 = 2;
+
+#[test]
+fn k3_beta_tick_is_inert_while_locked_and_never_extends_idle_lock(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3b_tick_idle")?;
+    let clock = ControlledClock::new(10_000, BASE_UNIX_US);
+    let mut engine = open_provisioned_engine(&dir, clock.clone(), None)?;
+    assert!(engine.run_storage_maintenance_tick()?.is_none());
+
+    engine
+        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: test_pin(),
+            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        }))
+        .map_err(|(err, _)| err)?;
+    clock.advance_secs(K3B_TICK_BEFORE_EXPIRY_SECS);
+    assert!(engine.run_storage_maintenance_tick()?.is_none());
+    clock.advance_secs(K3B_PAST_EXPIRY_SECS);
+    let locked = engine.dispatch_local(Intent::AddCartItem {
+        item_id: ItemId::from_bytes(ITEM_ID_BYTES),
+        qty_scaled: QTY_SCALE,
+    });
+    assert!(matches!(
+        locked,
+        Err((
+            ClientEngineError::SessionLocked(SessionLockReason::IdleTimeout),
+            _
+        ))
+    ));
+    assert!(engine.run_storage_maintenance_tick()?.is_none());
+    Ok(())
+}

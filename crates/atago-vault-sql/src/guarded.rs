@@ -718,6 +718,29 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         read_protection_report(db)
     }
 
+    /// Non-secret outcome of the `auto_vacuum` setup done when the database was opened.
+    pub fn auto_vacuum_outcome(&self) -> Result<crate::vacuum::AutoVacuumOutcome, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        Ok(db.auto_vacuum)
+    }
+
+    /// Runs one bounded `incremental_vacuum` step when the freelist exceeds the threshold.
+    /// Deliberately takes no session and never touches the idle timer (SAD §9 idle lock).
+    pub fn run_storage_maintenance(
+        &self,
+    ) -> Result<Option<crate::vacuum::VacuumStepReport>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let free = crate::vacuum::read_freelist_count(&db.conn)?;
+        if free < crate::vacuum::INCREMENTAL_VACUUM_FREELIST_THRESHOLD_PAGES {
+            return Ok(None);
+        }
+        crate::vacuum::run_incremental_vacuum_step(
+            &db.conn,
+            crate::vacuum::INCREMENTAL_VACUUM_PAGES_PER_STEP,
+        )
+        .map(Some)
+    }
+
     /// Whether a SQLCipher connection is currently open.
     pub fn is_open(&self) -> bool {
         self.db.is_some()

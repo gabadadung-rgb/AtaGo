@@ -329,6 +329,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                 if let Some(lock_evt) = core.poll_lock_state() {
                     let _ = state_tx.send(core.view_state());
                     let _ = event_tx.send(lock_evt);
+                } else {
+                    // Housekeeping only: a failed step is retried after the next interval.
+                    let _maintenance = core.run_storage_maintenance_tick();
                 }
             }
         }

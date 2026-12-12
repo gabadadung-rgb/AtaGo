@@ -9,15 +9,24 @@ use crate::constants::{
 };
 use crate::error::DomainError;
 use crate::ext_common::{read_bytes16, require_closed_keys, MapView};
+use crate::ext_step_up::{
+    parse_required_step_up_with_reason, to_step_up_cbor, StepUpEvidence, StepUpReasonCode,
+};
 use crate::ids::ActorId;
 use crate::journal_rows::{extract_journal_rows, JournalRow};
 use crate::payload::encode_validated_payload;
 use crate::payload_shape::{as_map, lookup};
 use crate::sale_journal_match::{ACCOUNT_BANK_QRIS, ACCOUNT_BANK_TRANSFER, ACCOUNT_CASH_DRAWER};
 use crate::shift_cash_common::{validate_non_nil_id, MAX_NOTE_BYTES};
+pub use crate::stock_journal_match::ACCOUNT_AP_SUPPLIER;
+
+pub const ACCOUNT_AP_CONSIGNMENT: &str = "AP_CONSIGNMENT";
+pub const ACCOUNT_BAD_DEBT_EXPENSE: &str = "BAD_DEBT_EXPENSE";
+pub const ACCOUNT_OTHER_INCOME: &str = "OTHER_INCOME";
 
 pub const MAX_PRICE_TIER_CODE_BYTES: usize = 32;
 pub const MAX_AR_NOTE_BYTES: usize = MAX_NOTE_BYTES;
+pub const MAX_SETTLEMENT_INVOICES: usize = 64;
 
 pub const KEY_CUSTOMER_ID: &str = "customer_id";
 pub const KEY_LOCATION_ID: &str = "location_id";
@@ -244,6 +253,42 @@ pub fn encode_ar_credit_payload(
     encode_validated_payload(INVENTORY_SCHEMA_VERSION, event_type, &body_bytes, actor_id)
 }
 
+/// Validates an optional text field bounded by `max_bytes` without control characters.
+pub fn validate_optional_text_bounded(text: &str, max_bytes: usize) -> Result<(), DomainError> {
+    if text.len() <= max_bytes && !text.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Builds a `body.ext.step_up` map with `threshold_value = 0` and `observed_value` (ADR-0166 D9a).
+pub fn to_zero_threshold_step_up_cbor(
+    reason_code: StepUpReasonCode,
+    observed_value: u64,
+) -> Result<CborValue<'static>, DomainError> {
+    let evidence = StepUpEvidence {
+        reason_code,
+        threshold_value: 0,
+        observed_value,
+    };
+    to_step_up_cbor(&evidence)
+}
+
+/// Validates mandatory `body.ext.step_up` with exact reason, `threshold_value == 0`,
+/// and `observed_value == expected_observed` (ADR-0166 D9a).
+pub fn parse_zero_threshold_step_up(
+    ext: MapView<'_, '_>,
+    expected_reason: StepUpReasonCode,
+    expected_observed: u64,
+) -> Result<(), DomainError> {
+    let evidence = parse_required_step_up_with_reason(ext, expected_reason)?;
+    if evidence.threshold_value != 0 || evidence.observed_value != expected_observed {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Checks that two entry IDs are non-nil and distinct.
 pub fn validate_distinct_entry_ids(
     first: &[u8; UUID_LEN],
@@ -255,4 +300,15 @@ pub fn validate_distinct_entry_ids(
         return Err(invalid());
     }
     Ok(())
+}
+
+/// Checks that three entry IDs are non-nil and pairwise distinct.
+pub fn validate_distinct_three_entry_ids(
+    first: &[u8; UUID_LEN],
+    second: &[u8; UUID_LEN],
+    third: &[u8; UUID_LEN],
+) -> Result<(), DomainError> {
+    validate_distinct_entry_ids(first, second)?;
+    validate_distinct_entry_ids(first, third)?;
+    validate_distinct_entry_ids(second, third)
 }

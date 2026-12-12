@@ -60,6 +60,11 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 - [ ] **`3F` — Siklus Pelanggan, Uang Muka, Piutang/Kasbon, Utang Pemasok, & Penyesuaian AR/AP:**
   - Implementasi 5 *event type* di `atago-core`, migrasi SQL, dan proyektor Opsi A (`needs_review = true` saat pelunasan mendahului faktur offline): `customer_credit_policy_upsert`, `customer_deposit_in`, `debt_settlement`, `ap_settlement` (`AP_SUPPLIER` & `AP_CONSIGNMENT`), dan `ar_ap_adjustment`.
   - **Utang Spesifikasi Ditutup (`SPEC-12B3-010`):** Mengunci aturan alokasi pelunasan `FIFO_OLDEST_FIRST` vs `SPECIFIC_INVOICES`, *tie-breaker* deterministik saat `occurred_at` berdekatan, serta perlakuan kelebihan bayar (`CUSTOMER_ADVANCE_LIABILITY`).
+  - [x] **3F-α — Kontrak inti `customer_credit_policy_upsert` & `customer_deposit_in` (`ADR-0166`, commit `7a56af3`):** `EXT_NS_AR_CREDIT`, `ar_credit_common.rs`, `customer_credit_policy_upsert.rs`, `customer_deposit_in.rs`, `type_registry_3f.rs`, 8 uji kontrak baru, dan gerbang penuh `13/13` lulus (`E-175`–`E-177`).
+  - [ ] **3F-β — Kontrak inti `debt_settlement` (+ alokasi murni FIFO/SPECIFIC penutup `SPEC-12B3-010`), `ap_settlement`, & `ar_ap_adjustment` (`atago-core`).**
+  - [ ] **3F-γ — Migrasi `0042` (kebijakan kredit, saldo uang muka, riwayat utang pemasok), proyektor kebijakan & DP, serta `test_db_roles.sh`.**
+  - [ ] **3F-δ — Migrasi `0043` (faktur terbuka & alokasi), kait `sale`/`sales_return`/`sale_reversal`, proyektor `debt_settlement` Opsi A, serta `test_db_roles.sh`.**
+  - [ ] **3F-ε — Proyektor `ap_settlement` & `ar_ap_adjustment`, sambungan `atago-admit`/`atago-sim`, audit akhir, & penutupan `ADR-0166` / `3F`.**
 - [ ] **`3G` / `3H` — Siklus Wadah Tukar (*Returnable Containers*):**
   - Implementasi event siklus wadah (`container_loan_return`, `container_deposit_refund`, `supplier_container_exchange`) dan rekonsiliasi saldo wadah pelanggan/pemasok.
   - **Utang Spesifikasi Ditutup (`SPEC-12B3-031` / `E-144`):** Menutup aturan akuntansi & stok wadah pinjaman/deposit lintas transaksi.

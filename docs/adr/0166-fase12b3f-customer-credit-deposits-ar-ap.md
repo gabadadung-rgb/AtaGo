@@ -1,0 +1,79 @@
+# ADR-0166: Fase 12B-3F — Siklus Pelanggan, Uang Muka, Piutang/Kasbon, Utang Pemasok, & Penyesuaian AR/AP
+
+- **Status:** Diterima sebagian (irisan `3F-α` selesai di commit `7a56af3`; irisan `3F-β` s.d. `3F-ε` menunggu pelaksanaan)
+- **Tanggal:** 2026-12-13
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §5.2, §8.6, §9, §10.6; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-164`–`E-174`); `ROADMAP.md` §2.2 (`3F`); `docs/spec-todo.md` (`SPEC-12B3-010`); `CLAUDE.md`.
+- **Basis commit:** `8632bff` (`K3` penuh); commit kode `3F-α`: `7a56af3`.
+
+---
+
+## 1. Konteks & Strategi Pemecahan
+
+Butir `3F` pada `ROADMAP.md §2.2` mencakup lima *event type* baru di bawah namespace `body.ext.ar_credit` (`customer_credit_policy_upsert`, `customer_deposit_in`, `debt_settlement`, `ap_settlement`, dan `ar_ap_adjustment`), penutupan utang spesifikasi `SPEC-12B3-010`, migrasi SQL, serta proyektor Opsi A (`needs_review = true` bila pelunasan tiba mendahului faktur *offline*).
+
+Pemeriksaan kode menunjukkan bahwa proyektor belum memiliki tabel faktur terbuka (`AR_RECEIVABLE`), saldo uang muka pelanggan (`CUSTOMER_ADVANCE_LIABILITY`), maupun riwayat pelunasan utang pemasok. Karena itu, pengerjaan `3F` dipecah menjadi lima irisan kecil yang masing-masing wajib lulus gerbang penuh `13/13`:
+
+1. **`3F-α` (selesai, `7a56af3`):** `atago-core` murni untuk `EXT_NS_AR_CREDIT`, `ar_credit_common.rs`, `customer_credit_policy_upsert`, `customer_deposit_in`, dan `type_registry_3f.rs`.
+2. **`3F-β`:** `atago-core` murni untuk `debt_settlement` (+ fungsi murni alokasi FIFO/SPECIFIC penutup `SPEC-12B3-010`), `ap_settlement`, dan `ar_ap_adjustment`.
+3. **`3F-γ`:** Migrasi `0042` (kebijakan kredit, saldo uang muka, riwayat utang pemasok), proyektor kebijakan & DP, serta uji izin peran `scripts/test_db_roles.sh`.
+4. **`3F-δ`:** Migrasi `0043` (faktur terbuka & alokasi pelunasan), kait tambahan di penulis `sale`/`sales_return`/`sale_reversal`, proyektor `debt_settlement` Opsi A, serta `scripts/test_db_roles.sh`.
+5. **`3F-ε`:** Proyektor `ap_settlement` & `ar_ap_adjustment`, sambungan `register_3f_types` ke `atago-admit` dan `atago-sim`, audit akhir, serta penutupan `ADR-0166` dan `ROADMAP.md` (`3F`).
+
+---
+
+## 2. Keputusan Pemilik yang Diratifikasi (`D1`–`D13`)
+
+Seluruh detail yang didiamkan oleh SAD/RFC telah dikonfirmasi pemilik pada 2026-12-12:
+
+- **`D1` (Urutan FIFO & pemecah seri `SPEC-12B3-010`):** Urut `occurred_at` faktur naik, lalu byte `event_id` faktur naik (*lexicographic*). Deterministik lintas perangkat.
+- **`D2` (Pelunasan sebelum faktur *offline*, Opsi A):** Alokasi diputuskan saat proyeksi dan bersifat *append-only* final; anomali ditandai `needs_review = true`. Faktur yang datang belakangan tetap terbuka tanpa alokasi ulang otomatis.
+- **`D3` (Kelebihan bayar / `RejectOverpayment`):** Di `atago-core`, kaki `CREDIT CUSTOMER_ADVANCE_LIABILITY` pada `debt_settlement` hanya sah bila `allow_advance_credit = 1`. Di proyektor, kelebihan bayar terhadap piutang terproyeksi tidak menghentikan proyektor, melainkan dicatat sebagai `unapplied_minor` dengan `needs_review = true`. Kebijakan *tenant-level* Owner berada di luar `3F`.
+- **`D4` (Bentuk jurnal `debt_settlement`):** `DEBIT <akun metode>` sebesar `paid_minor`, `CREDIT AR_RECEIVABLE` minimal `1` minor unit, ditambah opsional `CREDIT CUSTOMER_ADVANCE_LIABILITY` (hanya saat `allow_advance_credit = 1`). Titipan uang muka murni wajib memakai `customer_deposit_in`.
+- **`D4a` (Pemetaan akun metode pelanggan):** `CASH` → `CASH_DRAWER`, `BANK_QRIS` → `BANK_QRIS`, `BANK_TRANSFER` → `BANK_TRANSFER`.
+- **`D5` (`SPECIFIC_INVOICES`):** Wajib ada hanya pada mode `SPECIFIC_INVOICES` dan wajib kosong/absen pada `FIFO_OLDEST_FIRST`; `sale_event_id` tidak boleh duplikat; jumlah `allocated_minor` harus sama persis dengan bagian `AR_RECEIVABLE`; batas baris `MAX_SETTLEMENT_INVOICES = 64`; kelebihan alokasi terhadap sisa faktur saat proyeksi menandai `needs_review = true`.
+- **`D6` (Kait proyektor penjualan & retur):** Disetujui menambah kait di penulis `sale`/`sale_authorized` (kaki `AR_CREDIT`), `sales_return` (refund `AR_CREDIT`), dan pembatalan penjualan di `3F-δ`. Uji `3E` tetap menjadi uji regresi.
+- **`D7` (Saldo uang muka pelanggan):** Dibuat di `3F` (sumber: `customer_deposit_in`, kelebihan bayar `debt_settlement`, pemakaian kaki `CUSTOMER_ADVANCE` saat jual, dan refund `CUSTOMER_ADVANCE` saat retur). Saldo negatif ditandai `needs_review = true`.
+- **`D8` (Utang pemasok `AP_SUPPLIER` & `AP_CONSIGNMENT`):** Karena penjualan konsinyasi mengkredit `AP_CONSIGNMENT` tanpa `supplier_id`, `3F` mencatat riwayat `ap_settlement` per `(supplier_id, liability_type)` tanpa saldo terbuka per pemasok; pemeriksaan kelebihan bayar AP dicatat sebagai batas yang diketahui (`SPEC` lanjutan).
+- **`D9` (`ar_ap_adjustment`):** Pemetaan tertutup:
+  - `BAD_DEBT_WRITE_OFF` + `CUSTOMER_AR` → `DEBIT BAD_DEBT_EXPENSE / CREDIT AR_RECEIVABLE`
+  - `SETTLEMENT_ROUNDING_WAIVER` + `CUSTOMER_AR` → `DEBIT BAD_DEBT_EXPENSE / CREDIT AR_RECEIVABLE`
+  - `SUPPLIER_REBATE` + `SUPPLIER_AP` → `DEBIT AP_SUPPLIER / CREDIT OTHER_INCOME`
+  - Kombinasi lain ditolak. Penghapusan piutang memakai alokasi FIFO yang sama dengan `D1`.
+- **`D9a` (Bukti `body.ext.step_up`):** Event wajib step-up pada `3F` menggunakan `threshold_value = 0` dengan `observed_value` masing-masing: `credit_limit_minor` (`customer_credit_policy_upsert`), `paid_minor` (`ap_settlement`), dan `amount_minor` (`ar_ap_adjustment`).
+- **`D10` (Validasi `customer_credit_policy_upsert`):** `credit_limit_minor = 0` diizinkan (tanpa kredit), `warning_threshold_bps <= 10_000`, `credit_status` hanya `ACTIVE` atau `BLOCKED`, `price_tier_code` berupa teks terbuka 1–32 byte tanpa karakter kontrol. Penulisan LWW per `customer_id` mengikuti `ADR-0150`.
+- **`D11` (`OVER_LIMIT_ALERT` & `CustomerSummaryView`):** Ditunda ke `3I` / `V6`.
+- **`D12` (Izin `atago_cashier_reader` pada tabel baru `0042`/`0043`):** Ditolak seluruhnya (`REVOKE ALL`) hingga fase antarmuka `3I` (selaras `E-051`).
+- **`D13` (Isolasi terhadap tabel kas/bank `0037` / Checkpoint V5):** `ap_settlement` tidak mengubah `treasury_account_balances` (`0037`) agar segel Checkpoint V5 tidak terganggu; agregasi dilakukan pada Checkpoint V6.
+
+---
+
+## 3. Implementasi & Bukti Verifikasi (`3F-α`, commit `7a56af3`)
+
+- **Berkas kode baru/diubah (`atago-core` murni):**
+  - `crates/atago-core/src/constants.rs`: menambah `EXT_NS_AR_CREDIT = "ar_credit"`.
+  - `crates/atago-core/src/ar_credit_common.rs`: enum `CustomerPaymentMethod`, `CreditStatus`, pembaca/penulis deterministik CBOR `open_ar_credit_ext` & `encode_ar_credit_payload`, validasi `u63`, catatan opsional, dan keunikan `entry_id`.
+  - `crates/atago-core/src/customer_credit_policy_upsert.rs`: `CustomerCreditPolicyUpsert`, `validate_`/`encode_`/`parse_`/`register_customer_credit_policy_upsert_type` (`StrictLww`, `JournalPolicy::Forbidden`, `StepUpPolicy::Required` dengan `CUSTOMER_POLICY`).
+  - `crates/atago-core/src/customer_deposit_in.rs`: `CustomerDepositIn`, `validate_`/`encode_`/`parse_`/`parse_and_validate_customer_deposit_in_with_journal`/`register_customer_deposit_in_type` (`OfflinePos`, `JournalPolicy::Required`, `StepUpPolicy::NotRequired`, jurnal 2 baris).
+  - `crates/atago-core/src/type_registry_3f.rs`: `register_3f_types` (tahap `3F-α`).
+  - `crates/atago-core/src/lib.rs`: ekspor modul di atas.
+- **Uji kontrak baru:**
+  - `crates/atago-core/tests/customer_credit_policy_upsert_contract.rs` (`4/4` lulus).
+  - `crates/atago-core/tests/customer_deposit_in_contract.rs` (`4/4` lulus).
+- **Verifikasi mesin:** `./scripts/gates.sh` lulus penuh **13/13** (`fmt`, `secrets`, `produksi`, `clippy`, `test`, `test workspace` termasuk `atago-sim`, `core no getrandom`, `uji core no getrandom`, `uji check_secrets`, `uji gates`, `uji gates strict`, `uji check_deny`, `deny`). Dampak ke kontrak byte beku (`SAD §4`) dan Vektor Emas = **nol**.
+
+---
+
+## 4. Alternatif yang Ditolak
+
+1. **Menyambungkan `atago-admit` dan `atago-sim` sejak `3F-α`:** Ditolak karena proyektor belum mendukung `customer_credit_policy_upsert` dan `customer_deposit_in` hingga `3F-γ`, sehingga dapat menimbulkan celah proyeksi di antara irisan.
+2. **Menunda `scripts/test_db_roles.sh` hingga `3F-ε`:** Ditolak agar setiap migrasi SQL (`0042` di `3F-γ`, `0043` di `3F-δ`) langsung diverifikasi izin perannya pada irisan yang sama.
+3. **Mengubah tabel `treasury_account_balances` (`0037`) dari `ap_settlement`:** Ditolak demi menjaga keutuhan Checkpoint V5.
+4. **Menutup daftar `price_tier_code` menjadi enum baku:** Ditolak karena RFC hanya mencontohkan nama tier.
+
+---
+
+## 5. Batas yang Diketahui (`3F-α`)
+
+- `register_3f_types` belum disambungkan ke `atago-admit` maupun `atago-sim` sampai proyektor `3F` siap.
+- `debt_settlement`, `ap_settlement`, `ar_ap_adjustment`, penutupan `SPEC-12B3-010`, migrasi `0042`/`0043`, serta proyektor Opsi A belum diimplementasikan (dijadwalkan di `3F-β` s.d. `3F-ε`).
+- Butir `3F` pada `ROADMAP.md` tetap terbuka (`[ ]`) hingga seluruh irisan selesai dan terverifikasi.

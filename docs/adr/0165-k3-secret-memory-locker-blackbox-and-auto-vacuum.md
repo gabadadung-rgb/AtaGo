@@ -1,6 +1,6 @@
 # ADR-0165: K3 — RAM Key Locking (`SecretMemoryLocker`), `SQLCipher auto_vacuum = INCREMENTAL`, & *Blackbox Ring Buffer*
 
-- **Status:** Dalam Pengerjaan Bertahap — **`K3-α` dan `K3-β` Diterima & Diverifikasi**; `K3-γ` terjadwal menyusul.
+- **Status:** Diterima penuh (K3-α, K3-β, dan K3-γ selesai; K3 ditutup pada 2026-12-12)
 - **Tanggal:** 2026-12-12
 - **Acuan:** `docs/SAD-v0.5.0.md` §0.0, §2.1, §6.1, §9, §10, §12; `ROADMAP.md` §2.1 (`K3`); `ADR-0162`; `ADR-0139`; `CLAUDE.md`.
 - **Basis commit:** `d71f8dd` (`K2-γ`).
@@ -117,3 +117,72 @@ Sesuai persetujuan eksekusi bertahap, bagian di bawah ini mencatat keputusan dan
 - Angka 128 halaman / 256 halaman / 60 detik bukan dari SAD; ini keputusan implementasi yang dapat disetel lewat konstanta bernama.
 - Tidak diuji pada perangkat fisik ARM64 (halaman 16 KiB), Android/iOS, maupun Windows.
 - `K3-γ` (*Blackbox Ring Buffer*) belum dikerjakan.
+
+## 12. K3-γ — Konteks: Blackbox Ring Buffer terenkripsi
+
+SAD v0.5.0 (§0.0, §2.1, §6.1 butir 4, §10, §13) hanya menetapkan: buffer telemetri biner siklik 1–2 MB di RAM; isinya jejak waktu eksekusi dan kode peristiwa internal; dilarang memuat PIN, DEK, kunci privat, token sesi, atau payload transaksi; ditulis terenkripsi ke disk hanya saat galat kritis atau peristiwa masuk `QUARANTINE`. SAD **tidak** menetapkan format record, kunci, algoritma, nonce, lokasi/rotasi/retensi berkas, definisi "galat kritis", pembaca di lapangan, maupun perilaku saat tulis disk gagal. Satu-satunya petunjuk tertulis adalah `ROADMAP.md` K3-γ ("slot tetap", `XChaCha20-Poly1305`).
+
+Seluruh keputusan di §13 adalah asumsi yang disetujui pengguna secara eksplisit sebelum implementasi (rencana A1–A11), bukan teks SAD. Temuan dari kode nyata yang membentuk keputusan:
+
+- Pada `ClockRollback` dan `PinWipe`, DEK sudah tidak ada di RAM (pada `PinWipe` bungkus DEK malah dihapus). Kunci turunan DEK karenanya tidak dapat dipakai untuk menyegel insiden persis saat ia paling dibutuhkan. Yang tersedia tanpa PIN/DEK hanyalah `DeviceSecretPort::device_secret()`.
+- `QUARANTINE` hanya dipancarkan di sisi server (`atago_core::admit`). Klien tidak memancarkannya; satu-satunya sinyal karantina di klien adalah himpunan `quarantined_ids` dari pemuatan katalog.
+- Inti engine dimiliki satu loop worker, sehingga penulisan ke disk tidak boleh terjadi di jalur kasir.
+
+## 13. K3-γ — Keputusan
+
+1. **Kunci (A1):** `blake3::derive_key("ATAGO_BLACKBOX_V1", device_secret ‖ device_id ‖ tenant_id)`, bukan turunan DEK. Diturunkan malas pada flush pertama lalu disimpan di RAM dalam tipe yang `Debug`-nya tersamar dan di-*zeroize* saat dilepas.
+2. **Algoritma (A2):** `XChaCha20-Poly1305`, satu pesan AEAD per flush, nonce 24 byte acak baru dari `EntropyPort` pada tiap flush (ditolak bila sama dengan nonce sebelumnya dalam proses; entropi gagal berarti tidak ada yang ditulis). AAD = magic ‖ versi ‖ `flush_seq` ‖ `device_id` ‖ `tenant_id`. Header 37 byte (`"AGBB"`, versi, `flush_seq` u64 BE, nonce), lalu ciphertext berpanjang tetap, lalu tag 16 byte.
+3. **Dependensi (A3):** `chacha20poly1305 =0.11.0` (`default-features = false`, fitur `alloc` dan `zeroize`) ke `atago-client-engine`, fitur sama persis dengan `atago-core`. `Cargo.lock` hanya bertambah satu baris tepi dependensi; tidak ada paket baru. `atago-core` tetap tidak bergantung pada `atago-memlock-sys` maupun `atago-vault-platform`.
+4. **Ukuran dan isi (A4, A5):** 1 MiB = 65.536 record × 16 byte. Satu record = waktu monotonik (u64) + kode enum tertutup (u16) + satu angka (u32: ordinal atau jumlah, bukan ID). Tanpa ID event/item/tenant/perangkat dan tanpa string.
+5. **Penyimpanan (A6):** dua slot tetap `<dek_blob_path>.blackbox-a` dan `.blackbox-b`, mode `0600` lewat `StdIo`, slot = `flush_seq % 2`, retensi = dua flush terakhir, tanpa rotasi atau penghapusan. `EngineRuntimeConfig` tidak diubah.
+6. **Galat kritis (A7):** `DatabaseCorrupt`, `VaultSealFailed`, `SpkiPinMismatch`, `TlsVersionRejected`, serta kunci `ClockRollback` dan `PinWipe`. Galat lain hanya dicatat tanpa flush (termasuk `DatabaseFailed`). Diimplementasikan sebagai fungsi murni di `blackbox_policy.rs`.
+7. **Karantina di klien (A8):** ID yang ada di himpunan baru tetapi belum ada di `quarantined_ids` lama (selisih himpunan, jumlahnya dibatasi `BLACKBOX_MAX_QUARANTINE_ARG`). Flush hanya bila ada tambahan; ID yang sama dua kali tidak memicu flush kedua.
+8. **Penulisan tanpa menghambat kasir (A9):** `record()` hanya menyalin 16 byte ke buffer tetap. Flush menyalin snapshot lalu menyerahkannya lewat kanal berbatas 1 (`try_send`, digabung bila penulis sibuk) ke thread penulis khusus yang melakukan segel dan tulis. Throttle `BLACKBOX_FLUSH_MIN_INTERVAL_MICROS = 10_000_000` (bukan dari SAD) dengan penanda *dirty* yang dicoba ulang pada tick worker berikutnya. Kegagalan bersifat *fail-soft*: dihitung, ring tidak dikosongkan, dicoba ulang, tidak pernah menulis plaintext. Tanpa varian `DomainError`/`ClientEngineError` baru; statistik lewat `blackbox_stats()` (tidak masuk `AppViewState`/`atago-ffi`); I/O dapat disuntik lewat `set_blackbox_io` untuk uji.
+9. **Zeroize (A10):** ring tidak di-*zeroize* saat idle lock (bebas rahasia secara struktural dan dibutuhkan untuk flush pasca-kunci); di-*zeroize* saat `Drop`.
+10. **Pembaca (A11):** hanya pustaka `open_blackbox`/`read_latest_slot` untuk uji. Alat diagnostik lapangan di luar cakupan.
+11. **Struktur kode:** `blackbox.rs` (ring, snapshot, galat), `blackbox_seal.rs` (kunci, nonce, segel/buka), `blackbox_slots.rs` (dua slot), `blackbox_policy.rs` (aturan murni), `blackbox_runtime.rs` (ring + kunci malas + throttle), `blackbox_writer.rs` (thread penulis), dan `engine_core/blackbox_hooks.rs`. Perubahan di `engine_core.rs` hanya berupa kait tipis (32 baris berubah).
+
+## 14. K3-γ — Alternatif yang Ditolak
+
+- **Kunci turunan DEK:** ditolak karena DEK sudah tidak ada pada `ClockRollback`/`PinWipe`, tepat saat flush diperlukan.
+- **Menyimpan ring dalam plaintext atau menulis plaintext saat kunci gagal:** ditolak; bila kunci atau entropi gagal, tidak ada yang ditulis.
+- **Flush sinkron di jalur kasir:** ditolak karena menghambat dispatch kasir pada perangkat RAM 3–4 GB.
+- **Nonce berbasis penghitung:** ditolak karena penghitung dapat berulang setelah berkas diganti atau dipulihkan; dipilih nonce acak 24 byte yang cukup lebar.
+- **Rename atomik antar slot:** tidak tersedia karena trait `StoreIo` tidak memiliki `rename`; dua slot bergilir dengan pembacaan "`flush_seq` tertinggi yang sah" dipakai sebagai gantinya.
+- **Menambah field `EngineRuntimeConfig`:** ditolak karena konstruktor di `atago-ffi`/`atago-agent` di luar cakupan irisan.
+- **Memicu flush pada setiap `DatabaseFailed`:** ditolak karena berisiko banjir tulis; hanya dicatat.
+
+## 15. K3-γ — Konsekuensi dan Hasil Audit Musuh (Tahap 4)
+
+Diperiksa terhadap SAD §9/§10 dan kode yang diunggah:
+
+- **Ring bebas rahasia:** record hanya memuat waktu, kode tertutup, dan satu angka (kelas galat, alasan kunci, atau jumlah). `Debug` untuk kunci, ring, dan hasil buka hanya menampilkan jumlah atau `<redacted>`. Uji `k3g_sealed_files_are_bounded_and_secret_free` dan `sealed_bytes_do_not_contain_plaintext_records` menjaga hal ini.
+- **Nonce unik:** nonce acak baru per flush, ditolak bila sama dengan sebelumnya.
+- **Ukuran terbatas:** berkas tersegel berpanjang tetap (`BLACKBOX_SEALED_BYTES`); ring berkapasitas tetap; jumlah karantina dibatasi.
+- **Tidak memblokir kasir:** terbukti oleh `k3g_stalled_writer_never_blocks_cashier_dispatch` (penulis sengaja ditahan, `dispatch_local` tetap berjalan).
+- **Tulis disk gagal:** `k3g_disk_failure_is_fail_soft_keeps_ring_and_retries`.
+- **Konsistensi saat crash/tulis terpotong:** penulisan di tempat tanpa rename dapat merusak slot yang lebih tua; satu slot sah tersisa sampai flush berikutnya (`torn_write_keeps_previous_slot_readable`, `disk_write_error_is_returned_and_previous_slot_survives`). Nomor urut flush dilanjutkan dari slot sah terbaru di disk (`k3g_flush_sequence_continues_after_restart`).
+- **Pemicu:** `k3g_clock_rollback_flushes_sealed_blackbox_while_locked`, `k3g_pin_wipe_flushes_blackbox`, `k3g_quarantine_flushes_only_for_ids_not_seen_before`, `k3g_flush_is_throttled_then_retried_on_next_tick`, serta `k3g_ordinary_command_error_is_recorded_without_flush` dan `k3g_idle_and_shift_locks_are_recorded_without_flush` (tanpa flush).
+- **Catatan perilaku yang disengaja:** (a) mesin yang baru dibuka belum mengenal ID karantina lama, sehingga muatan katalog pertama dengan ID karantina memicu flush; bersama flush lain setelah restart, slot berisi insiden lama dapat tertimpa (sesuai retensi dua flush terakhir). (b) `SyncCompleted` hanya dicatat bila `rejected_count > 0` agar ring tidak dipenuhi sinkronisasi normal. (c) Kunci turunan perangkat tetap di RAM selama engine hidup, termasuk saat terkunci, karena dibutuhkan untuk flush pasca-kunci; ia tidak dijaga PIN.
+
+## 16. K3-γ — Bukti dan Batas Bukti
+
+**Bukti** (log di mesin pengembang, semua berakhir `### exit=0` kecuali Red yang memang diharapkan gagal; stempel waktu dari `k3gamma-summary.txt`, 2026-12-12):
+
+- Red `k3gamma-g2-red.log`, `exit=101`: galat kompilasi `E0432` (modul `blackbox_policy` belum ada) dan `E0599` (`set_blackbox_io`, `blackbox_stats` belum ada), tanpa salah ketik uji.
+- Green `k3gamma-g2-green.log`, `exit=0`: `k3_alpha_memlock_session` 15/15 (5 uji K3-α/β lama + 10 uji K3-γ), `k3_gamma_blackbox_core` 20/20, `k3_gamma_blackbox_policy` 5/5. Total uji baru K3-γ: 35.
+- Clippy `k3gamma-g2-clippy.log`, `exit=0` (`-D warnings`, fitur `atago-core/foundation-ed25519`).
+- Gerbang penuh `k3gamma-g2-gates.log`, `exit=0`, ringkasan **13/13 LULUS** (fmt, secrets, produksi, clippy, test, test workspace, core no getrandom, uji core no getrandom, uji check_secrets, uji gates, uji gates strict, uji check_deny, deny), selesai 18:20:33.
+- Pemindaian baris tambahan patch: 0 `#[allow]`, 0 `unsafe`, 0 `unwrap`/`expect`/`panic!`/`println!`. Kontrak byte Bagian 4, `admit()`, Vektor Emas, migrasi SQL, dan `deny.toml` tidak berubah.
+
+**Batas Bukti (jujur):**
+
+- **R1:** latensi dan perilaku `device_secret()` pada adapter TPM/CNG/Keystore belum dibaca atau diukur. Pemanggilan terjadi sekali, di thread kasir, pada flush pertama saat insiden.
+- **R2:** biaya segel 1 MiB pada ARM berdaya rendah belum diukur (segel dilakukan di thread penulis karena alasan ini). Durasi flush pada RAM 3–4 GB belum diukur.
+- **R3:** perilaku server untuk event terkarantina di jalur `/v1/sync/status` tidak terlihat penuh (keluaran pencarian `k3gamma-a8.log` terpotong). Yang teramati: parser status klien hanya mengenal `ACKED`/`PENDING`/`MISSING`/`REJECTED`. Karantina di klien karenanya didasarkan pada `quarantined_ids` dari pemuatan katalog, bukan status sinkronisasi.
+- Tidak diuji pada perangkat fisik ARM64, Android, iOS, atau Windows.
+- Perlindungan kunci setara "perlindungan kasual" dengan `FileDeviceSecret`; hanya melindungi dari pencurian berkas di luar perangkat.
+- Ring berada di RAM: peristiwa yang belum di-flush hilang bila proses mati atau daya putus; peristiwa dalam jendela throttle 10 detik baru ditulis pada tick berikutnya. Menurut pembacaan kode, thread penulis tidak di-*join* saat `Drop`, sehingga tulis yang sedang berjalan saat proses berhenti dapat terpotong (ditangani oleh pemilihan slot sah).
+- Hanya jalur yang dikait (`dispatch_local`, `record_sync_error`, pengunci sesi, rekonsiliasi, pemuatan katalog, pemeliharaan penyimpanan) yang mencatat galat.
+- Belum ada pembaca di lapangan; `open_blackbox` hanya pustaka untuk uji (A11).
+- Throttle 10 detik dan ukuran 1 MiB adalah keputusan implementasi, bukan angka SAD.

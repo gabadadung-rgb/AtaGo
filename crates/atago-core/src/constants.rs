@@ -297,3 +297,6 @@ pub const SALE_V2_SCHEMA_VERSION: u64 = 2;
 
 // --- Fase 12B-3: sales_return (RFC 12B-0 v5, section 10.4) ---
 pub const EXT_NS_RETURNS: &str = "returns";
+
+// --- Fase 12B-3: customer credit, deposits, AR/AP (RFC 12B-0 v5, section 10.6) ---
+pub const EXT_NS_AR_CREDIT: &str = "ar_credit";

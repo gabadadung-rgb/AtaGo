@@ -1,9 +1,13 @@
 //! Single-source-of-truth unidirectional client state engine (`ADR-0122`, `ADR-0137`).
 
+mod blackbox_hooks;
 pub(crate) mod lan_sync;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::blackbox::BlackboxCode;
+use crate::blackbox_runtime::BlackboxRuntime;
+use crate::blackbox_seal::BlackboxContext;
 use crate::lan_registry::LanSessionRegistry;
 use atago_core::actor_record::ActorStatus;
 use atago_core::admit_profile::AdmitProfile;
@@ -252,6 +256,7 @@ where
     lan_roster_verifier: Option<Arc<DynamicRosterVerifier>>,
     lan_registry: LanSessionRegistry,
     last_storage_maintenance_micros: Option<u64>,
+    blackbox: BlackboxRuntime,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -306,6 +311,18 @@ where
         let initial_reason = vault
             .is_wipe_required()
             .then_some(SessionLockReason::PinWipe);
+        let mut blackbox = BlackboxRuntime::new(
+            config.dek_blob_path.clone(),
+            BlackboxContext {
+                device_id: *config.device_id.as_bytes(),
+                tenant_id: config.tenant_id,
+            },
+        );
+        blackbox.record(
+            time_source.now_monotonic_micros(),
+            BlackboxCode::EngineOpened,
+            0,
+        );
         Ok(Self {
             config,
             secret_port,
@@ -330,6 +347,7 @@ where
             lan_roster_verifier: None,
             lan_registry: LanSessionRegistry::new(),
             last_storage_maintenance_micros: None,
+            blackbox,
         })
     }
 
@@ -435,6 +453,7 @@ where
 
     /// Checks whether the vault transitioned from unlocked to locked (idle 5m / clock rollback).
     pub fn poll_lock_state(&mut self) -> Option<EngineEvent> {
+        self.blackbox_tick();
         let now_u64 = self.time_source.now_monotonic_micros();
         let now = MonotonicMicros(now_u64);
         self.active_session.as_ref()?;
@@ -484,7 +503,11 @@ where
             return Ok(None);
         };
         self.last_storage_maintenance_micros = Some(now_micros);
-        Ok(guard.run_storage_maintenance()?)
+        let outcome = guard.run_storage_maintenance();
+        if outcome.is_err() {
+            self.blackbox_record(BlackboxCode::MaintenanceFailed, 0);
+        }
+        Ok(outcome?)
     }
 
     /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.
@@ -547,6 +570,7 @@ where
                 Ok(DispatchOutput { state, events })
             }
             Err(err) => {
+                self.blackbox_note_command_error(&err);
                 if let Some(lock_evt) = self.poll_lock_state() {
                     events.push(lock_evt);
                 }
@@ -908,6 +932,7 @@ where
         let reconcile = guard.reconcile_sync_status(&mut self.vault, now, &reply)?;
         self.rebuild_active_projection(now)?;
         self.last_sync_error = None;
+        self.blackbox_note_reconcile(&reconcile);
         let report = SyncReport {
             uploaded_count,
             newly_inserted_count,
@@ -927,6 +952,7 @@ where
 
     pub(crate) fn record_sync_error(&mut self, err: &ClientEngineError) {
         self.last_sync_error = Some(err.to_string());
+        self.blackbox_note_sync_error(err);
     }
 
     fn ensure_same_unlocked_epoch(&mut self, expected_epoch: u64) -> Result<(), ClientEngineError> {
@@ -1097,6 +1123,7 @@ where
         self.active_session = Some(session);
         self.last_lock_reason = None;
         self.last_sync_error = None;
+        self.blackbox_record(BlackboxCode::VaultUnlocked, 0);
         Ok(())
     }
 
@@ -1235,6 +1262,7 @@ where
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
         self.catalog_base = CatalogBase::SnapshotLww(snapshot);
+        self.blackbox_note_quarantine(&quarantined_ids);
         self.quarantined_ids = quarantined_ids;
         self.rebuild_active_projection(now)?;
         self.touch_unlocked(now)
@@ -1252,6 +1280,7 @@ where
             checkpoint,
             server_tail,
         };
+        self.blackbox_note_quarantine(&quarantined_ids);
         self.quarantined_ids = quarantined_ids;
         self.rebuild_active_projection(now)?;
         self.touch_unlocked(now)
@@ -1955,6 +1984,7 @@ where
         self.last_receipt = None;
         self.last_lock_reason = Some(reason);
         self.lan_registry.close_all();
+        self.blackbox_note_lock(reason);
     }
 
     fn build_cart_view(&self) -> Result<CartViewState, ClientEngineError> {

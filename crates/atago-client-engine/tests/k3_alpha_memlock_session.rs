@@ -10,10 +10,26 @@
     clippy::fallible_impl_from
 )]
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use atago_client_engine::blackbox::{decode_snapshot, BlackboxCode};
+use atago_client_engine::blackbox_policy::{
+    LOCK_REASON_ARG_CLOCK_ROLLBACK, LOCK_REASON_ARG_PIN_WIPE,
+};
+use atago_client_engine::blackbox_seal::{
+    derive_blackbox_key, BlackboxContext, BLACKBOX_SEALED_BYTES,
+};
+use atago_client_engine::blackbox_slots::read_latest_slot;
+use atago_core::ids::EventId;
+use atago_vault_store::io::StoreIo;
 
 use atago_client_engine::{
     ActorCredentials, ClientEngineCore, ClientEngineError, EngineEvent, EngineRuntimeConfig,
@@ -565,5 +581,521 @@ fn k3_beta_tick_is_inert_while_locked_and_never_extends_idle_lock(
         ))
     ));
     assert!(engine.run_storage_maintenance_tick()?.is_none());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// K3-gamma Fase 2 (ADR-0165): blackbox hooks in the engine, background writer, fail-soft.
+// ---------------------------------------------------------------------------------------------
+
+const BB_SECRET: [u8; KDF_SECRET_LEN] = [0x77; KDF_SECRET_LEN];
+const BB_WAIT_SECS: u64 = 10;
+const BB_GATE_TIMEOUT_SECS: u64 = 30;
+const BB_CASHIER_BUDGET_SECS: u64 = 20;
+const BB_CLOCK_START_MICROS: u64 = 1_000 * MICROS_PER_SEC;
+const BB_ROLLBACK_SECS: u64 = 60;
+const BB_PAST_THROTTLE_SECS: u64 = 100;
+const BB_HOUR_SECS: u64 = 3_600;
+
+#[derive(Default)]
+struct SharedFiles {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    fail_writes: bool,
+    gate_closed: bool,
+}
+
+#[derive(Clone, Default)]
+struct SharedIo {
+    state: Arc<(Mutex<SharedFiles>, Condvar)>,
+}
+
+fn poisoned() -> io::Error {
+    io::Error::other("kunci rusak")
+}
+
+fn bb_range() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "rentang tidak sah")
+}
+
+impl SharedIo {
+    fn set_fail(&self, fail: bool) {
+        if let Ok(mut st) = self.state.0.lock() {
+            st.fail_writes = fail;
+        }
+    }
+
+    fn set_gate(&self, closed: bool) {
+        if let Ok(mut st) = self.state.0.lock() {
+            st.gate_closed = closed;
+        }
+        self.state.1.notify_all();
+    }
+
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.state
+            .0
+            .lock()
+            .map(|st| st.files.clone())
+            .unwrap_or_default()
+    }
+
+    fn latest(
+        &self,
+        base: &Path,
+    ) -> Result<atago_client_engine::blackbox_seal::OpenedBlackbox, String> {
+        let mut io = self.clone();
+        read_latest_slot(&mut io, base, &bb_key(), &bb_ctx())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "tidak ada slot blackbox yang sah".to_owned())
+    }
+}
+
+impl StoreIo for SharedIo {
+    fn read_exact_at(&mut self, path: &Path, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let st = self.state.0.lock().map_err(|_| poisoned())?;
+        let data = st
+            .files
+            .get(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tidak ada"))?;
+        let start = usize::try_from(offset).map_err(|_| bb_range())?;
+        let end = start.checked_add(buf.len()).ok_or_else(bb_range)?;
+        let src = data.get(start..end).ok_or_else(bb_range)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn write_all_at(&mut self, path: &Path, buf: &[u8], offset: u64) -> io::Result<()> {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().map_err(|_| poisoned())?;
+        if st.gate_closed {
+            let timeout = Duration::from_secs(BB_GATE_TIMEOUT_SECS);
+            let (guard, _) = cvar
+                .wait_timeout_while(st, timeout, |s| s.gate_closed)
+                .map_err(|_| poisoned())?;
+            st = guard;
+        }
+        if st.fail_writes {
+            return Err(io::Error::other("disk penuh"));
+        }
+        let start = usize::try_from(offset).map_err(|_| bb_range())?;
+        let end = start.checked_add(buf.len()).ok_or_else(bb_range)?;
+        let data = st.files.entry(path.to_path_buf()).or_default();
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data.get_mut(start..end)
+            .ok_or_else(bb_range)?
+            .copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn sync_all(&mut self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_parent_dir(&mut self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn exists(&mut self, path: &Path) -> bool {
+        self.state
+            .0
+            .lock()
+            .map(|st| st.files.contains_key(path))
+            .unwrap_or(false)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        self.state
+            .0
+            .lock()
+            .map_err(|_| poisoned())?
+            .files
+            .remove(path);
+        Ok(())
+    }
+
+    fn len(&mut self, path: &Path) -> io::Result<u64> {
+        let st = self.state.0.lock().map_err(|_| poisoned())?;
+        let data = st
+            .files
+            .get(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tidak ada"))?;
+        u64::try_from(data.len()).map_err(|_| bb_range())
+    }
+}
+
+impl ControlledClock {
+    fn rewind_secs(&self, secs: u64) {
+        self.mono_us
+            .fetch_sub(secs.saturating_mul(MICROS_PER_SEC), Ordering::SeqCst);
+    }
+}
+
+fn bb_ctx() -> BlackboxContext {
+    BlackboxContext {
+        device_id: DEVICE_ID_BYTES,
+        tenant_id: TENANT_ID,
+    }
+}
+
+fn bb_key() -> atago_client_engine::blackbox_seal::BlackboxKey {
+    derive_blackbox_key(&BB_SECRET, &bb_ctx())
+}
+
+fn bb_base(dir: &TempDirGuard) -> PathBuf {
+    dir.0.join("vault_dek.blob")
+}
+
+fn bb_clock() -> ControlledClock {
+    ControlledClock::new(BB_CLOCK_START_MICROS, BASE_UNIX_US)
+}
+
+fn bb_wait(mut cond: impl FnMut() -> bool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(BB_WAIT_SECS);
+    while Instant::now() < deadline {
+        if cond() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err("waktu habis menunggu penulis blackbox".to_owned())
+}
+
+fn bb_engine(
+    dir: &TempDirGuard,
+    clock: ControlledClock,
+    io: &SharedIo,
+) -> Result<TestEngine, Box<dyn std::error::Error>> {
+    let mut engine = open_provisioned_engine(dir, clock, None)?;
+    engine.set_blackbox_io(Box::new(io.clone()));
+    Ok(engine)
+}
+
+fn bb_reopen_engine(
+    dir: &TempDirGuard,
+    clock: ControlledClock,
+    io: &SharedIo,
+) -> Result<TestEngine, Box<dyn std::error::Error>> {
+    let device_id = DeviceId::from_bytes(DEVICE_ID_BYTES);
+    let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let cfg = EngineRuntimeConfig::new(
+        "Warung Uji K3-gamma",
+        device_id,
+        TENANT_ID,
+        dir.0.join("pin_state.bin"),
+        dir.0.join("vault_dek.blob"),
+        dir.0.join("pos.sqlite"),
+    )
+    .with_trusted_owner_pub(owner_pub);
+    let mut engine = ClientEngineCore::open(
+        cfg,
+        TestSecret(BB_SECRET),
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
+        DetEntropy(5),
+        clock,
+    )?;
+    engine.set_blackbox_io(Box::new(io.clone()));
+    Ok(engine)
+}
+
+fn bb_unlock(engine: &mut TestEngine) -> Result<(), Box<dyn std::error::Error>> {
+    engine
+        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: test_pin(),
+            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        }))
+        .map_err(|(err, _)| err)?;
+    Ok(())
+}
+
+fn bb_probe_intent() -> Intent {
+    Intent::AddCartItem {
+        item_id: ItemId::from_bytes(ITEM_ID_BYTES),
+        qty_scaled: QTY_SCALE,
+    }
+}
+
+fn bb_rollback(
+    engine: &mut TestEngine,
+    clock: &ControlledClock,
+) -> Result<(), Box<dyn std::error::Error>> {
+    clock.rewind_secs(BB_ROLLBACK_SECS);
+    match engine.dispatch_local(bb_probe_intent()) {
+        Err((ClientEngineError::SessionLocked(SessionLockReason::ClockRollback), _)) => Ok(()),
+        other => Err(format!("diharapkan ClockRollback, dapat {other:?}").into()),
+    }
+}
+
+fn bb_codes(
+    opened: &atago_client_engine::blackbox_seal::OpenedBlackbox,
+) -> Result<Vec<(u16, u32)>, String> {
+    let records = decode_snapshot(&opened.snapshot).map_err(|e| e.to_string())?;
+    Ok(records.iter().map(|r| (r.code, r.arg)).collect())
+}
+
+fn bb_has(codes: &[(u16, u32)], code: BlackboxCode, arg: u32) -> bool {
+    codes.contains(&(code.as_u16(), arg))
+}
+
+fn bb_has_code(codes: &[(u16, u32)], code: BlackboxCode) -> bool {
+    codes.iter().any(|(c, _)| *c == code.as_u16())
+}
+
+#[test]
+fn k3g_clock_rollback_flushes_sealed_blackbox_while_locked(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_rollback")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    assert_eq!(engine.blackbox_stats().records, 1);
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    assert_eq!(engine.view_state().vault_status, VaultUiStatus::Locked);
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    let opened = io.latest(&bb_base(&dir))?;
+    assert_eq!(opened.flush_seq, 1);
+    let codes = bb_codes(&opened)?;
+    assert!(bb_has(&codes, BlackboxCode::EngineOpened, 0));
+    assert!(bb_has(&codes, BlackboxCode::VaultUnlocked, 0));
+    assert!(bb_has(
+        &codes,
+        BlackboxCode::SessionLocked,
+        LOCK_REASON_ARG_CLOCK_ROLLBACK
+    ));
+    Ok(())
+}
+
+#[test]
+fn k3g_idle_and_shift_locks_are_recorded_without_flush() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_idle")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    clock.advance_secs(IDLE_LOCK_TIMEOUT_SECS);
+    let locked = engine.dispatch_local(bb_probe_intent());
+    assert!(matches!(
+        locked,
+        Err((
+            ClientEngineError::SessionLocked(SessionLockReason::IdleTimeout),
+            _
+        ))
+    ));
+    bb_unlock(&mut engine)?;
+    let _ = engine.lock_shift_change();
+    let stats = engine.blackbox_stats();
+    assert_eq!(stats.flush_requests, 0);
+    assert!(stats.records >= 5, "records={}", stats.records);
+    assert!(io.files().is_empty());
+    Ok(())
+}
+
+#[test]
+fn k3g_pin_wipe_flushes_blackbox() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_wipe")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock, &io)?;
+    for _ in 0..4 {
+        let err = engine.dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            pin: wrong_pin(),
+            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        }));
+        assert!(matches!(
+            err,
+            Err((ClientEngineError::InvalidPin { .. }, _))
+        ));
+    }
+    let fifth = engine.dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+        pin: wrong_pin(),
+        actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+    }));
+    assert!(matches!(
+        fifth,
+        Err((ClientEngineError::PinWipeRequired, _))
+    ));
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    let codes = bb_codes(&io.latest(&bb_base(&dir))?)?;
+    assert!(bb_has(
+        &codes,
+        BlackboxCode::SessionLocked,
+        LOCK_REASON_ARG_PIN_WIPE
+    ));
+    assert!(bb_has_code(&codes, BlackboxCode::CommandFailed));
+    Ok(())
+}
+
+#[test]
+fn k3g_ordinary_command_error_is_recorded_without_flush() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDirGuard::new("k3g_ordinary")?;
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, bb_clock(), &io)?;
+    bb_unlock(&mut engine)?;
+    let before = engine.blackbox_stats().records;
+    let missing = engine.dispatch_local(bb_probe_intent());
+    assert!(matches!(missing, Err((ClientEngineError::ItemNotFound, _))));
+    let after = engine.blackbox_stats();
+    assert_eq!(after.records, before + 1);
+    assert_eq!(after.flush_requests, 0);
+    Ok(())
+}
+
+#[test]
+fn k3g_flush_is_throttled_then_retried_on_next_tick() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_throttle")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    assert_eq!(engine.blackbox_stats().flush_requests, 1);
+    clock.advance_secs(BB_HOUR_SECS);
+    assert!(engine.poll_lock_state().is_none());
+    assert_eq!(engine.blackbox_stats().flush_requests, 2);
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 2)?;
+    assert_eq!(io.latest(&bb_base(&dir))?.flush_seq, 2);
+    Ok(())
+}
+
+#[test]
+fn k3g_stalled_writer_never_blocks_cashier_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_stall")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    io.set_gate(true);
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    let started = Instant::now();
+    bb_unlock(&mut engine)?;
+    clock.advance_secs(BB_PAST_THROTTLE_SECS);
+    let ids: BTreeSet<EventId> = [EventId::from_bytes([0x83; UUID_LEN])]
+        .into_iter()
+        .collect();
+    engine
+        .dispatch_local(Intent::LoadCatalogSnapshot {
+            snapshot: Vec::new(),
+            quarantined_ids: ids,
+        })
+        .map_err(|(err, _)| err)?;
+    assert!(started.elapsed() < Duration::from_secs(BB_CASHIER_BUDGET_SECS));
+    let stalled = engine.blackbox_stats();
+    assert_eq!(stalled.flush_requests, 1);
+    assert!(stalled.coalesced >= 1);
+    io.set_gate(false);
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    clock.advance_secs(BB_PAST_THROTTLE_SECS);
+    let _ = engine.poll_lock_state();
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 2)?;
+    Ok(())
+}
+
+#[test]
+fn k3g_disk_failure_is_fail_soft_keeps_ring_and_retries() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TempDirGuard::new("k3g_diskfail")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    io.set_fail(true);
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    bb_wait(|| engine.blackbox_stats().flush_failed >= 1)?;
+    assert!(io.files().is_empty());
+    assert!(engine.blackbox_stats().records >= 3);
+    bb_unlock(&mut engine)?;
+    io.set_fail(false);
+    clock.advance_secs(BB_PAST_THROTTLE_SECS);
+    let _ = engine.poll_lock_state();
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    let codes = bb_codes(&io.latest(&bb_base(&dir))?)?;
+    assert!(bb_has_code(&codes, BlackboxCode::FlushFailed));
+    assert!(bb_has_code(&codes, BlackboxCode::VaultUnlocked));
+    Ok(())
+}
+
+#[test]
+fn k3g_quarantine_flushes_only_for_ids_not_seen_before() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_quarantine")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    let first: BTreeSet<EventId> = [EventId::from_bytes([0x81; UUID_LEN])]
+        .into_iter()
+        .collect();
+    let load = |engine: &mut TestEngine, ids: &BTreeSet<EventId>| {
+        engine
+            .dispatch_local(Intent::LoadCatalogSnapshot {
+                snapshot: Vec::new(),
+                quarantined_ids: ids.clone(),
+            })
+            .map(|_| ())
+            .map_err(|(err, _)| err)
+    };
+    load(&mut engine, &first)?;
+    assert_eq!(engine.blackbox_stats().flush_requests, 1);
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    let codes = bb_codes(&io.latest(&bb_base(&dir))?)?;
+    assert!(bb_has(&codes, BlackboxCode::QuarantineObserved, 1));
+    clock.advance_secs(BB_PAST_THROTTLE_SECS);
+    load(&mut engine, &first)?;
+    assert_eq!(engine.blackbox_stats().flush_requests, 1);
+    let mut grown = first.clone();
+    grown.insert(EventId::from_bytes([0x82; UUID_LEN]));
+    clock.advance_secs(BB_PAST_THROTTLE_SECS);
+    load(&mut engine, &grown)?;
+    assert_eq!(engine.blackbox_stats().flush_requests, 2);
+    Ok(())
+}
+
+#[test]
+fn k3g_sealed_files_are_bounded_and_secret_free() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_secretfree")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    let mut engine = bb_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut engine)?;
+    bb_rollback(&mut engine, &clock)?;
+    bb_wait(|| engine.blackbox_stats().flush_ok >= 1)?;
+    let files = io.files();
+    assert!(!files.is_empty() && files.len() <= 2);
+    let pin = test_pin();
+    for (path, bytes) in &files {
+        assert_eq!(bytes.len(), BLACKBOX_SEALED_BYTES, "{path:?}");
+        assert!(!bytes.windows(BB_SECRET.len()).any(|w| w == BB_SECRET));
+        assert!(!bytes.windows(pin.len()).any(|w| w == pin.as_slice()));
+    }
+    let debug = format!("{engine_stats:?}", engine_stats = engine.blackbox_stats());
+    assert!(!debug.contains("654321"));
+    Ok(())
+}
+
+#[test]
+fn k3g_flush_sequence_continues_after_restart() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("k3g_restart")?;
+    let clock = bb_clock();
+    let io = SharedIo::default();
+    {
+        let mut first = bb_engine(&dir, clock.clone(), &io)?;
+        bb_unlock(&mut first)?;
+        bb_rollback(&mut first, &clock)?;
+        bb_wait(|| first.blackbox_stats().flush_ok >= 1)?;
+    }
+    let mut second = bb_reopen_engine(&dir, clock.clone(), &io)?;
+    bb_unlock(&mut second)?;
+    bb_rollback(&mut second, &clock)?;
+    bb_wait(|| second.blackbox_stats().flush_ok >= 1)?;
+    assert_eq!(io.latest(&bb_base(&dir))?.flush_seq, 2);
+    assert_eq!(io.files().len(), 2);
     Ok(())
 }

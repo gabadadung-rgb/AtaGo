@@ -12,6 +12,7 @@ atago-vault-sql = { path = "../atago-vault-sql", version = "0.1.0" }
 atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }
 atago-zstd-frame = { path = "../atago-zstd-frame", version = "0.1.0" }
 blake3 = "1.8.7"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 openssl = "0.10.82"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-openssl = "0.6.5"

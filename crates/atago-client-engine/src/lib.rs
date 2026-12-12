@@ -16,6 +16,12 @@
     clippy::fallible_impl_from
 )]
 
+pub mod blackbox;
+pub mod blackbox_policy;
+pub mod blackbox_runtime;
+pub mod blackbox_seal;
+pub mod blackbox_slots;
+pub mod blackbox_writer;
 pub mod constants;
 pub mod engine_core;
 pub mod error;

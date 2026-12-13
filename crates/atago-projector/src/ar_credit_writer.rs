@@ -1,7 +1,15 @@
-//! Projection writer for Fase 12B-3F customer credit policies and customer advances
-//! (migration `0042`; ADR-0166 D7, D10, D12, D13).
+//! Projection writer for Fase 12B-3F customer credit policies, customer advances,
+//! AR settlements, supplier AP settlements, and AR/AP adjustments
+//! (migrations `0042`, `0043`, `0044`; ADR-0166 D1..D13).
 
-use atago_core::ar_credit_common::open_ar_credit_ext;
+use atago_core::ap_settlement::{
+    parse_and_validate_ap_settlement_with_journal, EVENT_TYPE_AP_SETTLEMENT,
+};
+use atago_core::ar_ap_adjustment::{
+    parse_and_validate_ar_ap_adjustment_with_journal, AdjustmentPartyType,
+    EVENT_TYPE_AR_AP_ADJUSTMENT,
+};
+use atago_core::ar_credit_common::{open_ar_credit_ext, ACCOUNT_AP_SUPPLIER, ACCOUNT_OTHER_INCOME};
 use atago_core::cbor::decode_deterministic;
 use atago_core::constants::UUID_LEN;
 use atago_core::customer_credit_policy_upsert::{
@@ -58,6 +66,15 @@ const SQL_INSERT_ADVANCE_MOVEMENT: &str = "INSERT INTO atago.customer_advance_mo
      encode($4::bytea, 'hex')::uuid, encode($5::bytea, 'hex')::uuid, $6, $7, $8, $9 \
  )";
 
+const SQL_INSERT_SUPPLIER_AP_SETTLEMENT: &str = "INSERT INTO atago.supplier_ap_settlements ( \
+     tenant_id, event_id, event_type, ref_id, supplier_id, location_id, liability_type, \
+     amount_minor, counter_account, reason_code, external_ref, note, occurred_at_us \
+ ) VALUES ( \
+     encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, \
+     encode($4::bytea, 'hex')::uuid, encode($5::bytea, 'hex')::uuid, \
+     encode($6::bytea, 'hex')::uuid, $7, $8, $9, $10, $11, $12, $13 \
+ )";
+
 /// Input envelope passed by `worker.rs` when projecting a `3F` event.
 pub struct ArCreditEventInput<'a> {
     pub occurred_at_us: i64,
@@ -77,13 +94,29 @@ pub(crate) struct CustomerAdvanceMovement<'a> {
     pub occurred_at_us: i64,
 }
 
-/// Returns true for Fase 12B-3F event types currently wired into the projector (`3F-gamma`).
+struct SupplierApRow<'a> {
+    event_type: &'a str,
+    ref_id: &'a [u8; UUID_LEN],
+    supplier_id: &'a [u8; UUID_LEN],
+    location_id: &'a [u8; UUID_LEN],
+    liability_type: &'a str,
+    amount_minor: i64,
+    counter_account: &'a str,
+    reason_code: &'a str,
+    external_ref: &'a str,
+    note: &'a str,
+    occurred_at_us: i64,
+}
+
+/// Returns true for all 5 Fase 12B-3F event types wired into the projector.
 pub fn is_ar_credit_event_type(event_type: &str) -> bool {
     matches!(
         event_type,
         EVENT_TYPE_CUSTOMER_CREDIT_POLICY_UPSERT
             | EVENT_TYPE_CUSTOMER_DEPOSIT_IN
             | EVENT_TYPE_DEBT_SETTLEMENT
+            | EVENT_TYPE_AP_SETTLEMENT
+            | EVENT_TYPE_AR_AP_ADJUSTMENT
     )
 }
 
@@ -133,6 +166,37 @@ pub(crate) fn record_customer_advance_movement(
             &movement.method_code,
             &movement.note,
             &movement.occurred_at_us,
+        ],
+    )
+}
+
+fn insert_supplier_ap_settlement(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    event_id: &EventId,
+    row: &SupplierApRow<'_>,
+) -> Result<(), ProjectorError> {
+    let ev: &[u8] = event_id.as_bytes();
+    let ref_b: &[u8] = row.ref_id;
+    let sup_b: &[u8] = row.supplier_id;
+    let loc_b: &[u8] = row.location_id;
+    exec(
+        tx,
+        SQL_INSERT_SUPPLIER_AP_SETTLEMENT,
+        &[
+            &tenant,
+            &ev,
+            &row.event_type,
+            &ref_b,
+            &sup_b,
+            &loc_b,
+            &row.liability_type,
+            &row.amount_minor,
+            &row.counter_account,
+            &row.reason_code,
+            &row.external_ref,
+            &row.note,
+            &row.occurred_at_us,
         ],
     )
 }
@@ -210,6 +274,71 @@ fn project_customer_deposit_in(
     )
 }
 
+fn project_ap_settlement(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &ArCreditEventInput<'_>,
+) -> Result<(), ProjectorError> {
+    let (spec, expected_rows) =
+        parse_and_validate_ap_settlement_with_journal(input.payload).map_err(malformed)?;
+    verify_ledger_entries_match(&expected_rows, input.ledger_entries)?;
+    let amount = to_i64(spec.paid_minor)?;
+    insert_supplier_ap_settlement(
+        tx,
+        tenant,
+        input.event_id,
+        &SupplierApRow {
+            event_type: EVENT_TYPE_AP_SETTLEMENT,
+            ref_id: &spec.settlement_id,
+            supplier_id: &spec.supplier_id,
+            location_id: &spec.location_id,
+            liability_type: spec.liability_type.as_code(),
+            amount_minor: amount,
+            counter_account: spec.method.as_str(),
+            reason_code: "",
+            external_ref: &spec.external_ref,
+            note: "",
+            occurred_at_us: input.occurred_at_us,
+        },
+    )
+}
+
+fn project_ar_ap_adjustment(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &ArCreditEventInput<'_>,
+) -> Result<(), ProjectorError> {
+    let (spec, expected_rows) =
+        parse_and_validate_ar_ap_adjustment_with_journal(input.payload).map_err(malformed)?;
+    verify_ledger_entries_match(&expected_rows, input.ledger_entries)?;
+    match spec.party_type {
+        AdjustmentPartyType::CustomerAr => {
+            crate::ar_invoice_writer::project_ar_adjustment(tx, tenant, input, &spec)
+        }
+        AdjustmentPartyType::SupplierAp => {
+            let amount = to_i64(spec.amount_minor)?;
+            insert_supplier_ap_settlement(
+                tx,
+                tenant,
+                input.event_id,
+                &SupplierApRow {
+                    event_type: EVENT_TYPE_AR_AP_ADJUSTMENT,
+                    ref_id: &spec.adjustment_id,
+                    supplier_id: &spec.party_id,
+                    location_id: &spec.location_id,
+                    liability_type: ACCOUNT_AP_SUPPLIER,
+                    amount_minor: amount,
+                    counter_account: ACCOUNT_OTHER_INCOME,
+                    reason_code: spec.reason_code.as_code(),
+                    external_ref: "",
+                    note: &spec.note,
+                    occurred_at_us: input.occurred_at_us,
+                },
+            )
+        }
+    }
+}
+
 /// Projects one Fase 12B-3F event inside the projector's RLS-scoped transaction.
 pub fn project_ar_credit_event(
     tx: &mut Transaction<'_>,
@@ -229,6 +358,12 @@ pub fn project_ar_credit_event(
         }
         EVENT_TYPE_DEBT_SETTLEMENT => {
             crate::ar_invoice_writer::project_debt_settlement(tx, tenant, input)?;
+        }
+        EVENT_TYPE_AP_SETTLEMENT => {
+            project_ap_settlement(tx, tenant, input)?;
+        }
+        EVENT_TYPE_AR_AP_ADJUSTMENT => {
+            project_ar_ap_adjustment(tx, tenant, input)?;
         }
         _ => return Err(ProjectorError::MalformedEventPayload),
     }

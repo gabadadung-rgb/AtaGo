@@ -598,8 +598,8 @@ fn ar_credit_delta_event_type_classification() {
     assert!(is_ar_credit_event_type(EVENT_TYPE_DEBT_SETTLEMENT));
     assert!(expects_journal(EVENT_TYPE_DEBT_SETTLEMENT));
     assert_eq!(INVOICE_STATUS_REVERSED, "REVERSED");
-    assert!(!is_ar_credit_event_type("ap_settlement"));
-    assert!(!is_ar_credit_event_type("ar_ap_adjustment"));
+    assert!(is_ar_credit_event_type("ap_settlement"));
+    assert!(is_ar_credit_event_type("ar_ap_adjustment"));
 }
 
 #[test]

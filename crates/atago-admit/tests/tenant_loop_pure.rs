@@ -14,10 +14,15 @@ use atago_admit::tenant_loop::{
     TenantEviction, TenantLoopRunner,
 };
 use atago_admit::worker_config::{parse_worker_config, EventTypeEntry, TenantEntry, WorkerConfig};
+use atago_core::ap_settlement::EVENT_TYPE_AP_SETTLEMENT;
+use atago_core::ar_ap_adjustment::EVENT_TYPE_AR_AP_ADJUSTMENT;
+use atago_core::customer_credit_policy_upsert::EVENT_TYPE_CUSTOMER_CREDIT_POLICY_UPSERT;
+use atago_core::customer_deposit_in::EVENT_TYPE_CUSTOMER_DEPOSIT_IN;
+use atago_core::debt_settlement::EVENT_TYPE_DEBT_SETTLEMENT;
 use atago_core::decision::RejectCode;
 use atago_core::ids::ActorId;
 use atago_core::payload_shape::PayloadView;
-use atago_core::type_registry::check_known_type;
+use atago_core::type_registry::{check_known_type, JournalPolicy, TimePolicy};
 
 fn sample_config() -> Result<WorkerConfig, ConfigError> {
     parse_worker_config(
@@ -411,4 +416,67 @@ fn loop_stop_error_display_is_neutral_indonesian() {
     }
     .to_string();
     assert!(all_msg.contains("Semua tenant"));
+}
+
+#[test]
+fn build_type_registry_registers_all_five_3f_types_with_exact_policies() {
+    let Ok(config) = sample_config() else {
+        return;
+    };
+    let Ok(registry) = build_type_registry(&config) else {
+        return;
+    };
+    let actor = ActorId::from_bytes([0xaa; 16]);
+    let cases = [
+        (
+            EVENT_TYPE_CUSTOMER_CREDIT_POLICY_UPSERT,
+            true,
+            TimePolicy::StrictLww,
+            JournalPolicy::Forbidden,
+        ),
+        (
+            EVENT_TYPE_CUSTOMER_DEPOSIT_IN,
+            false,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+        (
+            EVENT_TYPE_DEBT_SETTLEMENT,
+            false,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+        (
+            EVENT_TYPE_AP_SETTLEMENT,
+            true,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+        (
+            EVENT_TYPE_AR_AP_ADJUSTMENT,
+            true,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+    ];
+    for (event_type, step_up, time_pol, journal_pol) in cases {
+        let v1 = PayloadView {
+            schema: 1,
+            event_type,
+            actor_id: actor,
+        };
+        let v2 = PayloadView {
+            schema: 2,
+            event_type,
+            actor_id: actor,
+        };
+        assert_eq!(check_known_type(&v1, &registry), Ok(()));
+        assert_eq!(
+            check_known_type(&v2, &registry),
+            Err(RejectCode::UnknownType)
+        );
+        assert_eq!(registry.requires_step_up(event_type), step_up);
+        assert_eq!(registry.time_policy(event_type), time_pol);
+        assert_eq!(registry.journal_policy(event_type), journal_pol);
+    }
 }

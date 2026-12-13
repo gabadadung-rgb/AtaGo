@@ -15,6 +15,7 @@ use atago_core::sales_return::register_sales_return_type;
 use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
 use atago_core::type_registry_12b1a::register_12b1a_types;
 use atago_core::type_registry_12b2::register_12b2_types;
+use atago_core::type_registry_3f::register_3f_types;
 
 use crate::config_error::ConfigError;
 use crate::constants::POLL_INTERVAL_MS;
@@ -43,6 +44,7 @@ pub fn build_type_registry(config: &WorkerConfig) -> Result<TypeRegistry, Config
     register_12b1a_types(&mut registry).map_err(map_registry_error)?;
     register_12b2_types(&mut registry).map_err(map_registry_error)?;
     register_sales_return_type(&mut registry).map_err(map_registry_error)?;
+    register_3f_types(&mut registry).map_err(map_registry_error)?;
     Ok(registry)
 }
 

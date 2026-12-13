@@ -7,6 +7,7 @@ use atago_core::ar_allocation::{
     SettlementAllocationPlan, SpecificInvoiceAllocation, INVOICE_STATUS_OPEN, INVOICE_STATUS_PAID,
     INVOICE_STATUS_PARTIAL,
 };
+use atago_core::ar_ap_adjustment::{ArApAdjustment, EVENT_TYPE_AR_AP_ADJUSTMENT};
 use atago_core::constants::UUID_LEN;
 use atago_core::debt_settlement::{
     parse_and_validate_debt_settlement_with_journal, AllocationMode, EVENT_TYPE_DEBT_SETTLEMENT,
@@ -289,6 +290,33 @@ pub(crate) fn apply_ar_settlement_allocation(
     };
     insert_settlement_header(tx, tenant, header, &plan)?;
     persist_allocations(tx, tenant, header, &plan.allocations)
+}
+
+/// Projects a `CUSTOMER_AR` `ar_ap_adjustment` (`BAD_DEBT_WRITE_OFF` or
+/// `SETTLEMENT_ROUNDING_WAIVER`) by applying deterministic FIFO allocation across open
+/// invoices without crediting customer advance (`allow_advance_credit = false`; ADR-0166 D9).
+pub(crate) fn project_ar_adjustment(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    input: &ArCreditEventInput<'_>,
+    spec: &ArApAdjustment,
+) -> Result<(), ProjectorError> {
+    let header = ArSettlementHeader {
+        event_id: input.event_id,
+        event_type: EVENT_TYPE_AR_AP_ADJUSTMENT,
+        customer_id: &spec.party_id,
+        location_id: &spec.location_id,
+        allocation_mode: AllocationMode::FifoOldestFirst,
+        method_code: "",
+        reason_code: spec.reason_code.as_code(),
+        allow_advance_credit: false,
+        paid_minor: spec.amount_minor,
+        ar_minor: spec.amount_minor,
+        advance_minor: 0,
+        note: &spec.note,
+        occurred_at_us: input.occurred_at_us,
+    };
+    apply_ar_settlement_allocation(tx, tenant, &header, &[])
 }
 
 /// Projects `debt_settlement`: allocates AR portion across open invoices and credits any explicit

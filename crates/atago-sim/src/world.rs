@@ -54,6 +54,7 @@ use atago_core::signature::verify_ed25519;
 use atago_core::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
 use atago_core::type_registry_12b1a::register_12b1a_types;
 use atago_core::type_registry_12b2::register_12b2_types;
+use atago_core::type_registry_3f::register_3f_types;
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 
 use crate::error::SimError;
@@ -149,6 +150,7 @@ impl SimWorld {
         register_12b1a_types(&mut registry)?;
         register_12b2_types(&mut registry)?;
         register_sales_return_type(&mut registry)?;
+        register_3f_types(&mut registry)?;
         registry.register_with_all_policies(
             EVENT_TYPE_EXPENSE,
             &[1],

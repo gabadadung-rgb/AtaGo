@@ -16,5 +16,6 @@ pub mod error;
 pub mod rng;
 pub mod scenarios;
 pub mod scenarios_12b2;
+pub mod scenarios_3f;
 pub mod types;
 pub mod world;

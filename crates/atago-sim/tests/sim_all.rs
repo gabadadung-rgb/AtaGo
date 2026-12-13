@@ -21,6 +21,9 @@ use atago_sim::scenarios::{
     scenario_24_adr0135_revoked_device_quarantine_release_and_ttl,
 };
 use atago_sim::scenarios_12b2::scenario_25_fase12b2_shift_treasury_and_daily_close;
+use atago_sim::scenarios_3f::{
+    run_3f_scenario_digest, scenario_26_fase12b3f_customer_credit_and_ar_ap,
+};
 
 #[test]
 fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
@@ -49,6 +52,7 @@ fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
     scenario_23_adr0135_general_reversal_and_quarantine_dismiss()?;
     scenario_24_adr0135_revoked_device_quarantine_release_and_ttl()?;
     scenario_25_fase12b2_shift_treasury_and_daily_close()?;
+    scenario_26_fase12b3f_customer_credit_and_ar_ap()?;
     Ok(())
 }
 
@@ -61,5 +65,16 @@ fn simulator_is_bit_identical_for_same_seed_and_varies_across_seeds() -> Result<
 
     let c = run_seeded_workload(43)?;
     assert_ne!(a.digest, c.digest);
+    Ok(())
+}
+
+#[test]
+fn fase12b3f_simulator_is_bit_identical_for_same_seed_and_varies_across_seeds(
+) -> Result<(), SimError> {
+    let d1 = run_3f_scenario_digest(12_026)?;
+    let d2 = run_3f_scenario_digest(12_026)?;
+    let d3 = run_3f_scenario_digest(12_027)?;
+    assert_eq!(d1, d2);
+    assert_ne!(d1, d3);
     Ok(())
 }

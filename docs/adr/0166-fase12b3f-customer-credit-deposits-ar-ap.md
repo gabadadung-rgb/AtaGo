@@ -1,9 +1,9 @@
 # ADR-0166: Fase 12B-3F — Siklus Pelanggan, Uang Muka, Piutang/Kasbon, Utang Pemasok, & Penyesuaian AR/AP
 
-- **Status:** Diterima sebagian (irisan `3F-α` di `7a56af3`, `3F-β` di `93ce9ab`, dan `3F-γ` di `a078188` selesai; irisan `3F-δ` dan `3F-ε` menunggu pelaksanaan)
+- **Status:** Diterima penuh (seluruh irisan `3F-α` di `7a56af3`, `3F-β` di `93ce9ab`, `3F-γ` di `a078188`, `3F-δ` di `32bf323`, dan `3F-ε` di `ea31a7e` selesai)
 - **Tanggal:** 2026-12-13
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §5.2, §8.6, §9, §10.6; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-164`–`E-174`); `ROADMAP.md` §2.2 (`3F`); `docs/spec-todo.md` (`SPEC-12B3-010`); `CLAUDE.md`.
-- **Basis commit:** `8632bff` (`K3` penuh); commit kode `3F-α`: `7a56af3`; commit kode `3F-β`: `93ce9ab`; commit kode `3F-γ`: `a078188`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §5.2, §8.6, §9, §10.6; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-164`–`E-194`); `ROADMAP.md` §2.2 (`3F`); `docs/spec-todo.md` (`SPEC-12B3-010`); `CLAUDE.md`.
+- **Basis commit:** `8632bff` (`K3` penuh); commit kode `3F-α`: `7a56af3`; commit kode `3F-β`: `93ce9ab`; commit kode `3F-γ`: `a078188`; commit kode `3F-δ`: `32bf323`; commit kode `3F-ε`: `ea31a7e`.
 
 ---
 
@@ -16,8 +16,8 @@ Pemeriksaan kode menunjukkan bahwa proyektor belum memiliki tabel faktur terbuka
 1. **`3F-α` (selesai, `7a56af3`):** `atago-core` murni untuk `EXT_NS_AR_CREDIT`, `ar_credit_common.rs`, `customer_credit_policy_upsert`, `customer_deposit_in`, dan `type_registry_3f.rs`.
 2. **`3F-β` (selesai, `93ce9ab`):** `atago-core` murni untuk `ar_allocation` (alokasi murni FIFO/SPECIFIC inti `SPEC-12B3-010`), `debt_settlement`, `ap_settlement`, dan `ar_ap_adjustment`.
 3. **`3F-γ` (selesai, `a078188`):** Migrasi `0042` (kebijakan kredit, saldo uang muka, riwayat utang pemasok), proyektor kebijakan & DP, serta uji izin peran `scripts/test_db_roles.sh`.
-4. **`3F-δ`:** Migrasi `0043` (faktur terbuka & alokasi pelunasan), kait tambahan di penulis `sale`/`sales_return`/`sale_reversal`, proyektor `debt_settlement` Opsi A, serta `scripts/test_db_roles.sh`.
-5. **`3F-ε`:** Proyektor `ap_settlement` & `ar_ap_adjustment`, sambungan `register_3f_types` ke `atago-admit` dan `atago-sim`, audit akhir, serta penutupan `ADR-0166` dan `ROADMAP.md` (`3F`).
+4. **`3F-δ` (selesai, `32bf323`):** Migrasi `0043` (faktur terbuka & alokasi pelunasan), kait tambahan di penulis `sale`/`sales_return`/`sale_reversal`, proyektor `debt_settlement` Opsi A, serta `scripts/test_db_roles.sh`.
+5. **`3F-ε` (selesai, `ea31a7e`):** Migrasi *append-only* `0044`, proyektor `ap_settlement` & `ar_ap_adjustment`, sambungan `register_3f_types` ke `atago-admit` dan `atago-sim` (Skenario 26 deterministik), audit akhir, serta penutupan `ADR-0166`, `SPEC-12B3-010`, dan `ROADMAP.md` (`3F`).
 
 ---
 
@@ -111,6 +111,25 @@ Seluruh detail yang didiamkan oleh SAD/RFC telah dikonfirmasi pemilik pada 2026-
   - `scripts/test_db_projector.sh`: seluruh **14/14** suite PG18 E2E lulus (`db_ar_credit_delta` 4/4, `db_ar_credit_gamma` 4/4, `db_checkpoint_v5` 9/9, `db_sale_stock` 43/43, `db_sales_return` 13/13).
   - `scripts/test_db_roles.sh`: lulus penuh untuk `0043` dan seluruh migrasi sebelumnya.
   - `./scripts/gates.sh`: lulus penuh **13/13** (0 peringatan clippy). Dampak ke kontrak byte beku (`SAD §4`), migrasi `0001`–`0042`, Checkpoint V5, dan Vektor Emas = **nol**.
+
+---
+
+### 3.5 Implementasi & Bukti Verifikasi (`3F-ε`, commit `ea31a7e`)
+
+- **Berkas kode & migrasi baru/diubah:**
+  - `db/migrations/0044_fase12b3f_supplier_ap_cash_vault_check.sql`: migrasi *append-only* (tanpa mengubah `0042`) yang menyelaraskan *CHECK constraint* `atago.supplier_ap_settlements.counter_account` dari `'CASH_DRAWER'` menjadi `IN ('CASH_VAULT', 'BANK_TRANSFER', 'OTHER_INCOME')` sesuai kontrak `ap_settlement.rs` (`3F-β`) dan RFC 12B-0 v5 §10.6.
+  - `crates/atago-projector/src/ar_invoice_writer.rs`: menambahkan `project_ar_adjustment` yang memakai ulang `apply_ar_settlement_allocation` (`FIFO_OLDEST_FIRST`, `allow_advance_credit = false`, `advance_minor = 0`, `reason_code` diteruskan) untuk `ar_ap_adjustment` sisi `CUSTOMER_AR`.
+  - `crates/atago-projector/src/ar_credit_writer.rs`: memperluas `is_ar_credit_event_type` mencakup seluruh 5 tipe event `3F` (otomatis menolak pembatalan jurnal umum untuk kelima tipe melalui `InvalidReversalTarget`), menambahkan `project_ap_settlement` dan `project_ar_ap_adjustment` (`SUPPLIER_AP` ke `supplier_ap_settlements`; `CUSTOMER_AR` ke `project_ar_adjustment`) dengan isolasi penuh terhadap `atago.treasury_account_balances` (`0037`, `D13`).
+  - `crates/atago-admit/src/tenant_loop.rs` & `crates/atago-admit/tests/tenant_loop_pure.rs`: menyambungkan `register_3f_types` ke `build_type_registry` dan memverifikasi seluruh kebijakan skema, waktu, jurnal, dan *step-up* kelima tipe `3F` (**10/10** uji murni lulus).
+  - `crates/atago-sim/src/world.rs`, `lib.rs`, `scenarios_3f.rs`, & `tests/sim_all.rs`: menyambungkan `register_3f_types` ke `World`, menambahkan Skenario 26 (`scenario_26_fase12b3f_customer_credit_and_ar_ap`) untuk jalur normal 5 tipe event + 5 uji abnormal, serta uji determinisme identik per bit pada seed yang sama (**3/3** `sim_all` lulus).
+- **Uji PG18 E2E & izin peran baru:**
+  - `crates/atago-projector/tests/db_ar_credit_epsilon.rs` (`1` uji unit + `4` uji PG18 E2E mencakup `ap_settlement` untuk `AP_SUPPLIER`/`AP_CONSIGNMENT`, isolasi V5, imutabilitas, `ar_ap_adjustment` `CUSTOMER_AR` FIFO & `SUPPLIER_REBATE`, skenario abnormal **E1–E4**, serta **E5a–E5e** integritas jurnal/payload/blokir reversal/RLS lintas-tenant) terdaftar sebagai suite ke-15 di `scripts/test_db_projector.sh`; klasifikasi unit `db_ar_credit_delta.rs` ikut diperbarui.
+  - `scripts/test_db_roles.sh`: diperluas untuk memverifikasi `0044` (menolak `'CASH_DRAWER'` dengan `23514` dan menerima `'CASH_VAULT'` serta `'OTHER_INCOME'`).
+- **Verifikasi mesin:**
+  - `scripts/test_db_projector.sh`: seluruh **15/15** suite PG18 E2E lulus (`db_ar_credit_epsilon` 4/4, `db_ar_credit_delta` 4/4, `db_ar_credit_gamma` 4/4, `db_checkpoint_v5` 9/9, `db_sale_stock` 43/43, `db_sales_return` 13/13).
+  - `scripts/test_db_roles.sh`: lulus penuh untuk `0001`–`0044`.
+  - `./scripts/gates.sh`: lulus penuh **13/13** (0 peringatan clippy). Dampak ke kontrak byte beku (`SAD §4`), migrasi `0001`–`0043`, Checkpoint V5, dan Vektor Emas = **nol**.
+
 ---
 
 ## 4. Alternatif yang Ditolak
@@ -122,9 +141,9 @@ Seluruh detail yang didiamkan oleh SAD/RFC telah dikonfirmasi pemilik pada 2026-
 
 ---
 
-## 5. Batas yang Diketahui (`3F-δ`)
+## 5. Batas yang Diketahui (Pasca-Penutupan `3F`)
 
-- `register_3f_types` (5 tipe event) belum disambungkan ke `atago-admit` maupun `atago-sim` hingga proyektor seluruh event `3F` selesai di `3F-ε`.
-- Tabel `atago.supplier_ap_settlements` (`0042`) telah dibuat beserta kebijakan RLS dan izin perannya, namun pengisian baris oleh proyektor `ap_settlement` dan `ar_ap_adjustment` (`SUPPLIER_AP`) dijadwalkan pada `3F-ε`.
-- Proyektor Opsi A untuk `ap_settlement` & `ar_ap_adjustment`, skenario deterministik `atago-sim`, uji mutasi, perubahan status `ADR-0166` menjadi *Diterima penuh*, serta penutupan `SPEC-12B3-010` di `docs/spec-todo.md` dijadwalkan pada irisan terakhir `3F-ε`.
-- Butir induk `3F` pada `ROADMAP.md` tetap terbuka (`[ ]`) hingga `3F-ε` selesai dan terverifikasi.
+- Seluruh tabel proyeksi `3F` (`0042`–`0044`) belum terikat ke dalam segel `Checkpoint V6 + MMR` (dijadwalkan setelah `3G`/`3H` selesai).
+- Peran `atago_cashier_reader` tetap `REVOKE ALL` pada seluruh tabel `3F` hingga irisan `3I` menyediakan tampilan aman khusus kasir (`D12`).
+- Alur klien dan antarmuka (`atago-client-engine` dan `atago-ffi`) untuk operasi `3F` dijadwalkan pada irisan `3I`.
+- Siklus wadah tukar (*Returnable Containers*, `3G`/`3H`) tetap di luar ruang lingkup `3F`.

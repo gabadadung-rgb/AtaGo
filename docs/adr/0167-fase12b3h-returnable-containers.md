@@ -1,9 +1,9 @@
 # ADR-0167: Fase 12B-3G / 3H — Siklus Wadah Tukar (*Returnable Containers*)
 
-- **Status:** Dalam pengerjaan (irisan `3H-α` selesai di `63f0dc3`; `3H-β` dan `3H-γ` berikutnya)
+- **Status:** Dalam pengerjaan (irisan `3H-α` selesai di `63f0dc3`, irisan `3H-β` selesai di `2509b66`; `3H-γ` berikutnya)
 - **Tanggal:** 2026-12-13
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §8.5, §9, §10.5; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-144`, `E-195`–`E-198`); `ROADMAP.md` §2.2 (`3G`/`3H`); `docs/spec-todo.md` (`SPEC-12B3-031`); `CLAUDE.md`.
-- **Basis commit:** `0655f54` (`3F` penuh); commit kode `3H-α`: `63f0dc3`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §8.5, §9, §10.5; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-144`, `E-195`–`E-202`); `ROADMAP.md` §2.2 (`3G`/`3H`); `docs/spec-todo.md` (`SPEC-12B3-031`); `CLAUDE.md`.
+- **Basis commit:** `0655f54` (`3F` penuh); commit kode `3H-α`: `63f0dc3`; commit kode `3H-β`: `2509b66`.
 
 ---
 
@@ -18,7 +18,7 @@ Butir `3G` / `3H` pada `ROADMAP.md §2.2` mencakup siklus penuh wadah tukar (*re
 Agar setiap perubahan kecil, mudah diaudit, dan wajib lulus gerbang penuh `13/13`, pengerjaan dibagi menjadi tiga irisan:
 
 1. **`3H-α` (selesai, `63f0dc3`):** Kontrak murni `atago-core` untuk `container_common.rs`, `container_loan_return.rs`, `container_deposit_refund.rs`, `supplier_container_exchange.rs`, `type_registry_3h.rs`, serta dukungan pemecahan kredit `CONTAINER_SALES` & `CONTAINER_DEPOSIT` pada `sale_journal_match.rs`.
-2. **`3H-β` (direncanakan):** Migrasi *append-only* `0045` (4 tabel dengan `ENABLE + FORCE RLS` dan `REVOKE ALL` kasir), uji peran `scripts/test_db_roles.sh`, proyektor Opsi A (`container_writer.rs` + kait `sale_stock_writer`, `sale_reversal_v2`, `sales_return_writer`, `worker`), serta uji PG18 E2E `db_container.rs` (suite ke-16 di `scripts/test_db_projector.sh`).
+2. **`3H-β` (selesai, `2509b66`):** Migrasi *append-only* `0045` (4 tabel dengan `ENABLE + FORCE RLS` dan `REVOKE ALL` kasir), uji peran `scripts/test_db_roles.sh`, proyektor Opsi A (`container_writer.rs` + kait `sale_stock_writer`, `sale_reversal_v2`, `sales_return_writer`, `worker`), serta uji PG18 E2E `db_container.rs` (suite ke-16 di `scripts/test_db_projector.sh`).
 3. **`3H-γ` (direncanakan):** Penyambungan `register_3h_types` ke `atago-admit` (`build_type_registry`) dan `atago-sim` (`World`, Skenario 27 deterministik), verifikasi akhir seluruh gerbang, serta penutupan `ADR-0167`, `SPEC-12B3-031` (`E-144`), dan butir `3G`/`3H` di `ROADMAP.md`.
 
 ---
@@ -36,7 +36,7 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 - **`D2` (Pemecahan kredit jurnal `sale` / `sale_authorized` schema 2):** Ketika `body.ext.container` hadir dengan `sum(bought_or_deposit_qty_scaled) > 0`, akun kredit `CONTAINER_SALES` dan `CONTAINER_DEPOSIT` diizinkan (opsional, maksimal 1 baris per akun, bernilai positif) selama `SALES + CONTAINER_SALES + CONTAINER_DEPOSIT == expected_sales_credit_minor`. Penjualan khusus wadah 100% (tanpa baris `SALES`) diizinkan selama total kredit sama persis dengan `expected_sales_credit_minor`. Ketika `body.ext.container` absen atau `sum(bought_or_deposit_qty_scaled) == 0`, kedua akun wadah wajib ditolak.
 - **`D3` (`container_loan_return`):** `schema = 1`, `OfflinePos`, `JournalPolicy::Forbidden`, `StepUpPolicy::NotRequired`; memakai `body.ext.container` berkunci tertutup (`return_id`, `customer_id`, `location_id`, `rows[1..=64]` berisi `container_item_id` unik bukan nol & `returned_qty_scaled` dalam `1..=MAX_QTY_SCALED`, `note` opsional `0..=256` byte).
 - **`D4` (`container_deposit_refund`):** `schema = 1`, `OfflinePos`, `JournalPolicy::Required`, `StepUpPolicy::Required` (`reason_code = "DEPOSIT_REFUND"`, `threshold_value = 0`, `observed_value = total_refund_minor`); memakai `body.ext.container` berkunci tertutup (`refund_id`, `customer_id` opsional untuk pelanggan *walk-in*, `location_id`, `method_code` hanya `"CASH"` → `CASH_DRAWER` atau `"BANK_TRANSFER"` → `BANK_TRANSFER`, `rows[1..=64]` berisi `container_item_id` unik, `returned_qty_scaled`, `refund_minor`, `note` opsional). Jurnal wajib tepat 2 baris bernilai `total_refund_minor`: `DEBIT CONTAINER_DEPOSIT` / `CREDIT <akun metode>`.
-- **`D5` (`supplier_container_exchange`):** `schema = 1`, `OfflinePos`, `JournalPolicy::Required`, `StepUpPolicy::NotRequired`; memakai `body.ext.container` berkunci tertutup (`exchange_id`, `supplier_id`, `location_id`, `rows[1..=64]` berisi `container_item_id` unik, `sent_empty_qty_scaled` dalam `0..=MAX_QTY_SCALED`, `received_full_qty_scaled` dalam `1..=MAX_QTY_SCALED`, `line_cost_minor` dalam `1..=MAX_AMOUNT_MINOR`, `external_ref` opsional `0..=128` byte, `note` opsional `0..=256` byte). Jurnal memakai pola `DEBIT INVENTORY` sebesar total `line_cost_minor` melawan `CREDIT` dari `{CASH_DRAWER, CASH_VAULT, AP_SUPPLIER}` (boleh *split* tanpa akun ganda).
+- **`D5` (`supplier_container_exchange`):** `schema = 1`, `OfflinePos`, `JournalPolicy::Required`, `StepUpPolicy::NotRequired`; memakai `body.ext.container` berkunci tertutup (`exchange_id`, `supplier_id`, `location_id`, `rows[1..=64]` berisi `container_item_id` unik, `sent_empty_qty_scaled` dalam `0..=MAX_QTY_SCALED`, `received_full_qty_scaled` dalam `1..=MAX_QTY_SCALED`, `line_cost_minor` dalam `1..=MAX_AMOUNT_MINOR`, `supplier_ref` opsional `0..=64` byte, `note` opsional `0..=256` byte). Jurnal memakai pola `DEBIT INVENTORY` sebesar total `line_cost_minor` melawan `CREDIT` dari `{CASH_DRAWER, CASH_VAULT, AP_SUPPLIER}` (boleh *split* tanpa akun ganda).
 - **`D6` (Proyektor Opsi A & latch `needs_review`):** Anomali domain/urutan *offline* tidak memblokir proyektor, melainkan menyalakan latch satu arah `needs_review = true`: kelebihan pengembalian pinjaman/deposit, total pinjaman pelanggan melampaui `max_container_loan_scaled` atau kebijakan kredit belum tersedia, `sent_empty > empty_qty` di cabang, `container_item_id` belum ada di katalog atau tidak bertanda `is_returnable_container`, atau `sales_return` menyentuh `container_item_id` milik penjualan induk.
 - **`D7` (RLS & hak peran 5 peran):** Seluruh tabel `0045` wajib `ENABLE + FORCE ROW LEVEL SECURITY` (`tenant_isolation`), `REVOKE ALL` bagi `atago_cashier_reader`, `atago_api_user`, dan `PUBLIC` hingga irisan `3I` (`E-051`).
 - **Enam *Edge Case* yang diratifikasi:**
@@ -66,6 +66,21 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 
 ---
 
+## 3b. Implementasi & Bukti Verifikasi (`3H-β`, commit `2509b66`)
+
+- **Migrasi SQL & peran (`0045`):**
+  - `db/migrations/0045_fase12b3h_returnable_containers.sql`: membuat empat tabel (`atago.container_location_balances`, `atago.customer_container_balances`, `atago.supplier_container_balances`, `atago.container_movements` *append-only* dengan pemicu `trg_container_movements_immutable`), seluruhnya berstatus `ENABLE + FORCE ROW LEVEL SECURITY` (`tenant_isolation`), `REVOKE ALL` bagi `atago_cashier_reader`, `atago_api_user`, dan `PUBLIC`, serta tanpa menyentuh `atago.stock_balances` maupun `atago.treasury_account_balances` (`0037` / Checkpoint V5).
+  - `scripts/test_db_roles.sh`: diperluas untuk memverifikasi peran dan isolasi `42501` atas keempat tabel `0045` (`0001..0045` lulus).
+- **Proyektor Opsi A & kait lintas transaksi:**
+  - `crates/atago-projector/src/container_writer.rs`: alokasi proporsional deterministik `allocate_deposit_minor`, kait `apply_sale_container_hooks`, pembalikan bit-identik `apply_sale_reversal_container_hooks`, deteksi `sales_return_touches_parent_container`, serta proyeksi `container_loan_return`, `container_deposit_refund` (termasuk *walk-in*), dan `supplier_container_exchange` (termasuk *out-of-order* `empty_qty < 0` + latch `needs_review = true`).
+  - Kait dipasang di `sale_stock_writer.rs`, `sale_reversal_v2.rs`, `sales_return_writer.rs`, `worker.rs` (termasuk blokir pembatalan jurnal umum `InvalidReversalTarget` untuk ketiga tipe wadah), dan diekspor di `lib.rs`.
+- **Uji PG18 E2E & gerbang mesin:**
+  - `crates/atago-projector/tests/db_container.rs` (`4/4` uji PG18 E2E + `1` uji unit) ditambahkan sebagai suite ke-16 di `scripts/test_db_projector.sh` (**16/16 suite lulus**).
+  - `./scripts/test_db_roles.sh` lulus (`0001..0045`).
+  - `./scripts/gates.sh` lulus penuh **13/13** (`OK gates`).
+
+---
+
 ## 4. Alternatif yang Ditolak
 
 1. **Menggabungkan stok wadah ke `atago.stock_balances`:** Ditolak karena stok wadah memiliki dua keadaan fisik (`full_qty` & `empty_qty`), saldo pinjaman/deposit per pelanggan, dan uji regresi `3C` (`db_sale_stock.rs`) mengunci bahwa `stock_balances` untuk `container_item_id` tidak diubah oleh `body.ext.container`.
@@ -74,8 +89,7 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`3H-α`)
+## 5. Batas yang Diketahui (Pasca-`3H-β`)
 
-- Migrasi `0045`, proyektor Opsi A (`container_writer.rs` + kait penjualan/retur/pembatalan), `scripts/test_db_roles.sh`, dan uji PG18 E2E `db_container.rs` dijadwalkan pada `3H-β`.
-- Penyambungan `register_3h_types` ke `atago-admit` & `atago-sim` (Skenario 27 deterministik) serta penutupan `SPEC-12B3-031` (`E-144`), `ADR-0167`, dan `ROADMAP.md` (`3G`/`3H`) dijadwalkan pada `3H-γ`.
+- Penyambungan `register_3h_types` ke `atago-admit` & `atago-sim` (Skenario 27 deterministik) serta penutupan `SPEC-12B3-031` (`E-144`), `ADR-0167`, dan `ROADMAP.md` (`3G`/`3H`) dijadwalkan pada irisan penutup `3H-γ`.
 - Penyegelan tabel `0045` ke `Checkpoint V6 + MMR` dan tampilan aman kasir/UI (`atago-client-engine` / `atago-ffi`) tetap berada di luar ruang lingkup `3G`/`3H`.

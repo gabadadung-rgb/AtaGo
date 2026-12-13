@@ -8,7 +8,7 @@ use atago_core::ids::Hash32;
 use postgres::{Client, Transaction};
 
 use crate::checkpoint::SealedEpochCheckpointV3;
-use crate::checkpoint_header::CheckpointHashes;
+use crate::checkpoint_header::{CheckpointHashes, CheckpointV6Header};
 use crate::checkpoint_v3_store::persist_v3_state;
 use crate::checkpoint_v4::{verify_checkpoint_v4_snapshot, SealedEpochCheckpointV4};
 use crate::checkpoint_v4_capture::capture_live_v4_rows;
@@ -60,6 +60,7 @@ pub(crate) fn persist_v4_checkpoint(
     tenant_bytes: &[u8],
     cp: &SealedEpochCheckpointV4,
     v5: Option<&Hash32>,
+    v6: Option<CheckpointV6Header<'_>>,
 ) -> Result<(), ProjectorError> {
     let v2 = &cp.v3.v2;
     let hashes = CheckpointHashes {
@@ -67,6 +68,7 @@ pub(crate) fn persist_v4_checkpoint(
         v3: Some(&cp.v3.snapshot_hash_v3),
         v4: Some(&cp.snapshot_hash_v4),
         v5,
+        v6,
     };
     let epoch = insert_v1_checkpoint_rows(tx, tenant_bytes, &v2.base, hashes)?;
     persist_v2_child_rows(tx, tenant_bytes, epoch, v2)?;
@@ -144,7 +146,7 @@ pub fn seal_projection_epoch_checkpoint_v4(
     };
     let v3 = build_v3_from_v2_and_live(&mut tx, tenant_bytes, new_v2)?;
     let cp = build_v4_from_v3_and_live(&mut tx, tenant_bytes, v3)?;
-    persist_v4_checkpoint(&mut tx, tenant_bytes, &cp, None)?;
+    persist_v4_checkpoint(&mut tx, tenant_bytes, &cp, None, None)?;
     tx.commit().map_err(|e| map_pg_error(&e))?;
     Ok(Some(cp))
 }

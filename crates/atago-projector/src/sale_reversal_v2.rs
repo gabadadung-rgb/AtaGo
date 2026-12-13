@@ -2,6 +2,7 @@
 //! irisan 3E-1b; closes `E-145`). The parent's stock, HPP and serials are restored by
 //! `sale_restore`; `cashier_catalog_projections` is not touched (`E-143`).
 
+use atago_core::constants::UUID_LEN;
 use atago_core::ids::EventId;
 use atago_core::journal_rows::JournalRow;
 use atago_core::payload_shape::decode_payload;
@@ -174,7 +175,7 @@ pub(crate) fn project_sale_reversal_v2(
     event_id: &EventId,
     payload: &[u8],
     ledger_entries: &[JournalRow],
-) -> Result<(), ProjectorError> {
+) -> Result<[u8; UUID_LEN], ProjectorError> {
     let reversal =
         parse_sale_reversal_payload(payload).map_err(|_| ProjectorError::MalformedEventPayload)?;
     verify_ledger_entries_match(&reversal.entries, ledger_entries)?;
@@ -210,5 +211,6 @@ pub(crate) fn project_sale_reversal_v2(
             prior_returns,
         },
     )?;
-    mark_reversed(tx, tenant, parent, event_id)
+    mark_reversed(tx, tenant, parent, event_id)?;
+    Ok(*sale.location_id.as_bytes())
 }

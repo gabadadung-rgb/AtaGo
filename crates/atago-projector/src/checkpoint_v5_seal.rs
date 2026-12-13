@@ -6,6 +6,7 @@ use atago_core::checkpoint_12b2::{compute_checkpoint_snapshot_hash_v5, EpochChec
 use atago_core::constants::UUID_LEN;
 use postgres::{Client, Transaction};
 
+use crate::checkpoint_header::CheckpointV6Header;
 use crate::checkpoint_v4_seal::{
     build_v4_from_v3_and_live, hash32_from_bytes, load_latest_checkpoint_v4_in_tx,
     persist_v4_checkpoint,
@@ -32,7 +33,7 @@ fn integrity_violation(detail: &str) -> ProjectorError {
     }
 }
 
-fn build_v5_from_v4_and_live(
+pub(crate) fn build_v5_from_v4_and_live(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     v4: crate::checkpoint_v4::SealedEpochCheckpointV4,
@@ -52,18 +53,19 @@ fn build_v5_from_v4_and_live(
     Ok(cp)
 }
 
-fn persist_v5_checkpoint(
+pub(crate) fn persist_v5_checkpoint(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
     cp: &SealedEpochCheckpointV5,
+    v6: Option<CheckpointV6Header<'_>>,
 ) -> Result<(), ProjectorError> {
-    persist_v4_checkpoint(tx, tenant_bytes, &cp.v4, Some(&cp.snapshot_hash_v5))?;
+    persist_v4_checkpoint(tx, tenant_bytes, &cp.v4, Some(&cp.snapshot_hash_v5), v6)?;
     let base = &cp.v4.v3.v2.base;
     let epoch = i64::try_from(base.epoch_seq).map_err(|_| ProjectorError::InvalidDatabaseValue)?;
     persist_v5_rows(tx, tenant_bytes, &base.projector_name, epoch, &cp.rows)
 }
 
-fn load_latest_checkpoint_v5_in_tx(
+pub(crate) fn load_latest_checkpoint_v5_in_tx(
     tx: &mut Transaction<'_>,
     tenant_id: &[u8; UUID_LEN],
 ) -> Result<Option<SealedEpochCheckpointV5>, ProjectorError> {
@@ -136,7 +138,7 @@ pub fn seal_projection_epoch_checkpoint_v5(
     let v3 = build_v3_from_v2_and_live(&mut tx, tenant_bytes, new_v2)?;
     let v4 = build_v4_from_v3_and_live(&mut tx, tenant_bytes, v3)?;
     let cp = build_v5_from_v4_and_live(&mut tx, tenant_bytes, v4)?;
-    persist_v5_checkpoint(&mut tx, tenant_bytes, &cp)?;
+    persist_v5_checkpoint(&mut tx, tenant_bytes, &cp, None)?;
     tx.commit().map_err(|e| map_pg_error(&e))?;
     Ok(Some(cp))
 }

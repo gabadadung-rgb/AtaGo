@@ -10,7 +10,11 @@ use atago_core::catalog_lww::{
     EVENT_TYPE_CATALOG_ITEM_UPSERT, EVENT_TYPE_CATALOG_PRICE_UPDATE,
 };
 use atago_core::checkpoint_12b1a::{compute_checkpoint_snapshot_hash_v3, EpochCheckpointV3State};
-use atago_core::constants::{DIRECTION_CREDIT, DIRECTION_DEBIT, HASH_LEN, UUID_LEN};
+use atago_core::constants::{
+    DIRECTION_CREDIT, DIRECTION_DEBIT, EXT_NS_AR_CREDIT, EXT_NS_CONTAINER, EXT_NS_INVENTORY,
+    EXT_NS_RETURNS, EXT_NS_SEMBAKO_PACK, EXT_NS_SHIFT_CASH, HASH_LEN, UUID_LEN,
+};
+use atago_core::daily_rollup::RollupLocationScope;
 use atago_core::epoch_checkpoint::{
     compute_candidate_frontier_us, decide_epoch_seal, EpochCheckpointCatalogEntry,
     EpochCheckpointCostEntry, EpochCheckpointItem, EpochCheckpointJournalEvent,
@@ -38,6 +42,7 @@ use crate::checkpoint::{
 use crate::checkpoint_header::{insert_checkpoint_header, CheckpointHashes};
 use crate::checkpoint_v3_capture::capture_live_v3_state;
 use crate::checkpoint_v3_store::{load_v3_state, persist_v3_state};
+use crate::daily_rollup_writer::{apply_daily_account_rollups, extract_strict_location_scope};
 use crate::error::{map_pg_error, ProjectorError};
 use crate::lww_projector::{CatalogLwwRow, CostLwwRow};
 use crate::pncounter::{
@@ -1249,8 +1254,7 @@ pub fn seal_projection_epoch_checkpoint_v3(
         CheckpointHashes {
             v2: Some(&new_cp.v2.snapshot_hash_v2),
             v3: Some(&new_cp.snapshot_hash_v3),
-            v4: None,
-            v5: None,
+            ..CheckpointHashes::default()
         },
     )?;
     persist_v2_child_rows(&mut tx, tenant_bytes, epoch_seq_i64, &new_cp.v2)?;
@@ -1473,18 +1477,20 @@ fn route_sale_reversal(
     event_id: &EventId,
     payload: &[u8],
     ledger_entries: &[JournalRow],
-) -> Result<(), ProjectorError> {
+) -> Result<RollupLocationScope, ProjectorError> {
     if parent_is_schema_two(tx, tenant_bytes, payload)? {
-        return project_sale_reversal_v2(
+        let loc = project_sale_reversal_v2(
             tx,
             tenant_bytes,
             occurred_at_us,
             event_id,
             payload,
             ledger_entries,
-        );
+        )?;
+        return Ok(RollupLocationScope::StrictBranch(loc));
     }
-    project_sale_reversal_event(tx, tenant_bytes, event_id, payload, ledger_entries)
+    project_sale_reversal_event(tx, tenant_bytes, event_id, payload, ledger_entries)?;
+    Ok(RollupLocationScope::LegacyUnscoped)
 }
 
 fn project_sale_event(
@@ -2074,6 +2080,7 @@ pub fn run_projection_batch(
 
         match view.event_type {
             sale_v2_type if is_sale_v2_event(sale_v2_type, view.schema) => {
+                let scope = extract_strict_location_scope(&root, EXT_NS_SEMBAKO_PACK)?;
                 project_sale_v2_event(
                     &mut tx,
                     tenant_bytes,
@@ -2083,19 +2090,40 @@ pub fn run_projection_batch(
                     &payload,
                     &entries,
                 )?;
+                apply_daily_account_rollups(
+                    &mut tx,
+                    tenant_bytes,
+                    scope,
+                    occurred_at_us,
+                    &entries,
+                )?;
                 report.sales_projected = report.sales_projected.saturating_add(1);
             }
             EVENT_TYPE_SALE => {
                 project_sale_event(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
+                apply_daily_account_rollups(
+                    &mut tx,
+                    tenant_bytes,
+                    RollupLocationScope::LegacyUnscoped,
+                    occurred_at_us,
+                    &entries,
+                )?;
                 report.sales_projected = report.sales_projected.saturating_add(1);
             }
             EVENT_TYPE_SALE_REVERSAL => {
-                route_sale_reversal(
+                let scope = route_sale_reversal(
                     &mut tx,
                     tenant_bytes,
                     occurred_at_us,
                     &event_id,
                     &payload,
+                    &entries,
+                )?;
+                apply_daily_account_rollups(
+                    &mut tx,
+                    tenant_bytes,
+                    scope,
+                    occurred_at_us,
                     &entries,
                 )?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
@@ -2111,12 +2139,20 @@ pub fn run_projection_batch(
                 if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty() {
                     return Err(ProjectorError::JournalEntriesMismatch);
                 }
+                let scope = extract_strict_location_scope(&root, EXT_NS_RETURNS)?;
                 crate::sales_return_writer::project_sales_return_event(
                     &mut tx,
                     tenant_bytes,
                     occurred_at_us,
                     &event_id,
                     &payload,
+                    &entries,
+                )?;
+                apply_daily_account_rollups(
+                    &mut tx,
+                    tenant_bytes,
+                    scope,
+                    occurred_at_us,
                     &entries,
                 )?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
@@ -2232,18 +2268,21 @@ pub fn run_projection_batch(
                 }
                 let payload_rows = extract_journal_rows(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;
-                if crate::stock_writer::expects_journal(stock_type) {
+                let rollup_scope = if crate::stock_writer::expects_journal(stock_type) {
                     if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
                     {
                         return Err(ProjectorError::JournalEntriesMismatch);
                     }
                     verify_ledger_entries_match(&payload_rows, &entries)?;
+                    Some(extract_strict_location_scope(&root, EXT_NS_INVENTORY)?)
                 } else if journal_policy != "FORBIDDEN"
                     || !payload_rows.is_empty()
                     || !entries.is_empty()
                 {
                     return Err(ProjectorError::JournalEntriesMismatch);
-                }
+                } else {
+                    None
+                };
                 crate::stock_writer::project_stock_event(
                     &mut tx,
                     tenant_bytes,
@@ -2251,6 +2290,15 @@ pub fn run_projection_batch(
                     &event_id,
                     &payload,
                 )?;
+                if let Some(scope) = rollup_scope {
+                    apply_daily_account_rollups(
+                        &mut tx,
+                        tenant_bytes,
+                        scope,
+                        occurred_at_us,
+                        &entries,
+                    )?;
+                }
                 report.stock_events_projected = report.stock_events_projected.saturating_add(1);
             }
             st_type if crate::shift_treasury_writer::is_shift_treasury_event_type(st_type) => {
@@ -2261,18 +2309,21 @@ pub fn run_projection_batch(
                 }
                 let payload_rows = extract_journal_rows(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;
-                if crate::shift_treasury_writer::expects_journal(st_type) {
+                let rollup_scope = if crate::shift_treasury_writer::expects_journal(st_type) {
                     if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
                     {
                         return Err(ProjectorError::JournalEntriesMismatch);
                     }
                     verify_ledger_entries_match(&payload_rows, &entries)?;
+                    Some(extract_strict_location_scope(&root, EXT_NS_SHIFT_CASH)?)
                 } else if journal_policy != "FORBIDDEN"
                     || !payload_rows.is_empty()
                     || !entries.is_empty()
                 {
                     return Err(ProjectorError::JournalEntriesMismatch);
-                }
+                } else {
+                    None
+                };
                 crate::shift_treasury_writer::project_shift_treasury_event(
                     &mut tx,
                     tenant_bytes,
@@ -2281,6 +2332,15 @@ pub fn run_projection_batch(
                     &event_id,
                     &payload,
                 )?;
+                if let Some(scope) = rollup_scope {
+                    apply_daily_account_rollups(
+                        &mut tx,
+                        tenant_bytes,
+                        scope,
+                        occurred_at_us,
+                        &entries,
+                    )?;
+                }
             }
             ar_type if crate::ar_credit_writer::is_ar_credit_event_type(ar_type) => {
                 let rev_of = extract_reversal_parent(&root)
@@ -2290,18 +2350,21 @@ pub fn run_projection_batch(
                 }
                 let payload_rows = extract_journal_rows(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;
-                if crate::ar_credit_writer::expects_journal(ar_type) {
+                let rollup_scope = if crate::ar_credit_writer::expects_journal(ar_type) {
                     if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
                     {
                         return Err(ProjectorError::JournalEntriesMismatch);
                     }
                     verify_ledger_entries_match(&payload_rows, &entries)?;
+                    Some(extract_strict_location_scope(&root, EXT_NS_AR_CREDIT)?)
                 } else if journal_policy != "FORBIDDEN"
                     || !payload_rows.is_empty()
                     || !entries.is_empty()
                 {
                     return Err(ProjectorError::JournalEntriesMismatch);
-                }
+                } else {
+                    None
+                };
                 let input = crate::ar_credit_writer::ArCreditEventInput {
                     occurred_at_us,
                     event_id: &event_id,
@@ -2314,6 +2377,15 @@ pub fn run_projection_batch(
                     ar_type,
                     &input,
                 )?;
+                if let Some(scope) = rollup_scope {
+                    apply_daily_account_rollups(
+                        &mut tx,
+                        tenant_bytes,
+                        scope,
+                        occurred_at_us,
+                        &entries,
+                    )?;
+                }
             }
             c_type if crate::container_writer::is_container_event_type(c_type) => {
                 let rev_of = extract_reversal_parent(&root)
@@ -2323,18 +2395,21 @@ pub fn run_projection_batch(
                 }
                 let payload_rows = extract_journal_rows(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;
-                if crate::container_writer::expects_journal(c_type) {
+                let rollup_scope = if crate::container_writer::expects_journal(c_type) {
                     if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
                     {
                         return Err(ProjectorError::JournalEntriesMismatch);
                     }
                     verify_ledger_entries_match(&payload_rows, &entries)?;
+                    Some(extract_strict_location_scope(&root, EXT_NS_CONTAINER)?)
                 } else if journal_policy != "FORBIDDEN"
                     || !payload_rows.is_empty()
                     || !entries.is_empty()
                 {
                     return Err(ProjectorError::JournalEntriesMismatch);
-                }
+                } else {
+                    None
+                };
                 let input = crate::container_writer::ContainerEventInput {
                     occurred_at_us,
                     event_id: &event_id,
@@ -2347,6 +2422,15 @@ pub fn run_projection_batch(
                     c_type,
                     &input,
                 )?;
+                if let Some(scope) = rollup_scope {
+                    apply_daily_account_rollups(
+                        &mut tx,
+                        tenant_bytes,
+                        scope,
+                        occurred_at_us,
+                        &entries,
+                    )?;
+                }
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)
@@ -2373,6 +2457,13 @@ pub fn run_projection_batch(
                         &event_id,
                         other_type,
                         reversal_of,
+                        &entries,
+                    )?;
+                    apply_daily_account_rollups(
+                        &mut tx,
+                        tenant_bytes,
+                        RollupLocationScope::LegacyUnscoped,
+                        occurred_at_us,
                         &entries,
                     )?;
                     if is_rev {

@@ -17,18 +17,36 @@ const SQL_HAS_V5_HEADER: &str = "SELECT EXISTS ( \
      WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2 \
        AND snapshot_hash_v5 IS NOT NULL)";
 
+const SQL_HAS_V6_HEADER: &str = "SELECT EXISTS ( \
+     SELECT 1 FROM atago.projection_epoch_checkpoints \
+     WHERE tenant_id = encode($1::bytea, 'hex')::uuid AND projector_name = $2 \
+       AND snapshot_hash_v6 IS NOT NULL)";
+
 const SQL_INSERT_HEADER: &str = "INSERT INTO atago.projection_epoch_checkpoints ( \
          tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, \
          last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, \
-         snapshot_hash_v4, snapshot_hash_v5 \
+         snapshot_hash_v4, snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, \
+         mmr_peaks \
      ) VALUES ( \
-         encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 \
+         encode($1::bytea, 'hex')::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+         $13, $14, $15, $16 \
      )";
 
 const DETAIL_V4_DOWNGRADE: &str =
     "Checkpoint V4 sudah pernah tersegel; penyegelan berikutnya harus memakai V4 atau lebih baru";
 const DETAIL_V5_DOWNGRADE: &str =
-    "Checkpoint V5 sudah pernah tersegel; penyegelan berikutnya harus memakai V5";
+    "Checkpoint V5 sudah pernah tersegel; penyegelan berikutnya harus memakai V5 atau lebih baru";
+const DETAIL_V6_DOWNGRADE: &str =
+    "Checkpoint V6 sudah pernah tersegel; penyegelan berikutnya harus memakai V6";
+
+/// V6 + MMR header columns persisted alongside V1..V5 hashes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckpointV6Header<'a> {
+    pub snapshot_hash_v6: &'a Hash32,
+    pub mmr_leaf_count: i64,
+    pub mmr_root: &'a Hash32,
+    pub mmr_peaks: &'a [u8],
+}
 
 /// Snapshot hashes of the layers a sealer binds; a layer the sealer does not know stays `None`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,6 +55,7 @@ pub(crate) struct CheckpointHashes<'a> {
     pub v3: Option<&'a Hash32>,
     pub v4: Option<&'a Hash32>,
     pub v5: Option<&'a Hash32>,
+    pub v6: Option<CheckpointV6Header<'a>>,
 }
 
 fn header_layer_exists(
@@ -59,10 +78,12 @@ fn reject_downgrade(
     projector_name: &str,
     hashes: &CheckpointHashes<'_>,
 ) -> Result<(), ProjectorError> {
-    if hashes.v5.is_some() {
+    if hashes.v6.is_some() {
         return Ok(());
     }
-    let (sql, detail) = if hashes.v4.is_some() {
+    let (sql, detail) = if hashes.v5.is_some() {
+        (SQL_HAS_V6_HEADER, DETAIL_V6_DOWNGRADE)
+    } else if hashes.v4.is_some() {
         (SQL_HAS_V5_HEADER, DETAIL_V5_DOWNGRADE)
     } else {
         (SQL_HAS_V4_HEADER, DETAIL_V4_DOWNGRADE)
@@ -89,6 +110,10 @@ pub(crate) fn insert_checkpoint_header(
     let hash_v3: Option<&[u8]> = hashes.v3.map(|h| h.as_bytes().as_slice());
     let hash_v4: Option<&[u8]> = hashes.v4.map(|h| h.as_bytes().as_slice());
     let hash_v5: Option<&[u8]> = hashes.v5.map(|h| h.as_bytes().as_slice());
+    let hash_v6: Option<&[u8]> = hashes.v6.map(|h| h.snapshot_hash_v6.as_bytes().as_slice());
+    let mmr_leaf_count: Option<i64> = hashes.v6.map(|h| h.mmr_leaf_count);
+    let mmr_root: Option<&[u8]> = hashes.v6.map(|h| h.mmr_root.as_bytes().as_slice());
+    let mmr_peaks: Option<&[u8]> = hashes.v6.map(|h| h.mmr_peaks);
     tx.execute(
         SQL_INSERT_HEADER,
         &[
@@ -104,6 +129,10 @@ pub(crate) fn insert_checkpoint_header(
             &hash_v3,
             &hash_v4,
             &hash_v5,
+            &hash_v6,
+            &mmr_leaf_count,
+            &mmr_root,
+            &mmr_peaks,
         ],
     )
     .map_err(|e| map_pg_error(&e))?;

@@ -1834,4 +1834,78 @@ run_expect_fail "customer_id nol di container_movements ditolak" "23514" "chk_co
 run_expect_fail "customer_id dan supplier_id bersamaan di container_movements ditolak" "23514" "chk_container_movements_party_exclusive" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, customer_id, supplier_id, container_item_id, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', 0, 'sale', '${F3F_LOC1}', '${F3F_CUST1}', '${F3F_SUP1}', '${F3H_ITEM1}', 100);"
 # --- akhir blok 3H-beta ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045 lulus)" 
+# --- Fase 12B-3 irisan V6-beta (migrasi 0046 daily_account_rollups & 0047 checkpoint V6 + MMR) ---
+for tbl in daily_account_rollups projection_epoch_checkpoint_v6_rows; do
+  V6_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$V6_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($V6_RLS)" >&2; exit 1; }
+  V6_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$V6_POL" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "${tbl}" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+  run_expect_fail "sesi API membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000101'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector daily_account_rollups "$p" true; done
+d1_expect_priv atago_projector daily_account_rollups DELETE false
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector projection_epoch_checkpoint_v6_rows "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector projection_epoch_checkpoint_v6_rows "$p" false; done
+
+V6_DEL_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.daily_account_rollups'::regclass AND tgname = 'trg_daily_account_rollups_no_delete' AND NOT tgisinternal;")
+[[ "$V6_DEL_TRG" == "1" ]] || { echo "GAGAL: trigger anti-DELETE daily_account_rollups tidak ditemukan" >&2; exit 1; }
+
+V6_IMM_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.projection_epoch_checkpoint_v6_rows'::regclass AND tgname = 'trg_projection_epoch_checkpoint_v6_rows_immutable' AND NOT tgisinternal;")
+[[ "$V6_IMM_TRG" == "1" ]] || { echo "GAGAL: trigger immutable projection_epoch_checkpoint_v6_rows tidak ditemukan" >&2; exit 1; }
+
+V6_DG_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.projection_epoch_checkpoints'::regclass AND tgname = 'trg_projection_epoch_checkpoints_no_v6_downgrade' AND NOT tgisinternal;")
+[[ "$V6_DG_TRG" == "1" ]] || { echo "GAGAL: trigger larangan turun versi V6 tidak ditemukan" >&2; exit 1; }
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.daily_account_rollups (tenant_id, location_id, business_date_utc, account_code, debit_minor, credit_minor, entry_count) VALUES
+  ('${D1_T1}', '00000000-0000-0000-0000-000000000000', DATE '2026-12-13', '1101', 15000, 0, 1),
+  ('${D1_T2}', '${F3F_LOC1}', DATE '2026-12-13', '1101', 99000, 0, 1);
+SQL
+
+v6_rollup_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(debit_minor::text, ','), '') FROM atago.daily_account_rollups;
+COMMIT;
+SQL
+}
+V6_VIEW_T1=$(v6_rollup_view 019a1101-0000-7000-8000-000000000104)
+[[ "$V6_VIEW_T1" == *"15000"* && "$V6_VIEW_T1" != *"99000"* ]] || { echo "GAGAL: isolasi daily_account_rollups toko 1 salah ($V6_VIEW_T1)" >&2; exit 1; }
+V6_VIEW_T2=$(v6_rollup_view 019a1101-0000-7000-8000-000000000201)
+[[ "$V6_VIEW_T2" == *"99000"* && "$V6_VIEW_T2" != *"15000"* ]] || { echo "GAGAL: isolasi daily_account_rollups toko 2 salah ($V6_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "DELETE pada daily_account_rollups ditolak trigger" "42501" "daily_account_rollups forbids DELETE" "DELETE FROM atago.daily_account_rollups WHERE tenant_id = '${D1_T1}'::uuid;"
+run_expect_fail "debit_minor negatif di daily_account_rollups ditolak" "23514" "daily_account_rollups_debit_minor_check" "INSERT INTO atago.daily_account_rollups (tenant_id, location_id, business_date_utc, account_code, debit_minor, credit_minor, entry_count) VALUES ('${D1_T1}', '${F3F_LOC1}', DATE '2026-12-13', '4101', -1, 0, 1);"
+run_expect_fail "snapshot_hash_v6 tanpa snapshot_hash_v5 ditolak" "23514" "chk_projection_epoch_snapshot_hash_v6_requires_v5" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0, decode(repeat('11', 32), 'hex'), 200, decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), ''::bytea);"
+run_expect_fail "mmr_peaks tidak kosong saat mmr_leaf_count = 0 ditolak" "23514" "chk_projection_epoch_mmr_peaks_len" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0, decode(repeat('11', 32), 'hex'), 200, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), decode(repeat('44', 32), 'hex'));"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.projection_epoch_checkpoints (
+  tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq,
+  snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4,
+  snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks
+) VALUES (
+  '${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0,
+  decode(repeat('11', 32), 'hex'), 200,
+  decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'),
+  decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'),
+  decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), ''::bytea
+);
+SQL
+
+run_expect_fail "downgrade ke epoch V5-only setelah V6 ditolak trigger" "23514" "cannot downgrade epoch checkpoint after V6 has been sealed" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 2, 200, 100, 0, decode(repeat('11', 32), 'hex'), 300, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'));"
+# --- akhir blok V6-beta ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047 lulus)" 

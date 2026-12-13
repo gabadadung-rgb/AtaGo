@@ -68,6 +68,9 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 - [ ] **`3G` / `3H` — Siklus Wadah Tukar (*Returnable Containers*):**
   - Implementasi event siklus wadah (`container_loan_return`, `container_deposit_refund`, `supplier_container_exchange`) dan rekonsiliasi saldo wadah pelanggan/pemasok.
   - **Utang Spesifikasi Ditutup (`SPEC-12B3-031` / `E-144`):** Menutup aturan akuntansi & stok wadah pinjaman/deposit lintas transaksi.
+  - [x] **3H-α — Kontrak inti 3 tipe wadah & pemecahan jurnal `sale`/`sale_authorized` schema 2 (`ADR-0167`, commit `63f0dc3`):** `container_common.rs`, `container_loan_return.rs`, `container_deposit_refund.rs`, `supplier_container_exchange.rs`, `type_registry_3h.rs`, pemecahan kredit `CONTAINER_SALES`/`CONTAINER_DEPOSIT` di `sale_journal_match.rs`, 12 uji kontrak baru, dan gerbang penuh `13/13` lulus (`E-195`–`E-198`).
+  - [ ] **3H-β — Migrasi `0045` (4 tabel wadah `FORCE RLS`), proyektor Opsi A & kait penjualan/retur/pembatalan, `test_db_roles.sh`, serta uji PG18 E2E `db_container.rs`.**
+  - [ ] **3H-γ — Sambungan `register_3h_types` ke `atago-admit` & `atago-sim` (Skenario 27 deterministik), audit akhir, serta penutupan `ADR-0167`, `SPEC-12B3-031`, & `3G`/`3H`.**
 - [ ] **`V6 + MMR` — Agregat Harian & Penyegelan Checkpoint Epoch V6 + MMR Peaks:**
   - Membuat tabel `atago.daily_account_rollups` (`FORCE RLS` + isolasi HPP dari `atago_cashier_reader`) yang diperbarui atomik oleh `atago-projector`.
   - Meratifikasi format byte normatif **Checkpoint Epoch V6** yang membungkus `snapshot_hash_v5`, seluruh tabel baru `12B-3` (`sale_stock_allocations`, `sales_return_lines`, tabel `3F`–`3H`, `daily_account_rollups`), serta puncak **Merkle Mountain Range (MMR Peaks)** atas `event_hash` hingga `last_server_seq`.

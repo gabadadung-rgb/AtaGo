@@ -1919,6 +1919,7 @@ fn project_general_journal_event(
         || crate::stock_writer::is_stock_event_type(&parent_type)
         || crate::shift_treasury_writer::is_shift_treasury_event_type(&parent_type)
         || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
+        || crate::container_writer::is_container_event_type(&parent_type)
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -2311,6 +2312,39 @@ pub fn run_projection_batch(
                     &mut tx,
                     tenant_bytes,
                     ar_type,
+                    &input,
+                )?;
+            }
+            c_type if crate::container_writer::is_container_event_type(c_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if crate::container_writer::expects_journal(c_type) {
+                    if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
+                    {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    verify_ledger_entries_match(&payload_rows, &entries)?;
+                } else if journal_policy != "FORBIDDEN"
+                    || !payload_rows.is_empty()
+                    || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                let input = crate::container_writer::ContainerEventInput {
+                    occurred_at_us,
+                    event_id: &event_id,
+                    payload: &payload,
+                    ledger_entries: &entries,
+                };
+                crate::container_writer::project_container_event(
+                    &mut tx,
+                    tenant_bytes,
+                    c_type,
                     &input,
                 )?;
             }

@@ -709,12 +709,15 @@ pub fn project_sales_return_event(
             force_review: parent_force_review,
         },
     )?;
+    let container_review = parent_state.active_sale().is_some_and(|parent_sale| {
+        crate::container_writer::sales_return_touches_parent_container(parent_sale, &ret)
+    });
     let ctx = ReturnCtx {
         tenant,
         event_id,
         ret: &ret,
         parent: &parent_state,
-        force_review: parent_force_review || ar_review,
+        force_review: parent_force_review || ar_review || container_review,
     };
     for (idx, line) in ret.lines.iter().enumerate() {
         let line_no = i32::try_from(idx).map_err(|_| ProjectorError::NumericOverflow)?;

@@ -1769,4 +1769,69 @@ INSERT INTO atago.supplier_ap_settlements (tenant_id, event_id, event_type, ref_
 SQL
 # --- akhir blok 3F-epsilon ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044 lulus)" 
+# --- Fase 12B-3H irisan 3H-beta (migrasi 0045, siklus wadah tukar) ---
+F3H_ITEM1='019a1101-0000-7000-8000-000000000c01'
+F3H_ITEM2='019a1101-0000-7000-8000-000000000c02'
+F3H_EV1='019a1101-0000-7000-8000-000000000c11'
+F3H_EV2='019a1101-0000-7000-8000-000000000c12'
+F3H_EV3='019a1101-0000-7000-8000-000000000c13'
+
+for tbl in container_location_balances customer_container_balances supplier_container_balances container_movements; do
+  F3H_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$F3H_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($F3H_RLS)" >&2; exit 1; }
+  F3H_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$F3H_POL" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "${tbl}" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for tbl in container_location_balances customer_container_balances supplier_container_balances; do
+  for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector "${tbl}" "$p" true; done
+  d1_expect_priv atago_projector "${tbl}" DELETE false
+done
+
+for p in SELECT INSERT; do d1_expect_priv atago_projector container_movements "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector container_movements "$p" false; done
+F3H_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.container_movements'::regclass AND tgname = 'trg_container_movements_immutable' AND NOT tgisinternal;")
+[[ "$F3H_TRG" == "1" ]] || { echo "GAGAL: trigger immutable container_movements tidak ditemukan" >&2; exit 1; }
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.container_location_balances (tenant_id, location_id, container_item_id, full_qty, empty_qty, needs_review, last_event_id) VALUES
+  ('${D1_T1}', '${F3F_LOC1}', '${F3H_ITEM1}', 12.0000, -1.0000, true, '${F3H_EV1}'),
+  ('${D1_T2}', '${F3F_LOC1}', '${F3H_ITEM2}', 25.0000, 5.0000, false, '${F3H_EV2}');
+INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, customer_id, supplier_id, container_item_id, full_delta, empty_delta, deposit_qty_delta, deposit_minor_delta, needs_review, occurred_at_us) VALUES
+  ('${D1_T1}', '${F3H_EV1}', 0, 'sale', '${F3F_LOC1}', NULL, NULL, '${F3H_ITEM1}', -1.0000, 0.0000, 1.0000, 150000, false, 1799000000000100),
+  ('${D1_T2}', '${F3H_EV2}', 0, 'container_deposit_refund', '${F3F_LOC1}', NULL, NULL, '${F3H_ITEM2}', 0.0000, 1.0000, -1.0000, -150000, false, 1799000000000200);
+SQL
+
+f3h_loc_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(full_qty::text, ','), '') FROM atago.container_location_balances;
+COMMIT;
+SQL
+}
+F3H_VIEW_T1=$(f3h_loc_view 019a1101-0000-7000-8000-000000000104)
+[[ "$F3H_VIEW_T1" == *"12.0000"* && "$F3H_VIEW_T1" != *"25.0000"* ]] || { echo "GAGAL: isolasi container_location_balances toko 1 salah ($F3H_VIEW_T1)" >&2; exit 1; }
+F3H_VIEW_T2=$(f3h_loc_view 019a1101-0000-7000-8000-000000000201)
+[[ "$F3H_VIEW_T2" == *"25.0000"* && "$F3H_VIEW_T2" != *"12.0000"* ]] || { echo "GAGAL: isolasi container_location_balances toko 2 salah ($F3H_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "container_item_id nol di container_location_balances ditolak" "23514" "chk_container_location_balances_item_not_nil" "INSERT INTO atago.container_location_balances (tenant_id, location_id, container_item_id, full_qty, empty_qty, needs_review, last_event_id) VALUES ('${D1_T1}', '${F3F_LOC1}', '00000000-0000-0000-0000-000000000000', 0, 0, false, '${F3H_EV1}');"
+run_expect_fail "customer_id nol di customer_container_balances ditolak" "23514" "chk_customer_container_balances_customer_not_nil" "INSERT INTO atago.customer_container_balances (tenant_id, customer_id, container_item_id, loaned_qty, deposit_qty, deposit_minor, needs_review, last_event_id) VALUES ('${D1_T1}', '00000000-0000-0000-0000-000000000000', '${F3H_ITEM1}', 0, 0, 0, false, '${F3H_EV1}');"
+run_expect_fail "sent_empty_qty negatif di supplier_container_balances ditolak" "23514" "chk_supplier_container_balances_nonneg" "INSERT INTO atago.supplier_container_balances (tenant_id, supplier_id, container_item_id, sent_empty_qty, received_full_qty, needs_review, last_event_id) VALUES ('${D1_T1}', '${F3F_SUP1}', '${F3H_ITEM1}', -1.0000, 1.0000, false, '${F3H_EV1}');"
+run_expect_fail "event_type tidak sah di container_movements ditolak" "23514" "chk_container_movements_event_type" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, container_item_id, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', 0, 'bogus_event', '${F3F_LOC1}', '${F3H_ITEM1}', 100);"
+run_expect_fail "line_no negatif di container_movements ditolak" "23514" "chk_container_movements_line_no_nonneg" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, container_item_id, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', -1, 'sale', '${F3F_LOC1}', '${F3H_ITEM1}', 100);"
+run_expect_fail "line_cost_minor negatif di container_movements ditolak" "23514" "chk_container_movements_cost_nonneg" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, container_item_id, line_cost_minor, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', 0, 'supplier_container_exchange', '${F3F_LOC1}', '${F3H_ITEM1}', -1, 100);"
+run_expect_fail "customer_id nol di container_movements ditolak" "23514" "chk_container_movements_customer_not_nil" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, customer_id, container_item_id, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', 0, 'sale', '${F3F_LOC1}', '00000000-0000-0000-0000-000000000000', '${F3H_ITEM1}', 100);"
+run_expect_fail "customer_id dan supplier_id bersamaan di container_movements ditolak" "23514" "chk_container_movements_party_exclusive" "INSERT INTO atago.container_movements (tenant_id, event_id, line_no, event_type, location_id, customer_id, supplier_id, container_item_id, occurred_at_us) VALUES ('${D1_T1}', '${F3H_EV3}', 0, 'sale', '${F3F_LOC1}', '${F3F_CUST1}', '${F3F_SUP1}', '${F3H_ITEM1}', 100);"
+# --- akhir blok 3H-beta ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045 lulus)" 

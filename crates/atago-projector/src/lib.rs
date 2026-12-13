@@ -30,6 +30,7 @@ mod checkpoint_v5_capture;
 pub mod checkpoint_v5_seal;
 mod checkpoint_v5_store;
 pub mod cli;
+pub mod container_writer;
 pub mod cost_mac;
 pub mod error;
 pub mod lww_projector;

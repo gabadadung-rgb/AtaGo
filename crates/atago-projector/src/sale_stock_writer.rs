@@ -276,6 +276,17 @@ pub(crate) fn project_sale_v2_event(
         event_type,
         &sale,
     )?;
+    crate::container_writer::apply_sale_container_hooks(
+        tx,
+        tenant,
+        &crate::container_writer::SaleContainerInput {
+            occurred_at_us,
+            event_id,
+            event_type,
+            sale: &sale,
+            ledger_entries,
+        },
+    )?;
     tx.execute(SQL_PROJECTED, &[&tenant, &event_bytes, &event_type])
         .map_err(|e| map_pg_error(&e))?;
     Ok(())

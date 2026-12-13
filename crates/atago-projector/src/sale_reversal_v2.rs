@@ -200,5 +200,15 @@ pub(crate) fn project_sale_reversal_v2(
             prior_returns,
         },
     )?;
+    crate::container_writer::apply_sale_reversal_container_hooks(
+        tx,
+        tenant,
+        &crate::container_writer::SaleReversalContainerInput {
+            occurred_at_us,
+            event_id,
+            parent_sale_id: &reversal.reversal_of,
+            prior_returns,
+        },
+    )?;
     mark_reversed(tx, tenant, parent, event_id)
 }

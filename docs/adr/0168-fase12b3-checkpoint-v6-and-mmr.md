@@ -1,9 +1,9 @@
 # ADR-0168: Fase 12B-3 — Agregat Harian (`daily_account_rollups`) & Penyegelan Checkpoint Epoch V6 + MMR Peaks
 
-- **Status:** Usulan (`V6-α` selesai di `02d7599`; menunggu `V6-β` dan `V6-γ`)
+- **Status:** Usulan (`V6-α` selesai di `02d7599`/`c67843d`; `V6-β` selesai di `443c297`; menunggu `V6-γ`)
 - **Tanggal:** 2026-12-13
-- **Acuan:** `docs/SAD-v0.5.0.md` §3.1, §3.2, §4, §9, §10, §13; `docs/adr/0162-exoskeleton-sovereign-edge-and-pg18-architecture.md`; `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/rfc/12B-0-v5-errata.md` (`E-073`, `E-107`, `E-206`–`E-210`); `ROADMAP.md` §2.2 (`V6 + MMR`); `docs/spec-todo.md` (`SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`); `CLAUDE.md`.
-- **Basis commit:** `00752f9` (`3G`/`3H` penuh); commit kode `V6-α`: `02d7599`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §3.1, §3.2, §4, §9, §10, §13; `docs/adr/0162-exoskeleton-sovereign-edge-and-pg18-architecture.md`; `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/rfc/12B-0-v5-errata.md` (`E-073`, `E-107`, `E-206`–`E-214`); `ROADMAP.md` §2.2 (`V6 + MMR`); `docs/spec-todo.md` (`SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`); `CLAUDE.md`.
+- **Basis commit:** `00752f9` (`3G`/`3H` penuh); commit kode `V6-α`: `02d7599` (dok: `c67843d`); commit kode `V6-β`: `443c297`.
 
 ---
 
@@ -14,7 +14,7 @@ Setelah penutupan `3E`, `3F`, dan `3G`/`3H`, terdapat 13 tabel proyeksi Fase 12B
 Pekerjaan dipecah menjadi tiga sub-irisan terisolasi yang masing-masing wajib lulus gerbang penuh `13/13`:
 
 1. **`V6-α` (selesai, `02d7599`):** Kontrak inti murni di `atago-core` (tanpa SQL/jaringan): akumulator MMR (`mmr.rs`), pembuktian inklusi `O(log N)` luring (`mmr_proof.rs`), format byte Checkpoint V6 (`checkpoint_12b3.rs`), sidik jari streaming `O(1)` tabel *append-only* (`checkpoint_12b3_digest.rs`), pembuat baris kanonik untuk 7 tabel mutable (`checkpoint_12b3_rows.rs`) dan 7 tabel *append-only* (`checkpoint_12b3_append_rows.rs`), mesin agregasi `daily_account_rollups` murni (`daily_rollup.rs`), serta 16 uji kontrak & 4 Vektor Emas independen.
-2. **`V6-β` (dijadwalkan berikutnya):** Migrasi *append-only* `0046` (`daily_account_rollups`, `FORCE RLS`, isolasi HPP) dan `0047` (kolom V6 + MMR di `projection_epoch_checkpoints`, tabel `projection_epoch_checkpoint_v6_rows` dengan `REVOKE ALL` bagi `atago_cashier_reader`, `atago_api_user`, & `PUBLIC`, serta pemicu larangan turun versi), modul proyektor `daily_rollup_writer` & `checkpoint_v6*`, uji peran `scripts/test_db_roles.sh`, serta suite PG18 E2E `db_daily_rollups` & `db_checkpoint_v6` (termasuk transisi V5 → V6 pertama *catch-up* → V6 kedua inkremental).
+2. **`V6-β` (selesai, `443c297`):** Migrasi *append-only* `0046` (`daily_account_rollups`, `FORCE RLS`, trigger anti-`DELETE`, isolasi HPP) dan `0047` (kolom V6 + MMR di `projection_epoch_checkpoints` dengan cek `bit_count(mmr_leaf_count::bit(64)) * 32`, tabel `projection_epoch_checkpoint_v6_rows` dengan `REVOKE ALL` bagi `atago_cashier_reader`, `atago_api_user`, & `PUBLIC`, serta pemicu `forbid_checkpoint_v6_downgrade`), modul proyektor `daily_rollup_writer` + wiring atomik di `worker.rs` (D7-B1), modul `checkpoint_v6*`, pembaruan `scripts/test_db_roles.sh` (`0001..0047`) & `scripts/test_db_projector.sh` (16 → 18 suite), serta suite PG18 E2E `db_daily_rollups` & `db_checkpoint_v6` (termasuk transisi V5 → V6 pertama *catch-up* → V6 kedua inkremental).
 3. **`V6-γ` (dijadwalkan terakhir):** Skenario 28 deterministik di `atago-sim`, regresi `atago-admit` (`tenant_loop_pure`), verifikator V6 + MMR + kecocokan total rollup di `atago-auditor`, audit akhir, serta penutupan `SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`, `ADR-0168`, dan butir `V6 + MMR` di `ROADMAP.md`.
 
 ---
@@ -64,7 +64,20 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
   - `crates/atago-core/tests/mmr_contract.rs` (6/6: kunci eksplisit `leaf_count = 0`, kecocokan jumlah puncak `popcount`, lanjut inkremental identik per bit, pemisahan domain, bukti inklusi penuh 1..32 daun, serta penolakan mutasi musuh).
   - `crates/atago-core/tests/checkpoint_v6_contract.rs` (7/7: ketaktergantungan urutan, kepekaan terhadap seluruh 14 tabel + `base_v5` + MMR, penolakan tabel asing/ganda/urutan mundur, validasi desimal & tanggal, kebijakan `D7-B1`, dan proteksi *overflow* atomik).
   - `crates/atago-core/tests/checkpoint_v6_golden.rs` (3/3: 4 hash Vektor Emas independen Python + BLAKE3).
-- **Gerbang mesin:** `./scripts/gates.sh` penuh lulus **13/13** (`OK gates`, 0 peringatan) dan `./scripts/gates.sh --fast` lulus.
+- **Gerbang mesin (`V6-α`):** `./scripts/gates.sh` penuh lulus **13/13** (`OK gates`, 0 peringatan) dan `./scripts/gates.sh --fast` lulus.
+
+### 3.1 Implementasi & Bukti Verifikasi (`V6-β`, commit `443c297`)
+
+- **Migrasi *append-only* baru:**
+  - `db/migrations/0046_fase12b3_daily_account_rollups.sql` (`ENABLE + FORCE RLS`, `tenant_isolation`, trigger anti-`DELETE` `trg_daily_account_rollups_no_delete`, `SELECT/INSERT/UPDATE` bagi `atago_projector`, `SELECT` bagi `atago_owner_reader`/`atago_auditor`, `REVOKE ALL` dari `atago_cashier_reader`, `atago_api_user`, dan `PUBLIC`).
+  - `db/migrations/0047_fase12b3_checkpoint_v6_and_mmr.sql` (kolom `snapshot_hash_v6`, `mmr_leaf_count`, `mmr_root`, `mmr_peaks` dengan `CHECK` ketergantungan V5, *all-or-none*, dan `octet_length(mmr_peaks) = bit_count(mmr_leaf_count::bit(64)) * 32`; tabel immutable `projection_epoch_checkpoint_v6_rows` dengan `FORCE RLS` & `REVOKE ALL` kasir/API/PUBLIC; serta trigger `trg_projection_epoch_checkpoints_no_v6_downgrade`).
+- **Modul proyektor baru & pembaruan (`crates/atago-projector`):**
+  - `daily_rollup_writer.rs` + wiring atomik di `worker.rs` & `sale_reversal_v2.rs` dalam transaksi yang sama dengan `projected_events` (menegakkan `D7-B1`: ekstraksi `body.ext.<ns>.location_id` non-nol *fail-closed* untuk seluruh jalur modern, dan `LEGACY_UNSCOPED_LOCATION_ID` khusus 3 jalur lama/umum).
+  - `checkpoint_v6.rs`, `checkpoint_v6_capture.rs` (7 tabel mutable), `checkpoint_v6_append_capture.rs` (7 tabel *append-only* deterministik `<= epoch.last_server_seq`), `checkpoint_v6_store.rs`, `checkpoint_v6_seal.rs` (tenant kosong, transisi V5 → V6 pertama *catch-up* penuh dari seq 0 → V6 kedua inkremental), serta pagar larangan turun versi V6 di `checkpoint_header.rs`.
+- **Uji PG18 & gerbang mesin (`V6-β`):**
+  - `./scripts/test_db_projector.sh`: **18/18 suite lulus penuh** (termasuk `db_daily_rollups.rs` 3/3 dan `db_checkpoint_v6.rs` 4/4).
+  - `./scripts/test_db_roles.sh` diperbarui untuk `0001..0047` (sintaks `bash -n`, izin `100755`, serta hak akses `0046`/`0047` terverifikasi pada klaster PG18 sementara; eksekusi penuh via `sudo -u postgres` menunggu sesi dengan `sudo` aktif).
+  - `./scripts/gates.sh` penuh lulus **13/13** (`OK gates`, 0 peringatan).
 
 ---
 
@@ -77,8 +90,7 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`V6-α`)
+## 5. Batas yang Diketahui (Pasca-`V6-β`)
 
-- Skema basis data (`0046` dan `0047`), penulisan atomik `daily_account_rollups` di proyektor, penyegelan/pemuatan Checkpoint V6 + MMR di PostgreSQL 18 (termasuk transisi V5 → V6 pertama *catch-up* → V6 kedua inkremental), serta verifikasi `test_db_roles.sh` belum dipasang; seluruhnya dikerjakan pada **`V6-β`**.
-- Skenario 28 deterministik di `atago-sim`, verifikator V6 + MMR + kecocokan total rollup di `atago-auditor`, serta penutupan resmi `SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`, `ADR-0168`, dan butir `V6 + MMR` di `ROADMAP.md` dikerjakan pada **`V6-γ`**.
+- Skenario 28 deterministik di `atago-sim`, regresi `atago-admit` (`tenant_loop_pure`), verifikator V6 + MMR + kecocokan total rollup di `atago-auditor`, serta penutupan resmi `SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`, `ADR-0168`, dan butir `V6 + MMR` di `ROADMAP.md` dikerjakan pada **`V6-γ`**.
 - Ekspor bukti inklusi MMR via CLI dan pengarsipan dingin S3 WORM Parquet (`DETACH PARTITION`) tetap dijadwalkan pada Gelombang 2 (`ROADMAP.md §4.1`).

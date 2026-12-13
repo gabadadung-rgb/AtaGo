@@ -923,3 +923,101 @@ impl<A: ActorSignerPort> GuardedDb<A, SoftwareMldsa65DeviceSigner> {
         Ok(())
     }
 }
+
+impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
+    fn ensure_unlocked_db_mut<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+    ) -> Result<&mut LocalDb, DomainError> {
+        if session.take_key_wipe_request() {
+            self.purge_secrets();
+            return Err(DomainError::VaultLocked);
+        }
+        if let Err(err) = session.require_unlocked(now) {
+            self.purge_secrets();
+            return Err(err);
+        }
+        self.db.as_mut().ok_or(DomainError::VaultLocked)
+    }
+
+    /// Saves or clears the per-actor automatic idle-lock recovery cart slot.
+    pub fn save_auto_idle_cart<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        input: &crate::parked_carts::AutoIdleCartInput<'_>,
+    ) -> Result<(), DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::parked_carts::save_auto_idle_cart(db, input)
+    }
+
+    /// Clears the per-actor automatic idle-lock recovery cart slot.
+    pub fn clear_auto_idle_cart<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &atago_core::ids::ActorId,
+    ) -> Result<(), DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::parked_carts::clear_auto_idle_cart(db, tenant_id, actor_id)
+    }
+
+    /// Loads the per-actor automatic idle-lock recovery cart slot, if present.
+    pub fn load_auto_idle_cart(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &atago_core::ids::ActorId,
+    ) -> Result<Option<crate::parked_carts::StoredParkedCart>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::parked_carts::load_auto_idle_cart(db, tenant_id, actor_id)
+    }
+
+    /// Persists a manual parked cart (`open bill`) scoped to `(tenant_id, actor_id)`.
+    pub fn save_manual_parked_cart<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        input: &crate::parked_carts::ManualParkedCartInput<'_>,
+    ) -> Result<(), DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::parked_carts::save_manual_parked_cart(db, input)
+    }
+
+    /// Lists all manual parked carts belonging strictly to `(tenant_id, actor_id)`.
+    pub fn list_manual_parked_carts(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &atago_core::ids::ActorId,
+    ) -> Result<Vec<crate::parked_carts::StoredParkedCart>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::parked_carts::list_manual_parked_carts(db, tenant_id, actor_id)
+    }
+
+    /// Atomically pops one manual parked cart belonging to `(tenant_id, actor_id)`.
+    pub fn take_manual_parked_cart<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &atago_core::ids::ActorId,
+        cart_id: &[u8; UUID_LEN],
+    ) -> Result<Option<crate::parked_carts::StoredParkedCart>, DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::parked_carts::take_manual_parked_cart(db, tenant_id, actor_id, cart_id)
+    }
+
+    /// Deletes one manual parked cart belonging to `(tenant_id, actor_id)`.
+    pub fn delete_manual_parked_cart<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        actor_id: &atago_core::ids::ActorId,
+        cart_id: &[u8; UUID_LEN],
+    ) -> Result<bool, DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::parked_carts::delete_manual_parked_cart(db, tenant_id, actor_id, cart_id)
+    }
+}

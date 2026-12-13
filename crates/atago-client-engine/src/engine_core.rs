@@ -2,6 +2,7 @@
 
 mod blackbox_hooks;
 pub(crate) mod lan_sync;
+mod parked_carts_hooks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -512,6 +513,7 @@ where
 
     /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.
     pub fn lock_shift_change(&mut self) -> DispatchOutput {
+        self.clear_auto_idle_cart_before_shift_change();
         if let Some(guard) = self.guard.as_mut() {
             match self.key_page.as_ref() {
                 Some(page) => {
@@ -639,6 +641,9 @@ where
             } => self.handle_set_cart_qty(item_id, qty_scaled),
             Intent::RemoveCartItem { item_id } => self.handle_remove_cart_item(item_id),
             Intent::ClearCart => self.handle_clear_cart(),
+            Intent::ParkActiveCart { label } => self.handle_park_active_cart(label),
+            Intent::ResumeParkedCart { cart_id } => self.handle_resume_parked_cart(cart_id),
+            Intent::DiscardParkedCart { cart_id } => self.handle_discard_parked_cart(cart_id),
             Intent::CheckoutSale {
                 cash_received_minor,
             } => self.handle_checkout_sale(cash_received_minor, events),
@@ -1121,6 +1126,7 @@ where
         self.key_page = Some(key_page);
         self.guard = Some(guard);
         self.active_session = Some(session);
+        self.restore_auto_idle_cart_for_active_actor();
         self.last_lock_reason = None;
         self.last_sync_error = None;
         self.blackbox_record(BlackboxCode::VaultUnlocked, 0);
@@ -1376,6 +1382,7 @@ where
         }
         self.validate_cart_line(&row, next_qty)?;
         self.cart.insert(item_id, next_qty);
+        self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
     }
 
@@ -1388,6 +1395,7 @@ where
         self.require_unlocked_guard(now)?;
         if qty_scaled == 0 {
             self.cart.remove(&item_id);
+            self.persist_active_cart_auto_idle(now)?;
             return self.touch_unlocked(now);
         }
         let row = self.load_sellable_item(now, &item_id)?;
@@ -1396,6 +1404,7 @@ where
         }
         self.validate_cart_line(&row, qty_scaled)?;
         self.cart.insert(item_id, qty_scaled);
+        self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
     }
 
@@ -1403,6 +1412,7 @@ where
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
         self.cart.remove(&item_id);
+        self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
     }
 
@@ -1410,6 +1420,7 @@ where
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
         self.cart.clear();
+        self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
     }
 
@@ -1456,6 +1467,7 @@ where
             },
         )?;
         self.cart.clear();
+        self.persist_active_cart_auto_idle(now)?;
         self.rebuild_active_projection(now)?;
         let receipt = build_receipt_view(BuildReceiptInput {
             receipt_id: sale_event_id,
@@ -2017,22 +2029,27 @@ where
 
     fn build_view_state(&self) -> AppViewState {
         let vault_status = self.current_vault_ui_status();
-        let (catalog, cart, outbox) = if vault_status == VaultUiStatus::Unlocked {
-            (
-                self.build_catalog_views(),
-                self.build_cart_view().unwrap_or_default(),
-                self.guard
+        let (catalog, cart, parked_carts, outbox, operational_alerts) =
+            if vault_status == VaultUiStatus::Unlocked {
+                let catalog = self.build_catalog_views();
+                let cart = self.build_cart_view().unwrap_or_default();
+                let parked_carts = self.build_parked_cart_views();
+                let outbox = self
+                    .guard
                     .as_ref()
                     .and_then(|g| build_outbox_summary(g).ok())
-                    .unwrap_or_default(),
-            )
-        } else {
-            (
-                Vec::new(),
-                CartViewState::default(),
-                OutboxSummaryView::default(),
-            )
-        };
+                    .unwrap_or_default();
+                let operational_alerts = self.build_live_operational_alerts(&catalog, &outbox);
+                (catalog, cart, parked_carts, outbox, operational_alerts)
+            } else {
+                (
+                    Vec::new(),
+                    CartViewState::default(),
+                    Vec::new(),
+                    OutboxSummaryView::default(),
+                    Vec::new(),
+                )
+            };
         AppViewState {
             session_epoch: self.session_epoch,
             capabilities: EnabledCapabilities::default(),
@@ -2053,11 +2070,13 @@ where
             server_anchor: None,
             catalog,
             cart,
+            parked_carts,
             selected_customer: None,
             last_receipt: (vault_status == VaultUiStatus::Unlocked)
                 .then(|| self.last_receipt.clone())
                 .flatten(),
             outbox,
+            operational_alerts,
             last_sync_error: self.last_sync_error.clone(),
             roster_status: self.build_roster_status_view(vault_status),
         }

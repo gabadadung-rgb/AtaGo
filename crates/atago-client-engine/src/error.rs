@@ -23,6 +23,10 @@ pub enum ClientEngineError {
     PinWipeRequired,
     EmptyCart,
     CartTooLarge,
+    ActiveCartNotEmpty,
+    ParkedCartLimitReached,
+    ParkedCartNotFound,
+    InvalidParkedCartLabel,
     ItemNotFound,
     ItemInactive,
     ItemPriceMissing,
@@ -87,10 +91,24 @@ impl fmt::Display for ClientEngineError {
             Self::VaultLocked => {
                 write!(f, "Sesi terkunci. Silakan masukkan PIN untuk membuka kunci.")
             }
-            Self::SessionLocked(reason) => write!(
-                f,
-                "Sesi kasir dikunci otomatis ({reason:?}). Silakan masukkan PIN untuk melanjutkan."
-            ),
+            Self::SessionLocked(reason) => match reason {
+                SessionLockReason::IdleTimeout => write!(
+                    f,
+                    "Sesi kasir dikunci otomatis karena tidak aktif. Silakan masukkan PIN untuk melanjutkan."
+                ),
+                SessionLockReason::ClockRollback => write!(
+                    f,
+                    "Sesi kasir dikunci otomatis karena perubahan waktu perangkat. Silakan masukkan PIN untuk melanjutkan."
+                ),
+                SessionLockReason::ShiftChange => write!(
+                    f,
+                    "Sesi kasir dikunci untuk pergantian shift. Silakan masukkan PIN untuk melanjutkan."
+                ),
+                SessionLockReason::PinWipe => write!(
+                    f,
+                    "Sesi dikunci karena batas percobaan PIN tercapai. Silakan hubungi pemilik untuk provisi ulang."
+                ),
+            },
             Self::InvalidPin { remaining } => write!(
                 f,
                 "PIN belum sesuai. Sisa percobaan sebelum kunci dihapus: {remaining}."
@@ -101,6 +119,19 @@ impl fmt::Display for ClientEngineError {
             ),
             Self::EmptyCart => write!(f, "Keranjang masih kosong. Tambahkan barang terlebih dahulu."),
             Self::CartTooLarge => write!(f, "Jumlah baris barang di keranjang melampaui batas."),
+            Self::ActiveCartNotEmpty => write!(
+                f,
+                "Selesaikan atau tahan keranjang aktif terlebih dahulu sebelum membuka keranjang tahanan."
+            ),
+            Self::ParkedCartLimitReached => write!(
+                f,
+                "Batas keranjang tahanan tercapai. Lanjutkan atau hapus salah satu keranjang tahanan terlebih dahulu."
+            ),
+            Self::ParkedCartNotFound => write!(f, "Keranjang tahanan tidak ditemukan."),
+            Self::InvalidParkedCartLabel => write!(
+                f,
+                "Label keranjang tahanan melebihi batas atau memuat karakter tidak valid."
+            ),
             Self::ItemNotFound => write!(f, "Barang tidak ditemukan di katalog kasir lokal."),
             Self::ItemInactive => write!(f, "Barang sedang tidak aktif dan tidak dapat dijual."),
             Self::ItemPriceMissing => write!(f, "Harga jual barang belum tersedia di katalog lokal."),
@@ -120,7 +151,7 @@ impl fmt::Display for ClientEngineError {
             }
             Self::ChainRecoveryBlocking => write!(
                 f,
-                "Terdapat antrean NEEDS_RECOVERY setelah REJECT server. Selesaikan atau batalkan pemulihan dahulu."
+                "Antrean transaksi perlu diselaraskan ulang sebelum transaksi baru dapat dicatat. Selesaikan atau batalkan pemulihan terlebih dahulu."
             ),
             Self::RecoveryEventNotFound => write!(f, "Event pemulihan tidak ditemukan di outbox lokal."),
             Self::SyncNotConfigured => write!(

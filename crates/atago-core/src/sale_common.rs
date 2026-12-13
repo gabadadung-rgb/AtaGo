@@ -14,10 +14,7 @@ pub const MAX_SALE_LINES: usize = MAX_CBOR_COLLECTION_ELEMENTS;
 /// Re-exported from the catalog so a unit that is valid in the catalog can always be sold.
 pub use crate::catalog_uom_upsert::MAX_UOM_CODE_BYTES;
 
-/// Maximum length of `order_label` in bytes.
-///
-/// TODO(spec): SPEC-12B3-015 - `12B-0 v5` chapter 10.1 makes `order_label` optional text but
-/// gives no byte limit; 64 is a provisional safety cap, not a ratified contract value.
+/// Maximum length of `order_label` in bytes (`12B-0 v5` erratum `E-219`, `SPEC-12B3-015`).
 pub const MAX_ORDER_LABEL_BYTES: usize = 64;
 
 /// Rejects empty, oversized, or control-character text.

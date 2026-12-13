@@ -23,6 +23,7 @@ pub mod blackbox_seal;
 pub mod blackbox_slots;
 pub mod blackbox_writer;
 pub mod constants;
+pub mod diagnostics;
 pub mod engine_core;
 pub mod error;
 pub mod lan_body_codec;
@@ -53,6 +54,10 @@ pub use crate::constants::{
     DEFAULT_ZSTD_LEVEL, MAX_HTTP_RESPONSE_BYTES, MAX_SPKI_PIN_COUNT, MAX_SYNC_BATCH_EVENTS,
     MAX_ZSTD_COMPRESSED_BYTES, MIN_SPKI_PIN_COUNT, OWNER_HPP_CAPABILITY_ACTION,
     RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
+};
+pub use crate::diagnostics::{
+    build_operational_alerts, OperationalAlertCounts, OperationalAlertKind, OperationalAlertView,
+    RecoveryActionKind,
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
@@ -106,11 +111,11 @@ pub use crate::types::{
     ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView,
     ContainerPolicyView, CustomerCreditStatus, CustomerSummaryView, EnabledCapabilities,
     EngineEvent, EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView,
-    OwnerSessionProof, PaymentLegInput, PaymentMethodKind, PriceTierView, ProvisionVaultRequest,
-    QtyInputRule, RecoverableEventView, SessionLockReason, SessionServerAnchor,
-    StepUpApproverCredentials, StepUpMetadata, StepUpReason, SyncReport, SystemTimeSource,
-    TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest, UomOptionView, VaultUiStatus,
-    MAX_LOCAL_FORWARD_JUMP_US,
+    OwnerSessionProof, ParkedCartSummaryView, PaymentLegInput, PaymentMethodKind, PriceTierView,
+    ProvisionVaultRequest, QtyInputRule, RecoverableEventView, SessionLockReason,
+    SessionServerAnchor, StepUpApproverCredentials, StepUpMetadata, StepUpReason, SyncReport,
+    SystemTimeSource, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest, UomOptionView,
+    VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
 };
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;

@@ -21,6 +21,7 @@ use atago_vault_sql::recovery::{OutboxStatus, ReconcileReport};
 use zeroize::Zeroizing;
 
 use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
+use crate::diagnostics::OperationalAlertView;
 use crate::lan_transport::LanRuntimeConfig;
 use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
 use crate::receipt::ReceiptViewState;
@@ -413,6 +414,16 @@ pub struct CartViewState {
     pub total_lines: usize,
 }
 
+/// Summary of one locally parked cart (`open bill`) belonging to the active cashier (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedCartSummaryView {
+    pub cart_id: [u8; 16],
+    pub label: String,
+    pub total_lines: usize,
+    pub total_minor: i64,
+    pub updated_at_micros: i64,
+}
+
 /// One outbox row requiring user recovery action (`NeedsRecovery` or `Rejected(DeviceChainGap)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverableEventView {
@@ -496,9 +507,11 @@ pub struct AppViewState {
     pub server_anchor: Option<SessionServerAnchor>,
     pub catalog: Vec<CatalogItemView>,
     pub cart: CartViewState,
+    pub parked_carts: Vec<ParkedCartSummaryView>,
     pub selected_customer: Option<CustomerSummaryView>,
     pub last_receipt: Option<ReceiptViewState>,
     pub outbox: OutboxSummaryView,
+    pub operational_alerts: Vec<OperationalAlertView>,
     pub last_sync_error: Option<String>,
     pub roster_status: RosterStatusView,
 }
@@ -549,6 +562,15 @@ pub enum Intent {
         item_id: ItemId,
     },
     ClearCart,
+    ParkActiveCart {
+        label: Option<String>,
+    },
+    ResumeParkedCart {
+        cart_id: [u8; 16],
+    },
+    DiscardParkedCart {
+        cart_id: [u8; 16],
+    },
     CheckoutSale {
         cash_received_minor: Option<i64>,
     },
@@ -627,6 +649,18 @@ impl fmt::Debug for Intent {
                 .field("item_id", item_id)
                 .finish(),
             Self::ClearCart => write!(f, "ClearCart"),
+            Self::ParkActiveCart { label } => f
+                .debug_struct("ParkActiveCart")
+                .field("has_label", &label.is_some())
+                .finish(),
+            Self::ResumeParkedCart { cart_id } => f
+                .debug_struct("ResumeParkedCart")
+                .field("cart_id", cart_id)
+                .finish(),
+            Self::DiscardParkedCart { cart_id } => f
+                .debug_struct("DiscardParkedCart")
+                .field("cart_id", cart_id)
+                .finish(),
             Self::CheckoutSale { .. } => write!(f, "CheckoutSale(..)"),
             Self::CheckoutSaleWithHooks {
                 client_intent_id, ..

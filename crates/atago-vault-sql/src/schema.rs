@@ -141,3 +141,22 @@ pub const CREATE_OWNER_SNAPSHOT_BLOB: &str = "
         payload        BLOB NOT NULL CHECK (length(payload) > 0)
     );
 ";
+
+/// Encrypted local parked carts (`open bill` + automatic 5m idle-lock recovery) bound to `(tenant_id, actor_id)` (`SAD §6.2 #5`, `ADR-0169`).
+pub const CREATE_PARKED_CARTS: &str = "
+    CREATE TABLE IF NOT EXISTS parked_carts (
+        tenant_id    BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        actor_id     BLOB NOT NULL CHECK (length(actor_id) = 16),
+        cart_id      BLOB NOT NULL CHECK (length(cart_id) = 16),
+        slot_kind    TEXT NOT NULL CHECK (slot_kind IN ('AUTO_IDLE', 'MANUAL')),
+        label        TEXT NOT NULL DEFAULT '',
+        payload_cbor BLOB NOT NULL CHECK (length(payload_cbor) > 0),
+        updated_at   INTEGER NOT NULL CHECK (updated_at >= 0),
+        PRIMARY KEY (tenant_id, actor_id, cart_id)
+    );
+";
+
+pub const INDEX_PARKED_CARTS_ACTOR_SLOT: &str = "
+    CREATE INDEX IF NOT EXISTS idx_parked_carts_actor_slot
+    ON parked_carts(tenant_id, actor_id, slot_kind, updated_at);
+";

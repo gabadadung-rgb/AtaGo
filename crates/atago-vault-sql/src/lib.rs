@@ -15,6 +15,7 @@ pub(crate) mod catalog_read;
 pub mod guarded;
 pub mod lan_bucket_rows;
 pub(crate) mod legacy_catalog_migration;
+pub mod parked_carts;
 pub mod peer_roster;
 pub mod peer_store;
 pub mod projection;
@@ -143,6 +144,8 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_PEER_KNOWN_CHAIN_HEADS,
         schema::CREATE_CATALOG_SNAPSHOT_BLOB,
         schema::CREATE_OWNER_SNAPSHOT_BLOB,
+        schema::CREATE_PARKED_CARTS,
+        schema::INDEX_PARKED_CARTS_ACTOR_SLOT,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

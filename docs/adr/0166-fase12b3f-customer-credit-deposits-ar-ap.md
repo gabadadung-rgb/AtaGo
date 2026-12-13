@@ -95,6 +95,22 @@ Seluruh detail yang didiamkan oleh SAD/RFC telah dikonfirmasi pemilik pada 2026-
   - `scripts/test_db_roles.sh`: lulus penuh untuk `0042` dan seluruh migrasi sebelumnya.
   - `./scripts/gates.sh`: lulus penuh **13/13** (0 peringatan clippy). Dampak ke kontrak byte beku (`SAD §4`), Checkpoint V5, dan Vektor Emas = **nol**.
 
+
+---
+
+### 3.4 Implementasi & Bukti Verifikasi (`3F-δ`, commit `32bf323`)
+
+- **Berkas kode & migrasi baru/diubah:**
+  - `db/migrations/0043_fase12b3f_ar_open_invoices_and_allocations.sql`: menambah 3 tabel (`atago.ar_open_invoices`, `atago.ar_settlements`, `atago.ar_settlement_allocations`), seluruhnya dilindungi `ENABLE + FORCE ROW LEVEL SECURITY` (`tenant_isolation`), pemicu imutabilitas *append-only* (`forbid_epoch_append_only_mutation`) pada `ar_settlements` dan `ar_settlement_allocations`, 9 *CHECK constraint* integritas status-saldo/split/review, hak 5 peran, serta `REVOKE ALL` bagi `atago_cashier_reader` dan `PUBLIC` (`D12`).
+  - `crates/atago-projector/src/ar_invoice_writer.rs`: proyektor Opsi A untuk `debt_settlement` (`project_debt_settlement`) beserta helper `apply_ar_settlement_allocation` (siap pakai ulang untuk `ar_ap_adjustment` sisi AR pada `3F-ε`), penguncian baris `FOR UPDATE` deterministik `(occurred_at_us ASC, sale_event_id ASC)`, serta kait transaksi `apply_sale_ar_and_advance_hooks`, `apply_sales_return_ar_and_advance_hooks`, dan `apply_sale_reversal_ar_and_advance_hooks` (`D1`–`D7`).
+  - `crates/atago-projector/src/ar_credit_writer.rs`, `lib.rs`, `sale_stock_writer.rs`, `sales_return_writer.rs`, `sale_reversal_v2.rs`, dan `worker.rs`: menyambungkan `debt_settlement` ke cabang proyektor `3F`, menolak `debt_settlement` pada pembatalan jurnal umum, serta menyambungkan kait piutang & uang muka pada penjualan, retur, dan pembatalan penjualan schema 2.
+- **Uji PG18 E2E & izin peran baru:**
+  - `crates/atago-projector/tests/db_ar_credit_delta.rs` (`1` uji unit + `4` uji PG18 E2E yang mencakup alur normal FIFO/tie-breaker/uang muka/idempotensi serta seluruh skenario tidak normal **A1–A5** & **B1–B4**: pelunasan sebelum faktur, kelebihan bayar & target spesifik hilang/lunas/berlebih, retur & pembatalan pasca-pelunasan parsial/lunas, saldo uang muka negatif, dan penolakan struktural/RLS lintas-tenant) terdaftar di `scripts/test_db_projector.sh`.
+  - `scripts/test_db_roles.sh`: diperluas untuk memverifikasi `0043` (RLS, pemicu imutabilitas, matriks 5 peran, penolakan `42501` kasir, isolasi `atago_owner_reader`, dan 9 CHECK constraint negatif).
+- **Verifikasi mesin:**
+  - `scripts/test_db_projector.sh`: seluruh **14/14** suite PG18 E2E lulus (`db_ar_credit_delta` 4/4, `db_ar_credit_gamma` 4/4, `db_checkpoint_v5` 9/9, `db_sale_stock` 43/43, `db_sales_return` 13/13).
+  - `scripts/test_db_roles.sh`: lulus penuh untuk `0043` dan seluruh migrasi sebelumnya.
+  - `./scripts/gates.sh`: lulus penuh **13/13** (0 peringatan clippy). Dampak ke kontrak byte beku (`SAD §4`), migrasi `0001`–`0042`, Checkpoint V5, dan Vektor Emas = **nol**.
 ---
 
 ## 4. Alternatif yang Ditolak
@@ -106,9 +122,9 @@ Seluruh detail yang didiamkan oleh SAD/RFC telah dikonfirmasi pemilik pada 2026-
 
 ---
 
-## 5. Batas yang Diketahui (`3F-γ`)
+## 5. Batas yang Diketahui (`3F-δ`)
 
 - `register_3f_types` (5 tipe event) belum disambungkan ke `atago-admit` maupun `atago-sim` hingga proyektor seluruh event `3F` selesai di `3F-ε`.
 - Tabel `atago.supplier_ap_settlements` (`0042`) telah dibuat beserta kebijakan RLS dan izin perannya, namun pengisian baris oleh proyektor `ap_settlement` dan `ar_ap_adjustment` (`SUPPLIER_AP`) dijadwalkan pada `3F-ε`.
-- Migrasi SQL `0043` (faktur terbuka & alokasi), kait penulis `sale`/`sales_return`/`sale_reversal` (`D6`, `D7`), proyektor Opsi A untuk `debt_settlement` (`3F-δ`), proyektor `ap_settlement` & `ar_ap_adjustment` (`3F-ε`), uji mutasi, serta penutupan penuh `SPEC-12B3-010` di `docs/spec-todo.md` dijadwalkan pada irisan `3F-δ` dan `3F-ε`.
-- Butir induk `3F` pada `ROADMAP.md` tetap terbuka (`[ ]`) hingga seluruh irisan selesai dan terverifikasi.
+- Proyektor Opsi A untuk `ap_settlement` & `ar_ap_adjustment`, skenario deterministik `atago-sim`, uji mutasi, perubahan status `ADR-0166` menjadi *Diterima penuh*, serta penutupan `SPEC-12B3-010` di `docs/spec-todo.md` dijadwalkan pada irisan terakhir `3F-ε`.
+- Butir induk `3F` pada `ROADMAP.md` tetap terbuka (`[ ]`) hingga `3F-ε` selesai dan terverifikasi.

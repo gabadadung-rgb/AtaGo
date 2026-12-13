@@ -1,0 +1,84 @@
+# ADR-0168: Fase 12B-3 — Agregat Harian (`daily_account_rollups`) & Penyegelan Checkpoint Epoch V6 + MMR Peaks
+
+- **Status:** Usulan (`V6-α` selesai di `02d7599`; menunggu `V6-β` dan `V6-γ`)
+- **Tanggal:** 2026-12-13
+- **Acuan:** `docs/SAD-v0.5.0.md` §3.1, §3.2, §4, §9, §10, §13; `docs/adr/0162-exoskeleton-sovereign-edge-and-pg18-architecture.md`; `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/rfc/12B-0-v5-errata.md` (`E-073`, `E-107`, `E-206`–`E-210`); `ROADMAP.md` §2.2 (`V6 + MMR`); `docs/spec-todo.md` (`SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`); `CLAUDE.md`.
+- **Basis commit:** `00752f9` (`3G`/`3H` penuh); commit kode `V6-α`: `02d7599`.
+
+---
+
+## 1. Konteks & Strategi Pemecahan
+
+Setelah penutupan `3E`, `3F`, dan `3G`/`3H`, terdapat 13 tabel proyeksi Fase 12B-3 (`0040`–`0045`) yang belum terikat ke segel *checkpoint* apa pun (`SPEC-12B3-009`, `SPEC-12B3-035`), kebijakan pertumbuhan tabel alokasi belum ditetapkan (`SPEC-12B3-036`), tabel agregat harian `atago.daily_account_rollups` belum dibangun, dan akumulator *Merkle Mountain Range* (MMR Peaks) atas `event_hash` belum diimplementasikan.
+
+Pekerjaan dipecah menjadi tiga sub-irisan terisolasi yang masing-masing wajib lulus gerbang penuh `13/13`:
+
+1. **`V6-α` (selesai, `02d7599`):** Kontrak inti murni di `atago-core` (tanpa SQL/jaringan): akumulator MMR (`mmr.rs`), pembuktian inklusi `O(log N)` luring (`mmr_proof.rs`), format byte Checkpoint V6 (`checkpoint_12b3.rs`), sidik jari streaming `O(1)` tabel *append-only* (`checkpoint_12b3_digest.rs`), pembuat baris kanonik untuk 7 tabel mutable (`checkpoint_12b3_rows.rs`) dan 7 tabel *append-only* (`checkpoint_12b3_append_rows.rs`), mesin agregasi `daily_account_rollups` murni (`daily_rollup.rs`), serta 16 uji kontrak & 4 Vektor Emas independen.
+2. **`V6-β` (dijadwalkan berikutnya):** Migrasi *append-only* `0046` (`daily_account_rollups`, `FORCE RLS`, isolasi HPP) dan `0047` (kolom V6 + MMR di `projection_epoch_checkpoints`, tabel `projection_epoch_checkpoint_v6_rows` dengan `REVOKE ALL` bagi `atago_cashier_reader`, `atago_api_user`, & `PUBLIC`, serta pemicu larangan turun versi), modul proyektor `daily_rollup_writer` & `checkpoint_v6*`, uji peran `scripts/test_db_roles.sh`, serta suite PG18 E2E `db_daily_rollups` & `db_checkpoint_v6` (termasuk transisi V5 → V6 pertama *catch-up* → V6 kedua inkremental).
+3. **`V6-γ` (dijadwalkan terakhir):** Skenario 28 deterministik di `atago-sim`, regresi `atago-admit` (`tenant_loop_pure`), verifikator V6 + MMR + kecocokan total rollup di `atago-auditor`, audit akhir, serta penutupan `SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`, `ADR-0168`, dan butir `V6 + MMR` di `ROADMAP.md`.
+
+---
+
+## 2. Keputusan Pemilik yang Diratifikasi (`D1`–`D13` & 3 Pengaman Wajib)
+
+Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
+
+- **`D1` (Cakupan 14 tabel V6):** Checkpoint V6 menyegel seluruh 13 tabel 12B-3 (`0040`–`0045`) ditambah tabel baru `atago.daily_account_rollups` (`0046`), total 14 tabel. Perubahan status `SOLD` pada `serial_numbers` (`0039`) tetap tersegel melalui lapisan V4.
+- **`D2` (Pemisahan 7 tabel mutable vs 7 tabel *append-only* — hasil audit `V6-α` lulus 100%):**
+  - **7 tabel mutable (mode snapshot penuh di `projection_epoch_checkpoint_v6_rows`):** `customer_credit_policies`, `customer_advance_balances`, `ar_open_invoices`, `container_location_balances`, `customer_container_balances`, `supplier_container_balances`, dan `daily_account_rollups`.
+  - **7 tabel *append-only* (mode sidik jari streaming `O(1)` tanpa duplikasi baris per epoch):** `sale_stock_allocations`, `sales_return_lines`, `customer_advance_movements`, `supplier_ap_settlements`, `ar_settlements`, `ar_settlement_allocations`, dan `container_movements`. Audit migrasi `0040`–`0045` dan seluruh proyektor memastikan ketujuhnya dilindungi pemicu `forbid_epoch_append_only_mutation` (`BEFORE UPDATE OR DELETE`), hak proyektor hanya `SELECT, INSERT`, nol perintah `UPDATE`, dan setiap baris terhubung deterministik ke `append_only_ledger.seq <= epoch.last_server_seq` melalui kolom `event_id` asal (`sale_event_id`, `return_event_id`, `event_id`, atau `settlement_event_id`).
+- **`D3` (Format byte Checkpoint Epoch V6):**
+  - `BLAKE3("ATAGO_EPOCH_CHECKPOINT_V6:" || CBOR_header || encode_master_row(r_1) || ... || encode_master_row(r_m))`, dengan `r_1..r_m` baris 7 tabel mutable terurut naik ketat oleh `(table_name, key)`.
+  - `CBOR_header` adalah map CBOR deterministik (RFC 8949 §4.2.1) memuat `base_v5` (32 byte), `mmr_leaf_count` (`u64`), `mmr_root` (32 byte), jumlah baris untuk ke-7 tabel mutable, serta pasangan `(count, digest)` untuk ke-7 tabel *append-only*.
+  - Setiap sidik jari tabel *append-only* dihitung dengan `BLAKE3("ATAGO_V6_APPEND_TABLE_V1:" || len(table_name) u32 BE || table_name || encode_master_row(row_1) || ... || row_count u64 BE)` dalam urutan kunci naik ketat.
+- **`D4` (Kontrak hash MMR):**
+  - Daun: `BLAKE3("ATAGO_MMR_LEAF_V1:" || event_hash (32))` atas seluruh event tenant di `append_only_ledger` berurutan `seq` naik sampai `last_server_seq` (indeks daun per tenant mulai dari `0`).
+  - Simpul dalam: `BLAKE3("ATAGO_MMR_NODE_V1:" || left (32) || right (32))`.
+  - Akar: `BLAKE3("ATAGO_MMR_ROOT_V1:" || leaf_count u64 BE || peak_0 (32) || ... || peak_{k-1} (32))` dari gunung tertinggi ke terendah dengan `k == leaf_count.count_ones() <= 64`.
+  - Kasus kosong `leaf_count == 0` dikunci eksplisit: `peaks` wajib kosong (`0` byte), `mmr_root = BLAKE3("ATAGO_MMR_ROOT_V1:" || 0u64 BE)`, dan segala puncak non-kosong atau bukti inklusi pada `leaf_count == 0` ditolak.
+- **`D5` (Penyimpanan MMR & bukti inklusi):** Hanya `mmr_leaf_count`, `mmr_root`, dan `mmr_peaks` (maksimal `64 * 32 = 2048` byte) yang disimpan pada header epoch; pembuktian inklusi `O(log N)` dibentuk dengan membaca ulang urutan `event_hash` tenant dan diverifikasi sepenuhnya secara luring.
+- **`D6` (Kunci & tanggal `daily_account_rollups`):** Kunci utama `(tenant_id, location_id, business_date_utc, account_code)` dengan kolom non-negatif `debit_minor`, `credit_minor`, dan `entry_count` (`BIGINT >= 0`). Tanggal `business_date_utc` diturunkan murni dari `occurred_at_us` dalam zona UTC agar hasil pemutaran ulang dari *ledger* selalu deterministik.
+- **`D7-B1` (Kebijakan `location_id` — diratifikasi pasca-audit `V6-α`):**
+  - Seluruh **19 jalur berjurnal modern** (`sale`/`sale_authorized` skema 2, `sale_reversal` skema 2 melalui induknya, `sales_return`, serta seluruh tipe berjurnal 12B-1, 12B-2, 3F, dan 3H) **wajib** memiliki `location_id` non-nol (*fail-closed* bila hilang atau UUID nol).
+  - Khusus **3 jalur lama/umum** (`sale` skema 1 POS-M1, `sale_reversal` untuk induk skema 1, dan event jurnal umum `other_type` di `worker.rs`) yang tidak membawa `location_id`, mutasi dicatat pada cabang khusus `LEGACY_UNSCOPED_LOCATION_ID = 00000000-0000-0000-0000-000000000000`. Keputusan ini menjaga seluruh uji PG18 lama tetap hijau serta mempertahankan invarian akuntansi eksak `SUM(daily_account_rollups) == SUM(ledger_entries)` di auditor; laporan `12B-4` wajib mengenali UUID nol sebagai transaksi lama/umum tanpa cabang.
+- **`D8` (Pembaruan atomik rollup):** Diperbarui langsung oleh kode Rust proyektor dalam transaksi yang sama dengan `projected_events` (menjamin *exactly-once* dan pencegahan *overflow* `i64`).
+- **`D9` (Backfill data lama):** Tidak diperlukan karena belum ada data produksi nyata.
+- **`D10` (Kebijakan pertumbuhan tabel *append-only*, `SPEC-12B3-036`):** Tidak ada penghapusan baris fisik (*no pruning/DELETE*) pada `sale_stock_allocations`, `sales_return_lines`, maupun 5 tabel *append-only* lainnya agar pemulihan modal saat pembatalan/retur tetap eksak. Pengelolaan pertumbuhan jangka panjang dilakukan melalui partisi + `ALTER TABLE ... DETACH PARTITION` pasca-segel V6 + verifikasi auditor pada Gelombang 2 (`ROADMAP.md §4.1`).
+- **`D11` (Pemisahan migrasi):** `0046` khusus `daily_account_rollups` dan `0047` khusus Checkpoint Epoch V6 + MMR Peaks.
+- **`D12` (Vektor Emas V6 + MMR):** 4 hash uji independen (dihitung dari referensi Python + BLAKE3 yang terverifikasi silang terhadap Vektor Emas V5 beku) dikunci di `crates/atago-core/tests/checkpoint_v6_golden.rs` dengan 4 entri `hex|...|...` di `scripts/secrets_allowlist.txt`.
+- **`D13` (Verifikasi auditor, larangan turun versi, & pengaman peran `0047`):** Auditor memverifikasi segel V6, menghitung ulang MMR dari `append_only_ledger`, dan mencocokkan total `daily_account_rollups` terhadap `ledger_entries`. Di `0047`, pemicu basis data menolak pembuatan epoch tanpa V6 setelah tenant memiliki epoch V6, dan `projection_epoch_checkpoint_v6_rows` wajib `REVOKE ALL` dari `atago_cashier_reader`, `atago_api_user`, dan `PUBLIC` (diverifikasi `scripts/test_db_roles.sh`).
+
+---
+
+## 3. Implementasi & Bukti Verifikasi (`V6-α`, commit `02d7599`)
+
+- **Modul inti baru di `atago-core`:**
+  - `crates/atago-core/src/mmr.rs` (`hash_mmr_leaf`, `hash_mmr_node`, `compute_mmr_root`, `encode_mmr_peaks`, `decode_mmr_peaks`, `MmrAccumulator` inkremental `O(log N)`).
+  - `crates/atago-core/src/mmr_proof.rs` (`build_mmr_inclusion_proof` dengan ekstraksi saudara *streaming* `O(log N)` memori, `verify_mmr_inclusion_proof` luring).
+  - `crates/atago-core/src/checkpoint_12b3.rs` (`CHECKPOINT_V6_SNAPSHOT_TABLES`, `CHECKPOINT_V6_APPEND_TABLES`, `EpochCheckpointV6AppendDigests`, `EpochCheckpointV6State`, `compute_checkpoint_snapshot_hash_v6`).
+  - `crates/atago-core/src/checkpoint_12b3_digest.rs` (`AppendOnlyTableHasher` streaming `O(1)` memori dengan penegakan kunci naik ketat & domain per tabel, `compute_append_table_digest`).
+  - `crates/atago-core/src/checkpoint_12b3_rows.rs` & `crates/atago-core/src/checkpoint_12b3_append_rows.rs` (pembuat baris kanonik lengkap untuk seluruh 14 tabel V6).
+  - `crates/atago-core/src/daily_rollup.rs` (`utc_business_date_from_micros`, `validate_iso_date`, `RollupLocationScope` / `resolve_rollup_location`, `DailyRollupAccumulator` atomik anti-*overflow*).
+  - `crates/atago-core/src/constants.rs` (awalan domain V6/MMR, `MAX_MMR_PEAKS = 64`, `LEGACY_UNSCOPED_LOCATION_ID`).
+- **Uji otomatis baru (16/16 lulus):**
+  - `crates/atago-core/tests/mmr_contract.rs` (6/6: kunci eksplisit `leaf_count = 0`, kecocokan jumlah puncak `popcount`, lanjut inkremental identik per bit, pemisahan domain, bukti inklusi penuh 1..32 daun, serta penolakan mutasi musuh).
+  - `crates/atago-core/tests/checkpoint_v6_contract.rs` (7/7: ketaktergantungan urutan, kepekaan terhadap seluruh 14 tabel + `base_v5` + MMR, penolakan tabel asing/ganda/urutan mundur, validasi desimal & tanggal, kebijakan `D7-B1`, dan proteksi *overflow* atomik).
+  - `crates/atago-core/tests/checkpoint_v6_golden.rs` (3/3: 4 hash Vektor Emas independen Python + BLAKE3).
+- **Gerbang mesin:** `./scripts/gates.sh` penuh lulus **13/13** (`OK gates`, 0 peringatan) dan `./scripts/gates.sh --fast` lulus.
+
+---
+
+## 4. Alternatif yang Ditolak
+
+- **Menyalin ulang 7 tabel *append-only* di setiap epoch (`D2 = A`):** Ditolak karena ruang simpan `checkpoint_v6_rows` akan tumbuh kuadratik ($O(\text{epoch} \times \text{baris})$) sementara ke-7 tabel sudah dikunci permanen oleh pemicu *append-only*.
+- **Menghapus/memangkas baris lama `sale_stock_allocations` (`D10 = B`):** Ditolak karena pembatalan atau retur penjualan lama akan kehilangan jejak batch/HPP asli dan terpaksa jatuh ke pemulihan perkiraan (`needs_review`).
+- **Memaksa `fail-closed` tanpa pengecualian untuk 3 jalur lama/umum (`D7 = A` polos):** Ditolak karena mematahkan rangkaian uji PG18 lama (`db_projector.rs`) dan mencegah proyeksi event skema 1 yang sah; digantikan oleh `D7-B1` yang tetap *fail-closed* untuk seluruh 19 tipe modern.
+- **Melewati rollup untuk 3 jalur lama/umum (`D7 = C`):** Ditolak karena merusak kecocokan eksak `SUM(daily_account_rollups) == SUM(ledger_entries)` pada verifikasi auditor.
+
+---
+
+## 5. Batas yang Diketahui (Pasca-`V6-α`)
+
+- Skema basis data (`0046` dan `0047`), penulisan atomik `daily_account_rollups` di proyektor, penyegelan/pemuatan Checkpoint V6 + MMR di PostgreSQL 18 (termasuk transisi V5 → V6 pertama *catch-up* → V6 kedua inkremental), serta verifikasi `test_db_roles.sh` belum dipasang; seluruhnya dikerjakan pada **`V6-β`**.
+- Skenario 28 deterministik di `atago-sim`, verifikator V6 + MMR + kecocokan total rollup di `atago-auditor`, serta penutupan resmi `SPEC-12B3-009`, `SPEC-12B3-035`, `SPEC-12B3-036`, `ADR-0168`, dan butir `V6 + MMR` di `ROADMAP.md` dikerjakan pada **`V6-γ`**.
+- Ekspor bukti inklusi MMR via CLI dan pengarsipan dingin S3 WORM Parquet (`DETACH PARTITION`) tetap dijadwalkan pada Gelombang 2 (`ROADMAP.md §4.1`).

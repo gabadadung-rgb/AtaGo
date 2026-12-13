@@ -1,9 +1,9 @@
 # ADR-0167: Fase 12B-3G / 3H — Siklus Wadah Tukar (*Returnable Containers*)
 
-- **Status:** Dalam pengerjaan (irisan `3H-α` selesai di `63f0dc3`, irisan `3H-β` selesai di `2509b66`; `3H-γ` berikutnya)
+- **Status:** Diterima penuh (seluruh irisan `3H-α` di `63f0dc3`, `3H-β` di `2509b66`, dan `3H-γ` di `4bf8eed` selesai)
 - **Tanggal:** 2026-12-13
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §8.5, §9, §10.5; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-144`, `E-195`–`E-202`); `ROADMAP.md` §2.2 (`3G`/`3H`); `docs/spec-todo.md` (`SPEC-12B3-031`); `CLAUDE.md`.
-- **Basis commit:** `0655f54` (`3F` penuh); commit kode `3H-α`: `63f0dc3`; commit kode `3H-β`: `2509b66`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §5.1, §8.5, §9, §10.5; `docs/rfc/12B-0-v5-errata.md` (`E-051`, `E-144`, `E-195`–`E-205`); `ROADMAP.md` §2.2 (`3G`/`3H`); `docs/spec-todo.md` (`SPEC-12B3-031`); `CLAUDE.md`.
+- **Basis commit:** `0655f54` (`3F` penuh); commit kode `3H-α`: `63f0dc3`; commit kode `3H-β`: `2509b66`; commit kode `3H-γ`: `4bf8eed`.
 
 ---
 
@@ -19,7 +19,7 @@ Agar setiap perubahan kecil, mudah diaudit, dan wajib lulus gerbang penuh `13/13
 
 1. **`3H-α` (selesai, `63f0dc3`):** Kontrak murni `atago-core` untuk `container_common.rs`, `container_loan_return.rs`, `container_deposit_refund.rs`, `supplier_container_exchange.rs`, `type_registry_3h.rs`, serta dukungan pemecahan kredit `CONTAINER_SALES` & `CONTAINER_DEPOSIT` pada `sale_journal_match.rs`.
 2. **`3H-β` (selesai, `2509b66`):** Migrasi *append-only* `0045` (4 tabel dengan `ENABLE + FORCE RLS` dan `REVOKE ALL` kasir), uji peran `scripts/test_db_roles.sh`, proyektor Opsi A (`container_writer.rs` + kait `sale_stock_writer`, `sale_reversal_v2`, `sales_return_writer`, `worker`), serta uji PG18 E2E `db_container.rs` (suite ke-16 di `scripts/test_db_projector.sh`).
-3. **`3H-γ` (direncanakan):** Penyambungan `register_3h_types` ke `atago-admit` (`build_type_registry`) dan `atago-sim` (`World`, Skenario 27 deterministik), verifikasi akhir seluruh gerbang, serta penutupan `ADR-0167`, `SPEC-12B3-031` (`E-144`), dan butir `3G`/`3H` di `ROADMAP.md`.
+3. **`3H-γ` (selesai, `4bf8eed`):** Penyambungan `register_3h_types` ke `atago-admit` (`build_type_registry`) dan `atago-sim` (`World`, Skenario 27 deterministik), verifikasi akhir seluruh gerbang, serta penutupan `ADR-0167`, `SPEC-12B3-031` (`E-144`), dan butir `3G`/`3H` di `ROADMAP.md`.
 
 ---
 
@@ -81,6 +81,18 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 
 ---
 
+## 3c. Implementasi & Bukti Verifikasi (`3H-γ`, commit `4bf8eed`)
+
+- **Sambungan `atago-admit` & `atago-sim`:**
+  - `crates/atago-admit/src/tenant_loop.rs` & `crates/atago-admit/tests/tenant_loop_pure.rs`: menyambungkan `register_3h_types` ke `build_type_registry` dan memverifikasi kebijakan skema (`schema = 1`, skema 2 ditolak), waktu (`OfflinePos`), jurnal (`Forbidden`/`Required`), serta *step-up* (`container_deposit_refund`) ketiga tipe event `3H` (**11/11** uji murni lulus).
+  - `crates/atago-sim/src/world.rs`, `lib.rs`, `scenarios_3h.rs`, & `tests/sim_all.rs`: menyambungkan `register_3h_types` ke `World`, menambahkan **Skenario 27** (`scenario_27_fase12b3h_returnable_containers`) yang menguji jalur normal seluruh 3 tipe event wadah (termasuk *split credit* `CASH_VAULT` + `AP_SUPPLIER` dan refund *walk-in* `customer_id = None`) plus 5 kasus abnormal (`StepUpRequired`, `UnexpectedJournalRows`, `NoJournalRows`, dan `Unbalanced`), serta uji determinisme identik per bit pada seed yang sama dan berbeda antar-seed (**4/4** `sim_all` lulus).
+- **Verifikasi mesin akhir penuh:**
+  - `scripts/test_db_roles.sh`: lulus penuh untuk seluruh migrasi `0001`–`0045`.
+  - `scripts/test_db_projector.sh`: seluruh **16/16** suite PG18 E2E lulus (`db_container` 4/4, `db_ar_credit_epsilon` 4/4, `db_ar_credit_delta` 4/4, `db_ar_credit_gamma` 4/4, `db_sales_return` 13/13, `db_sale_stock` 43/43, `db_checkpoint_v5` 9/9).
+  - `./scripts/gates.sh`: lulus penuh **13/13** (`OK gates`, 0 peringatan clippy). Dampak ke kontrak byte beku (`SAD §4`), migrasi `0001`–`0044`, Checkpoint V5 (`0037`), dan Vektor Emas = **nol**.
+
+---
+
 ## 4. Alternatif yang Ditolak
 
 1. **Menggabungkan stok wadah ke `atago.stock_balances`:** Ditolak karena stok wadah memiliki dua keadaan fisik (`full_qty` & `empty_qty`), saldo pinjaman/deposit per pelanggan, dan uji regresi `3C` (`db_sale_stock.rs`) mengunci bahwa `stock_balances` untuk `container_item_id` tidak diubah oleh `body.ext.container`.
@@ -89,7 +101,8 @@ Seluruh keputusan berikut diratifikasi pemilik pada 2026-12-13:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`3H-β`)
+## 5. Batas yang Diketahui (Pasca-Penutupan `3G`/`3H`)
 
-- Penyambungan `register_3h_types` ke `atago-admit` & `atago-sim` (Skenario 27 deterministik) serta penutupan `SPEC-12B3-031` (`E-144`), `ADR-0167`, dan `ROADMAP.md` (`3G`/`3H`) dijadwalkan pada irisan penutup `3H-γ`.
-- Penyegelan tabel `0045` ke `Checkpoint V6 + MMR` dan tampilan aman kasir/UI (`atago-client-engine` / `atago-ffi`) tetap berada di luar ruang lingkup `3G`/`3H`.
+- Keempat tabel proyeksi wadah `0045` (`container_location_balances`, `customer_container_balances`, `supplier_container_balances`, `container_movements`) belum terikat ke dalam segel checkpoint hingga irisan **`Checkpoint V6 + MMR`** (`SPEC-12B3-009`).
+- Peran `atago_cashier_reader` dan `atago_api_user` tetap berstatus `REVOKE ALL` pada seluruh tabel wadah `0045` hingga irisan **`3I`** menyediakan tampilan baca aman serta integrasi alur klien (`atago-client-engine` dan `atago-ffi`).
+- Skenario 27 di `atago-sim` memverifikasi 3 tipe event wadah `3H` (skema 1) melalui `admit()` nyata; pemecahan jurnal & kait wadah pada penjualan/retur/pembatalan skema 2 dijaga oleh 22 uji kontrak `atago-core` (`sale_v2_container_contract` 17/17, `sale_v2_container_journal_contract` 5/5) dan PG18 E2E (`db_container` 4/4), sedangkan simulasi klien multi-alur menyeluruh dijadwalkan pada **`3I`**.

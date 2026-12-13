@@ -3,7 +3,7 @@
 //!
 //! Covers RFC 12B-0 v5 sections 4.2, 9, 10.1, 11 and errata E-110..E-121.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cbor::decode_deterministic;
 use crate::error::DomainError;
@@ -23,9 +23,13 @@ pub const ACCOUNT_CUSTOMER_ADVANCE_LIABILITY: &str = "CUSTOMER_ADVANCE_LIABILITY
 pub const ACCOUNT_SALES_DISCOUNT: &str = "SALES_DISCOUNT";
 pub const ACCOUNT_ROUNDING_LOSS: &str = "ROUNDING_LOSS";
 pub const ACCOUNT_SALES: &str = "SALES";
+pub const ACCOUNT_CONTAINER_SALES: &str = "CONTAINER_SALES";
+pub const ACCOUNT_CONTAINER_DEPOSIT: &str = "CONTAINER_DEPOSIT";
 pub const ACCOUNT_SERVICE_CHARGE_PAYABLE: &str = "SERVICE_CHARGE_PAYABLE";
 pub const ACCOUNT_TAX_PAYABLE: &str = "TAX_PAYABLE";
 pub const ACCOUNT_ROUNDING_GAIN: &str = "ROUNDING_GAIN";
+
+type ExpectedJournalMap = BTreeMap<&'static str, (JournalSide, i64)>;
 
 fn invalid() -> DomainError {
     DomainError::InvalidPosPayload
@@ -101,10 +105,7 @@ pub fn validate_sale_v2_totals(sale: &SaleV2) -> Result<BillTotals, DomainError>
     Ok(totals)
 }
 
-fn add_debit_legs(
-    sale: &SaleV2,
-    expected: &mut BTreeMap<&'static str, (JournalSide, i64)>,
-) -> Result<(), DomainError> {
+fn add_debit_legs(sale: &SaleV2, expected: &mut ExpectedJournalMap) -> Result<(), DomainError> {
     for leg in &sale.payment_legs {
         let account = leg_account_code(leg.kind);
         let amount = to_positive_i64(leg.amount_minor)?;
@@ -118,7 +119,7 @@ fn add_debit_legs(
 }
 
 fn insert_if_positive(
-    expected: &mut BTreeMap<&'static str, (JournalSide, i64)>,
+    expected: &mut ExpectedJournalMap,
     account: &'static str,
     side: JournalSide,
     amount_minor: u64,
@@ -149,7 +150,7 @@ fn expected_sales_credit_minor(sale: &SaleV2, totals: &BillTotals) -> Result<u64
 
 fn add_debit_adjustments(
     totals: &BillTotals,
-    expected: &mut BTreeMap<&'static str, (JournalSide, i64)>,
+    expected: &mut ExpectedJournalMap,
 ) -> Result<(), DomainError> {
     insert_if_positive(
         expected,
@@ -168,13 +169,25 @@ fn add_debit_adjustments(
     Ok(())
 }
 
-fn add_credit_rows(
-    sale: &SaleV2,
+fn is_sales_or_container_credit_account(account_code: &str) -> bool {
+    matches!(
+        account_code,
+        ACCOUNT_SALES | ACCOUNT_CONTAINER_SALES | ACCOUNT_CONTAINER_DEPOSIT
+    )
+}
+
+fn sale_allows_container_credit_split(sale: &SaleV2) -> bool {
+    sale.container.as_ref().is_some_and(|ext| {
+        ext.rows
+            .iter()
+            .any(|row| row.bought_or_deposit_qty_scaled > 0)
+    })
+}
+
+fn add_non_sales_credit_rows(
     totals: &BillTotals,
-    expected: &mut BTreeMap<&'static str, (JournalSide, i64)>,
+    expected: &mut ExpectedJournalMap,
 ) -> Result<(), DomainError> {
-    let sales_credit = expected_sales_credit_minor(sale, totals)?;
-    insert_if_positive(expected, ACCOUNT_SALES, JournalSide::Credit, sales_credit)?;
     insert_if_positive(
         expected,
         ACCOUNT_SERVICE_CHARGE_PAYABLE,
@@ -201,12 +214,59 @@ fn add_credit_rows(
 fn build_expected_journal(
     sale: &SaleV2,
     totals: &BillTotals,
-) -> Result<BTreeMap<&'static str, (JournalSide, i64)>, DomainError> {
+    include_sales_row: bool,
+) -> Result<(ExpectedJournalMap, i64), DomainError> {
+    let sales_credit = expected_sales_credit_minor(sale, totals)?;
+    let sales_credit_i64 = to_positive_i64(sales_credit)?;
     let mut expected = BTreeMap::new();
     add_debit_legs(sale, &mut expected)?;
     add_debit_adjustments(totals, &mut expected)?;
-    add_credit_rows(sale, totals, &mut expected)?;
-    Ok(expected)
+    if include_sales_row {
+        insert_if_positive(
+            &mut expected,
+            ACCOUNT_SALES,
+            JournalSide::Credit,
+            sales_credit,
+        )?;
+    }
+    add_non_sales_credit_rows(totals, &mut expected)?;
+    Ok((expected, sales_credit_i64))
+}
+
+fn validate_split_container_journal(
+    mut expected: ExpectedJournalMap,
+    expected_sales_i64: i64,
+    rows: &[JournalRow],
+) -> Result<(), DomainError> {
+    let mut seen_credit_accounts: BTreeSet<&str> = BTreeSet::new();
+    let mut credit_sum: i64 = 0;
+    for row in rows {
+        if row.amount_minor <= 0 {
+            return Err(invalid());
+        }
+        if is_sales_or_container_credit_account(&row.account_code) {
+            if row.side != JournalSide::Credit
+                || !seen_credit_accounts.insert(row.account_code.as_str())
+            {
+                return Err(invalid());
+            }
+            credit_sum = credit_sum
+                .checked_add(row.amount_minor)
+                .ok_or_else(invalid)?;
+            continue;
+        }
+        let Some((expected_side, expected_amount)) = expected.remove(row.account_code.as_str())
+        else {
+            return Err(invalid());
+        };
+        if row.side != expected_side || row.amount_minor != expected_amount {
+            return Err(invalid());
+        }
+    }
+    if !expected.is_empty() || seen_credit_accounts.is_empty() || credit_sum != expected_sales_i64 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Validates that `body.entries` (`JournalRow`) match the bill 1:1 with no duplicate accounts.
@@ -215,7 +275,11 @@ pub fn validate_sale_v2_journal(
     totals: &BillTotals,
     rows: &[JournalRow],
 ) -> Result<(), DomainError> {
-    let mut expected = build_expected_journal(sale, totals)?;
+    if sale_allows_container_credit_split(sale) {
+        let (expected, sales_credit_i64) = build_expected_journal(sale, totals, false)?;
+        return validate_split_container_journal(expected, sales_credit_i64, rows);
+    }
+    let (mut expected, _) = build_expected_journal(sale, totals, true)?;
     if rows.len() != expected.len() {
         return Err(invalid());
     }

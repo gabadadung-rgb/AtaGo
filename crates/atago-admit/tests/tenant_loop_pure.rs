@@ -480,3 +480,69 @@ fn build_type_registry_registers_all_five_3f_types_with_exact_policies() {
         assert_eq!(registry.journal_policy(event_type), journal_pol);
     }
 }
+
+#[test]
+fn build_type_registry_registers_all_three_3h_types_with_exact_policies(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use atago_core::cbor::{encode, CborValue};
+    use atago_core::constants::{KEY_ACTOR_ID, KEY_BODY, KEY_SCHEMA, KEY_TYPE};
+    use atago_core::container_deposit_refund::EVENT_TYPE_CONTAINER_DEPOSIT_REFUND;
+    use atago_core::container_loan_return::EVENT_TYPE_CONTAINER_LOAN_RETURN;
+    use atago_core::payload_shape::decode_payload;
+    use atago_core::supplier_container_exchange::EVENT_TYPE_SUPPLIER_CONTAINER_EXCHANGE;
+    use atago_core::type_registry::{check_known_type, JournalPolicy, TimePolicy};
+
+    let config = sample_config().map_err(|e| format!("{e:?}"))?;
+    let registry = build_type_registry(&config).map_err(|e| format!("{e:?}"))?;
+    let actor = [0xaa_u8; 16];
+    let cases = [
+        (
+            EVENT_TYPE_CONTAINER_LOAN_RETURN,
+            false,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Forbidden,
+        ),
+        (
+            EVENT_TYPE_CONTAINER_DEPOSIT_REFUND,
+            true,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+        (
+            EVENT_TYPE_SUPPLIER_CONTAINER_EXCHANGE,
+            false,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        ),
+    ];
+    for (event_type, step_up, time_policy, journal_policy) in cases {
+        let payload_v1 = encode(&CborValue::Map(vec![
+            (
+                KEY_BODY,
+                CborValue::Map(vec![(KEY_ACTOR_ID, CborValue::Bytes(&actor))]),
+            ),
+            (KEY_SCHEMA, CborValue::Uint(1)),
+            (KEY_TYPE, CborValue::Text(event_type)),
+        ]))
+        .map_err(|e| format!("{e:?}"))?;
+        let (_root, view_v1) = decode_payload(&payload_v1).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(check_known_type(&view_v1, &registry), Ok(()));
+
+        let payload_v2 = encode(&CborValue::Map(vec![
+            (
+                KEY_BODY,
+                CborValue::Map(vec![(KEY_ACTOR_ID, CborValue::Bytes(&actor))]),
+            ),
+            (KEY_SCHEMA, CborValue::Uint(2)),
+            (KEY_TYPE, CborValue::Text(event_type)),
+        ]))
+        .map_err(|e| format!("{e:?}"))?;
+        let (_root2, view_v2) = decode_payload(&payload_v2).map_err(|e| format!("{e:?}"))?;
+        assert!(check_known_type(&view_v2, &registry).is_err());
+
+        assert_eq!(registry.requires_step_up(event_type), step_up);
+        assert_eq!(registry.time_policy(event_type), time_policy);
+        assert_eq!(registry.journal_policy(event_type), journal_policy);
+    }
+    Ok(())
+}

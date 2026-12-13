@@ -1469,12 +1469,20 @@ fn apply_reversal_item_delta(
 fn route_sale_reversal(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
+    occurred_at_us: i64,
     event_id: &EventId,
     payload: &[u8],
     ledger_entries: &[JournalRow],
 ) -> Result<(), ProjectorError> {
     if parent_is_schema_two(tx, tenant_bytes, payload)? {
-        return project_sale_reversal_v2(tx, tenant_bytes, event_id, payload, ledger_entries);
+        return project_sale_reversal_v2(
+            tx,
+            tenant_bytes,
+            occurred_at_us,
+            event_id,
+            payload,
+            ledger_entries,
+        );
     }
     project_sale_reversal_event(tx, tenant_bytes, event_id, payload, ledger_entries)
 }
@@ -2068,6 +2076,7 @@ pub fn run_projection_batch(
                 project_sale_v2_event(
                     &mut tx,
                     tenant_bytes,
+                    occurred_at_us,
                     &event_id,
                     sale_v2_type,
                     &payload,
@@ -2080,7 +2089,14 @@ pub fn run_projection_batch(
                 report.sales_projected = report.sales_projected.saturating_add(1);
             }
             EVENT_TYPE_SALE_REVERSAL => {
-                route_sale_reversal(&mut tx, tenant_bytes, &event_id, &payload, &entries)?;
+                route_sale_reversal(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    &payload,
+                    &entries,
+                )?;
                 report.reversals_projected = report.reversals_projected.saturating_add(1);
             }
             EVENT_TYPE_SALES_RETURN => {
@@ -2097,6 +2113,7 @@ pub fn run_projection_batch(
                 crate::sales_return_writer::project_sales_return_event(
                     &mut tx,
                     tenant_bytes,
+                    occurred_at_us,
                     &event_id,
                     &payload,
                     &entries,

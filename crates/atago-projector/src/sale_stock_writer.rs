@@ -247,6 +247,7 @@ fn project_sale_line(
 pub(crate) fn project_sale_v2_event(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
+    occurred_at_us: i64,
     event_id: &EventId,
     event_type: &str,
     payload: &[u8],
@@ -267,6 +268,14 @@ pub(crate) fn project_sale_v2_event(
         };
         project_sale_line(tx, &scope, event_id, line)?;
     }
+    crate::ar_invoice_writer::apply_sale_ar_and_advance_hooks(
+        tx,
+        tenant,
+        occurred_at_us,
+        event_id,
+        event_type,
+        &sale,
+    )?;
     tx.execute(SQL_PROJECTED, &[&tenant, &event_bytes, &event_type])
         .map_err(|e| map_pg_error(&e))?;
     Ok(())

@@ -170,6 +170,7 @@ fn mark_reversed(
 pub(crate) fn project_sale_reversal_v2(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
+    occurred_at_us: i64,
     event_id: &EventId,
     payload: &[u8],
     ledger_entries: &[JournalRow],
@@ -188,5 +189,16 @@ pub(crate) fn project_sale_reversal_v2(
     verify_ledger_reversal_entries(&parent_entries, ledger_entries)?;
     let prior_returns = has_prior_returns(tx, tenant, parent)?;
     restore_lines(tx, tenant, event_id, parent, &sale, prior_returns)?;
+    crate::ar_invoice_writer::apply_sale_reversal_ar_and_advance_hooks(
+        tx,
+        tenant,
+        &crate::ar_invoice_writer::SaleReversalArInput {
+            occurred_at_us,
+            event_id,
+            parent_sale_id: &reversal.reversal_of,
+            sale: &sale,
+            prior_returns,
+        },
+    )?;
     mark_reversed(tx, tenant, parent, event_id)
 }

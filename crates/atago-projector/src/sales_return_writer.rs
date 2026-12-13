@@ -686,6 +686,7 @@ fn project_return_line(
 pub fn project_sales_return_event(
     tx: &mut Transaction<'_>,
     tenant: &[u8],
+    occurred_at_us: i64,
     event_id: &EventId,
     payload: &[u8],
     ledger_entries: &[JournalRow],
@@ -695,14 +696,25 @@ pub fn project_sales_return_event(
     verify_ledger_entries_match(&rows, ledger_entries)?;
     let parent = ret.original_sale_event_id.as_bytes();
     let parent_state = resolve_parent_state(tx, tenant, parent)?;
-    let force_review =
+    let parent_force_review =
         compute_parent_force_review(tx, tenant, parent, &parent_state, ledger_entries, &ret)?;
+    let ar_review = crate::ar_invoice_writer::apply_sales_return_ar_and_advance_hooks(
+        tx,
+        tenant,
+        &crate::ar_invoice_writer::SalesReturnArInput {
+            occurred_at_us,
+            event_id,
+            ret: &ret,
+            parent_restorable: parent_state.is_restorable_parent(),
+            force_review: parent_force_review,
+        },
+    )?;
     let ctx = ReturnCtx {
         tenant,
         event_id,
         ret: &ret,
         parent: &parent_state,
-        force_review,
+        force_review: parent_force_review || ar_review,
     };
     for (idx, line) in ret.lines.iter().enumerate() {
         let line_no = i32::try_from(idx).map_err(|_| ProjectorError::NumericOverflow)?;

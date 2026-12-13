@@ -10,6 +10,7 @@ use atago_core::customer_credit_policy_upsert::{
 use atago_core::customer_deposit_in::{
     parse_and_validate_customer_deposit_in_with_journal, EVENT_TYPE_CUSTOMER_DEPOSIT_IN,
 };
+use atago_core::debt_settlement::EVENT_TYPE_DEBT_SETTLEMENT;
 use atago_core::ids::EventId;
 use atago_core::journal_rows::JournalRow;
 use postgres::Transaction;
@@ -80,7 +81,9 @@ pub(crate) struct CustomerAdvanceMovement<'a> {
 pub fn is_ar_credit_event_type(event_type: &str) -> bool {
     matches!(
         event_type,
-        EVENT_TYPE_CUSTOMER_CREDIT_POLICY_UPSERT | EVENT_TYPE_CUSTOMER_DEPOSIT_IN
+        EVENT_TYPE_CUSTOMER_CREDIT_POLICY_UPSERT
+            | EVENT_TYPE_CUSTOMER_DEPOSIT_IN
+            | EVENT_TYPE_DEBT_SETTLEMENT
     )
 }
 
@@ -223,6 +226,9 @@ pub fn project_ar_credit_event(
         }
         EVENT_TYPE_CUSTOMER_DEPOSIT_IN => {
             project_customer_deposit_in(tx, tenant, input)?;
+        }
+        EVENT_TYPE_DEBT_SETTLEMENT => {
+            crate::ar_invoice_writer::project_debt_settlement(tx, tenant, input)?;
         }
         _ => return Err(ProjectorError::MalformedEventPayload),
     }

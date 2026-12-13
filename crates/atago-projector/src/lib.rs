@@ -14,6 +14,7 @@
 )]
 
 pub mod ar_credit_writer;
+pub mod ar_invoice_writer;
 pub mod barcode_warning;
 pub mod bom_writer;
 pub mod checkpoint;

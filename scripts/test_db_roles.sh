@@ -1697,4 +1697,67 @@ run_expect_fail "delta_minor nol di customer_advance_movements ditolak" "23514" 
 run_expect_fail "liability_type tidak sah di supplier_ap_settlements ditolak" "23514" "supplier_ap_settlements_liability_type_check"   "INSERT INTO atago.supplier_ap_settlements (tenant_id, event_id, event_type, ref_id, supplier_id, location_id, liability_type, amount_minor, counter_account, reason_code, external_ref, note, occurred_at_us) VALUES ('${D1_T1}', '${F3F_EV1}', 'ap_settlement', '${F3F_REF1}', '${F3F_SUP1}', '${F3F_LOC1}', 'BOGUS', 1000, 'CASH_DRAWER', '', '', '', 100);"
 # --- akhir blok 3F-gamma ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042 lulus)" 
+# --- Fase 12B-3F irisan 3F-delta (migrasi 0043, faktur AR terbuka & alokasi pelunasan) ---
+F3FD_SALE1='019a1101-0000-7000-8000-000000000b01'
+F3FD_SALE2='019a1101-0000-7000-8000-000000000b02'
+F3FD_EV1='019a1101-0000-7000-8000-000000000b11'
+F3FD_EV2='019a1101-0000-7000-8000-000000000b12'
+
+for tbl in ar_open_invoices ar_settlements ar_settlement_allocations; do
+  F3FD_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$F3FD_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($F3FD_RLS)" >&2; exit 1; }
+  F3FD_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$F3FD_POL" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "${tbl}" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector ar_open_invoices "$p" true; done
+d1_expect_priv atago_projector ar_open_invoices DELETE false
+
+for tbl in ar_settlements ar_settlement_allocations; do
+  for p in SELECT INSERT; do d1_expect_priv atago_projector "${tbl}" "$p" true; done
+  for p in UPDATE DELETE; do d1_expect_priv atago_projector "${tbl}" "$p" false; done
+  F3FD_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${tbl}'::regclass AND tgname = 'trg_${tbl}_immutable' AND NOT tgisinternal;")
+  [[ "$F3FD_TRG" == "1" ]] || { echo "GAGAL: trigger immutable ${tbl} tidak ditemukan" >&2; exit 1; }
+done
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.ar_open_invoices (tenant_id, sale_event_id, customer_id, location_id, occurred_at_us, original_minor, remaining_minor, status, needs_review, last_event_id) VALUES
+  ('${D1_T1}', '${F3FD_SALE1}', '${F3F_CUST1}', '${F3F_LOC1}', 1797000000000100, 111000, 111000, 'OPEN', false, '${F3FD_SALE1}'),
+  ('${D1_T2}', '${F3FD_SALE2}', '${F3F_CUST2}', '${F3F_LOC1}', 1797000000000200, 222000, 222000, 'OPEN', false, '${F3FD_SALE2}');
+SQL
+
+f3fd_inv_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(original_minor::text, ','), '') FROM atago.ar_open_invoices;
+COMMIT;
+SQL
+}
+F3FD_VIEW_T1=$(f3fd_inv_view 019a1101-0000-7000-8000-000000000104)
+[[ "$F3FD_VIEW_T1" == *"111000"* && "$F3FD_VIEW_T1" != *"222000"* ]] || { echo "GAGAL: isolasi ar_open_invoices toko 1 salah ($F3FD_VIEW_T1)" >&2; exit 1; }
+F3FD_VIEW_T2=$(f3fd_inv_view 019a1101-0000-7000-8000-000000000201)
+[[ "$F3FD_VIEW_T2" == *"222000"* && "$F3FD_VIEW_T2" != *"111000"* ]] || { echo "GAGAL: isolasi ar_open_invoices toko 2 salah ($F3FD_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "remaining_minor > original_minor ditolak" "23514" "ar_open_invoices_check" "INSERT INTO atago.ar_open_invoices (tenant_id, sale_event_id, customer_id, location_id, occurred_at_us, original_minor, remaining_minor, status, needs_review, last_event_id) VALUES ('${D1_T1}', '${F3FD_EV1}', '${F3F_CUST1}', '${F3F_LOC1}', 100, 1000, 1500, 'OPEN', false, '${F3FD_EV1}');"
+run_expect_fail "status OPEN dengan sisa tidak penuh ditolak" "23514" "chk_ar_open_invoices_status_balance" "INSERT INTO atago.ar_open_invoices (tenant_id, sale_event_id, customer_id, location_id, occurred_at_us, original_minor, remaining_minor, status, needs_review, last_event_id) VALUES ('${D1_T1}', '${F3FD_EV1}', '${F3F_CUST1}', '${F3F_LOC1}', 100, 1000, 500, 'OPEN', false, '${F3FD_EV1}');"
+run_expect_fail "status PAID dengan sisa > 0 ditolak" "23514" "chk_ar_open_invoices_status_balance" "INSERT INTO atago.ar_open_invoices (tenant_id, sale_event_id, customer_id, location_id, occurred_at_us, original_minor, remaining_minor, status, needs_review, last_event_id) VALUES ('${D1_T1}', '${F3FD_EV1}', '${F3F_CUST1}', '${F3F_LOC1}', 100, 1000, 1, 'PAID', false, '${F3FD_EV1}');"
+run_expect_fail "sale_event_id nol di ar_open_invoices ditolak" "23514" "chk_ar_open_invoices_sale_not_nil" "INSERT INTO atago.ar_open_invoices (tenant_id, sale_event_id, customer_id, location_id, occurred_at_us, original_minor, remaining_minor, status, needs_review, last_event_id) VALUES ('${D1_T1}', '00000000-0000-0000-0000-000000000000', '${F3F_CUST1}', '${F3F_LOC1}', 100, 1000, 1000, 'OPEN', false, '${F3FD_EV1}');"
+run_expect_fail "paid_minor != ar_minor + advance_minor ditolak" "23514" "chk_ar_settlements_paid_split" "INSERT INTO atago.ar_settlements (tenant_id, event_id, event_type, customer_id, location_id, allocation_mode, method_code, reason_code, allow_advance_credit, paid_minor, ar_minor, advance_minor, applied_minor, unapplied_minor, needs_review, note, occurred_at_us) VALUES ('${D1_T1}', '${F3FD_EV1}', 'debt_settlement', '${F3F_CUST1}', '${F3F_LOC1}', 'FIFO_OLDEST_FIRST', 'CASH', '', false, 1000, 800, 100, 800, 0, false, '', 100);"
+run_expect_fail "ar_minor != applied_minor + unapplied_minor ditolak" "23514" "chk_ar_settlements_ar_split" "INSERT INTO atago.ar_settlements (tenant_id, event_id, event_type, customer_id, location_id, allocation_mode, method_code, reason_code, allow_advance_credit, paid_minor, ar_minor, advance_minor, applied_minor, unapplied_minor, needs_review, note, occurred_at_us) VALUES ('${D1_T1}', '${F3FD_EV1}', 'debt_settlement', '${F3F_CUST1}', '${F3F_LOC1}', 'FIFO_OLDEST_FIRST', 'CASH', '', false, 1000, 1000, 0, 500, 400, true, '', 100);"
+run_expect_fail "unapplied_minor > 0 tanpa needs_review ditolak" "23514" "chk_ar_settlements_unapplied_review" "INSERT INTO atago.ar_settlements (tenant_id, event_id, event_type, customer_id, location_id, allocation_mode, method_code, reason_code, allow_advance_credit, paid_minor, ar_minor, advance_minor, applied_minor, unapplied_minor, needs_review, note, occurred_at_us) VALUES ('${D1_T1}', '${F3FD_EV1}', 'debt_settlement', '${F3F_CUST1}', '${F3F_LOC1}', 'FIFO_OLDEST_FIRST', 'CASH', '', false, 1000, 1000, 0, 0, 1000, false, '', 100);"
+run_expect_fail "alloc_seq negatif di ar_settlement_allocations ditolak" "23514" "ar_settlement_allocations_alloc_seq_check" "INSERT INTO atago.ar_settlement_allocations (tenant_id, settlement_event_id, alloc_seq, sale_event_id, customer_id, allocated_minor, remaining_after_minor, occurred_at_us) VALUES ('${D1_T1}', '${F3FD_EV1}', -1, '${F3FD_SALE1}', '${F3F_CUST1}', 500, 500, 100);"
+run_expect_fail "allocated_minor nol di ar_settlement_allocations ditolak" "23514" "ar_settlement_allocations_allocated_minor_check" "INSERT INTO atago.ar_settlement_allocations (tenant_id, settlement_event_id, alloc_seq, sale_event_id, customer_id, allocated_minor, remaining_after_minor, occurred_at_us) VALUES ('${D1_T1}', '${F3FD_EV1}', 0, '${F3FD_SALE1}', '${F3F_CUST1}', 0, 500, 100);"
+# --- akhir blok 3F-delta ---
+
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043 lulus)" 

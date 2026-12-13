@@ -96,7 +96,7 @@ fn encode_stock_cost_balance(
     ]))
 }
 
-fn validate_decimal(raw: &str) -> Result<(), DomainError> {
+pub(crate) fn validate_decimal(raw: &str) -> Result<(), DomainError> {
     let unsigned = raw.strip_prefix('-').unwrap_or(raw);
     let (whole_digits, fraction) = unsigned.split_once('.').ok_or(DomainError::MalformedCbor)?;
     let value = whole_digits

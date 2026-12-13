@@ -268,6 +268,21 @@ pub const EPOCH_CHECKPOINT_V3_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V3:"
 pub const EPOCH_CHECKPOINT_V4_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V4:";
 /// Domain separation prefix of the V5 epoch checkpoint snapshot digest (Fase 12B-2).
 pub const EPOCH_CHECKPOINT_V5_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V5:";
+/// Domain separation prefix of the V6 epoch checkpoint snapshot digest (Fase 12B-3, ADR-0168).
+pub const EPOCH_CHECKPOINT_V6_HASH_PREFIX: &[u8] = b"ATAGO_EPOCH_CHECKPOINT_V6:";
+/// Domain separation prefix for V6 append-only table streaming digests (ADR-0168 D2).
+pub const EPOCH_CHECKPOINT_V6_APPEND_DIGEST_PREFIX: &[u8] = b"ATAGO_V6_APPEND_TABLE_V1:";
+/// Domain separation prefix for Merkle Mountain Range leaf hashes (ADR-0168 D4).
+pub const MMR_LEAF_HASH_PREFIX: &[u8] = b"ATAGO_MMR_LEAF_V1:";
+/// Domain separation prefix for Merkle Mountain Range internal node hashes (ADR-0168 D4).
+pub const MMR_NODE_HASH_PREFIX: &[u8] = b"ATAGO_MMR_NODE_V1:";
+/// Domain separation prefix for Merkle Mountain Range root hashes (ADR-0168 D4).
+pub const MMR_ROOT_HASH_PREFIX: &[u8] = b"ATAGO_MMR_ROOT_V1:";
+/// Maximum number of MMR peaks for a `u64` leaf count (`popcount(u64) <= 64`).
+pub const MAX_MMR_PEAKS: usize = 64;
+/// Reserved all-zero location UUID for legacy POS-M1 schema-1 sales/reversals and generic
+/// journal events that carry no explicit `location_id` (ADR-0168 D7-B1).
+pub const LEGACY_UNSCOPED_LOCATION_ID: [u8; UUID_LEN] = [0u8; UUID_LEN];
 
 // --- Fase 12B-1A: inventory master data (RFC 12B-0 v5, chapters 8 to 10) ---
 /// Body key that holds the namespaced extensions (`body.ext.<namespace>`).

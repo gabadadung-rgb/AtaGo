@@ -13,6 +13,8 @@
     clippy::fallible_impl_from
 )]
 
+mod checkpoint_v6_db;
+pub mod checkpoint_v6_verify;
 pub mod cli;
 pub mod db;
 pub mod error;

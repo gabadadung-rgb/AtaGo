@@ -3,6 +3,8 @@
 use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN, HASH_LEN, UUID_LEN};
 use postgres::{Client, Config, NoTls, Row};
 
+use crate::checkpoint_v6_db::load_checkpoint_v6_audit_in_tx;
+use crate::checkpoint_v6_verify::AuditCheckpointV6Input;
 use crate::error::AuditorError;
 use crate::session::{begin_auditor_readonly_tx, AuditorSession};
 use crate::tls_config::{
@@ -102,6 +104,34 @@ pub fn load_tenant_audit_snapshot_with_v2(
     client: &mut Client,
     session: &AuditorSession,
 ) -> Result<(AuditInput, Vec<AuditEpochCheckpointV2>), AuditorError> {
+    load_tenant_audit_snapshot_with_v6(client, session).map(|(input, v2, _)| (input, v2))
+}
+
+/// Loads only V6 checkpoints, ordered ledger hashes, and daily rollup reconciliation totals.
+pub fn load_tenant_checkpoint_v6_audit(
+    client: &mut Client,
+    session: &AuditorSession,
+) -> Result<AuditCheckpointV6Input, AuditorError> {
+    let mut verified_tx = begin_auditor_readonly_tx(client, session)?;
+    let tenant_id = *verified_tx.tenant_id();
+    let tenant_bytes: &[u8] = &tenant_id;
+    let v6_audit = load_checkpoint_v6_audit_in_tx(verified_tx.transaction(), tenant_bytes)?;
+    verified_tx.commit()?;
+    Ok(v6_audit)
+}
+
+/// Loads an entire tenant audit snapshot plus V2 and V6+MMR checkpoints in one read-only snapshot.
+pub fn load_tenant_audit_snapshot_with_v6(
+    client: &mut Client,
+    session: &AuditorSession,
+) -> Result<
+    (
+        AuditInput,
+        Vec<AuditEpochCheckpointV2>,
+        AuditCheckpointV6Input,
+    ),
+    AuditorError,
+> {
     let mut verified_tx = begin_auditor_readonly_tx(client, session)?;
     let tenant_id = *verified_tx.tenant_id();
     let tenant_bytes: &[u8] = &tenant_id;
@@ -401,6 +431,7 @@ pub fn load_tenant_audit_snapshot_with_v2(
 
     let (epoch_checkpoints, epoch_checkpoints_v2) =
         load_epoch_checkpoints_v1_and_v2(tx, tenant_bytes)?;
+    let checkpoint_v6_audit = load_checkpoint_v6_audit_in_tx(tx, tenant_bytes)?;
 
     verified_tx.commit()?;
 
@@ -422,7 +453,7 @@ pub fn load_tenant_audit_snapshot_with_v2(
         active_pending_timestamps,
         active_releasable_quarantine_timestamps,
     };
-    Ok((input, epoch_checkpoints_v2))
+    Ok((input, epoch_checkpoints_v2, checkpoint_v6_audit))
 }
 
 fn load_epoch_checkpoints_v1_and_v2(

@@ -1888,24 +1888,37 @@ V6_VIEW_T2=$(v6_rollup_view 019a1101-0000-7000-8000-000000000201)
 
 run_expect_fail "DELETE pada daily_account_rollups ditolak trigger" "42501" "daily_account_rollups forbids DELETE" "DELETE FROM atago.daily_account_rollups WHERE tenant_id = '${D1_T1}'::uuid;"
 run_expect_fail "debit_minor negatif di daily_account_rollups ditolak" "23514" "daily_account_rollups_debit_minor_check" "INSERT INTO atago.daily_account_rollups (tenant_id, location_id, business_date_utc, account_code, debit_minor, credit_minor, entry_count) VALUES ('${D1_T1}', '${F3F_LOC1}', DATE '2026-12-13', '4101', -1, 0, 1);"
-run_expect_fail "snapshot_hash_v6 tanpa snapshot_hash_v5 ditolak" "23514" "chk_projection_epoch_snapshot_hash_v6_requires_v5" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0, decode(repeat('11', 32), 'hex'), 200, decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), ''::bytea);"
-run_expect_fail "mmr_peaks tidak kosong saat mmr_leaf_count = 0 ditolak" "23514" "chk_projection_epoch_mmr_peaks_len" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0, decode(repeat('11', 32), 'hex'), 200, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), decode(repeat('44', 32), 'hex'));"
+run_expect_fail "snapshot_hash_v6 tanpa snapshot_hash_v5 ditolak" "23514" "chk_projection_epoch_snapshot_hash_v6_requires_v5" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 0, 100, 0, decode(repeat('11', 32), 'hex'), 8000000000000, decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), ''::bytea); COMMIT;"
+run_expect_fail "mmr_peaks tidak kosong saat mmr_leaf_count = 0 ditolak" "23514" "chk_projection_epoch_mmr_peaks_len" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 0, 100, 0, decode(repeat('11', 32), 'hex'), 8000000000000, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), decode(repeat('44', 32), 'hex')); COMMIT;"
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL app.current_session_id = '${SESSION_T1}';
 INSERT INTO atago.projection_epoch_checkpoints (
   tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq,
   snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4,
   snapshot_hash_v5, snapshot_hash_v6, mmr_leaf_count, mmr_root, mmr_peaks
 ) VALUES (
-  '${D1_T1}', 'pos_m1_v6_chk', 1, 100, 100, 0,
-  decode(repeat('11', 32), 'hex'), 200,
+  '${D1_T1}', 'pos_m1_v6_chk', 1, 0, 100, 0,
+  decode(repeat('11', 32), 'hex'), 8000000000000,
   decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'),
   decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'),
   decode(repeat('22', 32), 'hex'), 0, decode(repeat('33', 32), 'hex'), ''::bytea
 );
+INSERT INTO atago.projection_epoch_checkpoint_v6_rows (
+  tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row
+) VALUES (
+  '${D1_T1}', 'pos_m1_v6_chk', 1, 'daily_account_rollups', '\x01'::bytea, '\x02'::bytea
+);
+COMMIT;
 SQL
 
-run_expect_fail "downgrade ke epoch V5-only setelah V6 ditolak trigger" "23514" "cannot downgrade epoch checkpoint after V6 has been sealed" "INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 2, 200, 100, 0, decode(repeat('11', 32), 'hex'), 300, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'));"
+run_expect_fail "downgrade ke epoch V5-only setelah V6 ditolak trigger" "23514" "cannot downgrade epoch checkpoint after V6 has been sealed" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoints (tenant_id, projector_name, epoch_seq, frontier_us, offline_window_us, last_server_seq, snapshot_hash, sealed_at_us, snapshot_hash_v2, snapshot_hash_v3, snapshot_hash_v4, snapshot_hash_v5) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 2, 1, 100, 0, decode(repeat('11', 32), 'hex'), 8000000000001, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex')); COMMIT;"
+run_expect_fail "tabel V6 di luar tujuh nama sah ditolak" "23514" "projection_epoch_checkpoint_v6_rows_table_name_check" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoint_v6_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 'cashier_shifts', '\x01'::bytea, '\x01'::bytea); COMMIT;"
+run_expect_fail "row_key V6 kosong ditolak" "23514" "projection_epoch_checkpoint_v6_rows_row_key_check" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoint_v6_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 'daily_account_rollups', '\x'::bytea, '\x01'::bytea); COMMIT;"
+run_expect_fail "canonical_row V6 kosong ditolak" "23514" "projection_epoch_checkpoint_v6_rows_canonical_row_check" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; INSERT INTO atago.projection_epoch_checkpoint_v6_rows (tenant_id, projector_name, epoch_seq, table_name, row_key, canonical_row) VALUES ('${D1_T1}', 'pos_m1_v6_chk', 1, 'daily_account_rollups', '\x02'::bytea, '\x'::bytea); COMMIT;"
+run_expect_fail "UPDATE pada projection_epoch_checkpoint_v6_rows ditolak trigger immutable" "42501" "epoch compaction and expiration tables are append-only" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; UPDATE atago.projection_epoch_checkpoint_v6_rows SET canonical_row = '\x03'::bytea WHERE tenant_id = '${D1_T1}'::uuid AND projector_name = 'pos_m1_v6_chk' AND epoch_seq = 1; COMMIT;"
+run_expect_fail "DELETE pada projection_epoch_checkpoint_v6_rows ditolak trigger immutable" "42501" "epoch compaction and expiration tables are append-only" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; DELETE FROM atago.projection_epoch_checkpoint_v6_rows WHERE tenant_id = '${D1_T1}'::uuid AND projector_name = 'pos_m1_v6_chk' AND epoch_seq = 1; COMMIT;"
 # --- akhir blok V6-beta ---
 
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047 lulus)" 

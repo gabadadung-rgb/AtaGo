@@ -17,8 +17,9 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use atago_auditor::checkpoint_v6_verify::verify_all_checkpoints_v6;
 use atago_auditor::cli::{parse_cli_args, AuditorCliConfig, AuditorCommand};
-use atago_auditor::db::{connect_auditor_postgres_with_mtls, load_tenant_audit_snapshot_with_v2};
+use atago_auditor::db::{connect_auditor_postgres_with_mtls, load_tenant_audit_snapshot_with_v6};
 use atago_auditor::error::AuditorError;
 use atago_auditor::reject_log_archive::{archive_reject_log, verify_reject_logs};
 use atago_auditor::verifier::{
@@ -103,12 +104,14 @@ fn run_once<WOut: Write>(cfg: &AuditorCliConfig, stdout: &mut WOut) -> Result<()
     }
 
     let mut client = connect_auditor_postgres_with_mtls(&cfg.db, &cfg.db_mtls)?;
-    let (snapshot, checkpoints_v2) = load_tenant_audit_snapshot_with_v2(&mut client, &cfg.session)?;
+    let (snapshot, checkpoints_v2, checkpoints_v6) =
+        load_tenant_audit_snapshot_with_v6(&mut client, &cfg.session)?;
     let options = AuditOptions {
         expected_webauthn_origin: cfg.expected_webauthn_origin.clone(),
         ..AuditOptions::default()
     };
     let report = verify_audit_snapshot_v2(&snapshot, &checkpoints_v2, &options)?;
+    verify_all_checkpoints_v6(&checkpoints_v6)?;
 
     let mut anchored_count = 0usize;
     let mut uploaded_key: Option<String> = None;

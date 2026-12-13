@@ -13,6 +13,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod ar_credit_writer;
 pub mod barcode_warning;
 pub mod bom_writer;
 pub mod checkpoint;

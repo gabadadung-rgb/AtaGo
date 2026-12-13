@@ -1910,6 +1910,7 @@ fn project_general_journal_event(
         || parent_type == EVENT_TYPE_CATALOG_PRICE_UPDATE
         || crate::stock_writer::is_stock_event_type(&parent_type)
         || crate::shift_treasury_writer::is_shift_treasury_event_type(&parent_type)
+        || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -2261,6 +2262,39 @@ pub fn run_projection_batch(
                     occurred_at_us,
                     &event_id,
                     &payload,
+                )?;
+            }
+            ar_type if crate::ar_credit_writer::is_ar_credit_event_type(ar_type) => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if crate::ar_credit_writer::expects_journal(ar_type) {
+                    if journal_policy != "REQUIRED" || payload_rows.is_empty() || entries.is_empty()
+                    {
+                        return Err(ProjectorError::JournalEntriesMismatch);
+                    }
+                    verify_ledger_entries_match(&payload_rows, &entries)?;
+                } else if journal_policy != "FORBIDDEN"
+                    || !payload_rows.is_empty()
+                    || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                let input = crate::ar_credit_writer::ArCreditEventInput {
+                    occurred_at_us,
+                    event_id: &event_id,
+                    payload: &payload,
+                    ledger_entries: &entries,
+                };
+                crate::ar_credit_writer::project_ar_credit_event(
+                    &mut tx,
+                    tenant_bytes,
+                    ar_type,
+                    &input,
                 )?;
             }
             other_type => {

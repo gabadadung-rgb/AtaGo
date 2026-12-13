@@ -1631,4 +1631,70 @@ run_expect_fail "refund_minor retur nol ditolak" "23514" "sales_return_lines_ref
   "INSERT INTO atago.sales_return_lines (tenant_id, return_event_id, return_line_no, original_sale_event_id, item_id, location_id, base_qty_scaled, refund_minor, restock) VALUES ('${D1_T1}', '${E3_RET_EV}', 0, '${E3_RET_SALE}', '${E3_RET_ITEM}', '${E3_RET_LOC}', 1, 0, true);"
 # --- akhir blok 3E-3 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041 lulus)" 
+# --- Fase 12B-3F irisan 3F-gamma (migrasi 0042, kebijakan kredit, uang muka, & riwayat AP) ---
+F3F_CUST1='019a1101-0000-7000-8000-000000000a01'
+F3F_CUST2='019a1101-0000-7000-8000-000000000a02'
+F3F_SUP1='019a1101-0000-7000-8000-000000000a11'
+F3F_LOC1='019a1101-0000-7000-8000-000000000a21'
+F3F_EV1='019a1101-0000-7000-8000-000000000a31'
+F3F_EV2='019a1101-0000-7000-8000-000000000a32'
+F3F_REF1='019a1101-0000-7000-8000-000000000a41'
+
+for tbl in customer_credit_policies customer_advance_balances customer_advance_movements supplier_ap_settlements; do
+  F3F_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c     "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$F3F_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($F3F_RLS)" >&2; exit 1; }
+  F3F_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c     "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$F3F_POL" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "${tbl}" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}"     "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '019a1101-0000-7000-8000-000000000103'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for tbl in customer_credit_policies customer_advance_balances; do
+  for p in SELECT INSERT UPDATE; do d1_expect_priv atago_projector "${tbl}" "$p" true; done
+  d1_expect_priv atago_projector "${tbl}" DELETE false
+done
+
+for tbl in customer_advance_movements supplier_ap_settlements; do
+  for p in SELECT INSERT; do d1_expect_priv atago_projector "${tbl}" "$p" true; done
+  for p in UPDATE DELETE; do d1_expect_priv atago_projector "${tbl}" "$p" false; done
+  F3F_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c     "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'atago.${tbl}'::regclass AND tgname = 'trg_${tbl}_immutable' AND NOT tgisinternal;")
+  [[ "$F3F_TRG" == "1" ]] || { echo "GAGAL: trigger immutable ${tbl} tidak ditemukan" >&2; exit 1; }
+done
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.customer_credit_policies (tenant_id, customer_id, price_tier_code, credit_limit_minor, warning_threshold_bps, max_container_loan_scaled, credit_status, win_occurred_at_us, win_actor_id, win_event_id) VALUES
+  ('${D1_T1}', '${F3F_CUST1}', 'GROSIR_T1', 500000, 8000, 10000, 'ACTIVE', 1796000000000100, decode('11111111111111111111111111111111', 'hex'), decode('22222222222222222222222222222222', 'hex')),
+  ('${D1_T2}', '${F3F_CUST2}', 'GROSIR_T2', 750000, 9000, 20000, 'ACTIVE', 1796000000000200, decode('11111111111111111111111111111111', 'hex'), decode('33333333333333333333333333333333', 'hex'));
+INSERT INTO atago.customer_advance_balances (tenant_id, customer_id, balance_minor, needs_review, last_event_id) VALUES
+  ('${D1_T1}', '${F3F_CUST1}', 100000, false, '${F3F_EV1}'),
+  ('${D1_T2}', '${F3F_CUST2}', 200000, false, '${F3F_EV2}');
+SQL
+
+f3f_pol_view() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(price_tier_code, ','), '') FROM atago.customer_credit_policies;
+COMMIT;
+SQL
+}
+F3F_VIEW_T1=$(f3f_pol_view 019a1101-0000-7000-8000-000000000104)
+[[ "$F3F_VIEW_T1" == *"GROSIR_T1"* && "$F3F_VIEW_T1" != *"GROSIR_T2"* ]] || { echo "GAGAL: isolasi customer_credit_policies toko 1 salah ($F3F_VIEW_T1)" >&2; exit 1; }
+F3F_VIEW_T2=$(f3f_pol_view 019a1101-0000-7000-8000-000000000201)
+[[ "$F3F_VIEW_T2" == *"GROSIR_T2"* && "$F3F_VIEW_T2" != *"GROSIR_T1"* ]] || { echo "GAGAL: isolasi customer_credit_policies toko 2 salah ($F3F_VIEW_T2)" >&2; exit 1; }
+
+run_expect_fail "customer_id nol di customer_credit_policies ditolak" "23514" "chk_customer_credit_policies_customer_not_nil"   "INSERT INTO atago.customer_credit_policies (tenant_id, customer_id, price_tier_code, credit_limit_minor, warning_threshold_bps, max_container_loan_scaled, credit_status, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '00000000-0000-0000-0000-000000000000', 'OK', 0, 0, 0, 'ACTIVE', 100, decode('11111111111111111111111111111111', 'hex'), decode('22222222222222222222222222222222', 'hex'));"
+run_expect_fail "warning_threshold_bps > 10000 ditolak" "23514" "customer_credit_policies_warning_threshold_bps_check"   "INSERT INTO atago.customer_credit_policies (tenant_id, customer_id, price_tier_code, credit_limit_minor, warning_threshold_bps, max_container_loan_scaled, credit_status, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '${F3F_CUST2}', 'OK', 0, 10001, 0, 'ACTIVE', 100, decode('11111111111111111111111111111111', 'hex'), decode('22222222222222222222222222222222', 'hex'));"
+run_expect_fail "credit_status tidak sah ditolak" "23514" "customer_credit_policies_credit_status_check"   "INSERT INTO atago.customer_credit_policies (tenant_id, customer_id, price_tier_code, credit_limit_minor, warning_threshold_bps, max_container_loan_scaled, credit_status, win_occurred_at_us, win_actor_id, win_event_id) VALUES ('${D1_T1}', '${F3F_CUST2}', 'OK', 0, 0, 0, 'BOGUS', 100, decode('11111111111111111111111111111111', 'hex'), decode('22222222222222222222222222222222', 'hex'));"
+run_expect_fail "delta_minor nol di customer_advance_movements ditolak" "23514" "customer_advance_movements_delta_minor_check"   "INSERT INTO atago.customer_advance_movements (tenant_id, event_id, event_type, customer_id, location_id, delta_minor, method_code, note, occurred_at_us) VALUES ('${D1_T1}', '${F3F_EV1}', 'customer_deposit_in', '${F3F_CUST1}', '${F3F_LOC1}', 0, 'CASH', '', 100);"
+run_expect_fail "liability_type tidak sah di supplier_ap_settlements ditolak" "23514" "supplier_ap_settlements_liability_type_check"   "INSERT INTO atago.supplier_ap_settlements (tenant_id, event_id, event_type, ref_id, supplier_id, location_id, liability_type, amount_minor, counter_account, reason_code, external_ref, note, occurred_at_us) VALUES ('${D1_T1}', '${F3F_EV1}', 'ap_settlement', '${F3F_REF1}', '${F3F_SUP1}', '${F3F_LOC1}', 'BOGUS', 1000, 'CASH_DRAWER', '', '', '', 100);"
+# --- akhir blok 3F-gamma ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042 lulus)" 

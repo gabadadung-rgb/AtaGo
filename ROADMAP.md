@@ -81,6 +81,10 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 - [ ] **`3I` — Integrasi UI Tipis Kasir & Uji Deterministik `atago-sim`:**
   - **Verifikasi Invarian Ergonomi Alur Kerja (`SAD §6.2` Butir 5):** Memastikan kontrak perilaku `atago-client-engine` memenuhi jalur tunai reguler maksimal 2 aksi (*pindai/pilih barang* $\rightarrow$ *bayar*), *single-intent* dengan *progressive disclosure* untuk alur khusus (kasbon, retur parsial, pembatalan, wadah tukar), pelestarian keranjang aktif `parked_carts` melintasi *idle lock* 5 menit, serta pemetaan status teknis (`QUARANTINE`, `NEEDS_RECOVERY`, `PENDING_CAUSAL`, `oversell_flag`) menjadi status operasional ringkas dengan satu tindakan pemulihan.
   - Mengikat seluruh alur kasbon, retur parsial, pembatalan, dan wadah ke `atago-client-engine` (`ReceiptViewState` / `AppViewState`) serta menambahkan skenario uji deterministik menyeluruh di `atago-sim`.
+  - [x] **3I-α — Persistensi SQLCipher `parked_carts`, diagnostik operasional netral, & ratifikasi `SPEC-12B3-015` (`ADR-0169`, commit `3b728ec`):** Tabel `parked_carts` terikat `(tenant_id, actor_id)` idempoten lintas upgrade vault lama (1 slot `AUTO_IDLE` lintas *idle lock* 5 menit + 16 slot `MANUAL`, isolasi `ShiftChange` antar-kasir, pemutusan `PinWipe`), modul `diagnostics.rs` (4 status teknis → Bahasa Indonesia *no-blame* + 1 tindakan pemulihan) & pembersihan `error.rs`, ratifikasi `E-219`–`E-221`, uji `parked_carts` (2/2) & `fase12b3i_alpha_ergonomics` (7/7), serta `./scripts/gates.sh` penuh 13/13 lulus.
+  - [ ] **3I-β — Pengikatan alur `schema 2` (*single-intent* kasbon/DP/retur parsial/pembatalan/wadah) & perluasan `ReceiptViewState` (8 `ReceiptKind`, ESC/POS integer-only, Zero-HPP).**
+  - [ ] **3I-γ — Sinkronisasi kontrak struct cermin UniFFI `atago-ffi` (Android/iOS, Zero-HPP).**
+  - [ ] **3I-δ — Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` + penutupan penuh `ADR-0169` & butir `3I`.**
 
 ---
 

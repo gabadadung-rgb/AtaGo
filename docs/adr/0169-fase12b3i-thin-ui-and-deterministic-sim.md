@@ -1,9 +1,7 @@
 # ADR-0169: Fase 12B-3I — Integrasi UI Tipis Kasir (`atago-client-engine`) & Uji Deterministik Menyeluruh (`atago-sim`)
 
-- **Status:** Draf aktif (`3I-α` di `3b728ec` dan `3I-β` di `c951117` selesai; `3I-γ` dan `3I-δ` menyusul)
 - **Tanggal:** 2026-12-14
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-224`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
-- **Basis commit:** `737e007` (`V6 + MMR` penuh); commit kode `3I-α`: `3b728ec`; commit kode `3I-β`: `c951117`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-226`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
 
 ---
 
@@ -15,14 +13,13 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 1. **`3I-α` (selesai, `3b728ec`):** Persistensi SQLCipher lokal `parked_carts` terikat `(tenant_id, actor_id)` untuk pelestarian keranjang melintasi *idle lock* 5 menit + slot tahan manual (*open bill*), pemetaan 4 status teknis ke status operasional Bahasa Indonesia netral + 1 tindakan pemulihan (`diagnostics.rs` & pembersihan `error.rs`), serta ratifikasi `SPEC-12B3-015` (`E-219`).
 2. **`3I-β` (selesai, `c951117`):** Pengikatan alur `schema 2` (jalur tunai reguler maks 2 aksi, *single-intent* kasbon/DP/pelunasan, retur parsial, pembatalan `schema 1 & 2`, dan siklus wadah tukar) ke `atago-client-engine` + perluasan `ReceiptViewState` (8 `ReceiptKind` + ESC/POS integer-only + jaminan Zero-HPP).
-3. **`3I-γ` (direncanakan):** Sinkronisasi kontrak struct cermin UniFFI di `atago-ffi` untuk klien Android/iOS dengan tipe baru `3I` (tanpa field HPP/modal).
+3. **`3I-γ` (selesai, `e2f73d5`):** Sinkronisasi kontrak struct cermin UniFFI di `atago-ffi` untuk klien Android/iOS dengan tipe baru `3I` (tanpa field HPP/modal).
 4. **`3I-δ` (direncanakan):** Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` (`sim_all.rs` bit-identik per seed) dan penutupan penuh `ADR-0169` serta butir `3I` di `ROADMAP.md`.
 
 ---
 
 ## 2. Keputusan Pemilik yang Diratifikasi (`D1`–`D7`, 2026-12-14)
 
-- **`D1` (Nol migrasi PostgreSQL baru & sinkronisasi `atago-ffi`):** Migrasi PostgreSQL `0001..0047` dan isolasi `REVOKE ALL` peran `atago_cashier_reader` dibiarkan utuh (tampilan baca server aman ditunda ke `12B-4`/`12B-5`). Persistensi `parked_carts` hidup eksklusif di SQLCipher lokal (`atago-vault-sql`), sedangkan struct cermin UniFFI di `atago-ffi` disinkronkan pada `3I-γ`.
 - **`D2` (Ergonomi jalur tunai maks 2 aksi & *single-intent*):** Jalur belanja tunai reguler tetap selesai dalam maksimal 2 aksi (`AddCartItem` → `CheckoutSale`), sementara alur khusus (kasbon/DP, pelunasan, retur parsial, pembatalan, wadah tukar) dikemas sebagai satu *Intent* domain tunggal (*progressive disclosure*).
 - **`D3` (Pelestarian `parked_carts` terikat `(tenant_id, actor_id)` melintasi *idle lock* 5 menit):** Tabel terenkripsi `parked_carts` (`CREATE TABLE IF NOT EXISTS`, idempoten untuk berkas SQLCipher pra-`3I`) menyimpan 1 slot otomatis `AUTO_IDLE` dan hingga 16 slot manual `MANUAL` per `(tenant_id, actor_id)`. Saat *idle lock* 5 menit, kunci kriptografi di-*zeroize* dan layar terkunci menampilkan `cart` serta `parked_carts` kosong; saat kasir yang sama membuka kunci lagi, keranjang otomatis dipulihkan utuh. Saat `ShiftChange` ke kasir lain, keranjang Kasir A tidak terbuka ke Kasir B; saat `PinWipe`, akses keranjang terputus permanen bersama DEK vault.
 - **`D4` (Status teknis berorientasi tindakan Bahasa Indonesia netral):** Empat kondisi teknis (`NEEDS_RECOVERY`/`DEVICE_CHAIN_GAP`, `QUARANTINE`, `PENDING_CAUSAL`, `oversell_flag`) dipetakan oleh `diagnostics.rs` ke `OperationalAlertView` berbahasa Indonesia netral (*no-blame*) dengan tepat satu `RecoveryActionKind`, serta seluruh pesan galat `error.rs` dibersihkan dari kode internal mentah.
@@ -61,6 +58,22 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
+## 3c. Implementasi & Bukti Verifikasi (`3I-γ`, commit `e2f73d5`)
+
+- **`atago-ffi` (`crates/atago-ffi/src/types.rs`):** Penyelarasan cermin UniFFI (Android/iOS) secara aditif & Zero-HPP terhadap seluruh kontrak `3I-α` dan `3I-β`:
+  - Penambahan `FfiPaymentMethodKind::CustomerAdvance` (5 metode bayar kontrak) dan `FfiStepUpReason::OpenPriceBelowMin` (8 alasan *step-up*),
+  - Penambahan `FfiReceiptKind` (8 jenis struk/bukti kasir), `FfiReceiptPaymentLegView`, `FfiReceiptContainerSummaryView`, serta rincian lengkap pada `FfiReceiptViewState` (`kind`, `approver_actor_id_hex`, `reversal_of_hex`, `receipt_seq`, `order_label`, potongan/*service charge*/pajak/pembulatan, kaki pembayaran campuran, ringkasan wadah tukar, catatan, `escpos_lines`) sambil mempertahankan `is_reversal` untuk kompatibilitas,
+  - Penambahan `FfiParkedCartSummaryView`, `FfiOperationalAlertKind`, `FfiRecoveryActionKind`, dan `FfiOperationalAlertView`, serta penyambungan `parked_carts` dan `operational_alerts` pada `FfiAppViewState`.
+- **`atago-ffi` (`crates/atago-ffi/src/convert.rs`, baru):** Fungsi konversi murni 1:1 antara `atago-client-engine` dan tipe `Ffi*` (`from_engine_app_view_state`, `from_engine_receipt_view`, `from_engine_payment_method`/`to_engine_payment_method`, `from_engine_step_up_reason`/`to_engine_step_up_reason`, `from_engine_receipt_kind`) dengan pemformatan IDR/kuantitas integer murni, *fail-closed* untuk varian `ProtectionLevel` tak dikenal, nol `unsafe`, nol float, dan nol `#[allow(...)]`.
+- **`atago-ffi` (`crates/atago-ffi/src/lib.rs`, `src/ios.rs`):** `lock_session` dan *PIN wipe* otomatis mengosongkan `active_actor_id_hex`, `cart`, `parked_carts`, `operational_alerts`, dan `last_receipt` pada snapshot `FfiAppViewState`.
+- **Uji otomatis baru (`crates/atago-ffi/tests/fase12b3i_gamma_ffi_contract.rs`, 3/3 lulus):**
+  - *Roundtrip* penuh 5 `PaymentMethodKind`, 8 `StepUpReason`, dan 8 `ReceiptKind`,
+  - Pemetaan lengkap `AppViewState` → `FfiAppViewState` (termasuk `parked_carts`, 4 peringatan operasional Bahasa Indonesia netral tanpa jargon teknis mentah, `ReceiptViewState` penuh, serta jaminan Zero-HPP di seluruh dump struct),
+  - Pembersihan *slice* tampilan saat `lock_session`.
+- **Gerbang mesin:** `./scripts/gates.sh` lulus penuh **13/13** (`OK gates`, 0 peringatan `clippy`, `atago-ffi` 8/8 lulus). Dampak ke `SAD §4`, `admit()`, Vektor Emas, migrasi PostgreSQL `0001..0047`, `deny.toml`, dan `CHANGELOG.md` = **nol**.
+
+---
+
 ## 4. Alternatif yang Ditolak
 
 1. **Menyimpan keranjang *idle lock* hanya di RAM:** Ditolak karena hilang bila aplikasi dimatikan OS dan tidak memanfaatkan enkripsi SQLCipher.
@@ -69,7 +82,6 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`3I-β`)
+## 5. Batas yang Diketahui (Pasca-`3I-γ`)
 
-- Sinkronisasi struct cermin UniFFI `atago-ffi` dijadwalkan pada **`3I-γ`**.
 - Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` dijadwalkan pada **`3I-δ`**.

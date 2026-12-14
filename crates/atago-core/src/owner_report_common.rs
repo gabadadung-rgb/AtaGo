@@ -10,6 +10,9 @@ use std::fmt;
 use crate::constants::{
     LEGACY_UNSCOPED_LOCATION_ID, MICROS_PER_SEC, MINS_PER_HOUR, SECS_PER_MINUTE, UUID_LEN,
 };
+use crate::digital_payment_common::{
+    ACCOUNT_CLEARING_DIGITAL_PAYMENT, ACCOUNT_CLEARING_EDC_CREDIT, ACCOUNT_CLEARING_EDC_DEBIT,
+};
 
 /// Maximum inclusive date span permitted per owner report request (RFC 12B-4 §7.1).
 pub const MAX_REPORT_RANGE_DAYS: u32 = 366;
@@ -196,6 +199,13 @@ impl IsoDate {
         self.days_since_unix_epoch
     }
 
+    /// Returns signed whole days `self - earlier` using checked `i64` arithmetic.
+    pub fn signed_days_since(self, earlier: Self) -> Result<i64, OwnerReportError> {
+        self.days_since_unix_epoch
+            .checked_sub(earlier.days_since_unix_epoch)
+            .ok_or(OwnerReportError::AmountOverflow)
+    }
+
     /// Returns the inclusive number of calendar days between `from` and `to`.
     pub fn days_between_inclusive(from: Self, to: Self) -> Result<u32, OwnerReportError> {
         if from > to {
@@ -279,6 +289,15 @@ pub struct AccountTotals128 {
     pub entry_count: i128,
 }
 
+/// Generic deterministic keyset cursor page (RFC 12B-4 §7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorPage<T, K> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<K>,
+    pub has_more: bool,
+    pub total_matching: u64,
+}
+
 /// Validates a pagination page size within `1..=MAX_REPORT_PAGE_LIMIT`.
 pub fn validate_page_limit(limit: usize) -> Result<usize, OwnerReportError> {
     if (1..=MAX_REPORT_PAGE_LIMIT).contains(&limit) {
@@ -286,6 +305,65 @@ pub fn validate_page_limit(limit: usize) -> Result<usize, OwnerReportError> {
     } else {
         Err(OwnerReportError::InvalidPageLimit)
     }
+}
+
+/// Resolves an optional page limit (`None` => `DEFAULT_REPORT_PAGE_LIMIT`) and validates bounds.
+pub fn resolve_page_limit(limit: Option<usize>) -> Result<usize, OwnerReportError> {
+    validate_page_limit(limit.unwrap_or(DEFAULT_REPORT_PAGE_LIMIT))
+}
+
+/// Applies deterministic keyset cursor pagination (`key > after_cursor`) over items already
+/// sorted by primary key `K`.
+pub fn paginate_sorted<T, K, F>(
+    sorted_items: Vec<T>,
+    after_cursor: Option<&K>,
+    limit: Option<usize>,
+    key_of: F,
+) -> Result<CursorPage<T, K>, OwnerReportError>
+where
+    K: Ord + Clone,
+    F: Fn(&T) -> K,
+{
+    let page_limit = resolve_page_limit(limit)?;
+    let total_matching =
+        u64::try_from(sorted_items.len()).map_err(|_| OwnerReportError::AmountOverflow)?;
+    let mut page_items = Vec::new();
+    let mut has_more = false;
+    for item in sorted_items {
+        if let Some(cursor) = after_cursor {
+            if key_of(&item) <= *cursor {
+                continue;
+            }
+        }
+        if page_items.len() < page_limit {
+            page_items.push(item);
+        } else {
+            has_more = true;
+            break;
+        }
+    }
+    let next_cursor = if has_more {
+        page_items.last().map(&key_of)
+    } else {
+        None
+    };
+    Ok(CursorPage {
+        items: page_items,
+        next_cursor,
+        has_more,
+        total_matching,
+    })
+}
+
+pub(crate) fn is_monitored_clearing_account(account_code: &str) -> bool {
+    matches!(
+        account_code,
+        ACCOUNT_CLEARING_DIGITAL_PAYMENT | ACCOUNT_CLEARING_EDC_DEBIT | ACCOUNT_CLEARING_EDC_CREDIT
+    )
+}
+
+pub(crate) fn checked_inc_u64(value: u64) -> Result<u64, OwnerReportError> {
+    value.checked_add(1).ok_or(OwnerReportError::AmountOverflow)
 }
 
 /// Validates an optional branch filter: `None` means tenant-wide consolidation; `Some(loc)`

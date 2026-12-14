@@ -643,3 +643,15 @@ Status E-227: **Diratifikasi pemilik 2026-12-14** (`ADR-0169`, commit kode `1abe
 | ID | Aturan |
 |---|---|
 | E-227 | (`3I-δ`, `ADR-0169` D6; `SAD §9`) Skenario 29 (`scenarios_3i.rs`) mengunci determinisme bit-identik per *seed* lintas seluruh alur `3I` (penjualan `schema 2`, `sale_authorized`, `3F` DP/pelunasan, `sales_return`, `sale_reversal` atas `schema 2`, siklus wadah `3H`, pemulihan `ClockDrift` → `NeedsRecovery` → `resign_after_reject`, *idle lock* 5 menit dengan isolasi aktor `parked_carts` SQLCipher, dan isolasi Zero-HPP) pada profil `Production`. |
+
+## Irisan AB — kanal pembayaran digital/EDC, pembulatan *split-payment*, & *step-up* #25–#27 (irisan 12B-4α1)
+
+Status E-228 s.d. E-232: **Diratifikasi pemilik 2026-12-14** (`ADR-0170`, commit kode `d7e2379`). Dijaga oleh `fase12b4_alpha1_contract.rs` (`20/20`) dan `scripts/gates.sh` `13/13`. E-229 adalah aturan makna; validatornya baru dikerjakan di `α2`.
+
+| ID | Aturan |
+|---|---|
+| E-228 | (`12B-4α1`, `ADR-0170` D1) `RoundingDirection::Up`/`Down` pada RFC 12B-4 sama dengan `Gain` (`ROUNDING_GAIN`)/`Loss` (`ROUNDING_LOSS`) di kode. Enum dan *wire string* tidak diganti nama. |
+| E-229 | (`ADR-0170` R3) Pada `STATIC_MDR_DEDUCTION`, `gross_minor` adalah total dana QRIS statis yang sudah dibukukan `BANK_QRIS` saat `sale` untuk *batch* tersebut, `net_settled_minor = gross - mdr`, `external_ref` adalah ID *batch*/penyelesaian, dan jurnal hanya memuat `mdr`. |
+| E-230 | (`12B-4α1`, `ADR-0170` D3) Pembulatan `GAIN` tidak boleh melebihi total kaki `CASH` (dijumlah `u128`); `LOSS` wajib memiliki total `CASH >= 1`. Kaki `AR_CREDIT` tetap melarang pembulatan. |
+| E-231 | (`12B-4α1`, `ADR-0170` D2) `PaymentLegKind` ditambah `DIGITAL_CLEARING`, `EDC_DEBIT`, `EDC_CREDIT` yang dijurnal ke `CLEARING_DIGITAL_PAYMENT`, `CLEARING_EDC_DEBIT`, `CLEARING_EDC_CREDIT`; ketiganya wajib `external_ref` `1..=64` byte, tidak boleh hanya spasi, dan tanpa karakter kontrol. |
+| E-232 | (`12B-4α1`, `ADR-0170` D4) Kode *step-up* #25–#27: `PPOB_DEPOSIT_TOPUP`, `PPOB_REFUND_FAILED_BILLER`, `TENDER_SAGA_TAKEOVER`. Daftar 24 kode lama tidak diubah, dan `sale_authorized` tetap menolak ketiga kode baru. |

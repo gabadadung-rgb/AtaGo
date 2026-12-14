@@ -1,7 +1,7 @@
 # ADR-0170: Fase 12B-4 — Pembayaran Digital Multi-Kanal, Multi-Payment Saga, PPOB Non-Custodial, & Laporan Owner Multi-Cabang
 
 - **Tanggal:** 2026-12-14
-- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D7` (§2, §6). Satu butir tersisa: `D8` (tipe galat laporan), menunggu persetujuan eksplisit. Belum ada kode produksi yang disentuh.
+- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Irisan `α1` (`D2`–`D4`) selesai pada commit `d7e2379`; `α2`–`α4`, `β`, `γ`, dan `δ` belum dikerjakan.
 - **Basis commit:** `3036cac` (draf ADR: `d9fe531`)
 - **Acuan:** `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md` (§2, §4, §6, §7, §8.3); `docs/SAD-v0.5.0.md` §4, §8.2; `docs/adr/0163-k1-compile-time-zero-hpp-typestate-session.md`; `docs/adr/0168-fase12b3-checkpoint-v6-and-mmr.md`; `docs/adr/0169-fase12b3i-thin-ui-and-deterministic-sim.md`; `docs/rfc/12B-0-v5-errata.md`; `CLAUDE.md`.
 
@@ -23,7 +23,7 @@ Hasil inspeksi *read-only* pada `3036cac` (pohon kerja bersih) menemukan hal-hal
 
 ---
 
-## 2. Keputusan (Usulan — Menunggu Ratifikasi)
+## 2. Keputusan (Diratifikasi 2026-12-14)
 
 - **`D1` Penamaan pembulatan.** `Up` ≡ `Gain` (`ROUNDING_GAIN`), `Down` ≡ `Loss` (`ROUNDING_LOSS`). Enum dan *wire string* **tidak diganti nama**. RFC diselaraskan lewat errata baru (nomor diambil berikutnya setelah `E-227`).
 - **`D2` Perluasan `PaymentLegKind`.** Tiga varian aditif: `DigitalClearing` (`"DIGITAL_CLEARING"` → `CLEARING_DIGITAL_PAYMENT`), `EdcDebit` (`"EDC_DEBIT"` → `CLEARING_EDC_DEBIT`), `EdcCredit` (`"EDC_CREDIT"` → `CLEARING_EDC_CREDIT`). `ALLOWED_METHOD_CODES` menjadi 8 entri. Ketiganya wajib `external_ref` `1..=64` byte, tidak kosong/spasi saja, tanpa karakter kontrol. Penggabungan baris `body.entries` per akun memakai perilaku `add_debit_legs` yang sudah ada.
@@ -33,7 +33,7 @@ Hasil inspeksi *read-only* pada `3036cac` (pohon kerja bersih) menemukan hal-hal
 - **`D6` Mesin laporan Owner.** Fungsi murni atas irisan baris masukan (tanpa SQL, tanpa jam tersembunyi), akumulator `i128` → `i64` *fail-closed* dengan tipe galat laporan sendiri (`D8`), tanpa dependensi tanggal (tanggal ISO `YYYY-MM-DD` diurai dengan aritmetika integer). Satu berkas per laporan: `owner_report_common.rs` (`MAX_REPORT_RANGE_DAYS = 366`, `MAX_REPORT_PAGE_LIMIT = 1000`, `MAX_TRIAL_BALANCE_ACCOUNTS = 256`, pembantu `net_debit`/`net_credit`), `owner_report_income.rs`, `owner_report_trial_balance.rs`, `owner_report_aging.rs`, `owner_report_inventory.rs`, `owner_report_shift_audit.rs`.
 - **`D7` Pemecahan commit.** `α1` (`D2`+`D3`+`D4`), `α2` (`D5`), `α3` (laporan 1–2), `α4` (laporan 3–5). Tiap irisan: TDD Red → Green → `./scripts/gates.sh` 13/13 → `./scripts/check_secrets.sh`, lalu *commit* kode dan *commit* dokumentasi terpisah.
 
-- **`D8` Tipe galat laporan (menunggu persetujuan).** Laporan Owner bukan muatan event, jadi tidak memakai `DomainError`. Dibuat `OwnerReportError` lokal di `owner_report_common.rs` (varian: `RangeTooLarge`, `InvalidDateRange`, `InvalidPageLimit`, `TooManyAccounts`, `AmountOverflow`, `LedgerImbalance`, `InvalidDate`) dengan pesan Indonesia netral. `DomainError` tidak diubah.
+- **`D8` Tipe galat laporan (diratifikasi 2026-12-14).** Laporan Owner bukan muatan event, jadi tidak memakai `DomainError`. Dibuat `OwnerReportError` lokal di `owner_report_common.rs` (varian: `RangeTooLarge`, `InvalidDateRange`, `InvalidPageLimit`, `TooManyAccounts`, `AmountOverflow`, `LedgerImbalance`, `InvalidDate`) dengan pesan Indonesia netral. `DomainError` tidak diubah.
 
 ---
 
@@ -72,12 +72,12 @@ Hasil inspeksi *read-only* pada `3036cac` (pohon kerja bersih) menemukan hal-hal
 3. `R2`: laporan tetap di `atago-core` dengan tes pelarangan rujukan.
 4. `R5`: registri event ditunda ke `β`.
 5. `D7`: empat sub-irisan `α1`–`α4`, satu sesi dan satu pasang *commit* per sub-irisan.
-6. Galat luapan: **belum final**; usulan `D8` (tipe galat lokal) menunggu persetujuan.
+6. `D8` disetujui pemilik: laporan Owner memakai tipe galat lokal `OwnerReportError`; `DomainError` tidak diubah.
 
 ---
 
 ## 7. Bukti & Batas Bukti
 
 - **Baseline sebelum perubahan** (pohon kerja `d9fe531`, hanya dokumen yang berubah sejak `3036cac`): `cargo test -p atago-core --features foundation-ed25519` selesai dengan `exit=0` (976 tes lulus pada jumlah ringkasan per *suite*, 0 gagal, 3 diabaikan yang sudah ada sebelumnya); `cargo clippy -p atago-core --all-targets --features foundation-ed25519 -- -D warnings` `exit=0`. Log: `~/Downloads/12b4a_round2_20261214_182427/`.
-- **Bukan bukti kelulusan irisan:** belum ada kode `12B-4α`, tes merah, atau gerbang `13/13` untuk ADR ini.
-- **Batas bukti:** `type_registry*.rs`, `journal_rows.rs`, `daily_rollup.rs`, dan `ext_common.rs` sudah terbaca tetapi *signature* parser/pembantu final baru dikunci saat TDD Red tiap sub-irisan. `atago-sim` belum diperiksa terhadap `R1` (lihat `R1`).
+- **Bukti `α1` (commit `d7e2379`):** tes merah gagal kompilasi karena simbol belum ada; sesudah implementasi, `fase12b4_alpha1_contract` 20/20 lulus, `./scripts/gates.sh` 13/13 lulus, dan `./scripts/check_secrets.sh` lulus. Risiko `R1` tidak memecahkan tes mana pun di *workspace*, termasuk `atago-sim`.
+- **Batas bukti:** `type_registry*.rs`, `journal_rows.rs`, `daily_rollup.rs`, dan `ext_common.rs` sudah terbaca tetapi *signature* parser/pembantu final baru dikunci saat TDD Red tiap sub-irisan. Bukti `α1` tidak mencakup `α2`–`α4`, `β`, `γ`, dan `δ`.

@@ -635,3 +635,11 @@ Status E-225 s.d. E-226: **Diratifikasi pemilik 2026-12-14** (`ADR-0169`, commit
 |---|---|
 | E-225 | (`3I-γ`, `ADR-0169` D1, D3, D4, D5; `SAD §8.2`) Cermin UniFFI `atago-ffi` menyinkronkan secara 1:1 seluruh tipe tampilan `atago-client-engine` (5 `FfiPaymentMethodKind` + `CustomerAdvance`, 8 `FfiStepUpReason` + `OpenPriceBelowMin`, 8 `FfiReceiptKind`, `FfiParkedCartSummaryView`, `FfiOperationalAlertView`, serta `FfiReceiptViewState` lengkap siap cetak) melalui konverter murni integer-only di `convert.rs` tanpa pernah membawa field HPP/modal/margin. |
 | E-226 | (`3I-γ`, `ADR-0169` D3) Transisi `lock_session` dan *PIN wipe* di `FfiEngineHandle` wajib mengosongkan `active_actor_id_hex`, `cart`, `parked_carts`, `operational_alerts`, dan `last_receipt` pada snapshot `FfiAppViewState` yang terekspos ke UI tipis Android/iOS. |
+
+## Irisan AA — Skenario 29 deterministik menyeluruh `3I` di `atago-sim` (irisan 3I-δ)
+
+Status E-227: **Diratifikasi pemilik 2026-12-14** (`ADR-0169`, commit kode `1abea3c`). Dijaga oleh `atago-sim::tests::sim_all` (`6/6`, termasuk `fase12b3i_simulator_is_bit_identical_for_same_seed_and_varies_across_seeds`) dan `scripts/gates.sh` `13/13`.
+
+| ID | Aturan |
+|---|---|
+| E-227 | (`3I-δ`, `ADR-0169` D6; `SAD §9`) Skenario 29 (`scenarios_3i.rs`) mengunci determinisme bit-identik per *seed* lintas seluruh alur `3I` (penjualan `schema 2`, `sale_authorized`, `3F` DP/pelunasan, `sales_return`, `sale_reversal` atas `schema 2`, siklus wadah `3H`, pemulihan `ClockDrift` → `NeedsRecovery` → `resign_after_reject`, *idle lock* 5 menit dengan isolasi aktor `parked_carts` SQLCipher, dan isolasi Zero-HPP) pada profil `Production`. |

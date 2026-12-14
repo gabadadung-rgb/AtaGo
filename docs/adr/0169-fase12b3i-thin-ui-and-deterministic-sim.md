@@ -1,7 +1,9 @@
 # ADR-0169: Fase 12B-3I — Integrasi UI Tipis Kasir (`atago-client-engine`) & Uji Deterministik Menyeluruh (`atago-sim`)
 
 - **Tanggal:** 2026-12-14
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-226`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
+- **Status:** Diterima / Selesai penuh (`3I-α` `3b728ec`, `3I-β` `c951117`, `3I-γ` `e2f73d5`, `3I-δ` `1abea3c`)
+- **Basis commit:** `737e007` (`V6 + MMR` penuh); `3I-α`: `3b728ec`; `3I-β`: `c951117`; `3I-γ`: `e2f73d5`; `3I-δ`: `1abea3c`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-227`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
 
 ---
 
@@ -14,7 +16,7 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 1. **`3I-α` (selesai, `3b728ec`):** Persistensi SQLCipher lokal `parked_carts` terikat `(tenant_id, actor_id)` untuk pelestarian keranjang melintasi *idle lock* 5 menit + slot tahan manual (*open bill*), pemetaan 4 status teknis ke status operasional Bahasa Indonesia netral + 1 tindakan pemulihan (`diagnostics.rs` & pembersihan `error.rs`), serta ratifikasi `SPEC-12B3-015` (`E-219`).
 2. **`3I-β` (selesai, `c951117`):** Pengikatan alur `schema 2` (jalur tunai reguler maks 2 aksi, *single-intent* kasbon/DP/pelunasan, retur parsial, pembatalan `schema 1 & 2`, dan siklus wadah tukar) ke `atago-client-engine` + perluasan `ReceiptViewState` (8 `ReceiptKind` + ESC/POS integer-only + jaminan Zero-HPP).
 3. **`3I-γ` (selesai, `e2f73d5`):** Sinkronisasi kontrak struct cermin UniFFI di `atago-ffi` untuk klien Android/iOS dengan tipe baru `3I` (tanpa field HPP/modal).
-4. **`3I-δ` (direncanakan):** Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` (`sim_all.rs` bit-identik per seed) dan penutupan penuh `ADR-0169` serta butir `3I` di `ROADMAP.md`.
+4. **`3I-δ` (selesai, `1abea3c`):** Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` (`sim_all.rs` bit-identik per seed) dan penutupan penuh `ADR-0169` serta butir `3I` di `ROADMAP.md`.
 
 ---
 
@@ -74,6 +76,25 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
+## 3d. Implementasi & Bukti Verifikasi (`3I-δ`, commit `1abea3c`)
+
+- **`atago-sim` (`crates/atago-sim/src/world.rs`, `src/client.rs`, `src/lib.rs`):**
+  - `SimWorld::new` mendaftarkan `sale` skema `[1, 2]`, `sale_authorized` skema `[2]` (*step-up*), dan `sale_reversal` skema `[1]` (*step-up*) selaras dengan `pos_type_registry()` klien.
+  - `SimClient` menambahkan pembungkus tipis `parked_carts` (`save_auto_idle_cart`, `load_auto_idle_cart`, `save_manual_parked_cart`, `list_manual_parked_carts`, `take_manual_parked_cart`) langsung di atas `GuardedDb` SQLCipher.
+- **`atago-sim` (`crates/atago-sim/src/scenarios_3i.rs`, baru & `tests/sim_all.rs`):**
+  - Mengimplementasikan `run_3i_scenario_digest(seed)` dan `scenario_29_fase12b3i_end_to_end_multi_flow()` yang memverifikasi dalam satu lintasan deterministik lewat `atago_core::admit()` profil `Production`:
+    1. Penjualan `schema 2` (`sale` & `sale_authorized` + *step-up*),
+    2. Alur `3F` (`customer_deposit_in`, `debt_settlement`),
+    3. Retur parsial (`sales_return` + *step-up*),
+    4. Pembatalan `sale_reversal` atas penjualan `schema 2` (+ *step-up*),
+    5. Siklus wadah tukar `3H` (`container_loan_return`, `container_deposit_refund`, `supplier_container_exchange`),
+    6. Pemulihan gangguan `ClockDrift` (`reconcile_sync_status` `NeedsRecovery` → `resign_after_reject` → *admitted* tanpa *chain fork*),
+    7. *Idle lock* 5 menit dengan persistensi `parked_carts` SQLCipher (*fail-closed* saat terkunci, pulih utuh untuk Kasir A, terisolasi dari Kasir B) serta batas Zero-HPP `SimRole::CashierReader`.
+  - Uji `fase12b3i_simulator_is_bit_identical_for_same_seed_and_varies_across_seeds` memastikan digest BLAKE3 identik bit-demi-bit pada *seed* sama (`12_029 == 12_029`) dan berbeda pada *seed* lain (`12_029 != 12_030`).
+- **Gerbang mesin:** `./scripts/gates.sh` lulus penuh **13/13** (`OK gates`, 0 peringatan `clippy`, `sim_all` 6/6 lulus). Dampak ke `SAD §4`, `admit()`, Vektor Emas, migrasi PostgreSQL `0001..0047`, `deny.toml`, dan `CHANGELOG.md` = **nol**.
+
+---
+
 ## 4. Alternatif yang Ditolak
 
 1. **Menyimpan keranjang *idle lock* hanya di RAM:** Ditolak karena hilang bila aplikasi dimatikan OS dan tidak memanfaatkan enkripsi SQLCipher.
@@ -82,6 +103,6 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`3I-γ`)
+## 5. Batas yang Diketahui (Pasca-`3I` Selesai)
 
-- Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` dijadwalkan pada **`3I-δ`**.
+- Seluruh ruang lingkup `3I-α` s.d. `3I-δ` pada `ADR-0169` telah selesai dan terverifikasi 13/13 gerbang mesin. Pembuatan UI grafis Android/iOS/Desktop di atas kontrak `atago-ffi`/`atago-agent` tetap berada di lapisan presentasi klien tipis tanpa logika bisnis tambahan.

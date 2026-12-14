@@ -130,6 +130,7 @@ pub fn build_initial_ios_state(config: FfiIosEngineConfig) -> FfiAppViewState {
             total_formatted: formatting::format_idr_minor(0),
             total_lines: 0,
         },
+        parked_carts: Vec::new(),
         last_receipt: None,
         outbox: FfiOutboxSummaryView {
             pending_count: 0,
@@ -140,6 +141,7 @@ pub fn build_initial_ios_state(config: FfiIosEngineConfig) -> FfiAppViewState {
             needs_recovery_count: 0,
             chain_blocked: false,
         },
+        operational_alerts: Vec::new(),
         last_sync_error: None,
     }
 }

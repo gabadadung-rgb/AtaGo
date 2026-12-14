@@ -14,6 +14,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod convert;
 pub mod formatting;
 pub mod ios;
 pub mod types;
@@ -118,6 +119,7 @@ impl FfiEngineHandle {
                 total_formatted: formatting::format_idr_minor(0),
                 total_lines: 0,
             },
+            parked_carts: Vec::new(),
             last_receipt: None,
             outbox: FfiOutboxSummaryView {
                 pending_count: 0,
@@ -128,8 +130,22 @@ impl FfiEngineHandle {
                 needs_recovery_count: 0,
                 chain_blocked: false,
             },
+            operational_alerts: Vec::new(),
             last_sync_error: None,
         }
+    }
+
+    fn clear_locked_view_state(state: &mut FfiAppViewState) {
+        state.active_actor_id_hex = None;
+        state.cart = FfiCartViewState {
+            lines: Vec::new(),
+            total_minor: 0,
+            total_formatted: formatting::format_idr_minor(0),
+            total_lines: 0,
+        };
+        state.parked_carts.clear();
+        state.operational_alerts.clear();
+        state.last_receipt = None;
     }
 }
 
@@ -278,7 +294,7 @@ impl FfiEngineHandle {
         guard.state.session_epoch = guard.state.session_epoch.saturating_add(1);
         guard.state.vault_status = FfiVaultStatus::WipedLocked;
         guard.state.lock_reason = Some(FfiSessionLockReason::PinWipe);
-        guard.state.active_actor_id_hex = None;
+        Self::clear_locked_view_state(&mut guard.state);
         let snapshot = guard.state.clone();
         drop(guard);
         self.observer.on_event(FfiEngineEvent::SessionLocked {
@@ -297,7 +313,7 @@ impl FfiEngineHandle {
             FfiVaultStatus::Locked
         };
         guard.state.lock_reason = Some(reason);
-        guard.state.active_actor_id_hex = None;
+        Self::clear_locked_view_state(&mut guard.state);
         let snapshot = guard.state.clone();
         drop(guard);
         self.observer.on_event(FfiEngineEvent::SessionLocked {

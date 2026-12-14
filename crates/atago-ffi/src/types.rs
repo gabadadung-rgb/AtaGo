@@ -35,17 +35,47 @@ pub enum FfiPaymentMethodKind {
     BankQris,
     BankTransfer,
     ArCredit,
+    CustomerAdvance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiStepUpReason {
     DiscountOverThreshold,
+    OpenPriceBelowMin,
     RoundingOverThreshold,
     CreditLimitExceeded,
     OverdueAccountOverride,
     NegativeStockOverride,
     ContainerLoanOverThreshold,
     StockAdjustmentOverThreshold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiReceiptKind {
+    Sale,
+    SaleReversal,
+    SalesReturn,
+    CustomerDeposit,
+    DebtSettlement,
+    ContainerLoanReturn,
+    ContainerDepositRefund,
+    SupplierContainerExchange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOperationalAlertKind {
+    QueueRecoveryNeeded,
+    OwnerReviewQuarantine,
+    PendingCausalReversal,
+    StockOversellDetected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRecoveryActionKind {
+    ResignOrAbandonRecovery,
+    NotifyOwnerForReview,
+    SyncNow,
+    ScheduleStockCheck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -108,6 +138,28 @@ pub struct FfiCartViewState {
     pub total_lines: u64,
 }
 
+/// Summary of one locally parked cart (`open bill`) scoped to the active cashier (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiParkedCartSummaryView {
+    pub cart_id_hex: String,
+    pub label: String,
+    pub total_lines: u64,
+    pub total_minor: i64,
+    pub total_formatted: String,
+    pub updated_at_micros: i64,
+}
+
+/// Neutral Indonesian operational status item with exactly one recovery action (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOperationalAlertView {
+    pub kind: FfiOperationalAlertKind,
+    pub title: String,
+    pub message: String,
+    pub action: FfiRecoveryActionKind,
+    pub action_label: String,
+    pub affected_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiReceiptLineView {
     pub item_name: String,
@@ -116,21 +168,59 @@ pub struct FfiReceiptLineView {
     pub subtotal_formatted: String,
 }
 
-/// Ready-to-print receipt snapshot from Rust (`HAL ESC/POS` never recalculates totals).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiReceiptPaymentLegView {
+    pub method_label: String,
+    pub amount_minor: i64,
+    pub amount_formatted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiReceiptContainerSummaryView {
+    pub container_item_id_hex: String,
+    pub item_name: String,
+    pub sold_full_qty_scaled: u64,
+    pub sold_full_qty_formatted: String,
+    pub empty_returned_qty_scaled: u64,
+    pub empty_returned_qty_formatted: String,
+    pub bought_or_deposit_qty_scaled: u64,
+    pub bought_or_deposit_qty_formatted: String,
+    pub loan_qty_scaled: u64,
+    pub loan_qty_formatted: String,
+}
+
+/// Ready-to-print receipt snapshot from Rust (`HAL ESC/POS` never recalculates totals, Zero-HPP).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiReceiptViewState {
     pub event_id_hex: String,
+    pub kind: FfiReceiptKind,
     pub store_name: String,
     pub cashier_actor_id_hex: String,
+    pub approver_actor_id_hex: Option<String>,
+    pub reversal_of_hex: Option<String>,
+    pub receipt_seq: Option<u64>,
+    pub order_label: Option<String>,
     pub occurred_at_display: String,
     pub lines: Vec<FfiReceiptLineView>,
+    pub discount_minor: i64,
+    pub discount_formatted: String,
+    pub service_charge_minor: i64,
+    pub service_charge_formatted: String,
+    pub tax_minor: i64,
+    pub tax_formatted: String,
+    pub rounding_minor: i64,
+    pub rounding_formatted: String,
     pub total_minor: i64,
     pub total_formatted: String,
+    pub payment_legs: Vec<FfiReceiptPaymentLegView>,
+    pub container_summary: Vec<FfiReceiptContainerSummaryView>,
+    pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub cash_received_formatted: Option<String>,
     pub change_minor: Option<i64>,
     pub change_formatted: Option<String>,
     pub is_reversal: bool,
+    pub escpos_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -157,8 +247,10 @@ pub struct FfiAppViewState {
     pub device_id_hex: String,
     pub catalog: Vec<FfiCatalogItemView>,
     pub cart: FfiCartViewState,
+    pub parked_carts: Vec<FfiParkedCartSummaryView>,
     pub last_receipt: Option<FfiReceiptViewState>,
     pub outbox: FfiOutboxSummaryView,
+    pub operational_alerts: Vec<FfiOperationalAlertView>,
     pub last_sync_error: Option<String>,
 }
 

@@ -1,0 +1,376 @@
+//! Pure 1:1 conversions between `atago-client-engine` view types and `atago-ffi` UniFFI mirrors
+//! (`SAD §6.2, §8.2; ADR-0169` 3I-gamma). Strictly Zero-HPP and zero floating-point arithmetic.
+
+use atago_client_engine::{
+    AppViewState, CartLineView, CartViewState, CatalogItemView, EnabledCapabilities,
+    OperationalAlertKind, OperationalAlertView, OutboxSummaryView, ParkedCartSummaryView,
+    PaymentMethodKind, QtyInputRule, ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView,
+    ReceiptPaymentLegView, ReceiptViewState, RecoveryActionKind, SessionLockReason, StepUpReason,
+    UomOptionView, VaultUiStatus,
+};
+use atago_core::vault_policy::ProtectionLevel;
+
+use crate::formatting::{format_idr_minor, format_qty_scaled, format_signed_qty_scaled};
+use crate::types::{
+    FfiAppViewState, FfiCartLineView, FfiCartViewState, FfiCatalogItemView, FfiEnabledCapabilities,
+    FfiOperationalAlertKind, FfiOperationalAlertView, FfiOutboxSummaryView,
+    FfiParkedCartSummaryView, FfiPaymentMethodKind, FfiProtectionLevel, FfiQtyInputRule,
+    FfiReceiptContainerSummaryView, FfiReceiptKind, FfiReceiptLineView, FfiReceiptPaymentLegView,
+    FfiReceiptViewState, FfiRecoveryActionKind, FfiSessionLockReason, FfiStepUpReason,
+    FfiUomOptionView, FfiVaultStatus,
+};
+
+pub const fn from_engine_payment_method(method: PaymentMethodKind) -> FfiPaymentMethodKind {
+    match method {
+        PaymentMethodKind::Cash => FfiPaymentMethodKind::Cash,
+        PaymentMethodKind::BankQris => FfiPaymentMethodKind::BankQris,
+        PaymentMethodKind::BankTransfer => FfiPaymentMethodKind::BankTransfer,
+        PaymentMethodKind::ArCredit => FfiPaymentMethodKind::ArCredit,
+        PaymentMethodKind::CustomerAdvance => FfiPaymentMethodKind::CustomerAdvance,
+    }
+}
+
+pub const fn to_engine_payment_method(method: FfiPaymentMethodKind) -> PaymentMethodKind {
+    match method {
+        FfiPaymentMethodKind::Cash => PaymentMethodKind::Cash,
+        FfiPaymentMethodKind::BankQris => PaymentMethodKind::BankQris,
+        FfiPaymentMethodKind::BankTransfer => PaymentMethodKind::BankTransfer,
+        FfiPaymentMethodKind::ArCredit => PaymentMethodKind::ArCredit,
+        FfiPaymentMethodKind::CustomerAdvance => PaymentMethodKind::CustomerAdvance,
+    }
+}
+
+pub const fn from_engine_step_up_reason(reason: StepUpReason) -> FfiStepUpReason {
+    match reason {
+        StepUpReason::DiscountOverThreshold => FfiStepUpReason::DiscountOverThreshold,
+        StepUpReason::OpenPriceBelowMin => FfiStepUpReason::OpenPriceBelowMin,
+        StepUpReason::RoundingOverThreshold => FfiStepUpReason::RoundingOverThreshold,
+        StepUpReason::CreditLimitExceeded => FfiStepUpReason::CreditLimitExceeded,
+        StepUpReason::OverdueAccountOverride => FfiStepUpReason::OverdueAccountOverride,
+        StepUpReason::NegativeStockOverride => FfiStepUpReason::NegativeStockOverride,
+        StepUpReason::ContainerLoanOverThreshold => FfiStepUpReason::ContainerLoanOverThreshold,
+        StepUpReason::StockAdjustmentOverThreshold => FfiStepUpReason::StockAdjustmentOverThreshold,
+    }
+}
+
+pub const fn to_engine_step_up_reason(reason: FfiStepUpReason) -> StepUpReason {
+    match reason {
+        FfiStepUpReason::DiscountOverThreshold => StepUpReason::DiscountOverThreshold,
+        FfiStepUpReason::OpenPriceBelowMin => StepUpReason::OpenPriceBelowMin,
+        FfiStepUpReason::RoundingOverThreshold => StepUpReason::RoundingOverThreshold,
+        FfiStepUpReason::CreditLimitExceeded => StepUpReason::CreditLimitExceeded,
+        FfiStepUpReason::OverdueAccountOverride => StepUpReason::OverdueAccountOverride,
+        FfiStepUpReason::NegativeStockOverride => StepUpReason::NegativeStockOverride,
+        FfiStepUpReason::ContainerLoanOverThreshold => StepUpReason::ContainerLoanOverThreshold,
+        FfiStepUpReason::StockAdjustmentOverThreshold => StepUpReason::StockAdjustmentOverThreshold,
+    }
+}
+
+pub const fn from_engine_receipt_kind(kind: ReceiptKind) -> FfiReceiptKind {
+    match kind {
+        ReceiptKind::Sale => FfiReceiptKind::Sale,
+        ReceiptKind::SaleReversal => FfiReceiptKind::SaleReversal,
+        ReceiptKind::SalesReturn => FfiReceiptKind::SalesReturn,
+        ReceiptKind::CustomerDeposit => FfiReceiptKind::CustomerDeposit,
+        ReceiptKind::DebtSettlement => FfiReceiptKind::DebtSettlement,
+        ReceiptKind::ContainerLoanReturn => FfiReceiptKind::ContainerLoanReturn,
+        ReceiptKind::ContainerDepositRefund => FfiReceiptKind::ContainerDepositRefund,
+        ReceiptKind::SupplierContainerExchange => FfiReceiptKind::SupplierContainerExchange,
+    }
+}
+
+pub const fn from_engine_alert_kind(kind: OperationalAlertKind) -> FfiOperationalAlertKind {
+    match kind {
+        OperationalAlertKind::QueueRecoveryNeeded => FfiOperationalAlertKind::QueueRecoveryNeeded,
+        OperationalAlertKind::OwnerReviewQuarantine => {
+            FfiOperationalAlertKind::OwnerReviewQuarantine
+        }
+        OperationalAlertKind::PendingCausalReversal => {
+            FfiOperationalAlertKind::PendingCausalReversal
+        }
+        OperationalAlertKind::StockOversellDetected => {
+            FfiOperationalAlertKind::StockOversellDetected
+        }
+    }
+}
+
+pub const fn from_engine_recovery_action(action: RecoveryActionKind) -> FfiRecoveryActionKind {
+    match action {
+        RecoveryActionKind::ResignOrAbandonRecovery => {
+            FfiRecoveryActionKind::ResignOrAbandonRecovery
+        }
+        RecoveryActionKind::NotifyOwnerForReview => FfiRecoveryActionKind::NotifyOwnerForReview,
+        RecoveryActionKind::SyncNow => FfiRecoveryActionKind::SyncNow,
+        RecoveryActionKind::ScheduleStockCheck => FfiRecoveryActionKind::ScheduleStockCheck,
+    }
+}
+
+pub fn from_engine_operational_alert(alert: &OperationalAlertView) -> FfiOperationalAlertView {
+    FfiOperationalAlertView {
+        kind: from_engine_alert_kind(alert.kind),
+        title: alert.title.clone(),
+        message: alert.message.clone(),
+        action: from_engine_recovery_action(alert.action),
+        action_label: alert.action_label.clone(),
+        affected_count: usize_to_u64(alert.affected_count),
+    }
+}
+
+pub fn from_engine_parked_cart_summary(cart: &ParkedCartSummaryView) -> FfiParkedCartSummaryView {
+    FfiParkedCartSummaryView {
+        cart_id_hex: encode_hex_16(&cart.cart_id),
+        label: cart.label.clone(),
+        total_lines: usize_to_u64(cart.total_lines),
+        total_minor: cart.total_minor,
+        total_formatted: format_idr_minor(cart.total_minor),
+        updated_at_micros: cart.updated_at_micros,
+    }
+}
+
+pub fn from_engine_receipt_view(receipt: &ReceiptViewState) -> FfiReceiptViewState {
+    FfiReceiptViewState {
+        event_id_hex: encode_hex_16(receipt.receipt_id.as_bytes()),
+        kind: from_engine_receipt_kind(receipt.kind),
+        store_name: receipt.store_name.clone(),
+        cashier_actor_id_hex: encode_hex_16(receipt.cashier_actor_id.as_bytes()),
+        approver_actor_id_hex: receipt
+            .approver_actor_id
+            .as_ref()
+            .map(|id| encode_hex_16(id.as_bytes())),
+        reversal_of_hex: receipt
+            .reversal_of
+            .as_ref()
+            .map(|id| encode_hex_16(id.as_bytes())),
+        receipt_seq: receipt.receipt_seq,
+        order_label: receipt.order_label.clone(),
+        occurred_at_display: receipt.occurred_at_micros.to_string(),
+        lines: receipt.lines.iter().map(from_engine_receipt_line).collect(),
+        discount_minor: receipt.discount_minor,
+        discount_formatted: format_idr_minor(receipt.discount_minor),
+        service_charge_minor: receipt.service_charge_minor,
+        service_charge_formatted: format_idr_minor(receipt.service_charge_minor),
+        tax_minor: receipt.tax_minor,
+        tax_formatted: format_idr_minor(receipt.tax_minor),
+        rounding_minor: receipt.rounding_minor,
+        rounding_formatted: format_idr_minor(receipt.rounding_minor),
+        total_minor: receipt.total_minor,
+        total_formatted: format_idr_minor(receipt.total_minor),
+        payment_legs: receipt
+            .payment_legs
+            .iter()
+            .map(from_engine_receipt_leg)
+            .collect(),
+        container_summary: receipt
+            .container_summary
+            .iter()
+            .map(from_engine_receipt_container)
+            .collect(),
+        note: receipt.note.clone(),
+        cash_received_minor: receipt.cash_received_minor,
+        cash_received_formatted: receipt.cash_received_minor.map(format_idr_minor),
+        change_minor: receipt.change_minor,
+        change_formatted: receipt.change_minor.map(format_idr_minor),
+        is_reversal: receipt.kind == ReceiptKind::SaleReversal,
+        escpos_lines: receipt.escpos_lines.clone(),
+    }
+}
+
+pub fn from_engine_app_view_state(state: &AppViewState) -> FfiAppViewState {
+    FfiAppViewState {
+        session_epoch: state.session_epoch,
+        capabilities: from_engine_capabilities(state.capabilities),
+        vault_status: from_engine_vault_status(state.vault_status),
+        lock_reason: state.lock_reason.map(from_engine_lock_reason),
+        protection_level: state.protection_level.map(from_engine_protection_level),
+        protection_label: state.protection_label.clone(),
+        active_actor_id_hex: state
+            .active_actor_id
+            .as_ref()
+            .map(|id| encode_hex_16(id.as_bytes())),
+        store_name: state.store_name.clone(),
+        device_id_hex: encode_hex_16(state.device_id.as_bytes()),
+        catalog: state.catalog.iter().map(from_engine_catalog_item).collect(),
+        cart: from_engine_cart_view(&state.cart),
+        parked_carts: state
+            .parked_carts
+            .iter()
+            .map(from_engine_parked_cart_summary)
+            .collect(),
+        last_receipt: state.last_receipt.as_ref().map(from_engine_receipt_view),
+        outbox: from_engine_outbox_summary(&state.outbox),
+        operational_alerts: state
+            .operational_alerts
+            .iter()
+            .map(from_engine_operational_alert)
+            .collect(),
+        last_sync_error: state.last_sync_error.clone(),
+    }
+}
+
+const fn from_engine_capabilities(cap: EnabledCapabilities) -> FfiEnabledCapabilities {
+    FfiEnabledCapabilities {
+        uom_packaging: cap.uom_packaging,
+        fractional_scale_qty: cap.fractional_scale_qty,
+        wholesale_price_tiers: cap.wholesale_price_tiers,
+        split_and_credit_payments: cap.split_and_credit_payments,
+        returnable_containers: cap.returnable_containers,
+    }
+}
+
+const fn from_engine_vault_status(status: VaultUiStatus) -> FfiVaultStatus {
+    match status {
+        VaultUiStatus::NotProvisioned => FfiVaultStatus::NotProvisioned,
+        VaultUiStatus::Locked => FfiVaultStatus::Locked,
+        VaultUiStatus::Unlocked => FfiVaultStatus::Unlocked,
+        VaultUiStatus::WipedLocked => FfiVaultStatus::WipedLocked,
+    }
+}
+
+const fn from_engine_lock_reason(reason: SessionLockReason) -> FfiSessionLockReason {
+    match reason {
+        SessionLockReason::IdleTimeout => FfiSessionLockReason::IdleTimeout,
+        SessionLockReason::ClockRollback => FfiSessionLockReason::ClockRollback,
+        SessionLockReason::ShiftChange => FfiSessionLockReason::ShiftChange,
+        SessionLockReason::PinWipe => FfiSessionLockReason::PinWipe,
+    }
+}
+
+const fn from_engine_protection_level(level: ProtectionLevel) -> FfiProtectionLevel {
+    match level {
+        ProtectionLevel::Hardware => FfiProtectionLevel::Hardware,
+        ProtectionLevel::Software => FfiProtectionLevel::Software,
+        // Fail-closed for `Unavailable` and any future `#[non_exhaustive]` variant.
+        _ => FfiProtectionLevel::Unavailable,
+    }
+}
+
+const fn from_engine_qty_rule(rule: QtyInputRule) -> FfiQtyInputRule {
+    match rule {
+        QtyInputRule::WholeUnitOnly => FfiQtyInputRule::WholeUnitOnly,
+        QtyInputRule::FractionalScaled { min_step_scaled } => {
+            FfiQtyInputRule::FractionalScaled { min_step_scaled }
+        }
+    }
+}
+
+fn from_engine_uom_option(opt: &UomOptionView) -> FfiUomOptionView {
+    FfiUomOptionView {
+        uom_code: opt.uom_code.clone(),
+        barcode: opt.barcode.clone(),
+        base_units_per_unit_scaled: opt.base_units_per_unit_scaled,
+        qty_rule: from_engine_qty_rule(opt.qty_rule),
+        unit_price_minor: opt.unit_price_minor,
+        unit_price_formatted: format_idr_minor(opt.unit_price_minor),
+        auto_unpack_from_parent: opt.auto_unpack_from_parent,
+    }
+}
+
+fn from_engine_catalog_item(item: &CatalogItemView) -> FfiCatalogItemView {
+    FfiCatalogItemView {
+        item_id_hex: encode_hex_16(item.item_id.as_bytes()),
+        base_uom_code: item.base_uom_code.clone(),
+        sku: item.sku.clone(),
+        item_name: item.item_name.clone(),
+        selling_price_minor: item.selling_price_minor,
+        selling_price_formatted: format_idr_minor(item.selling_price_minor),
+        stock_qty_scaled: item.stock_qty_scaled,
+        stock_qty_formatted: format_signed_qty_scaled(item.stock_qty_scaled),
+        available_stock_scaled: item.available_stock_scaled,
+        available_stock_formatted: format_signed_qty_scaled(item.available_stock_scaled),
+        oversell_flag: item.oversell_flag,
+        is_active: item.is_active,
+        uom_options: item
+            .uom_options
+            .iter()
+            .map(from_engine_uom_option)
+            .collect(),
+    }
+}
+
+fn from_engine_cart_line(line: &CartLineView) -> FfiCartLineView {
+    FfiCartLineView {
+        item_id_hex: encode_hex_16(line.item_id.as_bytes()),
+        sku: line.sku.clone(),
+        uom_code: line.uom_code.clone(),
+        item_name: line.item_name.clone(),
+        qty_scaled: line.qty_scaled,
+        qty_formatted: format_qty_scaled(line.qty_scaled),
+        unit_price_minor: line.unit_price_minor,
+        unit_price_formatted: format_idr_minor(line.unit_price_minor),
+        subtotal_minor: line.subtotal_minor,
+        subtotal_formatted: format_idr_minor(line.subtotal_minor),
+    }
+}
+
+fn from_engine_cart_view(cart: &CartViewState) -> FfiCartViewState {
+    FfiCartViewState {
+        lines: cart.lines.iter().map(from_engine_cart_line).collect(),
+        total_minor: cart.total_minor,
+        total_formatted: format_idr_minor(cart.total_minor),
+        total_lines: usize_to_u64(cart.total_lines),
+    }
+}
+
+fn from_engine_receipt_line(line: &ReceiptLineView) -> FfiReceiptLineView {
+    FfiReceiptLineView {
+        item_name: line.item_name.clone(),
+        qty_formatted: format_qty_scaled(line.qty_scaled),
+        unit_price_formatted: format_idr_minor(line.unit_price_minor),
+        subtotal_formatted: format_idr_minor(line.subtotal_minor),
+    }
+}
+
+fn from_engine_receipt_leg(leg: &ReceiptPaymentLegView) -> FfiReceiptPaymentLegView {
+    FfiReceiptPaymentLegView {
+        method_label: leg.method_label.clone(),
+        amount_minor: leg.amount_minor,
+        amount_formatted: format_idr_minor(leg.amount_minor),
+    }
+}
+
+fn from_engine_receipt_container(
+    row: &ReceiptContainerSummaryView,
+) -> FfiReceiptContainerSummaryView {
+    FfiReceiptContainerSummaryView {
+        container_item_id_hex: encode_hex_16(row.container_item_id.as_bytes()),
+        item_name: row.item_name.clone(),
+        sold_full_qty_scaled: row.sold_full_qty_scaled,
+        sold_full_qty_formatted: format_qty_scaled(row.sold_full_qty_scaled),
+        empty_returned_qty_scaled: row.empty_returned_qty_scaled,
+        empty_returned_qty_formatted: format_qty_scaled(row.empty_returned_qty_scaled),
+        bought_or_deposit_qty_scaled: row.bought_or_deposit_qty_scaled,
+        bought_or_deposit_qty_formatted: format_qty_scaled(row.bought_or_deposit_qty_scaled),
+        loan_qty_scaled: row.loan_qty_scaled,
+        loan_qty_formatted: format_qty_scaled(row.loan_qty_scaled),
+    }
+}
+
+fn from_engine_outbox_summary(outbox: &OutboxSummaryView) -> FfiOutboxSummaryView {
+    FfiOutboxSummaryView {
+        pending_count: usize_to_u64(outbox.pending_count),
+        sent_count: usize_to_u64(outbox.sent_count),
+        acked_count: usize_to_u64(outbox.acked_count),
+        rejected_count: usize_to_u64(outbox.rejected_count),
+        superseded_count: usize_to_u64(outbox.superseded_count),
+        needs_recovery_count: usize_to_u64(outbox.needs_recovery_count),
+        chain_blocked: outbox.chain_blocked,
+    }
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+fn encode_hex_16(bytes: &[u8; 16]) -> String {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        if let Some(hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(char::from(*hi));
+        }
+        if let Some(lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(char::from(*lo));
+        }
+    }
+    out
+}

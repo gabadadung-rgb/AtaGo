@@ -7,11 +7,22 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use atago_core::ar_allocation::SpecificInvoiceAllocation;
+use atago_core::ar_credit_common::CustomerPaymentMethod;
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
+use atago_core::container_common::DepositRefundMethod;
+use atago_core::container_deposit_refund::ContainerDepositRefundRow;
+use atago_core::container_loan_return::ContainerLoanReturnRow;
+use atago_core::debt_settlement::AllocationMode;
 use atago_core::decision::RejectCode;
 use atago_core::ids::{ActorId, DeviceId, EventId, ItemId};
+use atago_core::sale_container::ContainerRow;
+use atago_core::sale_pricing::{RoundingDirection, TaxMode};
+use atago_core::sale_v2::PriceBookCode;
+use atago_core::sales_return::RefundMethod;
 use atago_core::signer::SoftwareEd25519ActorSigner;
+use atago_core::supplier_container_exchange::SupplierContainerExchangeRow;
 use atago_core::vault_policy::{ProtectionLevel, VaultPolicyOptions};
 use atago_vault_platform::MemlockStatus;
 use atago_vault_sql::projection::{
@@ -123,6 +134,8 @@ pub struct EngineRuntimeConfig {
     pub store_name: String,
     pub device_id: DeviceId,
     pub tenant_id: [u8; 16],
+    pub location_id: Option<[u8; 16]>,
+    pub capabilities: EnabledCapabilities,
     pub lan: LanRuntimeConfig,
     pub pin_state_path: PathBuf,
     pub dek_blob_path: PathBuf,
@@ -149,6 +162,8 @@ impl EngineRuntimeConfig {
             store_name: store_name.into(),
             device_id,
             tenant_id,
+            location_id: None,
+            capabilities: EnabledCapabilities::default(),
             lan: LanRuntimeConfig::disabled(),
             pin_state_path,
             dek_blob_path,
@@ -175,6 +190,16 @@ impl EngineRuntimeConfig {
 
     pub fn with_trusted_owner_pub(mut self, pk: [u8; ED25519_PUBKEY_LEN]) -> Self {
         self.trusted_owner_pub = Some(pk);
+        self
+    }
+
+    pub fn with_location_id(mut self, location_id: [u8; 16]) -> Self {
+        self.location_id = Some(location_id);
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: EnabledCapabilities) -> Self {
+        self.capabilities = capabilities;
         self
     }
 }
@@ -462,6 +487,7 @@ pub enum PaymentMethodKind {
     BankQris,
     BankTransfer,
     ArCredit,
+    CustomerAdvance,
 }
 
 /// Single payment leg (`amount_minor > 0`).
@@ -475,6 +501,7 @@ pub struct PaymentLegInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepUpReason {
     DiscountOverThreshold,
+    OpenPriceBelowMin,
     RoundingOverThreshold,
     CreditLimitExceeded,
     OverdueAccountOverride,
@@ -489,6 +516,128 @@ pub struct StepUpMetadata {
     pub reason: StepUpReason,
     pub threshold_value: i64,
     pub observed_value: i64,
+}
+
+/// Single-intent schema-2 checkout request (`sale` / `sale_authorized`, `ADR-0169` D2 & D5).
+pub struct SaleV2CheckoutRequest {
+    pub client_intent_id: [u8; 16],
+    pub order_label: String,
+    pub price_book_code: PriceBookCode,
+    pub customer_id: Option<[u8; 16]>,
+    pub tax_mode: TaxMode,
+    pub service_charge_bps: u64,
+    pub tax_bps: u64,
+    pub manual_discount_minor: u64,
+    pub rounding_direction: RoundingDirection,
+    pub rounding_minor: u64,
+    pub cash_received_minor: Option<i64>,
+    pub payment_legs: Vec<PaymentLegInput>,
+    pub containers: Vec<ContainerRow>,
+    pub container_sales_minor: u64,
+    pub container_deposit_minor: u64,
+    pub step_up: Option<(StepUpApproverCredentials, StepUpMetadata)>,
+}
+
+impl fmt::Debug for SaleV2CheckoutRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaleV2CheckoutRequest")
+            .field("client_intent_id", &self.client_intent_id)
+            .field("payment_legs_len", &self.payment_legs.len())
+            .field("containers_len", &self.containers.len())
+            .field("has_step_up", &self.step_up.is_some())
+            .finish()
+    }
+}
+
+/// One returned item line inside [`SalesReturnRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SalesReturnLineInput {
+    pub item_id: ItemId,
+    pub uom_code: String,
+    pub qty_scaled: u64,
+    pub base_qty_scaled: u64,
+    pub refund_minor: u64,
+    pub restock: bool,
+    pub serial_numbers: Vec<String>,
+}
+
+/// Single-intent partial sales return request (`sales_return`, step-up required).
+pub struct SalesReturnRequest {
+    pub original_sale_event_id: EventId,
+    pub refund_method: RefundMethod,
+    pub customer_id: Option<[u8; 16]>,
+    pub tax_refund_minor: u64,
+    pub lines: Vec<SalesReturnLineInput>,
+    pub approver: StepUpApproverCredentials,
+}
+
+impl fmt::Debug for SalesReturnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SalesReturnRequest")
+            .field("original_sale_event_id", &self.original_sale_event_id)
+            .field("lines_len", &self.lines.len())
+            .finish()
+    }
+}
+
+/// Single-intent customer deposit request (`customer_deposit_in`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomerDepositRequest {
+    pub customer_id: [u8; 16],
+    pub amount_minor: u64,
+    pub method: CustomerPaymentMethod,
+    pub note: String,
+}
+
+/// Single-intent customer AR debt settlement request (`debt_settlement`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebtSettlementRequest {
+    pub customer_id: [u8; 16],
+    pub allocation_mode: AllocationMode,
+    pub allow_advance_credit: bool,
+    pub paid_minor: u64,
+    pub ar_minor: u64,
+    pub advance_minor: u64,
+    pub method: CustomerPaymentMethod,
+    pub specific_invoices: Vec<SpecificInvoiceAllocation>,
+}
+
+/// Single-intent container loan return request (`container_loan_return`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerLoanReturnRequest {
+    pub customer_id: [u8; 16],
+    pub note: String,
+    pub rows: Vec<ContainerLoanReturnRow>,
+}
+
+/// Single-intent container deposit refund request (`container_deposit_refund`, step-up required).
+pub struct ContainerDepositRefundRequest {
+    pub customer_id: Option<[u8; 16]>,
+    pub method: DepositRefundMethod,
+    pub note: String,
+    pub rows: Vec<ContainerDepositRefundRow>,
+    pub approver: StepUpApproverCredentials,
+}
+
+impl fmt::Debug for ContainerDepositRefundRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContainerDepositRefundRequest")
+            .field("has_customer", &self.customer_id.is_some())
+            .field("rows_len", &self.rows.len())
+            .finish()
+    }
+}
+
+/// Single-intent supplier container exchange request (`supplier_container_exchange`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplierContainerExchangeRequest {
+    pub supplier_id: [u8; 16],
+    pub supplier_ref: String,
+    pub note: String,
+    pub rows: Vec<SupplierContainerExchangeRow>,
+    pub cash_drawer_minor: u64,
+    pub cash_vault_minor: u64,
+    pub ap_supplier_minor: u64,
 }
 
 /// Full deterministic view snapshot rendered by thin UIs (`Kotlin`, `Swift`, `Slint/Iced`, `TS`).
@@ -583,10 +732,17 @@ pub enum Intent {
         customer_id: Option<[u8; 16]>,
         step_up: Option<(StepUpApproverCredentials, StepUpMetadata)>,
     },
+    CheckoutSaleV2(Box<SaleV2CheckoutRequest>),
     VoidSale {
         parent_event_id: EventId,
         approver: StepUpApproverCredentials,
     },
+    RecordSalesReturn(Box<SalesReturnRequest>),
+    RecordCustomerDeposit(CustomerDepositRequest),
+    RecordDebtSettlement(DebtSettlementRequest),
+    RecordContainerLoanReturn(ContainerLoanReturnRequest),
+    RecordContainerDepositRefund(Box<ContainerDepositRefundRequest>),
+    RecordSupplierContainerExchange(SupplierContainerExchangeRequest),
     SyncNow,
     ResignRecoveryEvent {
         original_event_id: EventId,
@@ -668,11 +824,31 @@ impl fmt::Debug for Intent {
                 .debug_struct("CheckoutSaleWithHooks")
                 .field("client_intent_id", client_intent_id)
                 .finish(),
+            Self::CheckoutSaleV2(req) => f.debug_tuple("CheckoutSaleV2").field(req).finish(),
             Self::VoidSale {
                 parent_event_id, ..
             } => f
                 .debug_struct("VoidSale")
                 .field("parent_event_id", parent_event_id)
+                .finish(),
+            Self::RecordSalesReturn(req) => f.debug_tuple("RecordSalesReturn").field(req).finish(),
+            Self::RecordCustomerDeposit(req) => {
+                f.debug_tuple("RecordCustomerDeposit").field(req).finish()
+            }
+            Self::RecordDebtSettlement(req) => {
+                f.debug_tuple("RecordDebtSettlement").field(req).finish()
+            }
+            Self::RecordContainerLoanReturn(req) => f
+                .debug_tuple("RecordContainerLoanReturn")
+                .field(req)
+                .finish(),
+            Self::RecordContainerDepositRefund(req) => f
+                .debug_tuple("RecordContainerDepositRefund")
+                .field(req)
+                .finish(),
+            Self::RecordSupplierContainerExchange(req) => f
+                .debug_tuple("RecordSupplierContainerExchange")
+                .field(req)
                 .finish(),
             Self::SyncNow => write!(f, "SyncNow"),
             Self::ResignRecoveryEvent {

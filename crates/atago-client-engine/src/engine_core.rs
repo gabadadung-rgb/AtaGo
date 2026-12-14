@@ -3,6 +3,8 @@
 mod blackbox_hooks;
 pub(crate) mod lan_sync;
 mod parked_carts_hooks;
+mod sale_v2_flows;
+mod special_flows;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -83,9 +85,9 @@ use crate::receipt::{
 };
 use crate::session::{Cashier, Owner, OwnerCostItemView, Session, SessionRoleKind};
 use crate::types::{
-    AppViewState, CartLineView, CartViewState, CatalogItemView, EnabledCapabilities, EngineEvent,
-    EngineRuntimeConfig, Intent, OutboxSummaryView, OwnerSessionProof, RecoverableEventView,
-    SessionLockReason, SyncReport, TimeSource, UnlockOwnerVaultRequest, VaultUiStatus,
+    AppViewState, CartLineView, CartViewState, CatalogItemView, EngineEvent, EngineRuntimeConfig,
+    Intent, OutboxSummaryView, OwnerSessionProof, RecoverableEventView, SessionLockReason,
+    SyncReport, TimeSource, UnlockOwnerVaultRequest, VaultUiStatus,
 };
 use crate::wire_client::{ClientIngestOutcome, JalurASyncClient, RosterFetchOutcome};
 
@@ -99,6 +101,13 @@ enum CatalogBase {
 }
 
 type CatalogLabelMap = BTreeMap<ItemId, (Option<String>, String)>;
+
+#[derive(Clone)]
+pub(super) struct CachedIntentReceipt {
+    pub(super) digest: [u8; 32],
+    pub(super) cart: BTreeMap<ItemId, u64>,
+    pub(super) receipt: ReceiptViewState,
+}
 pub(crate) type EngineGuard = GuardedDb<
     LockedActorSigner<DynSecretMemoryLocker>,
     LockedMldsa65DeviceSigner<DynSecretMemoryLocker>,
@@ -251,6 +260,8 @@ where
     catalog_base: CatalogBase,
     quarantined_ids: BTreeSet<EventId>,
     cart: BTreeMap<ItemId, u64>,
+    receipt_seq_counter: u64,
+    intent_receipts: BTreeMap<[u8; 16], CachedIntentReceipt>,
     last_receipt: Option<ReceiptViewState>,
     last_sync_error: Option<String>,
     sync_client: Option<JalurASyncClient>,
@@ -342,6 +353,8 @@ where
             catalog_base: CatalogBase::SnapshotLww(Vec::new()),
             quarantined_ids: BTreeSet::new(),
             cart: BTreeMap::new(),
+            receipt_seq_counter: 0,
+            intent_receipts: BTreeMap::new(),
             last_receipt: None,
             last_sync_error: None,
             sync_client,
@@ -391,6 +404,28 @@ where
 
     pub fn view_state(&self) -> AppViewState {
         self.build_view_state()
+    }
+
+    /// Reads one locally recorded signed envelope CBOR while the vault is unlocked (Zero-HPP).
+    pub fn read_recorded_envelope(
+        &mut self,
+        event_id: &EventId,
+    ) -> Result<Option<Vec<u8>>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
+        Ok(guard.read_local_event_cbor(event_id)?)
+    }
+
+    /// Reads the inner deterministic CBOR payload of one locally recorded event while unlocked.
+    pub fn read_recorded_payload(
+        &mut self,
+        event_id: &EventId,
+    ) -> Result<Option<Vec<u8>>, ClientEngineError> {
+        let Some(envelope) = self.read_recorded_envelope(event_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(extract_envelope_payload(&envelope)?))
     }
 
     /// Current unlocked typestate role, or `None` while the vault is locked.
@@ -648,31 +683,51 @@ where
                 cash_received_minor,
             } => self.handle_checkout_sale(cash_received_minor, events),
             Intent::CheckoutSaleWithHooks {
+                client_intent_id,
                 cash_received_minor,
                 payment_legs,
                 rounding_minor,
                 manual_discount_minor,
                 customer_id,
                 step_up,
-                ..
             } => {
-                if !payment_legs.is_empty()
-                    || rounding_minor != 0
-                    || manual_discount_minor != 0
-                    || customer_id.is_some()
-                    || step_up.is_some()
+                if payment_legs.is_empty()
+                    && rounding_minor == 0
+                    && manual_discount_minor == 0
+                    && customer_id.is_none()
+                    && step_up.is_none()
                 {
-                    return Err(ClientEngineError::InvalidConfig(
-                        "Extension hooks Multi-Payment/Credit/Discount aktif di Fase 12B"
-                            .to_owned(),
-                    ));
+                    self.handle_checkout_sale(cash_received_minor, events)
+                } else {
+                    let req = sale_v2_flows::convert_hooks_to_sale_v2(
+                        client_intent_id,
+                        cash_received_minor,
+                        payment_legs,
+                        rounding_minor,
+                        manual_discount_minor,
+                        customer_id,
+                        step_up,
+                    )?;
+                    self.handle_checkout_sale_v2(req, events)
                 }
-                self.handle_checkout_sale(cash_received_minor, events)
             }
+            Intent::CheckoutSaleV2(req) => self.handle_checkout_sale_v2(*req, events),
             Intent::VoidSale {
                 parent_event_id,
                 approver,
             } => self.handle_void_sale(parent_event_id, approver, events),
+            Intent::RecordSalesReturn(req) => self.handle_record_sales_return(*req, events),
+            Intent::RecordCustomerDeposit(req) => self.handle_record_customer_deposit(req, events),
+            Intent::RecordDebtSettlement(req) => self.handle_record_debt_settlement(req, events),
+            Intent::RecordContainerLoanReturn(req) => {
+                self.handle_record_container_loan_return(req, events)
+            }
+            Intent::RecordContainerDepositRefund(req) => {
+                self.handle_record_container_deposit_refund(*req, events)
+            }
+            Intent::RecordSupplierContainerExchange(req) => {
+                self.handle_record_supplier_container_exchange(req, events)
+            }
             Intent::ResignRecoveryEvent {
                 original_event_id,
                 approver,
@@ -1145,6 +1200,7 @@ where
             }
             self.active_session = None;
             self.cart.clear();
+            self.intent_receipts.clear();
             self.last_receipt = None;
             self.lan_registry.close_all();
         }
@@ -1477,8 +1533,17 @@ where
             cashier_actor_id: actor_id,
             approver_actor_id: None,
             reversal_of: None,
+            receipt_seq: None,
+            order_label: None,
             lines: receipt_lines,
+            discount_minor: 0,
+            service_charge_minor: 0,
+            tax_minor: 0,
+            rounding_minor: 0,
             total_minor: cart_view.total_minor,
+            payment_legs: Vec::new(),
+            container_summary: Vec::new(),
+            note: None,
             cash_received_minor,
             change_minor,
         });
@@ -1497,8 +1562,23 @@ where
         events: &mut Vec<EngineEvent>,
     ) -> Result<(), ClientEngineError> {
         let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
-        let approver_id = approver.signer.actor_id();
         let (parent_payload, item_names) = self.load_reversible_sale_data(&parent_event_id)?;
+        let (_, view) = atago_core::payload_shape::decode_payload(&parent_payload)
+            .map_err(|_| ClientEngineError::ParentSaleNotReversible)?;
+        if view.schema == atago_core::constants::SALE_V2_SCHEMA_VERSION
+            && (view.event_type == EVENT_TYPE_SALE
+                || view.event_type == atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED)
+        {
+            return self.handle_void_sale_v2(
+                parent_event_id,
+                view.event_type,
+                &parent_payload,
+                &item_names,
+                approver,
+                events,
+            );
+        }
+        let approver_id = approver.signer.actor_id();
         let decoded_parent = parse_sale_payload(&parent_payload)
             .map_err(|_| ClientEngineError::ParentSaleNotReversible)?;
 
@@ -1993,6 +2073,7 @@ where
         }
         self.active_session = None;
         self.cart.clear();
+        self.intent_receipts.clear();
         self.last_receipt = None;
         self.last_lock_reason = Some(reason);
         self.lan_registry.close_all();
@@ -2052,7 +2133,7 @@ where
             };
         AppViewState {
             session_epoch: self.session_epoch,
-            capabilities: EnabledCapabilities::default(),
+            capabilities: self.config.capabilities,
             vault_status,
             lock_reason: self.last_lock_reason,
             protection_level: self
@@ -2268,8 +2349,17 @@ fn assemble_void_receipt(
         cashier_actor_id: input.actor_id,
         approver_actor_id: Some(input.approver_id),
         reversal_of: Some(input.parent_event_id),
+        receipt_seq: None,
+        order_label: None,
         lines: receipt_lines,
+        discount_minor: 0,
+        service_charge_minor: 0,
+        tax_minor: 0,
+        rounding_minor: 0,
         total_minor,
+        payment_legs: Vec::new(),
+        container_summary: Vec::new(),
+        note: None,
         cash_received_minor: None,
         change_minor: None,
     }))

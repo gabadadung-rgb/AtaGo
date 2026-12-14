@@ -102,20 +102,26 @@ pub use crate::peer_roster::{
 pub use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
 };
-pub use crate::receipt::{ReceiptKind, ReceiptLineView, ReceiptViewState};
+pub use crate::receipt::{
+    ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView, ReceiptPaymentLegView,
+    ReceiptViewState,
+};
 pub use crate::session::{
     Cashier, Owner, OwnerCostItemView, OwnerMarginSummary, Session, SessionRole, SessionRoleKind,
 };
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
 pub use crate::types::{
     ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView,
-    ContainerPolicyView, CustomerCreditStatus, CustomerSummaryView, EnabledCapabilities,
-    EngineEvent, EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView,
-    OwnerSessionProof, ParkedCartSummaryView, PaymentLegInput, PaymentMethodKind, PriceTierView,
-    ProvisionVaultRequest, QtyInputRule, RecoverableEventView, SessionLockReason,
-    SessionServerAnchor, StepUpApproverCredentials, StepUpMetadata, StepUpReason, SyncReport,
-    SystemTimeSource, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest, UomOptionView,
-    VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
+    ContainerDepositRefundRequest, ContainerLoanReturnRequest, ContainerPolicyView,
+    CustomerCreditStatus, CustomerDepositRequest, CustomerSummaryView, DebtSettlementRequest,
+    EnabledCapabilities, EngineEvent, EngineRuntimeConfig, Intent, JalurASyncConfig,
+    OutboxSummaryView, OwnerSessionProof, ParkedCartSummaryView, PaymentLegInput,
+    PaymentMethodKind, PriceTierView, ProvisionVaultRequest, QtyInputRule, RecoverableEventView,
+    SaleV2CheckoutRequest, SalesReturnLineInput, SalesReturnRequest, SessionLockReason,
+    SessionServerAnchor, StepUpApproverCredentials, StepUpMetadata, StepUpReason,
+    SupplierContainerExchangeRequest, SyncReport, SystemTimeSource, TimeSource,
+    UnlockOwnerVaultRequest, UnlockVaultRequest, UomOptionView, VaultUiStatus,
+    MAX_LOCAL_FORWARD_JUMP_US,
 };
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;

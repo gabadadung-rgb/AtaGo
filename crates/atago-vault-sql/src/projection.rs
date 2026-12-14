@@ -8,6 +8,7 @@ use atago_core::catalog_lww::{
     EVENT_TYPE_CATALOG_PRICE_UPDATE,
 };
 use atago_core::cbor::{decode_deterministic, CborValue};
+use atago_core::constants::SALE_V2_SCHEMA_VERSION;
 use atago_core::constants::{HASH_LEN, KEY_OCCURRED_AT, KEY_PAYLOAD, UUID_LEN};
 use atago_core::epoch_checkpoint::{
     compute_checkpoint_snapshot_hash, EpochCheckpointCatalogEntry, EpochCheckpointItem,
@@ -15,11 +16,16 @@ use atago_core::epoch_checkpoint::{
 };
 use atago_core::error::DomainError;
 use atago_core::ids::{DeviceId, EventId, ItemId};
+use atago_core::journal_rows::JournalRow;
 use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
-    parse_sale_payload, parse_sale_reversal_payload, verify_reversal_matches_parent_sale,
-    DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
+    parse_sale_payload, parse_sale_reversal_payload, verify_reversal_journal_entries,
+    EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::sale_journal_match::parse_and_validate_sale_v2_with_journal;
+use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
+use atago_core::sales_return::EVENT_TYPE_SALES_RETURN;
+use atago_core::sales_return_journal_match::parse_and_validate_sales_return_with_journal;
 use rusqlite::{Transaction, TransactionBehavior};
 
 use crate::record::verify_tx_device_id;
@@ -182,9 +188,14 @@ enum EventApplyOutcome {
     Excluded,
 }
 
+struct FoldedSale {
+    items: Vec<(ItemId, u64)>,
+    entries: Vec<JournalRow>,
+}
+
 struct FoldState {
     items: BTreeMap<ItemId, LwwCacheItemState>,
-    known_sales: BTreeMap<EventId, DecodedSale>,
+    known_sales: BTreeMap<EventId, FoldedSale>,
     reversed_sales: BTreeSet<EventId>,
     server_reversed_sales: BTreeSet<EventId>,
     seen_event_ids: BTreeSet<EventId>,
@@ -240,15 +251,36 @@ fn should_fold_status(status: OutboxStatus) -> bool {
 fn apply_sale_to_state(
     state: &mut FoldState,
     event_id: EventId,
+    event_type: &str,
+    schema: u64,
     payload: &[u8],
 ) -> Result<(), DomainError> {
-    let sale = parse_sale_payload(payload)?;
-    for line in &sale.items {
-        let delta = i64::try_from(line.qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
+    let folded = if schema == SALE_V2_SCHEMA_VERSION || event_type == EVENT_TYPE_SALE_AUTHORIZED {
+        let (sale_v2, _, entries) = parse_and_validate_sale_v2_with_journal(event_type, payload)?;
+        let items = sale_v2
+            .lines
+            .iter()
+            .map(|l| (l.item_id, l.base_qty_scaled))
+            .collect();
+        FoldedSale { items, entries }
+    } else {
+        let sale = parse_sale_payload(payload)?;
+        let items = sale
+            .items
+            .iter()
+            .map(|l| (l.item_id, l.qty_scaled))
+            .collect();
+        FoldedSale {
+            items,
+            entries: sale.entries,
+        }
+    };
+    for &(item_id, qty_scaled) in &folded.items {
+        let delta = i64::try_from(qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
         let entry = state
             .items
-            .entry(line.item_id)
-            .or_insert_with(|| LwwCacheItemState::empty(line.item_id));
+            .entry(item_id)
+            .or_insert_with(|| LwwCacheItemState::empty(item_id));
         entry.row.stock_qty_scaled = entry
             .row
             .stock_qty_scaled
@@ -256,7 +288,29 @@ fn apply_sale_to_state(
             .ok_or(DomainError::InvalidPosPayload)?;
         entry.row.oversell_flag = entry.row.stock_qty_scaled < 0;
     }
-    state.known_sales.insert(event_id, sale);
+    state.known_sales.insert(event_id, folded);
+    Ok(())
+}
+
+fn apply_sales_return_to_state(state: &mut FoldState, payload: &[u8]) -> Result<(), DomainError> {
+    let (ret, _) = parse_and_validate_sales_return_with_journal(payload)?;
+    for line in &ret.lines {
+        if !line.restock {
+            continue;
+        }
+        let delta =
+            i64::try_from(line.base_qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
+        let entry = state
+            .items
+            .entry(line.item_id)
+            .or_insert_with(|| LwwCacheItemState::empty(line.item_id));
+        entry.row.stock_qty_scaled = entry
+            .row
+            .stock_qty_scaled
+            .checked_add(delta)
+            .ok_or(DomainError::InvalidPosPayload)?;
+        entry.row.oversell_flag = entry.row.stock_qty_scaled < 0;
+    }
     Ok(())
 }
 
@@ -284,13 +338,13 @@ fn apply_reversal_to_state(
         }
         return Err(DomainError::InvalidPosPayload);
     };
-    verify_reversal_matches_parent_sale(&parent_sale, &reversal)?;
-    for line in &parent_sale.items {
-        let delta = i64::try_from(line.qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
+    verify_reversal_journal_entries(&parent_sale.entries, &reversal.entries)?;
+    for &(item_id, qty_scaled) in &parent_sale.items {
+        let delta = i64::try_from(qty_scaled).map_err(|_| DomainError::InvalidPosPayload)?;
         let entry = state
             .items
-            .entry(line.item_id)
-            .or_insert_with(|| LwwCacheItemState::empty(line.item_id));
+            .entry(item_id)
+            .or_insert_with(|| LwwCacheItemState::empty(item_id));
         entry.row.stock_qty_scaled = entry
             .row
             .stock_qty_scaled
@@ -362,8 +416,8 @@ fn apply_event_payload_to_state(
 ) -> Result<EventApplyOutcome, DomainError> {
     let (_, view) = decode_payload(payload).map_err(|_| DomainError::DatabaseCorrupt)?;
     match view.event_type {
-        EVENT_TYPE_SALE => {
-            apply_sale_to_state(state, event_id, payload)?;
+        EVENT_TYPE_SALE | EVENT_TYPE_SALE_AUTHORIZED => {
+            apply_sale_to_state(state, event_id, view.event_type, view.schema, payload)?;
             Ok(EventApplyOutcome::Applied)
         }
         EVENT_TYPE_SALE_REVERSAL => apply_reversal_to_state(
@@ -372,6 +426,10 @@ fn apply_event_payload_to_state(
             allow_already_reversed_from_server,
             allow_orphan_peer,
         ),
+        EVENT_TYPE_SALES_RETURN => {
+            apply_sales_return_to_state(state, payload)?;
+            Ok(EventApplyOutcome::Applied)
+        }
         EVENT_TYPE_CATALOG_ITEM_UPSERT | EVENT_TYPE_CATALOG_PRICE_UPDATE => {
             if let Some(occurred_at_us) = occurred_at_opt {
                 apply_catalog_lww_to_state(state, event_id, occurred_at_us, payload)?;
@@ -434,7 +492,15 @@ fn apply_epoch_base(
         match (cp_sale.state, cp_sale.sale_payload.as_deref()) {
             (EpochCheckpointSaleState::Active, Some(payload)) => {
                 let sale = parse_sale_payload(payload)?;
-                state.known_sales.insert(cp_sale.sale_event_id, sale);
+                let folded = FoldedSale {
+                    items: sale
+                        .items
+                        .iter()
+                        .map(|l| (l.item_id, l.qty_scaled))
+                        .collect(),
+                    entries: sale.entries,
+                };
+                state.known_sales.insert(cp_sale.sale_event_id, folded);
             }
             (EpochCheckpointSaleState::Reversed, None) => {
                 state.reversed_sales.insert(cp_sale.sale_event_id);

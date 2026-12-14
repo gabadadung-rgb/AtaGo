@@ -1,15 +1,23 @@
-//! Integer-only thermal `ReceiptViewState` builder (`SAD §2.1, ADR-0122 §4.1`).
+//! Integer-only thermal `ReceiptViewState` builder (`SAD §2.1, §6.2 #5, ADR-0122, ADR-0169`).
+//!
+//! Strictly Zero-HPP: never carries cost price, COGS, or margin fields.
 
 use atago_core::ids::{ActorId, EventId, ItemId};
 use atago_core::pos_m1::QTY_SCALE;
 
 use crate::constants::RECEIPT_WIDTH_CHARS;
 
-/// Whether the printed receipt represents a `"sale"` or `"sale_reversal"` (void).
+/// All cashier-facing thermal receipt & proof kinds (`ADR-0169` D5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptKind {
     Sale,
     SaleReversal,
+    SalesReturn,
+    CustomerDeposit,
+    DebtSettlement,
+    ContainerLoanReturn,
+    ContainerDepositRefund,
+    SupplierContainerExchange,
 }
 
 /// One line item on a thermal receipt.
@@ -23,6 +31,24 @@ pub struct ReceiptLineView {
     pub subtotal_minor: i64,
 }
 
+/// One payment method leg printed on a multi-payment receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptPaymentLegView {
+    pub method_label: String,
+    pub amount_minor: i64,
+}
+
+/// One returnable container movement summary printed on a receipt (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptContainerSummaryView {
+    pub container_item_id: ItemId,
+    pub item_name: String,
+    pub sold_full_qty_scaled: u64,
+    pub empty_returned_qty_scaled: u64,
+    pub bought_or_deposit_qty_scaled: u64,
+    pub loan_qty_scaled: u64,
+}
+
 /// Complete receipt view & ESC/POS-ready 32-column text generated strictly inside Rust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptViewState {
@@ -33,8 +59,17 @@ pub struct ReceiptViewState {
     pub cashier_actor_id: ActorId,
     pub approver_actor_id: Option<ActorId>,
     pub reversal_of: Option<EventId>,
+    pub receipt_seq: Option<u64>,
+    pub order_label: Option<String>,
     pub lines: Vec<ReceiptLineView>,
+    pub discount_minor: i64,
+    pub service_charge_minor: i64,
+    pub tax_minor: i64,
+    pub rounding_minor: i64,
     pub total_minor: i64,
+    pub payment_legs: Vec<ReceiptPaymentLegView>,
+    pub container_summary: Vec<ReceiptContainerSummaryView>,
+    pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub change_minor: Option<i64>,
     pub escpos_lines: Vec<String>,
@@ -50,8 +85,17 @@ pub struct BuildReceiptInput {
     pub cashier_actor_id: ActorId,
     pub approver_actor_id: Option<ActorId>,
     pub reversal_of: Option<EventId>,
+    pub receipt_seq: Option<u64>,
+    pub order_label: Option<String>,
     pub lines: Vec<ReceiptLineView>,
+    pub discount_minor: i64,
+    pub service_charge_minor: i64,
+    pub tax_minor: i64,
+    pub rounding_minor: i64,
     pub total_minor: i64,
+    pub payment_legs: Vec<ReceiptPaymentLegView>,
+    pub container_summary: Vec<ReceiptContainerSummaryView>,
+    pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub change_minor: Option<i64>,
 }
@@ -62,6 +106,7 @@ pub fn build_receipt_view(input: BuildReceiptInput) -> ReceiptViewState {
     let separator = "-".repeat(RECEIPT_WIDTH_CHARS);
     push_receipt_header(&mut escpos_lines, &input, &separator);
     push_receipt_items(&mut escpos_lines, input.kind, &input.lines, &separator);
+    push_receipt_containers(&mut escpos_lines, &input.container_summary, &separator);
     push_receipt_totals(&mut escpos_lines, &input, &separator);
 
     let escpos_text = escpos_lines.join("\n");
@@ -73,8 +118,17 @@ pub fn build_receipt_view(input: BuildReceiptInput) -> ReceiptViewState {
         cashier_actor_id: input.cashier_actor_id,
         approver_actor_id: input.approver_actor_id,
         reversal_of: input.reversal_of,
+        receipt_seq: input.receipt_seq,
+        order_label: input.order_label,
         lines: input.lines,
+        discount_minor: input.discount_minor,
+        service_charge_minor: input.service_charge_minor,
+        tax_minor: input.tax_minor,
+        rounding_minor: input.rounding_minor,
         total_minor: input.total_minor,
+        payment_legs: input.payment_legs,
+        container_summary: input.container_summary,
+        note: input.note,
         cash_received_minor: input.cash_received_minor,
         change_minor: input.change_minor,
         escpos_lines,
@@ -82,19 +136,52 @@ pub fn build_receipt_view(input: BuildReceiptInput) -> ReceiptViewState {
     }
 }
 
-fn push_receipt_header(out: &mut Vec<String>, input: &BuildReceiptInput, separator: &str) {
-    out.push(center_text(&input.store_name, RECEIPT_WIDTH_CHARS));
-    let title = match input.kind {
+const fn receipt_title(kind: ReceiptKind) -> &'static str {
+    match kind {
         ReceiptKind::Sale => "STRUK PENJUALAN",
         ReceiptKind::SaleReversal => "STRUK VOID / BATAL",
-    };
-    out.push(center_text(title, RECEIPT_WIDTH_CHARS));
+        ReceiptKind::SalesReturn => "STRUK RETUR PENJUALAN",
+        ReceiptKind::CustomerDeposit => "BUKTI UANG MUKA",
+        ReceiptKind::DebtSettlement => "BUKTI PELUNASAN PIUTANG",
+        ReceiptKind::ContainerLoanReturn => "BUKTI KEMBALI WADAH",
+        ReceiptKind::ContainerDepositRefund => "BUKTI REFUND JAMINAN",
+        ReceiptKind::SupplierContainerExchange => "BUKTI TUKAR WADAH AGEN",
+    }
+}
+
+const fn receipt_total_label(kind: ReceiptKind) -> &'static str {
+    match kind {
+        ReceiptKind::Sale => "TOTAL",
+        ReceiptKind::SaleReversal => "TOTAL VOID",
+        ReceiptKind::SalesReturn => "TOTAL RETUR",
+        ReceiptKind::CustomerDeposit => "UANG MUKA",
+        ReceiptKind::DebtSettlement => "TOTAL BAYAR",
+        ReceiptKind::ContainerLoanReturn => "TOTAL WADAH",
+        ReceiptKind::ContainerDepositRefund => "TOTAL REFUND",
+        ReceiptKind::SupplierContainerExchange => "TOTAL TUKAR",
+    }
+}
+
+fn push_receipt_header(out: &mut Vec<String>, input: &BuildReceiptInput, separator: &str) {
+    out.push(center_text(&input.store_name, RECEIPT_WIDTH_CHARS));
+    out.push(center_text(receipt_title(input.kind), RECEIPT_WIDTH_CHARS));
+    if let Some(seq) = input.receipt_seq {
+        out.push(format!("Struk: #{seq}"));
+    }
     out.push(format!(
         "No: {}",
         short_hex_prefix(input.receipt_id.as_bytes())
     ));
+    if let Some(ref label) = input.order_label {
+        if !label.is_empty() {
+            out.push(truncate_chars(
+                &format!("Ket: {label}"),
+                RECEIPT_WIDTH_CHARS,
+            ));
+        }
+    }
     if let Some(orig) = input.reversal_of {
-        out.push(format!("Batal: {}", short_hex_prefix(orig.as_bytes())));
+        out.push(format!("Ref: {}", short_hex_prefix(orig.as_bytes())));
     }
     out.push(format!(
         "Kasir: {}",
@@ -115,29 +202,99 @@ fn push_receipt_items(
     lines: &[ReceiptLineView],
     separator: &str,
 ) {
+    if lines.is_empty() {
+        return;
+    }
     for line in lines {
         out.push(truncate_chars(&line.item_name, RECEIPT_WIDTH_CHARS));
         let qty_str = format_qty_scaled(line.qty_scaled);
         let unit_str = format_idr_minor(line.unit_price_minor);
         let left = format!("  {qty_str} x {unit_str}");
         let sub = match kind {
-            ReceiptKind::Sale => format_idr_minor(line.subtotal_minor),
-            ReceiptKind::SaleReversal => format!("-{}", format_idr_minor(line.subtotal_minor)),
+            ReceiptKind::SaleReversal | ReceiptKind::SalesReturn => {
+                format!("-{}", format_idr_minor(line.subtotal_minor))
+            }
+            _ => format_idr_minor(line.subtotal_minor),
         };
         out.push(format_two_col(&left, &sub, RECEIPT_WIDTH_CHARS));
     }
     out.push(separator.to_owned());
 }
 
+fn push_receipt_containers(
+    out: &mut Vec<String>,
+    containers: &[ReceiptContainerSummaryView],
+    separator: &str,
+) {
+    if containers.is_empty() {
+        return;
+    }
+    out.push("WADAH TUKAR".to_owned());
+    for row in containers {
+        out.push(truncate_chars(&row.item_name, RECEIPT_WIDTH_CHARS));
+        let summary = format!(
+            "  Isi:{} Ksg:{} B/J:{} Pjm:{}",
+            format_qty_scaled(row.sold_full_qty_scaled),
+            format_qty_scaled(row.empty_returned_qty_scaled),
+            format_qty_scaled(row.bought_or_deposit_qty_scaled),
+            format_qty_scaled(row.loan_qty_scaled),
+        );
+        out.push(truncate_chars(&summary, RECEIPT_WIDTH_CHARS));
+    }
+    out.push(separator.to_owned());
+}
+
+fn push_receipt_adjustments(out: &mut Vec<String>, input: &BuildReceiptInput) {
+    if input.discount_minor > 0 {
+        out.push(format_two_col(
+            "DISKON",
+            &format!("-{}", format_idr_minor(input.discount_minor)),
+            RECEIPT_WIDTH_CHARS,
+        ));
+    }
+    if input.service_charge_minor > 0 {
+        out.push(format_two_col(
+            "LAYANAN",
+            &format_idr_minor(input.service_charge_minor),
+            RECEIPT_WIDTH_CHARS,
+        ));
+    }
+    if input.tax_minor > 0 {
+        out.push(format_two_col(
+            "PAJAK",
+            &format_idr_minor(input.tax_minor),
+            RECEIPT_WIDTH_CHARS,
+        ));
+    }
+    if input.rounding_minor != 0 {
+        out.push(format_two_col(
+            "BULAT",
+            &format_idr_minor(input.rounding_minor),
+            RECEIPT_WIDTH_CHARS,
+        ));
+    }
+}
+
 fn push_receipt_totals(out: &mut Vec<String>, input: &BuildReceiptInput, separator: &str) {
-    let (label, total_str) = match input.kind {
-        ReceiptKind::Sale => ("TOTAL", format_idr_minor(input.total_minor)),
-        ReceiptKind::SaleReversal => (
-            "TOTAL VOID",
-            format!("-{}", format_idr_minor(input.total_minor)),
-        ),
+    push_receipt_adjustments(out, input);
+    let total_str = match input.kind {
+        ReceiptKind::SaleReversal | ReceiptKind::SalesReturn => {
+            format!("-{}", format_idr_minor(input.total_minor))
+        }
+        _ => format_idr_minor(input.total_minor),
     };
-    out.push(format_two_col(label, &total_str, RECEIPT_WIDTH_CHARS));
+    out.push(format_two_col(
+        receipt_total_label(input.kind),
+        &total_str,
+        RECEIPT_WIDTH_CHARS,
+    ));
+    for leg in &input.payment_legs {
+        out.push(format_two_col(
+            &leg.method_label,
+            &format_idr_minor(leg.amount_minor),
+            RECEIPT_WIDTH_CHARS,
+        ));
+    }
     if let Some(cash) = input.cash_received_minor {
         out.push(format_two_col(
             "TUNAI",
@@ -151,6 +308,14 @@ fn push_receipt_totals(out: &mut Vec<String>, input: &BuildReceiptInput, separat
             &format_idr_minor(change),
             RECEIPT_WIDTH_CHARS,
         ));
+    }
+    if let Some(ref note) = input.note {
+        if !note.is_empty() {
+            out.push(truncate_chars(
+                &format!("Catatan: {note}"),
+                RECEIPT_WIDTH_CHARS,
+            ));
+        }
     }
     out.push(separator.to_owned());
     out.push(center_text("Terima kasih", RECEIPT_WIDTH_CHARS));

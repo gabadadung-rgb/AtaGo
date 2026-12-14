@@ -12,6 +12,7 @@ use atago_core::admit_profile::AdmitProfile;
 use atago_core::capability_check::{check_certificate, CertificateInput};
 use atago_core::catalog_lww::register_catalog_lww_types;
 use atago_core::cbor::{decode_deterministic, CborValue};
+use atago_core::constants::SALE_V2_SCHEMA_VERSION;
 use atago_core::constants::{
     APPROVE_ACTION, APPROVE_SIGNATURE_PREFIX, ED25519_SIG_LEN, HASH_LEN, KEY_APPROVER_ACTOR_ID,
     KEY_BODY, KEY_DEVICE_ID, KEY_DEVICE_PREV_HASH, KEY_ENTRIES, KEY_EVENT_ID, KEY_OCCURRED_AT,
@@ -29,13 +30,19 @@ use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, DeviceId, EventId, Hash32};
 use atago_core::journal_check::check_journal;
 use atago_core::payload_shape::{decode_payload, PayloadView};
-use atago_core::pos_m1::register_pos_m1_types;
+use atago_core::pos_m1::{EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL, POS_M1_SCHEMA_VERSION};
 use atago_core::preimage::device_preimage;
+use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
+use atago_core::sales_return::register_sales_return_type;
 use atago_core::signature::verify_ed25519;
 use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort};
-use atago_core::type_registry::{check_known_type, JournalPolicy, TypeRegistry};
+use atago_core::type_registry::{
+    check_known_type, JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry,
+};
 use atago_core::type_registry_12b1a::register_12b1a_types;
 use atago_core::type_registry_12b2::register_12b2_types;
+use atago_core::type_registry_3f::register_3f_types;
+use atago_core::type_registry_3h::register_3h_types;
 use atago_vault_sql::guarded::GuardedDb;
 use atago_vault_sql::peer_store::{PeerEventStoreOutcome, VerifiedPeerStoreInput};
 
@@ -50,13 +57,37 @@ use crate::peer_roster::{
 const REQUIRED_ENVELOPE_KEYS: usize = 8;
 const STEP_UP_ENVELOPE_KEYS: usize = 10;
 
-/// Registry containing all POS M-1 (`sale`, `sale_reversal`) and Catalog LWW event types.
+/// Registry containing all POS M-1, Fase 12B (`12B-1A`, `12B-2`, `sale` v2, `sale_authorized`,
+/// `sales_return`, `3F`, `3H`), and Catalog LWW event types (`ADR-0169`).
 pub fn pos_type_registry() -> Result<TypeRegistry, DomainError> {
     let mut registry = TypeRegistry::new();
-    register_pos_m1_types(&mut registry)?;
+    registry.register_with_all_policies(
+        EVENT_TYPE_SALE,
+        &[POS_M1_SCHEMA_VERSION, SALE_V2_SCHEMA_VERSION],
+        StepUpPolicy::NotRequired,
+        TimePolicy::OfflinePos,
+        JournalPolicy::Required,
+    )?;
+    registry.register_with_all_policies(
+        EVENT_TYPE_SALE_AUTHORIZED,
+        &[SALE_V2_SCHEMA_VERSION],
+        StepUpPolicy::Required,
+        TimePolicy::OfflinePos,
+        JournalPolicy::Required,
+    )?;
+    registry.register_with_all_policies(
+        EVENT_TYPE_SALE_REVERSAL,
+        &[POS_M1_SCHEMA_VERSION],
+        StepUpPolicy::Required,
+        TimePolicy::OfflinePos,
+        JournalPolicy::Required,
+    )?;
     register_catalog_lww_types(&mut registry)?;
     register_12b1a_types(&mut registry)?;
     register_12b2_types(&mut registry)?;
+    register_sales_return_type(&mut registry)?;
+    register_3f_types(&mut registry)?;
+    register_3h_types(&mut registry)?;
     Ok(registry)
 }
 

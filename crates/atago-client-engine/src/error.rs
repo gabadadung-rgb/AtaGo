@@ -33,6 +33,9 @@ pub enum ClientEngineError {
     InvalidQuantity,
     InsufficientStock,
     InsufficientCashReceived,
+    IdempotencyConflict,
+    LocationNotConfigured,
+    InvalidPaymentPlan,
     InvalidConfig(String),
     ParentSaleNotFound,
     ParentSaleNotReversible,
@@ -140,6 +143,17 @@ impl fmt::Display for ClientEngineError {
             Self::InsufficientCashReceived => {
                 write!(f, "Nominal pembayaran tunai kurang dari total transaksi.")
             }
+            Self::IdempotencyConflict => write!(
+                f,
+                "Permintaan transaksi memakai identitas yang sama dengan isi berbeda. Muat ulang transaksi sebelum mencoba lagi."
+            ),
+            Self::LocationNotConfigured => {
+                write!(f, "Identitas cabang aktif belum diatur pada perangkat ini.")
+            }
+            Self::InvalidPaymentPlan => write!(
+                f,
+                "Rincian pembayaran, potongan, pajak, atau pembulatan belum sesuai dengan total transaksi."
+            ),
             Self::InvalidConfig(msg) => write!(f, "Konfigurasi mesin klien belum valid: {msg}"),
             Self::ParentSaleNotFound => write!(f, "Transaksi penjualan asal tidak ditemukan."),
             Self::ParentSaleNotReversible => {

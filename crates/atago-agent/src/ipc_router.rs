@@ -1861,6 +1861,12 @@ fn serialize_receipt(r: &ReceiptViewState) -> String {
     let kind = match r.kind {
         ReceiptKind::Sale => "SALE",
         ReceiptKind::SaleReversal => "SALE_REVERSAL",
+        ReceiptKind::SalesReturn => "SALES_RETURN",
+        ReceiptKind::CustomerDeposit => "CUSTOMER_DEPOSIT",
+        ReceiptKind::DebtSettlement => "DEBT_SETTLEMENT",
+        ReceiptKind::ContainerLoanReturn => "CONTAINER_LOAN_RETURN",
+        ReceiptKind::ContainerDepositRefund => "CONTAINER_DEPOSIT_REFUND",
+        ReceiptKind::SupplierContainerExchange => "SUPPLIER_CONTAINER_EXCHANGE",
     };
     let approver = r
         .approver_actor_id

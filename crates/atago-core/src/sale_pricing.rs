@@ -170,6 +170,12 @@ pub enum PaymentLegKind {
     BankTransfer,
     ArCredit,
     CustomerAdvance,
+    /// Digital payment settled through a gateway (QRIS dynamic, virtual account); ADR-0170 D2.
+    DigitalClearing,
+    /// EDC debit card payment; ADR-0170 D2.
+    EdcDebit,
+    /// EDC credit card payment; ADR-0170 D2.
+    EdcCredit,
 }
 
 /// One split payment leg.
@@ -301,12 +307,26 @@ pub fn validate_rounding_policy(
     if rounding_minor == 0 {
         return Ok(());
     }
-    let has_cash = legs.iter().any(|leg| leg.kind == PaymentLegKind::Cash);
+    let cash_total = cash_total_minor(legs)?;
     let has_credit = legs.iter().any(|leg| leg.kind == PaymentLegKind::ArCredit);
-    if !has_cash || has_credit {
+    if cash_total == 0 || has_credit {
+        return Err(DomainError::InvalidPosPayload);
+    }
+    // ADR-0170 D3: a rounding gain can never exceed the cash actually handed over.
+    if direction == RoundingDirection::Gain && u128::from(rounding_minor) > cash_total {
         return Err(DomainError::InvalidPosPayload);
     }
     Ok(())
+}
+
+fn cash_total_minor(legs: &[PaymentLeg]) -> Result<u128, DomainError> {
+    legs.iter()
+        .filter(|leg| leg.kind == PaymentLegKind::Cash)
+        .try_fold(0_u128, |total, leg| {
+            total
+                .checked_add(u128::from(leg.amount_minor))
+                .ok_or(DomainError::InvalidPosPayload)
+        })
 }
 
 fn resolve_open_price(

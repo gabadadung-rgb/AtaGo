@@ -40,6 +40,38 @@ pub const ALL_STEP_UP_REASON_CODES: [&str; 24] = [
     "DAILY_CLOSE",
 ];
 
+/// Official step-up reason codes including the 12B-4 additions #25-#27 (ADR-0170 D4).
+/// The first 24 entries are identical to [`ALL_STEP_UP_REASON_CODES`].
+pub const ALL_STEP_UP_REASON_CODES_12B4: [&str; 27] = [
+    "DISCOUNT_OVER_THRESHOLD",
+    "OPEN_PRICE_BELOW_MIN",
+    "ROUNDING_OVER_THRESHOLD",
+    "CREDIT_LIMIT_EXCEEDED",
+    "OVERDUE_OVERRIDE",
+    "NEGATIVE_STOCK_OVERRIDE",
+    "CONTAINER_LOAN_OVER_THRESHOLD",
+    "STOCK_ADJUSTMENT",
+    "INITIAL_STOCK",
+    "STOCK_TRANSFER",
+    "PURCHASE_RETURN",
+    "SALES_RETURN",
+    "AP_SETTLEMENT",
+    "AR_AP_ADJUSTMENT",
+    "TREASURY_EXPENSE",
+    "TREASURY_TRANSFER",
+    "EQUITY_MOVEMENT",
+    "SHIFT_VARIANCE",
+    "CASH_PAYOUT",
+    "DEPOSIT_REFUND",
+    "SALE_REVERSAL",
+    "LOCATION_POLICY",
+    "CUSTOMER_POLICY",
+    "DAILY_CLOSE",
+    "PPOB_DEPOSIT_TOPUP",
+    "PPOB_REFUND_FAILED_BILLER",
+    "TENDER_SAGA_TAKEOVER",
+];
+
 /// Typed reason code recorded inside `body.ext.step_up.reason_code`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepUpReasonCode {
@@ -67,6 +99,9 @@ pub enum StepUpReasonCode {
     LocationPolicy,
     CustomerPolicy,
     DailyClose,
+    PpobDepositTopup,
+    PpobRefundFailedBiller,
+    TenderSagaTakeover,
 }
 
 impl StepUpReasonCode {
@@ -97,6 +132,9 @@ impl StepUpReasonCode {
             Self::LocationPolicy => "LOCATION_POLICY",
             Self::CustomerPolicy => "CUSTOMER_POLICY",
             Self::DailyClose => "DAILY_CLOSE",
+            Self::PpobDepositTopup => "PPOB_DEPOSIT_TOPUP",
+            Self::PpobRefundFailedBiller => "PPOB_REFUND_FAILED_BILLER",
+            Self::TenderSagaTakeover => "TENDER_SAGA_TAKEOVER",
         }
     }
 
@@ -127,6 +165,9 @@ impl StepUpReasonCode {
             "LOCATION_POLICY" => Ok(Self::LocationPolicy),
             "CUSTOMER_POLICY" => Ok(Self::CustomerPolicy),
             "DAILY_CLOSE" => Ok(Self::DailyClose),
+            "PPOB_DEPOSIT_TOPUP" => Ok(Self::PpobDepositTopup),
+            "PPOB_REFUND_FAILED_BILLER" => Ok(Self::PpobRefundFailedBiller),
+            "TENDER_SAGA_TAKEOVER" => Ok(Self::TenderSagaTakeover),
             _ => Err(DomainError::InvalidPosPayload),
         }
     }
@@ -142,7 +183,7 @@ pub struct StepUpEvidence {
 
 fn decode_step_up_map(step_up_map: MapView<'_, '_>) -> Result<StepUpEvidence, DomainError> {
     require_closed_keys(step_up_map, &ALLOWED_STEP_UP_KEYS)?;
-    let raw_reason = read_choice(step_up_map, KEY_REASON_CODE, &ALL_STEP_UP_REASON_CODES)?;
+    let raw_reason = read_choice(step_up_map, KEY_REASON_CODE, &ALL_STEP_UP_REASON_CODES_12B4)?;
     let reason_code = StepUpReasonCode::parse(raw_reason)?;
     let threshold_value = read_u63(step_up_map, KEY_THRESHOLD_VALUE)?;
     let observed_value = read_u63(step_up_map, KEY_OBSERVED_VALUE)?;

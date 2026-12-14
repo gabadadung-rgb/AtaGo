@@ -28,6 +28,9 @@ pub const ACCOUNT_CONTAINER_DEPOSIT: &str = "CONTAINER_DEPOSIT";
 pub const ACCOUNT_SERVICE_CHARGE_PAYABLE: &str = "SERVICE_CHARGE_PAYABLE";
 pub const ACCOUNT_TAX_PAYABLE: &str = "TAX_PAYABLE";
 pub const ACCOUNT_ROUNDING_GAIN: &str = "ROUNDING_GAIN";
+pub const ACCOUNT_CLEARING_DIGITAL_PAYMENT: &str = "CLEARING_DIGITAL_PAYMENT";
+pub const ACCOUNT_CLEARING_EDC_DEBIT: &str = "CLEARING_EDC_DEBIT";
+pub const ACCOUNT_CLEARING_EDC_CREDIT: &str = "CLEARING_EDC_CREDIT";
 
 type ExpectedJournalMap = BTreeMap<&'static str, (JournalSide, i64)>;
 
@@ -50,6 +53,9 @@ const fn leg_account_code(kind: PaymentLegKind) -> &'static str {
         PaymentLegKind::BankTransfer => ACCOUNT_BANK_TRANSFER,
         PaymentLegKind::ArCredit => ACCOUNT_AR_RECEIVABLE,
         PaymentLegKind::CustomerAdvance => ACCOUNT_CUSTOMER_ADVANCE_LIABILITY,
+        PaymentLegKind::DigitalClearing => ACCOUNT_CLEARING_DIGITAL_PAYMENT,
+        PaymentLegKind::EdcDebit => ACCOUNT_CLEARING_EDC_DEBIT,
+        PaymentLegKind::EdcCredit => ACCOUNT_CLEARING_EDC_CREDIT,
     }
 }
 

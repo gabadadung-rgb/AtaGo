@@ -26,7 +26,7 @@ use crate::sale_common::{
 };
 use crate::sale_container::{parse_container_ext, validate_sale_container, ContainerExt};
 use crate::sale_pricing::{PaymentLegKind, RoundingDirection, TaxMode, MAX_PAYMENT_LEGS};
-use crate::shift_cash_common::MAX_EXTERNAL_REF_BYTES;
+use crate::shift_cash_common::{validate_required_text, MAX_EXTERNAL_REF_BYTES};
 use crate::stock_movement_common::{MAX_SERIALS_PER_LINE, MAX_SERIAL_BYTES};
 
 /// Canonical event type name for rich schema-2 sales.
@@ -105,12 +105,15 @@ const ALLOWED_LEG_KEYS: [&str; 3] = [KEY_METHOD_CODE, KEY_AMOUNT_MINOR, KEY_EXTE
 const ALLOWED_PRICE_BOOKS: [&str; 4] = ["WALK_IN", "GOFOOD", "GRABFOOD", "RESELLER"];
 const ALLOWED_TAX_MODES: [&str; 3] = ["NONE", "EXCLUSIVE", "INCLUSIVE"];
 const ALLOWED_ROUNDING_DIRECTIONS: [&str; 3] = ["NONE", "GAIN", "LOSS"];
-const ALLOWED_METHOD_CODES: [&str; 5] = [
+const ALLOWED_METHOD_CODES: [&str; 8] = [
     "CASH",
     "BANK_QRIS",
     "BANK_TRANSFER",
     "AR_CREDIT",
     "CUSTOMER_ADVANCE",
+    "DIGITAL_CLEARING",
+    "EDC_DEBIT",
+    "EDC_CREDIT",
 ];
 
 /// Supported sales channel price book codes (`12B-0 v5` chapter 10.1).
@@ -429,15 +432,34 @@ fn parse_single_leg(row: MapView<'_, '_>, has_customer: bool) -> Result<SaleV2Le
     if amount_minor == 0 {
         return Err(DomainError::InvalidPosPayload);
     }
-    let external_ref = match lookup(row, KEY_EXTERNAL_REF) {
-        None => String::new(),
-        Some(_) => read_text_or_empty(row, KEY_EXTERNAL_REF, MAX_EXTERNAL_REF_BYTES)?.to_owned(),
-    };
+    let external_ref = parse_leg_external_ref(row, kind)?;
     Ok(SaleV2Leg {
         kind,
         amount_minor,
         external_ref,
     })
+}
+
+/// Digital and EDC legs must carry a gateway or terminal reference (ADR-0170 D2).
+const fn requires_external_ref(kind: PaymentLegKind) -> bool {
+    matches!(
+        kind,
+        PaymentLegKind::DigitalClearing | PaymentLegKind::EdcDebit | PaymentLegKind::EdcCredit
+    )
+}
+
+fn parse_leg_external_ref(
+    row: MapView<'_, '_>,
+    kind: PaymentLegKind,
+) -> Result<String, DomainError> {
+    let raw = match lookup(row, KEY_EXTERNAL_REF) {
+        None => "",
+        Some(_) => read_text_or_empty(row, KEY_EXTERNAL_REF, MAX_EXTERNAL_REF_BYTES)?,
+    };
+    if requires_external_ref(kind) {
+        validate_required_text(raw, MAX_EXTERNAL_REF_BYTES)?;
+    }
+    Ok(raw.to_owned())
 }
 
 fn read_map<'v, 'a>(map: MapView<'v, 'a>, key: &str) -> Result<MapView<'v, 'a>, DomainError> {
@@ -500,6 +522,9 @@ fn parse_method_code(raw: &str) -> Result<PaymentLegKind, DomainError> {
         "BANK_TRANSFER" => Ok(PaymentLegKind::BankTransfer),
         "AR_CREDIT" => Ok(PaymentLegKind::ArCredit),
         "CUSTOMER_ADVANCE" => Ok(PaymentLegKind::CustomerAdvance),
+        "DIGITAL_CLEARING" => Ok(PaymentLegKind::DigitalClearing),
+        "EDC_DEBIT" => Ok(PaymentLegKind::EdcDebit),
+        "EDC_CREDIT" => Ok(PaymentLegKind::EdcCredit),
         _ => Err(DomainError::InvalidPosPayload),
     }
 }

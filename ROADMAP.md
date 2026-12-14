@@ -94,6 +94,7 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - Pencatatan transaksi pembayaran digital, potongan biaya MDR, serta rekonsiliasi pencairan (*settlement*) ke kas/bank.
   - Kueri & kontrak laporan owner berbasis `daily_account_rollups` dan proyeksi cabang: Laba Rugi (*Income Statement*), Neraca Saldo, Umur Piutang/Utang (*AR/AP Aging*), Valuasi Persediaan FEFO/MAC, dan Audit Shift Kasir.
   - [x] **12B-4α1 — Kanal pembayaran digital/EDC, pembulatan *split-payment*, & *step-up* #25–#27 (`ADR-0170`, commit `d7e2379`):** errata `E-228`–`E-232`, uji `fase12b4_alpha1_contract` (20/20), serta `./scripts/gates.sh` penuh 13/13 lulus.
+  - [x] **12B-4α2 — Kontrak & pencocok jurnal `digital_payment_settled` (`D5` + validator `E-229`, `ADR-0170`, commit `d80b5d5`):** `digital_payment_common.rs`, `digital_payment.rs`, `digital_payment_journal_match.rs`, uji `fase12b4_alpha2_contract` (10/10 termasuk matriks 30 kombinasi RFC §4.2 & aturan `E-229`), serta `./scripts/gates.sh` penuh 13/13 lulus (registri event ditunda ke `β` sesuai `R5`).
 - [ ] **`12B-5` — *Onboarding* Lapangan, Migrasi Saldo Awal, & Kesiapan Pilot:**
   - Alur *bootstrapping* toko baru (saldo awal kas, stok/batch awal, saldo awal piutang/utang), mode latihan kasir terisolasi tanpa mengotori buku besar produksi, dan paket kesiapan uji coba lapangan warung/toko.
 

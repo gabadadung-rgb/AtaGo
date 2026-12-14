@@ -646,7 +646,7 @@ Status E-227: **Diratifikasi pemilik 2026-12-14** (`ADR-0169`, commit kode `1abe
 
 ## Irisan AB — kanal pembayaran digital/EDC, pembulatan *split-payment*, & *step-up* #25–#27 (irisan 12B-4α1)
 
-Status E-228 s.d. E-232: **Diratifikasi pemilik 2026-12-14** (`ADR-0170`, commit kode `d7e2379`). Dijaga oleh `fase12b4_alpha1_contract.rs` (`20/20`) dan `scripts/gates.sh` `13/13`. E-229 adalah aturan makna; validatornya baru dikerjakan di `α2`.
+Status E-228 s.d. E-232: **Diratifikasi pemilik 2026-12-14** (`ADR-0170`, commit kode `d7e2379` untuk `α1` dan `d80b5d5` untuk validator `E-229` di `α2`). Dijaga oleh `fase12b4_alpha1_contract.rs` (`20/20`), `fase12b4_alpha2_contract.rs` (`10/10`), dan `scripts/gates.sh` `13/13`.
 
 | ID | Aturan |
 |---|---|

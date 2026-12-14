@@ -1,9 +1,9 @@
 # ADR-0169: Fase 12B-3I — Integrasi UI Tipis Kasir (`atago-client-engine`) & Uji Deterministik Menyeluruh (`atago-sim`)
 
-- **Status:** Draf aktif (`3I-α` selesai di `3b728ec`; `3I-β`, `3I-γ`, dan `3I-δ` menyusul)
+- **Status:** Draf aktif (`3I-α` di `3b728ec` dan `3I-β` di `c951117` selesai; `3I-γ` dan `3I-δ` menyusul)
 - **Tanggal:** 2026-12-14
-- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-221`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
-- **Basis commit:** `737e007` (`V6 + MMR` penuh); commit kode `3I-α`: `3b728ec`.
+- **Acuan:** `docs/SAD-v0.5.0.md` §4, §5, §6.1, §6.2 Butir 5, §8.2, §9, §10; `docs/rfc/multi-industry-kernel-and-sembako-contract.md` §2–§10; `docs/rfc/12B-0-v5-errata.md` (`E-143`, `E-194`, `E-205`, `E-219`–`E-224`); `docs/adr/0167-fase12b3h-returnable-containers.md` §5; `docs/spec-todo.md` (`SPEC-12B3-004`, `-014`, `-015`); `ROADMAP.md` §2.2 (`3I`); `CLAUDE.md`.
+- **Basis commit:** `737e007` (`V6 + MMR` penuh); commit kode `3I-α`: `3b728ec`; commit kode `3I-β`: `c951117`.
 
 ---
 
@@ -14,7 +14,7 @@ Butir penutup Fase `12B-3` (`3I`) pada `ROADMAP.md §2.2` mengikat seluruh kapab
 Pekerjaan dipecah menjadi empat irisan terukur:
 
 1. **`3I-α` (selesai, `3b728ec`):** Persistensi SQLCipher lokal `parked_carts` terikat `(tenant_id, actor_id)` untuk pelestarian keranjang melintasi *idle lock* 5 menit + slot tahan manual (*open bill*), pemetaan 4 status teknis ke status operasional Bahasa Indonesia netral + 1 tindakan pemulihan (`diagnostics.rs` & pembersihan `error.rs`), serta ratifikasi `SPEC-12B3-015` (`E-219`).
-2. **`3I-β` (direncanakan):** Pengikatan alur `schema 2` (jalur tunai reguler maks 2 aksi, *single-intent* kasbon/DP/pelunasan, retur parsial, pembatalan `schema 1 & 2`, dan siklus wadah tukar) ke `atago-client-engine` + perluasan `ReceiptViewState` (8 `ReceiptKind` + ESC/POS integer-only + jaminan Zero-HPP).
+2. **`3I-β` (selesai, `c951117`):** Pengikatan alur `schema 2` (jalur tunai reguler maks 2 aksi, *single-intent* kasbon/DP/pelunasan, retur parsial, pembatalan `schema 1 & 2`, dan siklus wadah tukar) ke `atago-client-engine` + perluasan `ReceiptViewState` (8 `ReceiptKind` + ESC/POS integer-only + jaminan Zero-HPP).
 3. **`3I-γ` (direncanakan):** Sinkronisasi kontrak struct cermin UniFFI di `atago-ffi` untuk klien Android/iOS dengan tipe baru `3I` (tanpa field HPP/modal).
 4. **`3I-δ` (direncanakan):** Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` (`sim_all.rs` bit-identik per seed) dan penutupan penuh `ADR-0169` serta butir `3I` di `ROADMAP.md`.
 
@@ -44,6 +44,23 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
+## 3b. Implementasi & Bukti Verifikasi (`3I-β`, commit `c951117`)
+
+- **`atago-vault-sql`:** `crates/atago-vault-sql/src/projection.rs` — proyeksi lokal diperluas agar melipat `sale`/`sale_authorized` schema 2, pembatalan `sale_reversal` atas induk schema 1 & 2 (dengan verifikasi pembalikan jurnal eksak), serta `sales_return` (`restock = true`) secara deterministik saat `rebuild_projection_cache`.
+- **`atago-client-engine`:**
+  - `receipt.rs`: perluasan `ReceiptKind` menjadi 8 jenis (`Sale`, `SaleReversal`, `SalesReturn`, `CustomerDeposit`, `DebtSettlement`, `ContainerLoanReturn`, `ContainerDepositRefund`, `SupplierContainerExchange`) plus `ReceiptPaymentLegView`, `ReceiptContainerSummaryView`, rincian diskon/*service charge*/pajak/pembulatan, `receipt_seq`, `order_label`, dan cetakan ESC/POS 32-kolom integer murni bebas HPP.
+  - `engine_core/sale_v2_flows.rs` (baru): perakit CBOR `sale`/`sale_authorized` schema 2 (termasuk *split payment* 5 metode + `CustomerAdvance`, pajak `NONE`/`EXCLUSIVE`/`INCLUSIVE`, *service charge*, diskon, pembulatan, `body.ext.container` + pemecahan kredit `CONTAINER_SALES`/`CONTAINER_DEPOSIT`), idempotensi ketat `client_intent_id` + `BLAKE3("ATAGO_INTENT_V1:" || ...)` (`IdempotencyConflict`), serta pembatalan `VoidSale` untuk induk schema 2.
+  - `engine_core/special_flows.rs` (baru): enam *single-intent* domain (`RecordSalesReturn`, `RecordCustomerDeposit`, `RecordDebtSettlement`, `RecordContainerLoanReturn`, `RecordContainerDepositRefund`, `RecordSupplierContainerExchange`) yang seluruhnya divalidasi balik oleh parser & pencocok jurnal `atago-core`.
+  - `peer_verify.rs`, `types.rs`, `error.rs`, `lib.rs`, `worker.rs`, `engine_core.rs`: registrasi penuh `sale` schema 1 & 2, `sale_authorized`, `sales_return`, `3F`, dan `3H` pada `pos_type_registry()`, konfigurasi `location_id` & `EnabledCapabilities`, serta helper baca amplop/payload lokal.
+- **`atago-agent`:** `crates/atago-agent/src/ipc_router.rs` — melengkapi pemetaan teks 8 `ReceiptKind` pada IPC desktop.
+- **Uji otomatis baru (`crates/atago-client-engine/tests/fase12b3i_beta_cashier_flows.rs`, 3/3 lulus):**
+  - Jalur tunai reguler maks 2 aksi (`AddCartItem` → `CheckoutSale`),
+  - `sale_authorized` schema 2 (kasbon + uang muka + tunai + pajak + diskon + wadah tukar), *idempotent replay* & penolakan `IdempotencyConflict`, serta `VoidSale` induk schema 2 yang memulihkan stok lokal,
+  - Seluruh 6 *single-intent* khusus + `CheckoutSaleWithHooks` menghasilkan 8 `ReceiptKind` bebas HPP dan seluruh amplop tertandatangani lulus `atago_core::admit()` nyata pada profil `Production`.
+- **Gerbang mesin:** `./scripts/gates.sh` lulus penuh **13/13** (`OK gates`, 0 peringatan `clippy`, seluruh 4 *compile-fail doc-test* Zero-HPP lulus). Dampak ke `SAD §4`, `admit()`, Vektor Emas, migrasi PostgreSQL `0001..0047`, `deny.toml`, dan `CHANGELOG.md` = **nol**.
+
+---
+
 ## 4. Alternatif yang Ditolak
 
 1. **Menyimpan keranjang *idle lock* hanya di RAM:** Ditolak karena hilang bila aplikasi dimatikan OS dan tidak memanfaatkan enkripsi SQLCipher.
@@ -52,8 +69,7 @@ Pekerjaan dipecah menjadi empat irisan terukur:
 
 ---
 
-## 5. Batas yang Diketahui (Pasca-`3I-α`)
+## 5. Batas yang Diketahui (Pasca-`3I-β`)
 
-- Pengikatan alur `schema 2` (kasbon, retur parsial, pembatalan `schema 2`, wadah tukar) ke `atago-client-engine` dan 8 `ReceiptKind` di `ReceiptViewState` dijadwalkan pada **`3I-β`**.
 - Sinkronisasi struct cermin UniFFI `atago-ffi` dijadwalkan pada **`3I-γ`**.
 - Skenario 29 deterministik multi-alur menyeluruh di `atago-sim` dijadwalkan pada **`3I-δ`**.

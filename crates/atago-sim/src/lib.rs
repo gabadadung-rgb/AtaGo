@@ -18,6 +18,7 @@ pub mod scenarios;
 pub mod scenarios_12b2;
 pub mod scenarios_3f;
 pub mod scenarios_3h;
+pub mod scenarios_3i;
 pub mod scenarios_v6;
 pub mod types;
 pub mod world;

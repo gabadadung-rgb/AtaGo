@@ -29,6 +29,9 @@ use atago_core::vault_blob::{seal_vault, VaultBlob, VaultContext};
 use atago_core::vault_gate::SubmitPinOutcome;
 use atago_core::vault_unlock::VaultSession;
 use atago_vault_sql::guarded::GuardedDb;
+use atago_vault_sql::parked_carts::{
+    AutoIdleCartInput, ManualParkedCartInput, ParkedCartLine, StoredParkedCart,
+};
 use atago_vault_sql::record::SignedRecordInput;
 use atago_vault_sql::recovery::{OutboxEntry, ReconcileReport, ResignInput, SyncStatusReply};
 use atago_vault_sql::{inspect_query_blob, inspect_query_text};
@@ -310,6 +313,80 @@ impl SimClient {
 
     pub fn outbox_entry(&self, event_id: &EventId) -> Result<Option<OutboxEntry>, SimError> {
         Ok(self.guarded.outbox_entry(event_id)?)
+    }
+
+    pub fn save_auto_idle_cart(
+        &mut self,
+        now: MonotonicMicros,
+        lines: &[ParkedCartLine],
+        updated_at_micros: i64,
+    ) -> Result<(), SimError> {
+        self.guarded.save_auto_idle_cart(
+            &mut self.session,
+            now,
+            &AutoIdleCartInput {
+                tenant_id: &self.tenant_id,
+                actor_id: &self.actor_id,
+                lines,
+                updated_at_micros,
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn load_auto_idle_cart(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Option<StoredParkedCart>, SimError> {
+        Ok(self
+            .guarded
+            .load_auto_idle_cart(&self.tenant_id, actor_id)?)
+    }
+
+    pub fn save_manual_parked_cart(
+        &mut self,
+        now: MonotonicMicros,
+        cart_id: [u8; UUID_LEN],
+        label: &str,
+        lines: &[ParkedCartLine],
+        updated_at_micros: i64,
+    ) -> Result<(), SimError> {
+        self.guarded.save_manual_parked_cart(
+            &mut self.session,
+            now,
+            &ManualParkedCartInput {
+                tenant_id: &self.tenant_id,
+                actor_id: &self.actor_id,
+                cart_id,
+                label,
+                lines,
+                updated_at_micros,
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn list_manual_parked_carts(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Vec<StoredParkedCart>, SimError> {
+        Ok(self
+            .guarded
+            .list_manual_parked_carts(&self.tenant_id, actor_id)?)
+    }
+
+    pub fn take_manual_parked_cart(
+        &mut self,
+        now: MonotonicMicros,
+        cart_id: [u8; UUID_LEN],
+    ) -> Result<Option<StoredParkedCart>, SimError> {
+        Ok(self.guarded.take_manual_parked_cart(
+            &mut self.session,
+            now,
+            &self.tenant_id,
+            &self.actor_id,
+            &cart_id,
+        )?)
     }
 
     pub fn read_stored_envelope(&self, event_id: &EventId) -> Result<EnvelopeData, SimError> {

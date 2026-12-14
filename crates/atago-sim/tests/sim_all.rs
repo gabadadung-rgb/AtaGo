@@ -27,6 +27,9 @@ use atago_sim::scenarios_3f::{
 use atago_sim::scenarios_3h::{
     run_3h_scenario_digest, scenario_27_fase12b3h_returnable_containers,
 };
+use atago_sim::scenarios_3i::{
+    run_3i_scenario_digest, scenario_29_fase12b3i_end_to_end_multi_flow,
+};
 use atago_sim::scenarios_v6::{
     run_v6_scenario_digest, scenario_28_fase12b3_v6_mmr_and_daily_rollups,
 };
@@ -61,6 +64,7 @@ fn sad_section9_all_scenarios_pass() -> Result<(), SimError> {
     scenario_26_fase12b3f_customer_credit_and_ar_ap()?;
     scenario_27_fase12b3h_returnable_containers()?;
     scenario_28_fase12b3_v6_mmr_and_daily_rollups()?;
+    scenario_29_fase12b3i_end_to_end_multi_flow()?;
     Ok(())
 }
 
@@ -104,6 +108,17 @@ fn fase12b3_v6_simulator_is_bit_identical_for_same_seed_and_varies_across_seeds(
     let d1 = run_v6_scenario_digest(12_028)?;
     let d2 = run_v6_scenario_digest(12_028)?;
     let d3 = run_v6_scenario_digest(12_029)?;
+    assert_eq!(d1, d2);
+    assert_ne!(d1, d3);
+    Ok(())
+}
+
+#[test]
+fn fase12b3i_simulator_is_bit_identical_for_same_seed_and_varies_across_seeds(
+) -> Result<(), SimError> {
+    let d1 = run_3i_scenario_digest(12_029)?;
+    let d2 = run_3i_scenario_digest(12_029)?;
+    let d3 = run_3i_scenario_digest(12_030)?;
     assert_eq!(d1, d2);
     assert_ne!(d1, d3);
     Ok(())

@@ -32,6 +32,7 @@ use atago_core::catalog_lww::{
 use atago_core::cbor::decode_deterministic;
 use atago_core::chain_hash::compute_event_hash;
 use atago_core::clock_drift_check::{AdmissionMode, CertValidityWindow, OfflinePolicy};
+use atago_core::constants::SALE_V2_SCHEMA_VERSION;
 use atago_core::constants::{
     DISMISS_QUARANTINE_ACTION, ED25519_PUBKEY_LEN, ED25519_SIG_LEN, GENESIS_DEVICE_HEAD, HASH_LEN,
     MLDSA65_PUBKEY_LEN, RELEASE_QUARANTINE_ACTION, UUID_LEN,
@@ -48,6 +49,7 @@ use atago_core::quarantine_release::{
     QuarantineDismissCommand, QuarantineReleaseCommand,
 };
 use atago_core::reversal_check::{verify_general_reversal_journal, ParentLookup};
+use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
 use atago_core::sales_return::register_sales_return_type;
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
@@ -138,7 +140,21 @@ impl SimWorld {
         let owner_seed = rng.derive_ed25519_seed(b"owner_key");
         let seal_seed = rng.derive_ed25519_seed(b"seal_key");
         let mut registry = TypeRegistry::new();
-        registry.register(EVENT_TYPE_SALE, &[1])?;
+        registry.register(EVENT_TYPE_SALE, &[1, SALE_V2_SCHEMA_VERSION])?;
+        registry.register_with_all_policies(
+            EVENT_TYPE_SALE_AUTHORIZED,
+            &[SALE_V2_SCHEMA_VERSION],
+            StepUpPolicy::Required,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
+        registry.register_with_all_policies(
+            EVENT_TYPE_SALE_REVERSAL,
+            &[1],
+            StepUpPolicy::Required,
+            TimePolicy::OfflinePos,
+            JournalPolicy::Required,
+        )?;
         registry.register_with_policy(EVENT_TYPE_VOID, &[1], StepUpPolicy::Required)?;
         registry.register_with_policies(
             EVENT_TYPE_PRICE_UPDATE,

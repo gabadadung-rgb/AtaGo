@@ -1,7 +1,7 @@
 # ADR-0170: Fase 12B-4 — Pembayaran Digital Multi-Kanal, Multi-Payment Saga, PPOB Non-Custodial, & Laporan Owner Multi-Cabang
 
 - **Tanggal:** 2026-12-14
-- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`; `γ` dan `δ` belum dikerjakan.
+- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`; sisa `γ1b`–`γ5` dan `δ` belum dikerjakan.
 - **Basis commit:** `3036cac` (draf ADR: `d9fe531`)
 - **Acuan:** `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md` (§2, §4, §6, §7, §8.3); `docs/SAD-v0.5.0.md` §4, §8.2; `docs/adr/0163-k1-compile-time-zero-hpp-typestate-session.md`; `docs/adr/0168-fase12b3-checkpoint-v6-and-mmr.md`; `docs/adr/0169-fase12b3i-thin-ui-and-deterministic-sim.md`; `docs/rfc/12B-0-v5-errata.md`; `CLAUDE.md`.
 
@@ -112,3 +112,36 @@ Pembacaan `db/migrations` (`0008`, `0021`, `0025`, `0040`, `0041`, `0048`), `sal
 
 ### Batas Bukti
 Belum ada kode, migrasi, tes, atau gerbang yang dijalankan untuk adendum ini. Keberadaan data transaksi produksi (menentukan cara *backfill*) belum dikonfirmasi pemilik.
+
+---
+
+## 9. Adendum γ1a (2026-12-15): Batas Sesi Owner (`0049`), Pemuat & Endpoint Laporan 3–4, Wire CBOR/Zstd, & Flag CLI
+
+### Konteks
+Menjalankan irisan pertama dari urutan `E-260` (`12B-4γ1a`): membangun batas pembacaan PostgreSQL `atago_owner_reader` terverifikasi sesi `OWNER` (`E-249`), pemuat terikat anti-DoS untuk Laporan 3 (*AR/AP Aging*) dan Laporan 4 (*FEFO/MAC Inventory Valuation*), lapisan wire CBOR deterministik, dua endpoint HTTP `/v1/owner/reports/aging` & `/v1/owner/reports/inventory-valuation`, serta flag CLI `--owner-db-user` / `--owner-db-password-file`.
+
+### Keputusan
+Diratifikasi pemilik 2026-12-15 dan dicatat sebagai **`E-261`** serta revisi **`E-259`**:
+1. **Migrasi `0049` terfokus batas sesi Owner:** `0049_fase12b4g_owner_report_session.sql` memberikan `EXECUTE` pada `atago.current_lane_b_session()` ke `atago_owner_reader`. Tabel proyeksi `γ1b` bergeser ke `0050`, pembayaran/`GATEWAY_SETTLER` ke `0051`, dan PPOB ke `0052` (revisi `E-259`).
+2. **Batas sesi & plafon sumber:** `owner_report_session.rs` membuka transaksi `REPEATABLE READ READ ONLY` terikat `app.current_session_id` dan memverifikasi sesi `OWNER` aktif + kecocokan tenant/perangkat dalam snapshot yang sama. Plafon bersama `MAX_REPORT_SOURCE_ROWS = 100_000` menolak kelebihan baris dengan `HTTP 422 REPORT_SOURCE_TOO_LARGE` tanpa pemotongan.
+3. **Jembatan skema Laporan 3–4 tanpa mengubah mesin beku `α4`:** tanggal terbit mengisi `due_or_issue_date_utc`, uang muka tanpa cabang memakai `location_id = None`, `as_of` pada piutang & stok mencerminkan keadaan kini, baris bersaldo nol non-`needs_review` disaring pada Laporan 4, dan katalog pusat UUID nol (`E-049`) selalu ikut dimuat pada filter satu cabang.
+4. **Wire CBOR (Pilihan C1) & kompresi respons (Opsi B1):** memakai subset beku `atago_core::cbor` (`_abs`/`_negative` ala `E-106`, boolean `0`/`1`, batas halaman wire `256` agar 100% *roundtrip* `decode_deterministic`); permintaan CBOR polos `<= 64 KiB` wajib TLS 1.3, dan respons menegosiasikan `Content-Encoding: zstd` + `Vary: accept-encoding` via `Accept-Encoding: zstd` (parsing bebas *float*, ambang 256 byte, galat selalu polos).
+5. **Galat terstruktur & CLI:** menambah `ServerError::OwnerReportConnectorUnavailable` (`503`), `ServerError::OwnerReportRejected(OwnerReportError)` (`422`/`500` dengan pesan Indonesia netral `D8`), serta flag wajib-TLS `--owner-db-user` & `--owner-db-password-file`.
+
+### Alternatif yang Ditolak
+1. **Memaksa kompresi `zstd` pada *request body* laporan (Opsi B2).** Permintaan hanya ~60–120 byte, menyulitkan klien Web Owner, dan menyimpang dari amplop `/v1/b/*`.
+2. **Mengubah `atago_core::cbor` untuk menambah integer bertanda atau melonggarkan batas 256 elemen (Pilihan C2).** Melanggar zona beku `SAD §4` dan bukti formal Kani.
+3. **Menambah kolom cabang/jatuh tempo pada migrasi yang sudah diterapkan.** Melanggar kunci cakupan `CLAUDE.md §7`.
+
+### Konsekuensi
+Owner kini dapat meminta Laporan 3 dan 4 secara aman melalui HTTPS TLS 1.3 tanpa mengubah kontrak byte `atago-core`, tanpa menambah dependensi, dan dengan isolasi *Zero-HPP* (`R2`) tetap utuh. Pembatasan historis `as_of` untuk piutang/stok dan uang muka per cabang terdokumentasi eksplisit di `E-261`.
+
+### Bukti
+Commit kode **`e56a4c3`**:
+- `owner_report_wire_pure` (`5/5`), `owner_report_http_pure` (`6/6`), dan penjaga isolasi Zero-HPP `R2` (`fase12b4_alpha4_contract`) lulus.
+- `./scripts/gates.sh` penuh **`13/13` LULUS** (`fmt`, `secrets` 1116 berkas, `produksi`, `clippy` 0 peringatan, `test`, `test workspace` termasuk `atago-sim` `6/6`, `core no getrandom`, seluruh suite uji gerbang, dan `cargo-deny`).
+- `./scripts/test_db_worker.sh` penuh lulus pada PostgreSQL 18.7 (termasuk `db_owner_report` **`11/11`**, mencakup sesi Owner, pemuat Laporan 3 & 4, dan HTTP E2E polos/`zstd` + penolakan kasir).
+- `./scripts/test_db_roles.sh` penuh (`0001..0049`) lulus.
+
+### Batas Bukti
+Belum mencakup: tabel proyeksi `0050`, proyektor & *backfill*, serta endpoint Laporan 1, 2, dan 5 (`γ1b`); `PaymentGatewayPort` & adaptor `mock_sim` (`γ2`); intent, *webhook*, dan `GATEWAY_SETTLER` (`γ3`); `TenderSaga` & ratifikasi wire `E-258` (`γ4`); Skenario 30 `atago-sim` (`γ5`); serta modul PPOB (`δ`).

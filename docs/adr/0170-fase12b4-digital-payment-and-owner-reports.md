@@ -209,3 +209,36 @@ Commit kode **`255a614`**:
 
 ### Batas Bukti
 Belum mencakup: migrasi `0051`, persistensi/rute HTTP intent & *webhook*, serta `GATEWAY_SETTLER` (`12B-4γ3`); `TenderSaga` & ratifikasi wire `E-258` (`12B-4γ4`); Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).
+---
+
+## 12. Adendum γ3 (2026-12-15): Migrasi `0051`, Persistensi/Rute Pembayaran Digital, Webhook, & `GATEWAY_SETTLER`
+
+### Konteks
+Menuntaskan irisan keempat dari urutan `E-260` (`12B-4γ3`): menghubungkan port `PaymentGatewayPort` (`γ2`) dengan persistensi PostgreSQL 18 (`0048`/`0051`), enam rute HTTPS TLS 1.3 (konfigurasi profil & settler Owner, pembuatan/status/pembatalan intent POS, dan penerima *webhook* terverifikasi), serta jembatan tiga fase `GATEWAY_SETTLER` ke `atago.sync_inbox` tanpa menyentuh `admit()` atau tabel Checkpoint V6 (`E-250`–`E-257`, `E-259`, `E-260`).
+
+### Keputusan
+Diratifikasi pemilik 2026-12-15 (`D1`–`D6`) dan dicatat sebagai **`E-264`**:
+1. **Migrasi `0051_fase12b4g3_digital_payment_gateway.sql` & `atago.tenant_gateway_settlers` (`D1`, `D4`, `E-251`, `E-256`):** menambahkan tabel `atago.tenant_gateway_settlers` (`ENABLE` + `FORCE ROW LEVEL SECURITY` berbasis `atago.current_tenant()`, `REVOKE ALL` dari `PUBLIC`/`atago_cashier_reader`/`atago_owner_reader`, mengikat perangkat `OFFLINE_VAULT` aktif + aktor bersertifikat Owner + `queued_head_hash`), menambahkan indeks unik lintas vendor per tenant `uq_digital_payment_intents_tenant_external_ref`, menambahkan kolom `hold_reason` pada `digital_payment_intents`, serta menyediakan 9 RPC `SECURITY DEFINER` terbatas peran untuk konfigurasi Owner (`dp_lane_b_upsert_profile`, `dp_lane_b_configure_gateway_settler`), operasi POS (`dp_api_prepare_intent`, `dp_api_persist_intent`, `dp_api_get_intent`, `dp_api_cancel_intent`), dan rekonsiliasi/settler (`dp_lookup_intent_by_external_ref`, `dp_evaluate_gateway_delivery`, `dp_commit_settler_event`).
+2. **Pemisahan RBAC rute & generator `external_ref` server (`D4`, `D5`, `E-250`, `E-252`, `E-257`):** seluruh rute wajib TLS 1.3 (`403 TLS_REQUIRED_FOR_LANE_B`). Rute Owner (`POST /v1/b/digital-payments/profiles/upsert`, `POST /v1/b/digital-payments/settler/configure`) diverifikasi lewat `LaneBSession` (`atago_auth_user`), menolak `TENANT_OWNED_CREDENTIALS` dan `encrypted_credentials_blob` (`E-257`), serta mendukung `DRAINING_ONLY`. Rute POS (`POST /v1/digital-payments/intents/{create,status,cancel}`) memakai `ApiSession` (`atago_api_user`), menghasilkan `external_ref` server `atg_<32-hex>` (128-bit CSPRNG `openssl::rand::rand_bytes`), menegakkan batas persistensi `payment_instruction` `1..=1024` byte (`D5`, selaras `0048`), dan memblokir pembatalan intent `PAID`/`SETTLED`/`ORPHAN_OVERPAID` (`E-252`).
+3. **Verifikasi kripto pra-transaksi & pagar idempoten bersama (`D3`, `E-253`–`E-255`):** `POST /v1/webhooks/payment/{provider}` membatasi muatan `<= 64 KiB` (`413`), menolak adaptor simulasi pada profil `Production` (`D6`), serta menjalankan verifikasi tanda tangan waktu-konstan dan jendela waktu `±300` detik **sebelum membuka transaksi DB**. Baik *webhook* maupun *Active Pull* (`intents/status`) melewati pagar bersama `atago.payment_webhook_deliveries` (`dp_evaluate_gateway_delivery`) sehingga balapan serentak hanya menghasilkan satu *settlement* dan tabrakan `payload_sha256` ditolak `409`. Kasus tertahan (`HELD_PENDING_SALE`, `HELD_PROJECTOR_LAG`, `HELD_AMOUNT_MISMATCH`) dicatat dengan `needs_review = true` + `hold_reason`, membalas `200 OK` (`delivery_status: "HELD"`), dan dapat pulih melalui *Active Pull* atau pengiriman ulang *webhook*.
+4. **Jembatan 3-fase `GATEWAY_SETTLER` (`D2`, `E-253`–`E-256`):** memakai ulang `VirtualTerminalSigner` (`settler_signer` dengan fallback `vt_signer`, `approver_actor_id: None`) untuk menandatangani event `digital_payment_settled` (`CLEARING_SETTLEMENT` atau `ORPHAN_OVERPAYMENT`) di luar transaksi DB, lalu menyisipkan ke `atago.sync_inbox` (tidak pernah menulis langsung ke `append_only_ledger`), memajukan `queued_head_hash` secara atomik dengan pengulangan terbatas atas konflik *head*, dan menandai intent `SETTLED` atau `ORPHAN_OVERPAID`. Profil CLI produksi `ServerAppState` tetap terkunci ke `ServerRuntimeProfile::Production` (`D6`).
+
+### Alternatif yang Ditolak
+1. **Menulis langsung ke `append_only_ledger` dari handler *webhook*.** Melanggar invarian inti bahwa seluruh mutasi buku besar harus melalui `sync_inbox` dan `atago_core::admit()`.
+2. **Menandatangani envelope KMS di dalam transaksi PostgreSQL atau mengizinkan `WEB_VIRTUAL_TERMINAL` sebagai settler.** Menahan kunci baris DB selama panggilan jaringan KMS dan mencampurkan peran *Virtual Terminal* dengan perangkat *settler* `OFFLINE_VAULT` (`D1`, `E-256`).
+3. **Membuka flag CLI untuk mengaktifkan `mock_sim` di biner server produksi.** Memperlebar permukaan salah konfigurasi di produksi; `TestSimulation` hanya disuntikkan lewat konstruktor uji (`D6`).
+
+### Konsekuensi
+Alur pembayaran digital ujung-ke-ujung di server (profil Owner, pendaftaran settler, intent POS, *webhook* & *Active Pull* idempoten, penahanan & pemulihan *orphan*, hingga penerimaan nyata di `atago_admit::process_batch`) kini terverifikasi penuh di PostgreSQL 18 tanpa menyentuh `atago-core`, 4 crate klien, atau dependensi baru.
+
+### Bukti
+Commit kode **`0785803`**:
+- Uji murni: `digital_payment_gateway_pure` **`5/5`** lulus (generator `external_ref`, codec wire & penolakan `TENANT_OWNED_CREDENTIALS`, batas TLS 1.3 di 6 rute, batas 64 KiB, penjaga profil `Production`, dan kripto pra-transaksi dengan `0` panggilan DB).
+- `./scripts/gates.sh` penuh **`13/13` LULUS** (`fmt`, `secrets` 1143 berkas, `produksi`, `clippy` 0 peringatan, `test`, `test workspace` termasuk `atago-sim` `6/6`, `core no getrandom`, seluruh suite uji gerbang, dan `cargo-deny`).
+- `./scripts/check_secrets.sh` lulus (`1143` berkas, mode penuh).
+- `./scripts/test_db_roles.sh` penuh (`0001..0051`) lulus (verifikasi `FORCE RLS`, `REVOKE ALL`, dan isolasi peran atas `0051`).
+- `./scripts/test_db_worker.sh` penuh lulus pada PostgreSQL 18.7 (termasuk `db_digital_payment_gateway` **`4/4`** mencakup RBAC profil & `DRAINING_ONLY`, konfigurasi settler, pembatalan non-`PAID`, penjaga *webhook*, balapan serentak *webhook* vs *Active Pull* + `atago_admit::process_batch`, serta `HELD_AMOUNT_MISMATCH`, `HELD_PENDING_SALE`, `HELD_PROJECTOR_LAG` -> `ORPHAN_OVERPAYMENT` + `process_batch`).
+- Audit kode produksi: `0` atribut `#[allow(` dan `0` pola terlarang pada seluruh berkas `digital_payment_*.rs`.
+
+### Batas Bukti
+Belum mencakup: `TenderSaga` & ratifikasi wire `E-258` (`12B-4γ4`); Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).

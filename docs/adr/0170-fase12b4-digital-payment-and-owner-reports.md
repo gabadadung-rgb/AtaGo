@@ -94,7 +94,7 @@ Hasil inspeksi *read-only* pada `3036cac` (pohon kerja bersih) menemukan hal-hal
 Inspeksi *read-only* pada `ecc1d95` menemukan: HPP retur yang di-*restock* dan kaki pembayaran penjualan tidak tersimpan pada tabel yang dibaca laporan; `sale` tidak membawa `shift_id`; `current_tenant()` tidak memeriksa peran; sesi Jalur B hanya untuk `OWNER`; dan `RFC 12B-4 §8.1` tidak memiliki rute pembatalan intent.
 
 ### Keputusan
-Disetujui pemilik 2026-12-15: `E-245`–`E-253` dan `E-255`–`E-260` (errata 12B-0 v5, Irisan AF). `E-254` masih usulan.
+Disetujui pemilik 2026-12-15: `E-245`–`E-253` dan `E-255`–`E-260` (errata 12B-0 v5, Irisan AF). `E-254` disetujui pemilik 2026-12-15.
 
 ### Alternatif yang Ditolak
 1. **Menambah kolom HPP pada `sales_return_lines`.** Tabel tersebut bagian dari Checkpoint V6.

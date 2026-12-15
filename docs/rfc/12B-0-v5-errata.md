@@ -691,7 +691,7 @@ Status: perilaku terimplementasi pada commit `2149826` (`ADR-0170`). E-244 **dis
 
 ## Irisan AF — keputusan desain sebelum implementasi 12B-4γ (γ0)
 
-Status: E-245 s.d. E-253 dan E-255 s.d. E-260 **disetujui pemilik 2026-12-15** (`ADR-0170` §8). E-254 **usulan, belum disetujui**. Seluruhnya **belum diimplementasikan** dan belum dijaga tes. Acuan temuan: kode pada `ecc1d95`.
+Status: E-245 s.d. E-253 dan E-255 s.d. E-260 **disetujui pemilik 2026-12-15** (`ADR-0170` §8). E-254 **disetujui pemilik 2026-12-15**. Seluruhnya **belum diimplementasikan** dan belum dijaga tes. Acuan temuan: kode pada `ecc1d95`.
 
 | ID | Aturan |
 |---|---|
@@ -704,7 +704,7 @@ Status: E-245 s.d. E-253 dan E-255 s.d. E-260 **disetujui pemilik 2026-12-15** (
 | E-251 | (`§7.1`) Variabel sesi RLS yang berlaku adalah `app.current_session_id`, bukan `app.current_tenant`. |
 | E-252 | (`§8.1`) Ditambahkan rute `intents/cancel` yang mengunci baris intent; intent yang sudah `PAID`/`SETTLED` tidak dapat dibatalkan. `external_ref` intent dibuat oleh server dan unik per tenant lintas vendor. |
 | E-253 | (`§3.2` butir 5) Saat dana masuk: ada kaki penjualan yang cocok → `CLEARING_SETTLEMENT`; tidak ada dan intent `CANCELLED`/`EXPIRED` → `ORPHAN_OVERPAYMENT`; tidak ada dan intent `PENDING`/`PAID` → ditahan dan Owner diberi tahu. Tidak ada penetapan *orphan* hanya karena waktu, karena `digital_payment_settled` tidak dapat dibalik (`E-243`). |
-| E-254 | **Usulan.** Penajaman E-253: (a) "kaki yang cocok" berarti penjualan masih `ACTIVE`; penjualan yang sudah dibalik dianggap tidak ada. (b) Nominal kaki harus sama dengan `gross` vendor; bila beda, ditahan dan Owner diberi tahu. (c) `ORPHAN_OVERPAYMENT` hanya diterbitkan setelah proyektor tidak menyisakan antrean event tenant tersebut. |
+| E-254 | Penajaman E-253: (a) "kaki yang cocok" berarti penjualan masih `ACTIVE`; penjualan yang sudah dibalik dianggap tidak ada. (b) Nominal kaki harus sama dengan `gross` vendor; bila beda, ditahan dan Owner diberi tahu. (c) `ORPHAN_OVERPAYMENT` hanya diterbitkan setelah proyektor tidak menyisakan antrean event tenant tersebut. |
 | E-255 | (`§3.2`, `§4`) Notifikasi `PAID` hanya mengubah status intent. `digital_payment_settled` terbit setelah `gross`, MDR, dan net terverifikasi dari vendor. MDR tidak pernah dihitung dari tarif asumsi. |
 | E-256 | (`§3.2` butir 4) Kunci `GATEWAY_SETTLER` dibuat di KMS; perangkat, aktor, dan sertifikatnya didaftarkan Owner lewat rute *enrollment* Jalur B yang ada. Server tidak menerbitkan sertifikatnya sendiri. Rantai `device_prev_hash` diserialkan mengikuti pola *Virtual Terminal*: kunci baris perangkat, cek *head*, sisipkan `sync_inbox`, majukan *head* dalam satu transaksi. `admit()` tidak berubah. |
 | E-257 | (`§3.2`, `§8.3`) `γ` hanya menyediakan `PaymentGatewayPort` dan adaptor `mock_sim` (ditolak pada profil produksi). `bi_snap` dan `aggregator_hmac` menyusul setelah dokumen vendor tersedia. Profil `TENANT_OWNED_CREDENTIALS` ditolak. Akibatnya QRIS Dinamis dan VA belum dapat dipakai di produksi setelah `γ`. |

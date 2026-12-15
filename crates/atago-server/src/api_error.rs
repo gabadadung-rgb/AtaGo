@@ -5,6 +5,7 @@ use std::fmt;
 use atago_core::owner_report_common::OwnerReportError;
 use http::StatusCode;
 
+use crate::payment_gateway_error::PaymentGatewayError;
 use crate::protocol::MAX_SYNC_BATCH_LEN;
 
 /// Errors returned by Jalur A transport, wire decoding, and session-scoped PostgreSQL operations.
@@ -51,6 +52,8 @@ pub enum ServerError {
     WebVirtualTerminalDisabled,
     VtKmsSignerUnavailable,
     RosterSignerUnavailable,
+    GatewaySettlerSignerUnavailable,
+    PaymentGateway(PaymentGatewayError),
     InternalServerError,
 }
 
@@ -99,6 +102,8 @@ impl ServerError {
             Self::WebVirtualTerminalDisabled => "WEB_VIRTUAL_TERMINAL_DISABLED",
             Self::VtKmsSignerUnavailable => "VT_KMS_SIGNER_UNAVAILABLE",
             Self::RosterSignerUnavailable => "ROSTER_SIGNER_UNAVAILABLE",
+            Self::GatewaySettlerSignerUnavailable => "GATEWAY_SETTLER_SIGNER_UNAVAILABLE",
+            Self::PaymentGateway(err) => err.error_code(),
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -141,8 +146,10 @@ impl ServerError {
             | Self::LaneBAuthConnectorUnavailable
             | Self::VtKmsSignerUnavailable
             | Self::RosterSignerUnavailable
+            | Self::GatewaySettlerSignerUnavailable
             | Self::OwnerReportConnectorUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::OwnerReportRejected(err) => owner_report_status_code(*err),
+            Self::PaymentGateway(err) => err.status_code(),
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -263,6 +270,11 @@ impl fmt::Display for ServerError {
                 f,
                 "Layanan penandatanganan daftar perangkat toko belum tersedia. Silakan coba lagi beberapa saat lagi."
             ),
+            Self::GatewaySettlerSignerUnavailable => write!(
+                f,
+                "Layanan penandatanganan penyelesaian pembayaran digital belum tersedia. Silakan coba lagi beberapa saat lagi."
+            ),
+            Self::PaymentGateway(err) => write!(f, "{err}"),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."
@@ -444,5 +456,38 @@ const fn owner_report_status_code(err: OwnerReportError) -> StatusCode {
         OwnerReportError::AmountOverflow
         | OwnerReportError::LedgerImbalance
         | OwnerReportError::NegativeAmount => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+pub(crate) fn map_dp_pg_error(error: &postgres::Error) -> ServerError {
+    if let Some(db_err) = error.as_db_error() {
+        let code = db_err.code().code();
+        return match code {
+            "23505" | "40001" => ServerError::Conflict,
+            "P0002" => ServerError::ResourceNotFound,
+            "23514" => ServerError::DomainRuleRejected,
+            "P0001" => {
+                if db_err.message().contains("TENANT_OWNED_CREDENTIALS") {
+                    ServerError::PaymentGateway(
+                        PaymentGatewayError::TenantOwnedCredentialsUnsupported,
+                    )
+                } else {
+                    ServerError::DomainRuleRejected
+                }
+            }
+            "42501" => ServerError::DatabasePermissionDenied,
+            "57P01" => ServerError::DatabaseUnavailable,
+            _ if code.starts_with("08") => ServerError::DatabaseUnavailable,
+            _ => ServerError::DatabaseOther {
+                sqlstate: code.to_owned(),
+            },
+        };
+    }
+    if error.is_closed() {
+        ServerError::DatabaseUnavailable
+    } else {
+        ServerError::DatabaseOther {
+            sqlstate: String::new(),
+        }
     }
 }

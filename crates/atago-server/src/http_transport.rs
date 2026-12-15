@@ -19,6 +19,10 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use crate::api_error::ServerError;
+use crate::digital_payment_http::{
+    handle_dp_intent_cancel, handle_dp_intent_create, handle_dp_intent_status,
+    handle_dp_profile_upsert, handle_dp_settler_configure, handle_dp_webhook,
+};
 use crate::lane_b_http::{
     handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
     handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
@@ -37,6 +41,8 @@ use crate::owner_report_http::{
     handle_owner_report_trial_balance,
 };
 use crate::owner_report_session::OwnerReportConnector;
+use crate::payment_gateway_port::GatewayAdapterRegistry;
+use crate::payment_gateway_types::ServerRuntimeProfile;
 use crate::protocol::default_step_up_types;
 use crate::roster_signer::StoreRosterSigner;
 use crate::session::{ApiSession, VerifiedApiTx};
@@ -104,6 +110,18 @@ pub const ROUTE_OWNER_REPORT_AGING: &str = "/v1/owner/reports/aging";
 pub const ROUTE_OWNER_REPORT_INVENTORY_VALUATION: &str = "/v1/owner/reports/inventory-valuation";
 /// HTTP route for Owner Report 5: Cashier Shift Audit & EDC Reconciliation (RFC 12B-4 §8.1, E-261).
 pub const ROUTE_OWNER_REPORT_SHIFT_AUDIT: &str = "/v1/owner/reports/shift-audit";
+/// HTTP route for Owner digital payment profile upsert (RFC 12B-4 §8.1, E-250, E-257).
+pub const ROUTE_LANE_B_DP_PROFILE_UPSERT: &str = "/v1/b/digital-payments/profiles/upsert";
+/// HTTP route for Owner GATEWAY_SETTLER binding configuration (D1, E-256).
+pub const ROUTE_LANE_B_DP_SETTLER_CONFIGURE: &str = "/v1/b/digital-payments/settler/configure";
+/// HTTP route for device API digital payment intent creation (E-250, E-252).
+pub const ROUTE_DP_INTENTS_CREATE: &str = "/v1/digital-payments/intents/create";
+/// HTTP route for device API digital payment intent status + Active Pull (E-250).
+pub const ROUTE_DP_INTENTS_STATUS: &str = "/v1/digital-payments/intents/status";
+/// HTTP route for device API digital payment intent cancellation (E-250, E-252).
+pub const ROUTE_DP_INTENTS_CANCEL: &str = "/v1/digital-payments/intents/cancel";
+/// HTTP route for verified vendor payment webhooks (64 KiB cap, pre-tx crypto).
+pub const ROUTE_DP_WEBHOOK_PROVIDER: &str = "/v1/webhooks/payment/{provider}";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -139,6 +157,8 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub owner_keys: Arc<dyn OwnerPubResolver>,
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
+    pub gateway_registry: Arc<GatewayAdapterRegistry>,
+    pub settler_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub vt_webauthn_origin: Option<String>,
     pub step_up_types: Arc<BTreeSet<String>>,
     pub tls_enabled: bool,
@@ -157,6 +177,8 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             owner_keys: Arc::clone(&self.owner_keys),
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
             roster_signer: self.roster_signer.as_ref().map(Arc::clone),
+            gateway_registry: Arc::clone(&self.gateway_registry),
+            settler_signer: self.settler_signer.as_ref().map(Arc::clone),
             vt_webauthn_origin: self.vt_webauthn_origin.clone(),
             step_up_types: Arc::clone(&self.step_up_types),
             tls_enabled: self.tls_enabled,
@@ -178,6 +200,10 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             owner_keys: Arc::new(EmptyOwnerPubResolver),
             vt_signer: None,
             roster_signer: None,
+            gateway_registry: Arc::new(GatewayAdapterRegistry::new(
+                ServerRuntimeProfile::Production,
+            )),
+            settler_signer: None,
             vt_webauthn_origin: None,
             step_up_types: Arc::new(default_step_up_types()),
             tls_enabled: false,
@@ -232,6 +258,18 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     ) -> Self {
         self.vt_signer = Some(signer);
         self.vt_webauthn_origin = Some(webauthn_origin.into());
+        self
+    }
+
+    /// Overrides the payment gateway adapter registry (production CLI stays fail-closed `Production`).
+    pub fn with_gateway_registry(mut self, registry: Arc<GatewayAdapterRegistry>) -> Self {
+        self.gateway_registry = registry;
+        self
+    }
+
+    /// Attaches an explicit KMS-backed signer for `GATEWAY_SETTLER` (`D2`).
+    pub fn with_settler_signer(mut self, signer: Arc<dyn VirtualTerminalSigner>) -> Self {
+        self.settler_signer = Some(signer);
         self
     }
 }
@@ -323,6 +361,18 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
             ROUTE_OWNER_REPORT_SHIFT_AUDIT,
             post(handle_owner_report_shift_audit::<C>),
         )
+        .route(
+            ROUTE_LANE_B_DP_PROFILE_UPSERT,
+            post(handle_dp_profile_upsert::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_DP_SETTLER_CONFIGURE,
+            post(handle_dp_settler_configure::<C>),
+        )
+        .route(ROUTE_DP_INTENTS_CREATE, post(handle_dp_intent_create::<C>))
+        .route(ROUTE_DP_INTENTS_STATUS, post(handle_dp_intent_status::<C>))
+        .route(ROUTE_DP_INTENTS_CANCEL, post(handle_dp_intent_cancel::<C>))
+        .route(ROUTE_DP_WEBHOOK_PROVIDER, post(handle_dp_webhook::<C>))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(
             state.clone(),

@@ -2200,5 +2200,143 @@ dp_expect_eq "transisi atribusi shift dan REVERSED sah" "$G1B_REV_CNT" "2"
 
 run_expect_fail "mengembalikan REVERSED ke ACTIVE ditolak pemicu" "42501" "sale_payment_legs reversal is irreversible" "UPDATE atago.sale_payment_legs SET status = 'ACTIVE', reversed_by_event_id = NULL WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid AND leg_no = 0;"
 # --- akhir blok 12B-4 gamma 1b ---
+# --- Fase 12B-4 irisan gamma 3 (migrasi 0051, RPC profil/intent/webhook & GATEWAY_SETTLER, E-250..E-257) ---
+G3_PROF1='019a1101-0000-7000-8000-000000000f11'
+G3_PROF2='019a1101-0000-7000-8000-000000000f12'
+G3_INT1='019a1101-0000-7000-8000-000000000f21'
+G3_INT2='019a1101-0000-7000-8000-000000000f22'
+G3_INT3='019a1101-0000-7000-8000-000000000f23'
+G3_INT4='019a1101-0000-7000-8000-000000000f24'
+G3_DEV1='019a1101-0000-7000-8000-0000000000d1'
+G3_DEV_VT='019a1101-0000-7000-8000-000000000fd9'
+G3_ACT_NOCERT='019a1101-0000-7000-8000-000000000fa9'
+G3_CERT1='019a1101-0000-7000-8000-000000000fc1'
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050 lulus)"
+G3_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = 'tenant_gateway_settlers';")
+dp_expect_eq "tenant_gateway_settlers ENABLE+FORCE RLS" "$G3_RLS" "true|true"
+G3_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = 'tenant_gateway_settlers' AND policyname = 'tenant_isolation';")
+dp_expect_eq "tenant_gateway_settlers kebijakan tenant_isolation" "$G3_POL" "1"
+
+for role in atago_cashier_reader atago_api_user atago_projector; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" tenant_gateway_settlers "$p" false; done
+done
+for role in atago_owner_reader atago_auditor; do
+  d1_expect_priv "$role" tenant_gateway_settlers SELECT true
+  for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" tenant_gateway_settlers "$p" false; done
+  dp_expect_col "$role" tenant_payment_profiles settlement_bank_account SELECT true
+  dp_expect_col "$role" tenant_payment_profiles encrypted_credentials_blob SELECT false
+done
+
+g3_fn_priv() { # role sig
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT has_function_privilege('$1', '$2', 'EXECUTE')::text;"
+}
+g3_expect_fn() { # role sig want
+  local got
+  got=$(g3_fn_priv "$1" "$2")
+  dp_expect_eq "EXECUTE $1 pada $2" "$got" "$3"
+}
+
+G3_AUTH_FNS=(
+  "atago.dp_lane_b_upsert_profile(uuid,uuid,uuid,text,text,text,text,text,text,bytea)"
+  "atago.dp_lane_b_configure_gateway_settler(uuid,uuid,uuid,text)"
+  "atago.dp_resolve_intent_by_external_ref(text,text,text)"
+  "atago.dp_evaluate_gateway_delivery(uuid,uuid,text,text,bytea,text,text,bigint,text,text,bigint,bigint,bigint)"
+  "atago.dp_settler_commit_event(uuid,uuid,text,text,uuid,uuid,uuid,bytea,bytea,bigint,bytea,bytea,bytea,bytea,text,bigint,bigint)"
+)
+G3_API_FNS=(
+  "atago.dp_api_prepare_intent(uuid,uuid,uuid,uuid,text,bigint)"
+  "atago.dp_api_persist_intent(uuid,uuid,uuid,uuid,text,text,text,text,bigint,text,text,bigint)"
+  "atago.dp_api_get_intent(uuid,uuid)"
+  "atago.dp_api_cancel_intent(uuid,uuid)"
+)
+
+for fn in "${G3_AUTH_FNS[@]}"; do
+  g3_expect_fn atago_auth_user "$fn" true
+  for r in atago_api_user atago_cashier_reader atago_owner_reader atago_projector atago_auditor; do
+    g3_expect_fn "$r" "$fn" false
+  done
+done
+for fn in "${G3_API_FNS[@]}"; do
+  g3_expect_fn atago_api_user "$fn" true
+  for r in atago_auth_user atago_cashier_reader atago_owner_reader atago_projector atago_auditor; do
+    g3_expect_fn "$r" "$fn" false
+  done
+done
+
+# Keunikan lintas vendor external_ref per tenant (E-252).
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, location_id, routing_mode, provider_code, provider_sub_account_id, masked_payout_account, settlement_bank_account, lifecycle_status) VALUES ('${D1_T1}', '${G3_PROF2}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'other_vendor', 'SUB-OTH', '****9999', 'BANK_TRANSFER', 'ACTIVE');"
+run_expect_fail "external_ref ganda lintas vendor pada tenant sama ditolak (E-252)" "23505" "uq_digital_payment_intents_tenant_external_ref" "INSERT INTO atago.digital_payment_intents (tenant_id, intent_id, profile_id, location_id, provider_code, external_ref, channel_kind, method_code, gross_minor, provider_sub_account_id, payment_instruction, status, expires_at_us) VALUES ('${D1_T1}', '${G3_INT4}', '${G3_PROF2}', '${F3F_LOC1}', 'other_vendor', 'INT-1', 'VIRTUAL_ACCOUNT', 'BANK_TRANSFER', 50000, 'SUB-OTH', 'va-123', 'PENDING', 2000);"
+
+# Uji RPC Owner profil: tolak TENANT_OWNED_CREDENTIALS (E-257), tolak sesi non-OWNER, sukses OWNER + DRAINING_ONLY.
+run_expect_fail "dp_lane_b_upsert_profile dengan sesi API ditolak" "42501" "active Jalur B OWNER session required" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.dp_lane_b_upsert_profile('${D1_T1}', '${G3_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'SUB-G3', '****4321', 'BANK_QRIS', 'ACTIVE', NULL); COMMIT;"
+run_expect_fail "dp_lane_b_upsert_profile menolak TENANT_OWNED_CREDENTIALS (E-257)" "P0001" "TENANT_OWNED_CREDENTIALS is not supported" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.dp_lane_b_upsert_profile('${D1_T1}', '${G3_PROF1}', '${F3F_LOC1}', 'TENANT_OWNED_CREDENTIALS', 'mock_sim', 'SUB-G3', '****4321', 'BANK_QRIS', 'ACTIVE', decode('0102', 'hex')); COMMIT;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.dp_lane_b_upsert_profile('${D1_T1}', '${G3_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'SUB-G3', '****4321', 'BANK_QRIS', 'ACTIVE', NULL);
+COMMIT;
+SQL
+
+# Uji RPC konfigurasi GATEWAY_SETTLER: tolak aktor tanpa cert, tolak WEB_VIRTUAL_TERMINAL, sukses OFFLINE_VAULT + cert.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.actors (tenant_id, actor_id, ed25519_pub, status) VALUES ('${D1_T1}', '${G3_ACT_NOCERT}', decode('${ACT_PUB}', 'hex'), 'ACTIVE');
+INSERT INTO atago.tenant_devices (tenant_id, device_id, ed25519_pub, status, device_kind, lease_expires_at) VALUES ('${D1_T1}', '${G3_DEV_VT}', decode('${DEV_PUB}', 'hex'), 'ACTIVE', 'WEB_VIRTUAL_TERMINAL', now() + interval '1 day');
+INSERT INTO atago.capability_certs (tenant_id, cert_id, subject_actor_id, cert_cbor, owner_sig_ed25519) VALUES ('${D1_T1}', '${G3_CERT1}', '${OG_A1}', decode('a0', 'hex'), decode(repeat('11', 64), 'hex'));
+SQL
+run_expect_fail "dp_lane_b_configure_gateway_settler tolak aktor tanpa sertifikat" "P0001" "requires an Owner-issued capability certificate" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.dp_lane_b_configure_gateway_settler('${D1_T1}', '${G3_DEV1}', '${G3_ACT_NOCERT}', 'ACTIVE'); COMMIT;"
+run_expect_fail "dp_lane_b_configure_gateway_settler tolak perangkat WEB_VIRTUAL_TERMINAL" "P0001" "OFFLINE_VAULT" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.dp_lane_b_configure_gateway_settler('${D1_T1}', '${G3_DEV_VT}', '${OG_A1}', 'ACTIVE'); COMMIT;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.dp_lane_b_configure_gateway_settler('${D1_T1}', '${G3_DEV1}', '${OG_A1}', 'ACTIVE');
+COMMIT;
+SQL
+
+# Uji RPC API intent (create/persist/cancel/D5/E-252/DRAINING_ONLY).
+run_expect_fail "dp_api_prepare_intent dengan sesi OWNER ditolak" "42501" "active API session required" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.dp_api_prepare_intent('${D1_T1}', '${G3_INT1}', '${G3_PROF1}', '${F3F_LOC1}', 'DYNAMIC_QRIS', 25000); COMMIT;"
+run_expect_fail "dp_api_persist_intent payment_instruction > 1024 byte ditolak (D5)" "P0001" "1..=1024 bytes" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.dp_api_persist_intent('${D1_T1}', '${G3_INT1}', '${G3_PROF1}', '${F3F_LOC1}', 'mock_sim', 'atg_00000000000000000000000000000001', 'DYNAMIC_QRIS', 'BANK_QRIS', 25000, 'SUB-G3', repeat('q', 1025), 9999999999999); COMMIT;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '${DP_SESS_API}';
+SELECT * FROM atago.dp_api_prepare_intent('${D1_T1}', '${G3_INT1}', '${G3_PROF1}', '${F3F_LOC1}', 'DYNAMIC_QRIS', 25000);
+SELECT * FROM atago.dp_api_persist_intent('${D1_T1}', '${G3_INT1}', '${G3_PROF1}', '${F3F_LOC1}', 'mock_sim', 'atg_00000000000000000000000000000001', 'DYNAMIC_QRIS', 'BANK_QRIS', 25000, 'SUB-G3', 'QRIS-PAYLOAD-1', 9999999999999);
+SELECT * FROM atago.dp_api_persist_intent('${D1_T1}', '${G3_INT2}', '${G3_PROF1}', '${F3F_LOC1}', 'mock_sim', 'atg_00000000000000000000000000000002', 'DYNAMIC_QRIS', 'BANK_QRIS', 30000, 'SUB-G3', 'QRIS-PAYLOAD-2', 9999999999999);
+SELECT * FROM atago.dp_api_cancel_intent('${D1_T1}', '${G3_INT2}');
+COMMIT;
+SQL
+
+# Transisi profil ke DRAINING_ONLY menolak intent baru tetapi tetap mengizinkan rekonsiliasi.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.dp_lane_b_upsert_profile('${D1_T1}', '${G3_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'SUB-G3', '****4321', 'BANK_QRIS', 'DRAINING_ONLY', NULL);
+COMMIT;
+SQL
+run_expect_fail "dp_api_prepare_intent pada profil DRAINING_ONLY ditolak" "P0001" "payment profile is not ACTIVE" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.dp_api_prepare_intent('${D1_T1}', '${G3_INT3}', '${G3_PROF1}', '${F3F_LOC1}', 'DYNAMIC_QRIS', 10000); COMMIT;"
+
+# Uji RPC evaluasi delivery: PAID -> cancel ditolak (E-252), konflik payload_sha256 ditolak (23505), SETTLED tanpa sale -> HELD_PENDING_SALE.
+G3_EVAL_PAID=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[A-Z_]+\|'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT action || '|' || intent_status FROM atago.dp_evaluate_gateway_delivery('${D1_T1}', '${G3_INT1}', 'mock_sim', 'g3-dlv-paid', decode(repeat('aa', 32), 'hex'), 'WEBHOOK', 'PAID', 5000, NULL, NULL, NULL, NULL, NULL);
+COMMIT;
+SQL
+)
+dp_expect_eq "dp_evaluate_gateway_delivery PAID" "$G3_EVAL_PAID" "STATUS_UPDATED|PAID"
+run_expect_fail "dp_api_cancel_intent menolak intent PAID (E-252)" "23505" "cannot cancel PAID or SETTLED" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.dp_api_cancel_intent('${D1_T1}', '${G3_INT1}'); COMMIT;"
+run_expect_fail "dp_evaluate_gateway_delivery konflik payload_sha256 ditolak" "23505" "different payload_sha256" "BEGIN; SET LOCAL ROLE atago_auth_user; SELECT * FROM atago.dp_evaluate_gateway_delivery('${D1_T1}', '${G3_INT1}', 'mock_sim', 'g3-dlv-paid', decode(repeat('bb', 32), 'hex'), 'WEBHOOK', 'PAID', 5001, NULL, NULL, NULL, NULL, NULL); COMMIT;"
+G3_EVAL_HOLD=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[A-Z_]+\|'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT action || '|' || COALESCE(hold_reason, '-') FROM atago.dp_evaluate_gateway_delivery('${D1_T1}', '${G3_INT1}', 'mock_sim', 'g3-dlv-settled', decode(repeat('cc', 32), 'hex'), 'WEBHOOK', 'SETTLED', 6000, 'QRIS_DYNAMIC', 'BANK_QRIS', 25000, 175, 24825);
+COMMIT;
+SQL
+)
+dp_expect_eq "dp_evaluate_gateway_delivery SETTLED tanpa sale ditahan (E-254)" "$G3_EVAL_HOLD" "HELD_PENDING_SALE|PENDING_SALE"
+# --- akhir blok 12B-4 gamma 3 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051 lulus)"

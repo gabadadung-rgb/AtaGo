@@ -16,6 +16,11 @@
 pub mod api_error;
 pub mod cli;
 pub mod cli_roster;
+pub mod digital_payment_db;
+mod digital_payment_db_reconcile;
+mod digital_payment_http;
+pub mod digital_payment_settler;
+pub mod digital_payment_wire;
 pub mod http_transport;
 mod lane_b_http;
 pub mod lane_b_ops;

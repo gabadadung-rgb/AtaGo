@@ -1,7 +1,7 @@
 # ADR-0170: Fase 12B-4 — Pembayaran Digital Multi-Kanal, Multi-Payment Saga, PPOB Non-Custodial, & Laporan Owner Multi-Cabang
 
 - **Tanggal:** 2026-12-14
-- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`. Irisan **`12B-4γ1b`** (proyeksi `0050`, proyektor & *backfill* idempoten, pencocok kliring `E-248`, serta pemuat/wire/endpoint Laporan 1, 2, dan 5) selesai pada commit `6141109`; sisa `γ2`–`γ5` dan `δ` belum dikerjakan.
+- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`. Irisan **`12B-4γ1b`** (proyeksi `0050`, proyektor & *backfill* idempoten, pencocok kliring `E-248`, serta pemuat/wire/endpoint Laporan 1, 2, dan 5) selesai pada commit `6141109`. Irisan **`12B-4γ2`** (`PaymentGatewayPort`, `GatewayAdapterRegistry`, tipe domain/galat, penolakan `TENANT_OWNED_CREDENTIALS`, & adaptor `mock_sim` *fail-closed* di produksi) selesai pada commit `255a614`; sisa `γ3`–`γ5` dan `δ` belum dikerjakan.
 - **Basis commit:** `3036cac` (draf ADR: `d9fe531`)
 - **Acuan:** `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md` (§2, §4, §6, §7, §8.3); `docs/SAD-v0.5.0.md` §4, §8.2; `docs/adr/0163-k1-compile-time-zero-hpp-typestate-session.md`; `docs/adr/0168-fase12b3-checkpoint-v6-and-mmr.md`; `docs/adr/0169-fase12b3i-thin-ui-and-deterministic-sim.md`; `docs/rfc/12B-0-v5-errata.md`; `CLAUDE.md`.
 
@@ -178,3 +178,34 @@ Commit kode **`6141109`**:
 
 ### Batas Bukti
 Belum mencakup: `PaymentGatewayPort` & adaptor `mock_sim` (`γ2`); intent, *webhook*, dan `GATEWAY_SETTLER` (`γ3`); `TenderSaga` & ratifikasi wire `E-258` (`γ4`); Skenario 30 `atago-sim` (`γ5`); serta modul PPOB (`δ`).
+---
+
+## 11. Adendum γ2 (2026-12-15): `PaymentGatewayPort`, Penjaga Profil Produksi, & Adaptor `mock_sim`
+
+### Konteks
+Menuntaskan irisan ketiga dari urutan `E-260` (`12B-4γ2`): menyediakan batas port heksagonal `PaymentGatewayPort` beserta tipe domain/konfigurasi profil gateway, galat terstruktur berbahasa Indonesia netral, penolakan tegas `TENANT_OWNED_CREDENTIALS` (`E-257`), serta adaptor deterministik `mock_sim` yang tertolak *fail-closed* pada profil produksi (`RFC 12B-4 §3.2`, `E-257`).
+
+### Keputusan
+Diratifikasi pemilik 2026-12-15 dan dicatat sebagai **`E-263`**:
+1. **Port sinkron dengan waktu eksplisit (`D1`, `payment_gateway_port.rs`):** `PaymentGatewayPort: Send + Sync` menyediakan `provider_code`, `is_simulation_adapter`, `create_intent`, `query_status` (*Active Pull*, `RFC §3.2` butir 3), `cancel_intent` (`E-252`), dan `verify_and_parse_webhook` dengan argumen waktu `now_us`/`received_at_us` eksplisit (tanpa jam sistem tersembunyi) agar deterministik di `atago-sim` dan dapat dijalankan lewat `spawn_blocking` di `atago-server` pada `γ3`.
+2. **Penjaga profil produksi berlapis (`D2`, `payment_gateway_types.rs`, `payment_gateway_port.rs`, `payment_gateway_mock.rs`):** `ServerRuntimeProfile` menetapkan `Production` sebagai bawaan (`Default`). `MockSimPaymentGateway::new` dan setiap metode port langsung menolak `Production` dengan `MockAdapterForbiddenInProduction` (`HTTP 403`), dan `GatewayAdapterRegistry` menolak registrasi maupun resolusi adaptor simulasi pada profil `Production`.
+3. **Penolakan `TENANT_OWNED_CREDENTIALS`, aturan `DRAINING_ONLY`, & invarian `E-255` (`payment_gateway_types.rs`, `payment_gateway_error.rs`):** `validate_profile_for_intent_creation` dan `validate_profile_for_status_or_webhook` menolak `TENANT_OWNED_CREDENTIALS` (`E-257`) serta keberadaan `encrypted_credentials_blob` pada `PlatformSubAccount`; `DRAINING_ONLY` memblokir `create_intent` tetapi mengizinkan `query_status` dan rekonsiliasi *webhook*; `validate_settlement_detail` memverifikasi `gross == net + mdr`, `net >= 1`, dan pasangan kanal/bank *online* (`E-255`, `RFC §4.2`). Seluruh galat `PaymentGatewayError` memetakan kode ASCII tertutup, status HTTP kanonik, dan pesan Indonesia netral (*no-blame*) tanpa memantulkan rahasia.
+4. **Kriptografi & higiene `mock_sim` tanpa dependensi baru (`D3`–`D4`, `payment_gateway_mock.rs`):** Tanpa menambah dependensi baru di `Cargo.toml`, `mock_sim` memakai `HMAC-SHA256` (`openssl::sign::Signer`) yang dibandingkan secara waktu-konstan melalui `openssl::memcmp::eq` (`CRYPTO_memcmp`) serta `SHA-256` (`openssl::sha::sha256`) untuk `payload_sha256`, batas muatan *webhook* `64 KiB` dan jendela waktu `±300` detik, pembungkusan rahasia 32-byte dengan `zeroize::Zeroizing`, penyamaran `Debug` (`[REDACTED]`), serta penolakan payload kontradiktif antara status dan rincian *settlement*.
+
+### Alternatif yang Ditolak
+1. **Menggunakan `async fn` pada *trait* `PaymentGatewayPort` atau membaca `SystemTime::now()` di dalam adaptor.** Menyulitkan simulasi deterministik bit-identik di `atago-sim` dan tidak sejalan dengan pola konektor sinkron `postgres::Client` di `atago-server`.
+2. **Menambah fitur kompilasi baru untuk menyembunyikan `mock_sim` atau menambah dependensi `blake3` baru ke `atago-server`.** Bertentangan dengan disiplin dependensi minimal (`CLAUDE.md §8`) dan gerbang `check_no_foundation.sh`; penjaga runtime berlapis dengan `Production` bawaan + OpenSSL `HMAC-SHA256`/`CRYPTO_memcmp` yang sudah tersedia sudah menutup celah tanpa menambah crate.
+3. **Menghitung tarif MDR otomatis di `mock_sim`.** Melanggar `E-255` bahwa MDR selalu berasal dari angka terverifikasi vendor.
+
+### Konsekuensi
+Kontrak port gateway dan adaptor simulasi deterministik kini siap disambungkan ke tabel/rute HTTP, *webhook*, dan `GATEWAY_SETTLER` pada `12B-4γ3` serta Skenario 30 pada `12B-4γ5`, tanpa menyentuh `atago-core`, migrasi SQL, `Cargo.toml`/`deny.toml`, maupun 4 crate klien.
+
+### Bukti
+Commit kode **`255a614`**:
+- Uji kontrak & adversarial murni: `payment_gateway_port_pure` **`9/9`** lulus (mencakup penolakan *fail-closed* `mock_sim` di profil `Production`, penolakan `TENANT_OWNED_CREDENTIALS` & penyamaran `Debug`, `DRAINING_ONLY`, siklus penuh `DYNAMIC_QRIS` & `VIRTUAL_ACCOUNT`, `cancel_intent` `E-252`, tanda tangan `HMAC-SHA256` waktu-konstan, batas `64 KiB` & `±300` detik, invarian `E-255`, isolasi lintas sub-akun, determinisme instruksi, dan *roundtrip* enum).
+- `./scripts/gates.sh` penuh **`13/13` LULUS** (`fmt`, `secrets` 1138 berkas, `produksi`, `clippy` 0 peringatan, `test`, `test workspace` termasuk `atago-sim` `6/6`, `core no getrandom`, seluruh suite uji gerbang, dan `cargo-deny`).
+- `./scripts/check_secrets.sh` lulus (`1138` berkas, mode penuh).
+- Audit kode produksi: `0` atribut `#[allow(` pada seluruh berkas `src/` baru dan nol sentuhan pada zona beku.
+
+### Batas Bukti
+Belum mencakup: migrasi `0051`, persistensi/rute HTTP intent & *webhook*, serta `GATEWAY_SETTLER` (`12B-4γ3`); `TenderSaga` & ratifikasi wire `E-258` (`12B-4γ4`); Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).

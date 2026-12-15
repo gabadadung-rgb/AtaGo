@@ -287,6 +287,13 @@ pub(crate) fn project_sale_v2_event(
             ledger_entries,
         },
     )?;
+    crate::sale_payment_leg_writer::project_sale_payment_legs(
+        tx,
+        tenant,
+        occurred_at_us,
+        event_id,
+        &sale,
+    )?;
     tx.execute(SQL_PROJECTED, &[&tenant, &event_bytes, &event_type])
         .map_err(|e| map_pg_error(&e))?;
     Ok(())

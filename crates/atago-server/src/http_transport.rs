@@ -32,7 +32,9 @@ use crate::lane_b_vt_events::MAX_VT_EVENT_BODY_BYTES;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
 use crate::owner_report_http::{
-    handle_owner_report_aging, handle_owner_report_inventory_valuation,
+    handle_owner_report_aging, handle_owner_report_income_statement,
+    handle_owner_report_inventory_valuation, handle_owner_report_shift_audit,
+    handle_owner_report_trial_balance,
 };
 use crate::owner_report_session::OwnerReportConnector;
 use crate::protocol::default_step_up_types;
@@ -92,10 +94,16 @@ pub const ROUTE_LANE_B_WEBAUTHN_REVOKE: &str = "/v1/b/webauthn/revoke";
 pub const ROUTE_LANE_B_VT_CHALLENGE: &str = "/v1/b/vt/challenge";
 /// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL FIDO2 + KMS event submission.
 pub const ROUTE_LANE_B_VT_EVENTS: &str = "/v1/b/vt/events";
+/// HTTP route for Owner Report 1: Income Statement / Laba Rugi (RFC 12B-4 §8.1, E-261).
+pub const ROUTE_OWNER_REPORT_INCOME_STATEMENT: &str = "/v1/owner/reports/income-statement";
+/// HTTP route for Owner Report 2: Trial Balance / Neraca Saldo (RFC 12B-4 §8.1, E-261).
+pub const ROUTE_OWNER_REPORT_TRIAL_BALANCE: &str = "/v1/owner/reports/trial-balance";
 /// HTTP route for Owner Report 3: AR/AP Aging (RFC 12B-4 §8.1, E-250).
 pub const ROUTE_OWNER_REPORT_AGING: &str = "/v1/owner/reports/aging";
 /// HTTP route for Owner Report 4: FEFO/MAC Inventory Valuation (RFC 12B-4 §8.1, E-250).
 pub const ROUTE_OWNER_REPORT_INVENTORY_VALUATION: &str = "/v1/owner/reports/inventory-valuation";
+/// HTTP route for Owner Report 5: Cashier Shift Audit & EDC Reconciliation (RFC 12B-4 §8.1, E-261).
+pub const ROUTE_OWNER_REPORT_SHIFT_AUDIT: &str = "/v1/owner/reports/shift-audit";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -296,12 +304,24 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         )
         .route(ROUTE_LANE_B_VT_EVENTS, post(handle_lane_b_vt_events::<C>))
         .route(
+            ROUTE_OWNER_REPORT_INCOME_STATEMENT,
+            post(handle_owner_report_income_statement::<C>),
+        )
+        .route(
+            ROUTE_OWNER_REPORT_TRIAL_BALANCE,
+            post(handle_owner_report_trial_balance::<C>),
+        )
+        .route(
             ROUTE_OWNER_REPORT_AGING,
             post(handle_owner_report_aging::<C>),
         )
         .route(
             ROUTE_OWNER_REPORT_INVENTORY_VALUATION,
             post(handle_owner_report_inventory_valuation::<C>),
+        )
+        .route(
+            ROUTE_OWNER_REPORT_SHIFT_AUDIT,
+            post(handle_owner_report_shift_audit::<C>),
         )
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(

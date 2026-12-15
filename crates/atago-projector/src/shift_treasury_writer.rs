@@ -142,7 +142,8 @@ fn project_shift_open(
              needs_review = atago.cashier_shifts.needs_review OR (atago.cashier_shifts.opened_event_id IS NOT NULL)",
         &[&tenant, &sid, &loc, &act, &amt, &evb, &at],
     ).map_err(|e| map_pg_error(&e))?;
-    adjust_balance(tx, tenant, loc, ACCOUNT_CASH_VAULT, -amt, ev)
+    adjust_balance(tx, tenant, loc, ACCOUNT_CASH_VAULT, -amt, ev)?;
+    crate::sale_payment_leg_writer::reattribute_legs_for_actor_location(tx, tenant, loc, act)
 }
 
 fn project_cash_payout(
@@ -225,7 +226,7 @@ fn project_shift_close(
         };
         adjust_balance(tx, tenant, loc, ACCOUNT_CASH_OVER_SHORT, delta, ev)?;
     }
-    Ok(())
+    crate::sale_payment_leg_writer::reattribute_legs_for_shift_close(tx, tenant, loc, sid)
 }
 
 fn project_treasury_only(

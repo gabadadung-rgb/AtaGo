@@ -2111,5 +2111,94 @@ og_expect "sesi OWNER tenant 2 hanya melihat tenant 2" "$(og_tenants "${DP_SESS_
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.sessions SET revoked_at = now() WHERE session_id = '${DP_SESS_OWNER_T1}'::uuid;"
 og_expect "sesi OWNER yang dicabut ditolak" "$(og_tenants "${DP_SESS_OWNER_T1}")" "-"
 # --- akhir blok 12B-4 gamma 1a ---
+# --- Fase 12B-4 irisan gamma 1b (migrasi 0050, proyeksi laporan Owner, E-245..E-247) ---
+G1B_TABLES="sales_return_line_costs sale_payment_legs"
+G1B_SESS_OWNER_T1='019a1101-0000-7000-8000-0000000001e5'
+G1B_RET1='019a1101-0000-7000-8000-000000000e11'
+G1B_RET2='019a1101-0000-7000-8000-000000000e12'
+G1B_RETN='019a1101-0000-7000-8000-000000000e1f'
+G1B_SALE1='019a1101-0000-7000-8000-000000000e21'
+G1B_SALE2='019a1101-0000-7000-8000-000000000e22'
+G1B_SALEN='019a1101-0000-7000-8000-000000000e2f'
+G1B_REV1='019a1101-0000-7000-8000-000000000e31'
+G1B_SHIFT1='019a1101-0000-7000-8000-000000000e41'
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049 lulus)"
+for tbl in $G1B_TABLES; do
+  G1B_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  dp_expect_eq "${tbl} ENABLE+FORCE RLS" "$G1B_RLS" "true|true"
+  G1B_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  dp_expect_eq "${tbl} kebijakan tenant_isolation" "$G1B_POL" "1"
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_owner_reader atago_auditor; do
+    d1_expect_priv "$role" "${tbl}" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for p in SELECT INSERT; do d1_expect_priv atago_projector "${tbl}" "$p" true; done
+  for p in UPDATE DELETE; do d1_expect_priv atago_projector "${tbl}" "$p" false; done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '${DP_SESS_CASHIER}'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+  run_expect_fail "sesi API membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for col in status reversed_by_event_id shift_id needs_review; do
+  dp_expect_col atago_projector sale_payment_legs "$col" UPDATE true
+done
+for col in tenant_id sale_event_id leg_no location_id actor_id method_code account_code amount_minor external_ref occurred_at_us; do
+  dp_expect_col atago_projector sale_payment_legs "$col" UPDATE false
+done
+for col in cost_minor restocked needs_review; do
+  dp_expect_col atago_projector sales_return_line_costs "$col" UPDATE false
+done
+
+G1B_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND ((tgrelid = 'atago.sales_return_line_costs'::regclass AND tgname = 'trg_sales_return_line_costs_immutable') OR (tgrelid = 'atago.sale_payment_legs'::regclass AND tgname = 'trg_sale_payment_legs_guard'));")
+dp_expect_eq "pemicu 0050 lengkap" "$G1B_TRG" "2"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.sessions (session_id, tenant_id, device_id, actor_id, role_name, expires_at) VALUES
+  ('${G1B_SESS_OWNER_T1}', '${D1_T1}', '019a1101-0000-7000-8000-0000000000d1', '${OG_A1}', 'OWNER', now() + interval '1 hour');
+INSERT INTO atago.sales_return_line_costs (tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, cost_minor, restocked, needs_review) VALUES
+  ('${D1_T1}', '${G1B_RET1}', 0, '${F3F_LOC1}', 1000, 12000, true, false),
+  ('${D1_T1}', '${G1B_RET1}', 1, '${F3F_LOC1}', 1000, 0, false, false),
+  ('${D1_T2}', '${G1B_RET2}', 0, '${F3F_LOC1}', 1001, 5000, true, false);
+INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, status, reversed_by_event_id, shift_id, needs_review) VALUES
+  ('${D1_T1}', '${G1B_SALE1}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 50000, '', 2000, 'ACTIVE', NULL, '${G1B_SHIFT1}', false),
+  ('${D1_T1}', '${G1B_SALE1}', 1, '${F3F_LOC1}', '${OG_A1}', 'EDC_DEBIT', 'CLEARING_EDC_DEBIT', 25000, 'TRACE-1', 2000, 'ACTIVE', NULL, NULL, true),
+  ('${D1_T2}', '${G1B_SALE2}', 0, '${F3F_LOC1}', '${OG_A2}', 'BANK_QRIS', 'BANK_QRIS', 15000, '', 2001, 'ACTIVE', NULL, NULL, true);
+SQL
+
+dp_expect_eq "Owner T1 melihat 2 sales_return_line_costs" "$(dp_owner_count "${G1B_SESS_OWNER_T1}" sales_return_line_costs)" "2"
+dp_expect_eq "Owner T2 melihat 1 sales_return_line_costs" "$(dp_owner_count "${DP_SESS_OWNER_T2}" sales_return_line_costs)" "1"
+dp_expect_eq "Owner T1 melihat 2 sale_payment_legs" "$(dp_owner_count "${G1B_SESS_OWNER_T1}" sale_payment_legs)" "2"
+dp_expect_eq "Owner T2 melihat 1 sale_payment_legs" "$(dp_owner_count "${DP_SESS_OWNER_T2}" sale_payment_legs)" "1"
+
+run_expect_fail "Owner INSERT sales_return_line_costs ditolak" "42501" "permission denied for table sales_return_line_costs" "BEGIN; SET LOCAL ROLE atago_owner_reader; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; INSERT INTO atago.sales_return_line_costs (tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, cost_minor, restocked) VALUES ('${D1_T1}', '${G1B_RETN}', 0, '${F3F_LOC1}', 1, 0, false); COMMIT;"
+run_expect_fail "Owner INSERT sale_payment_legs ditolak" "42501" "permission denied for table sale_payment_legs" "BEGIN; SET LOCAL ROLE atago_owner_reader; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 100, '', 1, NULL, true); COMMIT;"
+
+run_expect_fail "sales_return_line_costs unrestocked dengan cost > 0 ditolak" "23514" "chk_sales_return_line_costs_unrestocked_zero" "INSERT INTO atago.sales_return_line_costs (tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, cost_minor, restocked) VALUES ('${D1_T1}', '${G1B_RETN}', 0, '${F3F_LOC1}', 1, 100, false);"
+run_expect_fail "sales_return_line_costs cost negatif ditolak" "23514" "sales_return_line_costs_cost_minor_check" "INSERT INTO atago.sales_return_line_costs (tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, cost_minor, restocked) VALUES ('${D1_T1}', '${G1B_RETN}', 0, '${F3F_LOC1}', 1, -1, true);"
+run_expect_fail "sales_return_line_costs location nol ditolak" "23514" "sales_return_line_costs_location_id_check" "INSERT INTO atago.sales_return_line_costs (tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, cost_minor, restocked) VALUES ('${D1_T1}', '${G1B_RETN}', 0, '${D1_ZERO}', 1, 0, false);"
+
+run_expect_fail "sale_payment_legs pasangan method/account salah ditolak" "23514" "chk_sale_payment_legs_method_account" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'BANK_QRIS', 100, '', 1, NULL, true);"
+run_expect_fail "sale_payment_legs leg_no >= 8 ditolak" "23514" "sale_payment_legs_leg_no_check" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 8, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 100, '', 1, NULL, true);"
+run_expect_fail "sale_payment_legs amount_minor 0 ditolak" "23514" "sale_payment_legs_amount_minor_check" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 0, '', 1, NULL, true);"
+run_expect_fail "sale_payment_legs clearing tanpa external_ref ditolak" "23514" "chk_sale_payment_legs_clearing_ref" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'DIGITAL_CLEARING', 'CLEARING_DIGITAL_PAYMENT', 100, '   ', 1, NULL, true);"
+run_expect_fail "sale_payment_legs tanpa shift dan needs_review false ditolak" "23514" "chk_sale_payment_legs_unattributed_review" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 100, '', 1, NULL, false);"
+run_expect_fail "sale_payment_legs REVERSED tanpa reversed_by ditolak" "23514" "chk_sale_payment_legs_reversal" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, status, reversed_by_event_id, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 100, '', 1, 'REVERSED', NULL, NULL, true);"
+run_expect_fail "sale_payment_legs REVERSED oleh diri sendiri ditolak" "23514" "chk_sale_payment_legs_reversal" "INSERT INTO atago.sale_payment_legs (tenant_id, sale_event_id, leg_no, location_id, actor_id, method_code, account_code, amount_minor, external_ref, occurred_at_us, status, reversed_by_event_id, shift_id, needs_review) VALUES ('${D1_T1}', '${G1B_SALEN}', 0, '${F3F_LOC1}', '${OG_A1}', 'CASH', 'CASH_DRAWER', 100, '', 1, 'REVERSED', '${G1B_SALEN}', NULL, true);"
+
+run_expect_fail "UPDATE sales_return_line_costs ditolak pemicu" "42501" "epoch compaction and expiration tables are append-only" "UPDATE atago.sales_return_line_costs SET cost_minor = 1 WHERE tenant_id = '${D1_T1}'::uuid AND return_event_id = '${G1B_RET1}'::uuid AND return_line_no = 0;"
+run_expect_fail "DELETE sales_return_line_costs ditolak pemicu" "42501" "epoch compaction and expiration tables are append-only" "DELETE FROM atago.sales_return_line_costs WHERE tenant_id = '${D1_T1}'::uuid;"
+
+run_expect_fail "DELETE sale_payment_legs ditolak pemicu" "42501" "sale_payment_legs forbids DELETE" "DELETE FROM atago.sale_payment_legs WHERE tenant_id = '${D1_T1}'::uuid;"
+run_expect_fail "UPDATE amount_minor sale_payment_legs ditolak pemicu" "42501" "sale_payment_legs immutable columns cannot be modified" "UPDATE atago.sale_payment_legs SET amount_minor = 99999 WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid AND leg_no = 0;"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.sale_payment_legs SET shift_id = '${G1B_SHIFT1}', needs_review = false WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid AND leg_no = 1;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.sale_payment_legs SET status = 'REVERSED', reversed_by_event_id = '${G1B_REV1}' WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid;"
+G1B_REV_CNT=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM atago.sale_payment_legs WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid AND status = 'REVERSED' AND shift_id = '${G1B_SHIFT1}'::uuid;")
+dp_expect_eq "transisi atribusi shift dan REVERSED sah" "$G1B_REV_CNT" "2"
+
+run_expect_fail "mengembalikan REVERSED ke ACTIVE ditolak pemicu" "42501" "sale_payment_legs reversal is irreversible" "UPDATE atago.sale_payment_legs SET status = 'ACTIVE', reversed_by_event_id = NULL WHERE tenant_id = '${D1_T1}'::uuid AND sale_event_id = '${G1B_SALE1}'::uuid AND leg_no = 0;"
+# --- akhir blok 12B-4 gamma 1b ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050 lulus)"

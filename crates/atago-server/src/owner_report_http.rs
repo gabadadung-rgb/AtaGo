@@ -9,7 +9,11 @@
 use std::sync::Arc;
 
 use atago_core::owner_report_aging::{compute_ar_ap_aging, ArApAgingInput};
+use atago_core::owner_report_common::IsoDate;
+use atago_core::owner_report_income::{compute_income_statement, IncomeStatementInput};
 use atago_core::owner_report_inventory::{compute_inventory_valuation, InventoryValuationInput};
+use atago_core::owner_report_shift_audit::{compute_shift_audit, ShiftAuditInput};
+use atago_core::owner_report_trial_balance::{compute_trial_balance, TrialBalanceInput};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY};
@@ -23,11 +27,19 @@ use crate::http_transport::{
 };
 use crate::lane_b_session::LaneBSession;
 use crate::owner_report_aging_loader::load_aging_sources;
+use crate::owner_report_clearing::end_of_utc_day_micros;
+use crate::owner_report_income_loader::load_income_sources;
 use crate::owner_report_inventory_loader::load_inventory_sources;
 use crate::owner_report_session::{read_server_now_micros, OwnerReportConnector};
+use crate::owner_report_shift_audit_loader::load_shift_audit_sources;
+use crate::owner_report_trial_balance_loader::load_trial_balance_sources;
 use crate::owner_report_wire::{
     decode_aging_report_request, decode_inventory_valuation_request, encode_aging_report_reply,
     encode_inventory_valuation_reply,
+};
+use crate::owner_report_wire_extra::{
+    decode_income_statement_request, decode_shift_audit_request, decode_trial_balance_request,
+    encode_income_statement_reply, encode_shift_audit_reply, encode_trial_balance_reply,
 };
 use crate::zstd_codec::{compress_zstd, DEFAULT_ZSTD_LEVEL};
 
@@ -284,6 +296,145 @@ pub(crate) async fn handle_owner_report_inventory_valuation<C: ApiDbConnector>(
         })
         .map_err(ServerError::OwnerReportRejected)?;
         encode_inventory_valuation_reply(&report, now)
+    })
+    .await
+}
+
+pub(crate) async fn handle_owner_report_income_statement<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, conn, wants_zstd) = match prepare_owner_report_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_income_statement_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    run_owner_report_blocking(wants_zstd, move || {
+        let mut loaded = None;
+        conn.run_owner_read(&session, &mut |tx| {
+            let sources =
+                load_income_sources(tx, &req.from_date_utc, &req.to_date_utc, req.location_id)?;
+            let now = read_server_now_micros(tx)?;
+            loaded = Some((sources, now));
+            Ok(())
+        })?;
+        let (sources, now) = loaded.ok_or(ServerError::InternalServerError)?;
+        let report = compute_income_statement(&IncomeStatementInput {
+            from_date_utc: &req.from_date_utc,
+            to_date_utc: &req.to_date_utc,
+            location_id: req.location_id,
+            rollup_rows: &sources.rollup_rows,
+            sale_cogs_allocations: &sources.sale_cogs_allocations,
+            return_cogs_restocks: &sources.return_cogs_restocks,
+            mdr_settlements: &sources.mdr_settlements,
+        })
+        .map_err(ServerError::OwnerReportRejected)?;
+        encode_income_statement_reply(&report, now)
+    })
+    .await
+}
+
+pub(crate) async fn handle_owner_report_trial_balance<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, conn, wants_zstd) = match prepare_owner_report_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_trial_balance_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    let end_us = match IsoDate::parse(&req.as_of_date_utc)
+        .map_err(ServerError::OwnerReportRejected)
+        .and_then(end_of_utc_day_micros)
+    {
+        Ok(us) => us,
+        Err(err) => return error_response(&err),
+    };
+    run_owner_report_blocking(wants_zstd, move || {
+        let mut loaded = None;
+        conn.run_owner_read(&session, &mut |tx| {
+            let now = read_server_now_micros(tx)?;
+            let as_of_micros = end_us.min(now);
+            let sources =
+                load_trial_balance_sources(tx, &req.as_of_date_utc, as_of_micros, req.location_id)?;
+            loaded = Some((sources, as_of_micros, now));
+            Ok(())
+        })?;
+        let (sources, as_of_micros, now) = loaded.ok_or(ServerError::InternalServerError)?;
+        let report = compute_trial_balance(&TrialBalanceInput {
+            as_of_date_utc: &req.as_of_date_utc,
+            as_of_micros,
+            location_id: req.location_id,
+            rollup_rows: &sources.rollup_rows,
+            sale_cogs_allocations: &sources.sale_cogs_allocations,
+            return_cogs_restocks: &sources.return_cogs_restocks,
+            unsettled_clearing_items: &sources.unsettled_clearing_items,
+        })
+        .map_err(ServerError::OwnerReportRejected)?;
+        encode_trial_balance_reply(&report, now)
+    })
+    .await
+}
+
+pub(crate) async fn handle_owner_report_shift_audit<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (session, conn, wants_zstd) = match prepare_owner_report_call(&state, &headers, &body) {
+        Ok(ctx) => ctx,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_shift_audit_request(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    let end_us = match IsoDate::parse(&req.to_date_utc)
+        .map_err(ServerError::OwnerReportRejected)
+        .and_then(end_of_utc_day_micros)
+    {
+        Ok(us) => us,
+        Err(err) => return error_response(&err),
+    };
+    run_owner_report_blocking(wants_zstd, move || {
+        let mut loaded = None;
+        conn.run_owner_read(&session, &mut |tx| {
+            let now = read_server_now_micros(tx)?;
+            let as_of_micros = end_us.min(now);
+            let sources = load_shift_audit_sources(
+                tx,
+                &req.from_date_utc,
+                &req.to_date_utc,
+                as_of_micros,
+                req.location_id,
+            )?;
+            loaded = Some((sources, as_of_micros, now));
+            Ok(())
+        })?;
+        let (sources, as_of_micros, now) = loaded.ok_or(ServerError::InternalServerError)?;
+        let report = compute_shift_audit(&ShiftAuditInput {
+            from_date_utc: &req.from_date_utc,
+            to_date_utc: &req.to_date_utc,
+            as_of_micros,
+            location_id: req.location_id,
+            after_cursor: req.after_cursor,
+            limit: req.limit,
+            cashier_shifts: &sources.cashier_shifts,
+            treasury_movements: &sources.treasury_movements,
+            daily_closes: &sources.daily_closes,
+            non_cash_legs: &sources.non_cash_legs,
+            unsettled_clearing_items: &sources.unsettled_clearing_items,
+        })
+        .map_err(ServerError::OwnerReportRejected)?;
+        encode_shift_audit_reply(&report, &sources.extras, now)
     })
     .await
 }

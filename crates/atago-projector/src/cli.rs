@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use atago_core::constants::UUID_LEN;
 use postgres::{Client, Config, NoTls};
 
+use crate::gamma1b_backfill::run_gamma1b_backfill;
 use crate::worker::{run_projection_batch, DEFAULT_PROJECTION_BATCH_SIZE};
 
 /// Exit code when `--help` is printed or batch succeeds.
@@ -32,6 +33,7 @@ Opsi tambahan:
   --db-port <PORT>           Port PostgreSQL (bawaan: 5432)
   --db-password-file <PATH>  Berkas kata sandi basis data
   --batch-size <N>           Jumlah event per transaksi (bawaan: 250)
+  --backfill-gamma1b         Jalankan backfill idempoten proyeksi laporan 0050 (E-260)
   -h, --help                 Tampilkan bantuan ini
 ";
 
@@ -46,6 +48,7 @@ pub struct ProjectorCliArgs {
     pub session_id: [u8; UUID_LEN],
     pub tenant_id: [u8; UUID_LEN],
     pub batch_size: i64,
+    pub backfill_gamma1b: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +118,7 @@ where
     let mut session_id: Option<[u8; UUID_LEN]> = None;
     let mut tenant_id: Option<[u8; UUID_LEN]> = None;
     let mut batch_size: i64 = DEFAULT_PROJECTION_BATCH_SIZE;
+    let mut backfill_gamma1b = false;
 
     while let Some(arg) = iter.next() {
         let flag = arg.as_ref();
@@ -205,6 +209,9 @@ where
                     });
                 }
             }
+            "--backfill-gamma1b" => {
+                backfill_gamma1b = true;
+            }
             other => {
                 return Err(ProjectorCliParseError::UnknownFlag {
                     flag: other.to_owned(),
@@ -229,6 +236,7 @@ where
             flag: "--tenant-id",
         })?,
         batch_size,
+        backfill_gamma1b,
     })))
 }
 
@@ -274,6 +282,25 @@ where
         }
     };
 
+    if parsed.backfill_gamma1b {
+        return match run_gamma1b_backfill(&mut client, &parsed.session_id, &parsed.tenant_id) {
+            Ok(report) => {
+                let _ = writeln!(
+                    stdout,
+                    "OK backfill_gamma1b (sale_legs={}, return_costs={}, flagged_review={})",
+                    report.sale_legs_inserted,
+                    report.return_costs_inserted,
+                    report.return_costs_flagged_review
+                );
+                EXIT_OK
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{err}");
+                EXIT_RUNTIME_ERROR
+            }
+        };
+    }
+
     match run_projection_batch(
         &mut client,
         &parsed.session_id,
@@ -295,6 +322,32 @@ where
         Err(err) => {
             let _ = writeln!(stderr, "{err}");
             EXIT_RUNTIME_ERROR
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_projector_args, ProjectorCliOutcome};
+
+    #[test]
+    fn parse_projector_args_supports_backfill_gamma1b_flag() {
+        let out = parse_projector_args([
+            "--db-host",
+            "127.0.0.1",
+            "--db-name",
+            "atago",
+            "--db-user",
+            "atago_projector",
+            "--session-id",
+            "019a1101000070008000000000000102",
+            "--tenant-id",
+            "019a1101000070008000000000000001",
+            "--backfill-gamma1b",
+        ]);
+        match out {
+            Ok(ProjectorCliOutcome::Run(cfg)) => assert!(cfg.backfill_gamma1b),
+            other => unreachable!("unexpected parse outcome: {other:?}"),
         }
     }
 }

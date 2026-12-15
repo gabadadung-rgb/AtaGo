@@ -82,6 +82,14 @@ const SQL_INSERT_RETURN_LINE: &str = "INSERT INTO atago.sales_return_lines ( \
      $9, $10, $11 \
  )";
 
+const SQL_INSERT_RETURN_LINE_COST: &str = "INSERT INTO atago.sales_return_line_costs ( \
+     tenant_id, return_event_id, return_line_no, location_id, occurred_at_us, \
+     cost_minor, restocked, needs_review \
+ ) VALUES ( \
+     encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, \
+     encode($4::bytea, 'hex')::uuid, $5, $6, $7, $8 \
+ )";
+
 const SQL_RECORD_PROJECTED: &str = "INSERT INTO atago.projected_events ( \
      tenant_id, event_id, event_type, status, reversed_by_event_id \
  ) VALUES ( \
@@ -403,10 +411,10 @@ fn restock_fallback_item(
     tenant: &[u8],
     loc: &[u8; UUID_LEN],
     d: &Deduction,
-) -> Result<(), ProjectorError> {
+) -> Result<i64, ProjectorError> {
     let tracking = lookup_tracking(tx, tenant, loc, &d.item_id)?;
     if matches!(tracking, Tracking::Untracked) || d.qty_scaled == 0 {
-        return Ok(());
+        return Ok(0);
     }
     apply_delta(
         tx,
@@ -421,13 +429,14 @@ fn restock_fallback_item(
         },
     )?;
     if matches!(tracking, Tracking::Tracked { consignment: true }) {
-        return Ok(());
+        return Ok(0);
     }
     let state = load_mac_state(tx, tenant, loc, &d.item_id)?;
     let cost = fallback_cost_minor(d.qty_scaled, state.avg_unit_cost_minor)?;
     let mut next = apply_mac_inbound(state, d.qty_scaled, cost)?;
     next.needs_review = true;
-    save_mac_state(tx, tenant, loc, &d.item_id, next)
+    save_mac_state(tx, tenant, loc, &d.item_id, next)?;
+    Ok(cost)
 }
 
 fn accumulate_slice_mac(
@@ -455,7 +464,7 @@ fn restock_component_slices(
     comp_item: &[u8; UUID_LEN],
     planned: &[PlannedReturnSlice],
     excess_qty: u64,
-) -> Result<(), ProjectorError> {
+) -> Result<i64, ProjectorError> {
     let mut mac = MacRestore::default();
     for s in planned {
         apply_delta(
@@ -478,7 +487,7 @@ fn restock_component_slices(
         next.needs_review = next.needs_review || mac.needs_review;
         save_mac_state(tx, tenant, loc, comp_item, next)?;
     }
-    if excess_qty > 0 {
+    let excess_cost = if excess_qty > 0 {
         restock_fallback_item(
             tx,
             tenant,
@@ -487,9 +496,13 @@ fn restock_component_slices(
                 item_id: *comp_item,
                 qty_scaled: excess_qty,
             },
-        )?;
-    }
-    Ok(())
+        )?
+    } else {
+        0
+    };
+    mac.cost_minor
+        .checked_add(excess_cost)
+        .ok_or(ProjectorError::NumericOverflow)
 }
 
 fn restock_from_allocations(
@@ -500,11 +513,12 @@ fn restock_from_allocations(
     ret_qty: u64,
     sold_qty: u64,
     force_review: bool,
-) -> Result<(), ProjectorError> {
+) -> Result<i64, ProjectorError> {
     let mut by_item: BTreeMap<[u8; UUID_LEN], Vec<AllocSlice>> = BTreeMap::new();
     for a in allocs {
         by_item.entry(a.item_id).or_default().push(a.clone());
     }
+    let mut total_cost = 0i64;
     for (comp_item, comp_slices) in &by_item {
         let comp_total = comp_slices.iter().try_fold(0u64, |acc, s| {
             acc.checked_add(s.qty_scaled)
@@ -517,13 +531,17 @@ fn restock_from_allocations(
         )?;
         let target_qty = u64::try_from(target_i128).map_err(|_| ProjectorError::NumericOverflow)?;
         let (planned, excess) = plan_return_slices(comp_slices, target_qty, force_review)?;
-        restock_component_slices(tx, tenant, loc, comp_item, &planned, excess)?;
+        let comp_cost = restock_component_slices(tx, tenant, loc, comp_item, &planned, excess)?;
+        total_cost = total_cost
+            .checked_add(comp_cost)
+            .ok_or(ProjectorError::NumericOverflow)?;
     }
-    Ok(())
+    Ok(total_cost)
 }
 
 struct ReturnCtx<'a> {
     tenant: &'a [u8],
+    occurred_at_us: i64,
     event_id: &'a EventId,
     ret: &'a SalesReturn,
     parent: &'a ParentState,
@@ -620,6 +638,88 @@ fn compute_line_review(
     Ok(wrong_loc || over_qty)
 }
 
+fn insert_return_line_cost(
+    tx: &mut Transaction<'_>,
+    ctx: &ReturnCtx<'_>,
+    line_no: i32,
+    cost_minor: i64,
+    restocked: bool,
+    needs_review: bool,
+) -> Result<(), ProjectorError> {
+    if cost_minor < 0 {
+        return Err(ProjectorError::InvalidDatabaseValue);
+    }
+    let (ev_b, loc_b): (&[u8], &[u8]) = (ctx.event_id.as_bytes(), ctx.ret.location_id.as_bytes());
+    tx.execute(
+        SQL_INSERT_RETURN_LINE_COST,
+        &[
+            &ctx.tenant,
+            &ev_b,
+            &line_no,
+            &loc_b,
+            &ctx.occurred_at_us,
+            &cost_minor,
+            &restocked,
+            &needs_review,
+        ],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+    Ok(())
+}
+
+/// Reconstructs exact proportional HPP restock cost for historical backfill (`E-260`).
+/// Returns `Ok(None)` when the parent is not `ACTIVE` schema 2 or allocations do not fully cover
+/// the returned quantity without historical MAC fallback.
+pub(crate) fn reconstruct_exact_return_line_cost(
+    tx: &mut Transaction<'_>,
+    tenant: &[u8],
+    parent_sale_event_id: &[u8],
+    item_id: &[u8; UUID_LEN],
+    base_qty_scaled: u64,
+) -> Result<Option<i64>, ProjectorError> {
+    let parent_state = resolve_parent_state(tx, tenant, parent_sale_event_id)?;
+    let Some(sale) = parent_state.active_sale() else {
+        return Ok(None);
+    };
+    let sold_qty = sold_item_qty(sale, item_id)?;
+    if sold_qty == 0 || base_qty_scaled > sold_qty {
+        return Ok(None);
+    }
+    let allocs = load_matching_allocations(tx, tenant, parent_sale_event_id, sale, item_id)?;
+    if allocs.is_empty() {
+        return Ok(None);
+    }
+    let mut by_item: BTreeMap<[u8; UUID_LEN], Vec<AllocSlice>> = BTreeMap::new();
+    for a in allocs {
+        by_item.entry(a.item_id).or_default().push(a);
+    }
+    let mut total_cost = 0i64;
+    for comp_slices in by_item.values() {
+        let comp_total = comp_slices.iter().try_fold(0u64, |acc, s| {
+            acc.checked_add(s.qty_scaled)
+                .ok_or(ProjectorError::NumericOverflow)
+        })?;
+        let target_i128 = half_up_share_i128(
+            i128::from(comp_total),
+            i128::from(base_qty_scaled),
+            i128::from(sold_qty),
+        )?;
+        let target_qty = u64::try_from(target_i128).map_err(|_| ProjectorError::NumericOverflow)?;
+        let (planned, excess) = plan_return_slices(comp_slices, target_qty, false)?;
+        if excess > 0 {
+            return Ok(None);
+        }
+        for s in &planned {
+            if s.costed {
+                total_cost = total_cost
+                    .checked_add(s.cost_minor)
+                    .ok_or(ProjectorError::NumericOverflow)?;
+            }
+        }
+    }
+    Ok(Some(total_cost))
+}
+
 fn restore_line_stock(
     tx: &mut Transaction<'_>,
     ctx: &ReturnCtx<'_>,
@@ -627,7 +727,7 @@ fn restore_line_stock(
     sold_qty: u64,
     base_qty_scaled: u64,
     needs_review: bool,
-) -> Result<(), ProjectorError> {
+) -> Result<i64, ProjectorError> {
     let loc = *ctx.ret.location_id.as_bytes();
     let parent = ctx.ret.original_sale_event_id.as_bytes();
     let allocs = match ctx.parent.active_sale() {
@@ -635,10 +735,14 @@ fn restore_line_stock(
         None => Vec::new(),
     };
     if allocs.is_empty() || sold_qty == 0 {
+        let mut total_cost = 0i64;
         for d in expand_line(tx, ctx.tenant, item, base_qty_scaled)? {
-            restock_fallback_item(tx, ctx.tenant, &loc, &d)?;
+            let cost = restock_fallback_item(tx, ctx.tenant, &loc, &d)?;
+            total_cost = total_cost
+                .checked_add(cost)
+                .ok_or(ProjectorError::NumericOverflow)?;
         }
-        return Ok(());
+        return Ok(total_cost);
     }
     restock_from_allocations(
         tx,
@@ -664,10 +768,13 @@ fn project_return_line(
         None => 0,
     };
     let needs_review = compute_line_review(tx, ctx, &item, sold_qty, line)?;
-    if ctx.parent.is_restorable_parent() {
-        if line.restock {
-            restore_line_stock(tx, ctx, &item, sold_qty, line.base_qty_scaled, needs_review)?;
-        }
+    let actual_restocked = ctx.parent.is_restorable_parent() && line.restock;
+    let restored_cost_minor = if ctx.parent.is_restorable_parent() {
+        let cost = if line.restock {
+            restore_line_stock(tx, ctx, &item, sold_qty, line.base_qty_scaled, needs_review)?
+        } else {
+            0
+        };
         let ser = SaleSerialInput {
             event_id: ctx.event_id,
             location_id: &loc,
@@ -675,8 +782,19 @@ fn project_return_line(
             serials: &line.serial_numbers,
         };
         project_sales_return_serials(tx, ctx.tenant, &ser, line.restock, needs_review)?;
-    }
-    insert_return_line(tx, ctx, line_no, line, needs_review)
+        cost
+    } else {
+        0
+    };
+    insert_return_line(tx, ctx, line_no, line, needs_review)?;
+    insert_return_line_cost(
+        tx,
+        ctx,
+        line_no,
+        restored_cost_minor,
+        actual_restocked,
+        needs_review,
+    )
 }
 
 /// Projects a `sales_return` event (`SPEC-12B3-034`, `E-164`..`E-174`): classifies parent
@@ -714,6 +832,7 @@ pub fn project_sales_return_event(
     });
     let ctx = ReturnCtx {
         tenant,
+        occurred_at_us,
         event_id,
         ret: &ret,
         parent: &parent_state,

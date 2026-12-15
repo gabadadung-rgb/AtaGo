@@ -29,11 +29,11 @@ const MAX_BATCH_CODE_BYTES: usize = 32;
 const CBOR_FALSE: u64 = 0;
 const CBOR_TRUE: u64 = 1;
 
-const KEY_SCHEMA: &str = "schema";
-const KEY_AS_OF_DATE_UTC: &str = "as_of_date_utc";
-const KEY_LOCATION_ID: &str = "location_id";
-const KEY_LIMIT: &str = "limit";
-const KEY_AFTER_CURSOR: &str = "after_cursor";
+pub(crate) const KEY_SCHEMA: &str = "schema";
+pub(crate) const KEY_AS_OF_DATE_UTC: &str = "as_of_date_utc";
+pub(crate) const KEY_LOCATION_ID: &str = "location_id";
+pub(crate) const KEY_LIMIT: &str = "limit";
+pub(crate) const KEY_AFTER_CURSOR: &str = "after_cursor";
 const KEY_OVERSELL_AFTER_CURSOR: &str = "oversell_after_cursor";
 const KEY_EXPIRY_AFTER_CURSOR: &str = "expiry_after_cursor";
 const KEY_SALE_EVENT_ID: &str = "sale_event_id";
@@ -44,15 +44,15 @@ const KEY_EXPIRY_DATE_UTC: &str = "expiry_date_utc";
 const KEY_DUE_OR_ISSUE_DATE_UTC: &str = "due_or_issue_date_utc";
 const KEY_ORIGINAL_MINOR: &str = "original_minor";
 const KEY_REMAINING_MINOR: &str = "remaining_minor";
-const KEY_STATUS: &str = "status";
+pub(crate) const KEY_STATUS: &str = "status";
 const KEY_DAYS_PAST_DUE_ABS: &str = "days_past_due_abs";
 const KEY_DAYS_PAST_DUE_NEG: &str = "days_past_due_negative";
 const KEY_BUCKET: &str = "bucket";
-const KEY_NEEDS_REVIEW: &str = "needs_review";
-const KEY_ITEMS: &str = "items";
-const KEY_NEXT_CURSOR: &str = "next_cursor";
-const KEY_HAS_MORE: &str = "has_more";
-const KEY_TOTAL_MATCHING: &str = "total_matching";
+pub(crate) const KEY_NEEDS_REVIEW: &str = "needs_review";
+pub(crate) const KEY_ITEMS: &str = "items";
+pub(crate) const KEY_NEXT_CURSOR: &str = "next_cursor";
+pub(crate) const KEY_HAS_MORE: &str = "has_more";
+pub(crate) const KEY_TOTAL_MATCHING: &str = "total_matching";
 const KEY_AR_BUCKETS: &str = "ar_buckets";
 const KEY_OPEN_AR_PAGE: &str = "open_ar_page";
 const KEY_AR_LEDGER_ABS: &str = "ar_ledger_balance_minor_abs";
@@ -68,7 +68,7 @@ const KEY_TOTAL_AP_BAL_NEG: &str = "total_ap_balance_minor_negative";
 const KEY_AP_SUP_SETTLED: &str = "ap_supplier_settled_minor";
 const KEY_AP_CONS_SETTLED: &str = "ap_consignment_settled_minor";
 const KEY_SUPPLIER_SETTLEMENT_COUNT: &str = "supplier_settlement_count";
-const KEY_NEEDS_REVIEW_COUNT: &str = "needs_review_count";
+pub(crate) const KEY_NEEDS_REVIEW_COUNT: &str = "needs_review_count";
 const KEY_QTY_SCALE: &str = "qty_scale";
 const KEY_TRACKED_SKU_COUNT: &str = "tracked_sku_count";
 const KEY_TRACKED_BATCH_COUNT: &str = "tracked_batch_count";
@@ -119,7 +119,7 @@ const ALLOWED_EXPIRY_CURSOR_KEYS: [&str; 4] = [
     KEY_BATCH_CODE,
 ];
 
-type MapEntries<'a> = &'a [(&'a str, CborValue<'a>)];
+pub(crate) type MapEntries<'a> = &'a [(&'a str, CborValue<'a>)];
 
 /// Decoded request for `POST /v1/owner/reports/aging`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +140,7 @@ pub struct InventoryValuationRequest {
     pub limit: Option<usize>,
 }
 
-const fn bool_u64(flag: bool) -> u64 {
+pub(crate) const fn bool_u64(flag: bool) -> u64 {
     if flag {
         CBOR_TRUE
     } else {
@@ -148,7 +148,7 @@ const fn bool_u64(flag: bool) -> u64 {
     }
 }
 
-fn push_signed<'a>(
+pub(crate) fn push_signed<'a>(
     entries: &mut Vec<(&'a str, CborValue<'a>)>,
     abs_key: &'a str,
     neg_key: &'a str,
@@ -158,18 +158,18 @@ fn push_signed<'a>(
     entries.push((neg_key, CborValue::Uint(bool_u64(value < 0))));
 }
 
-fn u64_nonneg(value: i64) -> Result<u64, ServerError> {
+pub(crate) fn u64_nonneg(value: i64) -> Result<u64, ServerError> {
     u64::try_from(value).map_err(|_| ServerError::InvalidDatabaseValue)
 }
 
-fn lookup<'a>(entries: MapEntries<'a>, key: &str) -> Option<&'a CborValue<'a>> {
+pub(crate) fn lookup<'a>(entries: MapEntries<'a>, key: &str) -> Option<&'a CborValue<'a>> {
     entries
         .iter()
         .find(|(name, _)| *name == key)
         .map(|(_, val)| val)
 }
 
-fn expect_closed_map<'a>(
+pub(crate) fn expect_closed_map<'a>(
     value: &'a CborValue<'a>,
     allowed_keys: &[&str],
 ) -> Result<MapEntries<'a>, ServerError> {
@@ -183,7 +183,7 @@ fn expect_closed_map<'a>(
     Ok(entries)
 }
 
-fn expect_root_v1<'a>(
+pub(crate) fn expect_root_v1<'a>(
     root: &'a CborValue<'a>,
     allowed_keys: &[&str],
 ) -> Result<MapEntries<'a>, ServerError> {
@@ -201,7 +201,7 @@ fn require_text<'a>(entries: MapEntries<'a>, key: &str) -> Result<&'a str, Serve
     }
 }
 
-fn require_uuid16(
+pub(crate) fn require_uuid16(
     entries: MapEntries<'_>,
     key: &'static str,
 ) -> Result<[u8; UUID_LEN], ServerError> {
@@ -212,7 +212,9 @@ fn require_uuid16(
     }
 }
 
-fn optional_location_scope(entries: MapEntries<'_>) -> Result<Option<[u8; UUID_LEN]>, ServerError> {
+pub(crate) fn optional_location_scope(
+    entries: MapEntries<'_>,
+) -> Result<Option<[u8; UUID_LEN]>, ServerError> {
     let loc = match lookup(entries, KEY_LOCATION_ID) {
         None => None,
         Some(CborValue::Bytes(raw)) => {
@@ -227,7 +229,7 @@ fn optional_location_scope(entries: MapEntries<'_>) -> Result<Option<[u8; UUID_L
     validate_location_scope(loc).map_err(ServerError::OwnerReportRejected)
 }
 
-fn optional_wire_limit(entries: MapEntries<'_>) -> Result<Option<usize>, ServerError> {
+pub(crate) fn optional_wire_limit(entries: MapEntries<'_>) -> Result<Option<usize>, ServerError> {
     match lookup(entries, KEY_LIMIT) {
         None => Ok(None),
         Some(CborValue::Uint(val)) => {
@@ -246,7 +248,10 @@ fn optional_wire_limit(entries: MapEntries<'_>) -> Result<Option<usize>, ServerE
     }
 }
 
-fn parse_iso_date_field(entries: MapEntries<'_>, key: &str) -> Result<String, ServerError> {
+pub(crate) fn parse_iso_date_field(
+    entries: MapEntries<'_>,
+    key: &str,
+) -> Result<String, ServerError> {
     let raw = require_text(entries, key)?;
     IsoDate::parse(raw).map_err(ServerError::OwnerReportRejected)?;
     Ok(raw.to_owned())

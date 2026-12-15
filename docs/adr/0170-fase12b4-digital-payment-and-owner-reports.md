@@ -1,7 +1,7 @@
 # ADR-0170: Fase 12B-4 — Pembayaran Digital Multi-Kanal, Multi-Payment Saga, PPOB Non-Custodial, & Laporan Owner Multi-Cabang
 
 - **Tanggal:** 2026-12-14
-- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`; sisa `γ1b`–`γ5` dan `δ` belum dikerjakan.
+- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`. Irisan **`12B-4γ1b`** (proyeksi `0050`, proyektor & *backfill* idempoten, pencocok kliring `E-248`, serta pemuat/wire/endpoint Laporan 1, 2, dan 5) selesai pada commit `6141109`; sisa `γ2`–`γ5` dan `δ` belum dikerjakan.
 - **Basis commit:** `3036cac` (draf ADR: `d9fe531`)
 - **Acuan:** `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md` (§2, §4, §6, §7, §8.3); `docs/SAD-v0.5.0.md` §4, §8.2; `docs/adr/0163-k1-compile-time-zero-hpp-typestate-session.md`; `docs/adr/0168-fase12b3-checkpoint-v6-and-mmr.md`; `docs/adr/0169-fase12b3i-thin-ui-and-deterministic-sim.md`; `docs/rfc/12B-0-v5-errata.md`; `CLAUDE.md`.
 
@@ -145,3 +145,36 @@ Commit kode **`e56a4c3`**:
 
 ### Batas Bukti
 Belum mencakup: tabel proyeksi `0050`, proyektor & *backfill*, serta endpoint Laporan 1, 2, dan 5 (`γ1b`); `PaymentGatewayPort` & adaptor `mock_sim` (`γ2`); intent, *webhook*, dan `GATEWAY_SETTLER` (`γ3`); `TenderSaga` & ratifikasi wire `E-258` (`γ4`); Skenario 30 `atago-sim` (`γ5`); serta modul PPOB (`δ`).
+---
+
+## 10. Adendum γ1b (2026-12-15): Proyeksi `0050`, Backfill Idempoten, Pencocok Kliring `E-248`, & Endpoint Laporan 1, 2, 5
+
+### Konteks
+Menuntaskan irisan kedua dari urutan `E-260` (`12B-4γ1b`): menambahkan tabel proyeksi khusus laporan Owner tanpa menyentuh tabel Checkpoint V6 (`E-245`, `E-246`), memperbarui proyektor beserta perintah *backfill* idempoten (`E-260`), mengimplementasikan pencocok kliring `E-248` dan pemuat terikat anti-DoS untuk Laporan 1 (Laba Rugi), Laporan 2 (Neraca Saldo), dan Laporan 5 (Audit Shift Kasir & EDC), serta membuka tiga endpoint HTTP `/v1/owner/reports/{income-statement,trial-balance,shift-audit}`.
+
+### Keputusan
+Diratifikasi pemilik 2026-12-15 dan dicatat sebagai **`E-262`**:
+1. **Migrasi `0050_fase12b4g_owner_report_projections.sql`:** menambah `atago.sales_return_line_costs` (HPP baris retur yang di-*restock*, tanpa mengubah `sales_return_lines` V6) dan `atago.sale_payment_legs` (kaki pembayaran penjualan beserta kanal, nominal, `external_ref`, cabang, aktor, waktu, status `ACTIVE`/`REVERSED`, serta atribut shift). Keduanya menerapkan `ENABLE` + `FORCE ROW LEVEL SECURITY` (`atago.current_tenant()`), `REVOKE ALL` dari `PUBLIC`/`atago_cashier_reader`/`atago_api_user`, `SELECT` hanya untuk `atago_owner_reader`, serta pemicu anti-`DELETE` dan transisi searah `ACTIVE -> REVERSED`.
+2. **Proyektor & `--backfill-gamma1b` (`atago-projector`):** `sale_stock_writer` memproyeksikan kaki pembayaran penjualan ke `sale_payment_legs` dengan atribusi shift otomatis (cabang + aktor + rentang waktu shift; jika tidak tepat satu shift tetap disimpan dengan `shift_id = NULL`, `needs_review = true`, `E-247`); `sale_reversal_v2` menandai kaki menjadi `REVERSED`; `sales_return_writer` menulis HPP *restock* ke `sales_return_line_costs`; `shift_treasury_writer` ikut memperbarui keterkaitan saat penutupan shift; dan `gamma1b_backfill.rs` (`--backfill-gamma1b`) membangun ulang data historis secara idempoten sambil menandai baris tak terekonstruksi persis dengan `needs_review = true` (`E-260`).
+3. **Pencocok kliring `E-248` & pemuat terikat (`atago-server`):** `owner_report_clearing.rs` menghitung sisa saldo kliring per cabang dan akun dengan mencocokkan pasangan persis `(clearing_channel, external_ref)` terlebih dahulu lalu mengalokasikan sisa *settlement* secara FIFO ke kaki `ACTIVE` tertua, dan menerbitkan `aged_clearing_alerts` hanya untuk sisa yang mengendap `> 48` jam. `owner_report_income_loader.rs`, `owner_report_trial_balance_loader.rs`, dan `owner_report_shift_audit_loader.rs` berjalan di dalam transaksi `REPEATABLE READ READ ONLY` terverifikasi `atago.current_lane_b_session()` dengan plafon bersama `MAX_REPORT_SOURCE_ROWS = 100_000`.
+4. **Wire CBOR (`owner_report_wire_extra.rs`) & HTTP (`owner_report_http.rs`, `http_transport.rs`):** memperluas kontrak C1 (`_abs`/`_negative` `E-106`, boolean `0`/`1`, batas halaman wire `256`) dan Opsi B1 (wajib TLS 1.3 `403 TLS_REQUIRED_FOR_LANE_B`, permintaan CBOR polos `<= 64 KiB`, negosiasi respons `Content-Encoding: zstd` + `Vary: accept-encoding` bebas *float*) ke rute `/v1/owner/reports/income-statement`, `/v1/owner/reports/trial-balance`, dan `/v1/owner/reports/shift-audit`.
+
+### Alternatif yang Ditolak
+1. **Menambah kolom HPP ke `sales_return_lines` atau `shift_id` ke wire `sale`.** Melanggar kontrak Checkpoint V6 (`E-245`) dan membebani seluruh klien (`E-247`).
+2. **Mengurai CBOR ledger secara langsung saat laporan diminta.** Tidak terikat biaya baca pada rentang hingga 366 hari (`E-246`).
+3. **Membuang kaki non-tunai tanpa shift dari total audit shift.** Menyembunyikan potensi kebocoran rekonsiliasi EDC; keputusan Q2/`E-247` memasukkannya ke rekap "tanpa shift" dengan bendera `needs_review = true`.
+
+### Konsekuensi
+Seluruh 5 Laporan Owner pada `RFC 12B-4 §7` kini lengkap dari proyeksi PostgreSQL 18 hingga endpoint HTTPS TLS 1.3 tanpa mengubah kontrak byte `atago-core`, tanpa menambah dependensi, dan dengan isolasi *Zero-HPP* (`R2`) tetap terverifikasi penuh.
+
+### Bukti
+Commit kode **`6141109`**:
+- Uji murni: `owner_report_clearing_pure` (`5/5`), `owner_report_wire_extra_pure` (`4/4`), `owner_report_http_extra_pure` (`1/1`), `owner_report_wire_pure` (`5/5`), `owner_report_http_pure` (`6/6`), dan penjaga isolasi Zero-HPP `R2` (`fase12b4_alpha3_contract` `8/8`, `fase12b4_alpha4_contract` `8/8`) lulus.
+- `./scripts/gates.sh` penuh **`13/13` LULUS** (`fmt`, `secrets` 1125 berkas, `produksi`, `clippy` 0 peringatan, `test`, `test workspace` termasuk `atago-sim` `6/6`, `core no getrandom`, seluruh suite uji gerbang, dan `cargo-deny`).
+- `./scripts/test_db_roles.sh` penuh (`0001..0050`) lulus (verifikasi RLS, isolasi Zero-HPP, anti-`DELETE`, dan transisi status `0050`).
+- `./scripts/test_db_projector.sh` penuh lulus pada PostgreSQL 18 (termasuk `db_owner_report_projections` **`4/4`** mencakup proyektor live, `sale_reversal`, retur *restock*, dan `--backfill-gamma1b` idempoten).
+- `./scripts/test_db_worker.sh` penuh lulus pada PostgreSQL 18 (termasuk `db_owner_report` **`11/11`** dan `db_owner_report_extra` **`3/3`** mencakup E2E HTTP/zstd/RLS untuk Laporan 1, 2, dan 5).
+- Audit kode produksi: `0` atribut `#[allow(` pada seluruh berkas `src/` yang disentuh.
+
+### Batas Bukti
+Belum mencakup: `PaymentGatewayPort` & adaptor `mock_sim` (`γ2`); intent, *webhook*, dan `GATEWAY_SETTLER` (`γ3`); `TenderSaga` & ratifikasi wire `E-258` (`γ4`); Skenario 30 `atago-sim` (`γ5`); serta modul PPOB (`δ`).

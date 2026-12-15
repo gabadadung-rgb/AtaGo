@@ -85,3 +85,30 @@ Hasil inspeksi *read-only* pada `3036cac` (pohon kerja bersih) menemukan hal-hal
 - **Bukti `α4` (commit `494ec79`):** tes merah (`fase12b4_alpha4_contract.rs`) gagal kompilasi (`E0432`/`E0599`) karena modul laporan 3–5 dan pembantu kursor belum ada; sesudah penambahan aditif pembantu kursor deterministik di `owner_report_common.rs`, implementasi tiga modul baru (`owner_report_aging.rs`, `owner_report_inventory.rs`, `owner_report_shift_audit.rs`), dan ekspor di `lib.rs`, `fase12b4_alpha4_contract` 8/8 lulus (mencakup 5 bucket umur piutang pada titik batas `-5/0/1/30/31/60/61/90/91`, 3 bucket kedaluwarsa FEFO `-1/0/7/8/30/31` & `'infinity'`, pengecualian konsinyasi dari MAC `E-067`, paginasi kursor deterministik `limit` `1..=1000` bawaan `100`, rekap non-tunai ASCII 5 kanal untuk *Settlement Slip* EDC, batas tepat `> 48` jam `aged_clearing_alerts`, pengungkapan `SPEC-12B2-002`–`004`, tahun kabisat & rentang 366 hari, luapan `i128 -> i64`, determinisme urutan acak, serta pemindaian isolasi `R2` atas 4 crate klien), `./scripts/gates.sh` 13/13 lulus (0 peringatan), dan `./scripts/check_secrets.sh` lulus (1108 berkas).
 - **Bukti `β` (commit `2149826`):** tes merah gagal karena fitur belum ada (registri `UnknownType`; 9 tes `db_digital_payment` gagal). Sesudah implementasi: `db_digital_payment` 9/9, `tenant_loop_pure` 12/12, `./scripts/test_db_projector.sh`, `./scripts/test_db_roles.sh`, dan `./scripts/test_db_worker.sh` lulus, `./scripts/gates.sh` 13/13, serta `./scripts/check_secrets.sh` (1116 berkas). Gerbang penuh dijalankan sebelum satu spasi di ujung baris `scripts/test_db_roles.sh` dibuang; uji peran dan worker diulang sesudahnya.
 - **Batas bukti:** Irisan `12B-4α` terverifikasi pada lapisan `atago-core`; `12B-4β` mencakup migrasi `0048`, proyektor `digital_payment_writer`, dan registri `atago-admit`. Belum dikerjakan: kueri SQL `atago_owner_reader` (dipindahkan dari `β` ke `γ`, disetujui pemilik 2026-12-15), endpoint HTTP `/v1/owner/reports/*` & `/v1/webhooks/*`, penulis profil/intent/webhook, `TenderSaga`, Skenario 30 `atago-sim` (`γ`), dan PPOB Non-Custodial (`δ`). Penolakan `sale_reversal` atas induk `digital_payment_settled` diverifikasi lewat pembacaan kode, belum lewat tes khusus.
+
+---
+
+## 8. Adendum γ0 (2026-12-15): Keputusan Sebelum Implementasi `12B-4γ`
+
+### Konteks
+Inspeksi *read-only* pada `ecc1d95` menemukan: HPP retur yang di-*restock* dan kaki pembayaran penjualan tidak tersimpan pada tabel yang dibaca laporan; `sale` tidak membawa `shift_id`; `current_tenant()` tidak memeriksa peran; sesi Jalur B hanya untuk `OWNER`; dan `RFC 12B-4 §8.1` tidak memiliki rute pembatalan intent.
+
+### Keputusan
+Disetujui pemilik 2026-12-15: `E-245`–`E-253` dan `E-255`–`E-260` (errata 12B-0 v5, Irisan AF). `E-254` masih usulan.
+
+### Alternatif yang Ditolak
+1. **Menambah kolom HPP pada `sales_return_lines`.** Tabel tersebut bagian dari Checkpoint V6.
+2. **Mengurai payload CBOR ledger saat laporan diminta.** Beban kerja tumbuh tanpa batas mengikuti rentang tanggal.
+3. **Menambah `shift_id` pada *wire* `sale`.** Mengubah kontrak event dan seluruh klien.
+4. **Menetapkan *orphan* berdasarkan batas waktu.** Penjualan yang terlambat sinkron akan terbukukan ganda dan tidak dapat dibalik.
+5. **Menebak format tanda tangan vendor.** Melanggar `CLAUDE.md` §1.
+6. **Menyimpan persetujuan `TENDER_SAGA_TAKEOVER` hanya di SQLCipher.** Tidak teraudit di ledger.
+
+### Konsekuensi
+Dua migrasi baru sebelum PPOB; proyektor bertambah dan memerlukan *backfill*; `γ` belum menghasilkan pembayaran digital *online* yang siap produksi.
+
+### Bukti
+Pembacaan `db/migrations` (`0008`, `0021`, `0025`, `0040`, `0041`, `0048`), `sales_return_writer.rs`, `lane_b_session.rs`, `session.rs`, `capability_check.rs`, dan `owner_report_*.rs`.
+
+### Batas Bukti
+Belum ada kode, migrasi, tes, atau gerbang yang dijalankan untuk adendum ini. Keberadaan data transaksi produksi (menentukan cara *backfill*) belum dikonfirmasi pemilik.

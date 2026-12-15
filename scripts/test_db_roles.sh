@@ -1921,4 +1921,161 @@ run_expect_fail "UPDATE pada projection_epoch_checkpoint_v6_rows ditolak trigger
 run_expect_fail "DELETE pada projection_epoch_checkpoint_v6_rows ditolak trigger immutable" "42501" "epoch compaction and expiration tables are append-only" "BEGIN; SET LOCAL app.current_session_id = '${SESSION_T1}'; DELETE FROM atago.projection_epoch_checkpoint_v6_rows WHERE tenant_id = '${D1_T1}'::uuid AND projector_name = 'pos_m1_v6_chk' AND epoch_seq = 1; COMMIT;"
 # --- akhir blok V6-beta ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047 lulus)" 
+# --- Fase 12B-4 irisan beta (migrasi 0048, pembayaran digital multi-kanal) ---
+DP_TABLES="tenant_payment_profiles digital_payment_intents payment_webhook_deliveries digital_payment_settlements"
+DP_PROF_ACTIVE='019a1101-0000-7000-8000-000000000d41'
+DP_PROF_DRAIN='019a1101-0000-7000-8000-000000000d42'
+DP_PROF_PENDING='019a1101-0000-7000-8000-000000000d43'
+DP_PROF_SUSP='019a1101-0000-7000-8000-000000000d44'
+DP_PROF_T2='019a1101-0000-7000-8000-000000000d45'
+DP_PROF_NEW='019a1101-0000-7000-8000-000000000d46'
+DP_INTENT1='019a1101-0000-7000-8000-000000000d51'
+DP_INTENT2='019a1101-0000-7000-8000-000000000d52'
+DP_INTENT3='019a1101-0000-7000-8000-000000000d53'
+DP_EV1='019a1101-0000-7000-8000-000000000d61'
+DP_EV2='019a1101-0000-7000-8000-000000000d62'
+DP_EV3='019a1101-0000-7000-8000-000000000d63'
+DP_EV4='019a1101-0000-7000-8000-000000000d64'
+DP_EVN='019a1101-0000-7000-8000-000000000d6f'
+DP_SESS_API='019a1101-0000-7000-8000-000000000101'
+DP_SESS_CASHIER='019a1101-0000-7000-8000-000000000103'
+DP_SESS_OWNER_T1='019a1101-0000-7000-8000-000000000104'
+DP_SESS_OWNER_T2='019a1101-0000-7000-8000-000000000201'
+
+dp_col_priv() {
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT has_column_privilege('$1', 'atago.$2', '$3', '$4')::text;"
+}
+dp_expect_col() {
+  local got
+  got=$(dp_col_priv "$1" "$2" "$3" "$4")
+  [[ "$got" == "$5" ]] || { echo "GAGAL: hak kolom $4 $1 pada $2.$3 seharusnya $5 tetapi $got" >&2; exit 1; }
+}
+dp_settle_sql() { # event location channel bank mode ref gross mdr net intent_sql review
+  echo "INSERT INTO atago.digital_payment_settlements (tenant_id, event_id, location_id, clearing_channel, settlement_bank_account, settlement_mode, external_ref, gross_minor, mdr_fee_minor, net_settled_minor, intent_id, note, occurred_at_us, needs_review) VALUES ('${D1_T1}', '$1', '$2', '$3', '$4', '$5', '$6', $7, $8, $9, ${10}, '', 1000, ${11});"
+}
+dp_intent_sql() { # tenant intent profile ref channel method gross
+  echo "INSERT INTO atago.digital_payment_intents (tenant_id, intent_id, profile_id, location_id, provider_code, external_ref, channel_kind, method_code, gross_minor, provider_sub_account_id, payment_instruction, status, expires_at_us) VALUES ('$1', '$2', '$3', '${F3F_LOC1}', 'mock_sim', '$4', '$5', '$6', $7, NULL, 'x', 'PENDING', 1000);"
+}
+dp_owner_count() { # session table
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9]+$'
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT count(*) FROM atago.$2;
+COMMIT;
+SQL
+}
+dp_expect_eq() { # description got want
+  [[ "$2" == "$3" ]] || { echo "GAGAL: $1: didapat '$2', seharusnya '$3'" >&2; exit 1; }
+}
+
+for tbl in $DP_TABLES; do
+  DP_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  [[ "$DP_RLS" == "true|true" ]] || { echo "GAGAL: ${tbl} tidak ENABLE+FORCE RLS ($DP_RLS)" >&2; exit 1; }
+  DP_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  [[ "$DP_POL" == "1" ]] || { echo "GAGAL: ${tbl} tidak memiliki tenant_isolation" >&2; exit 1; }
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  for role in atago_owner_reader atago_auditor; do
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "${tbl}" "$p" false; done
+  done
+  run_expect_fail "sesi kasir membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SET LOCAL app.current_session_id = '${DP_SESS_CASHIER}'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+  run_expect_fail "sesi API membaca ${tbl} ditolak" "42501" "permission denied for table ${tbl}" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT COUNT(*) FROM atago.${tbl}; COMMIT;"
+done
+
+for tbl in digital_payment_intents payment_webhook_deliveries digital_payment_settlements; do
+  for role in atago_owner_reader atago_auditor; do d1_expect_priv "$role" "${tbl}" SELECT true; done
+done
+for role in atago_owner_reader atago_auditor; do
+  dp_expect_col "$role" tenant_payment_profiles provider_code SELECT true
+  dp_expect_col "$role" tenant_payment_profiles lifecycle_status SELECT true
+  dp_expect_col "$role" tenant_payment_profiles encrypted_credentials_blob SELECT false
+done
+run_expect_fail "Owner membaca encrypted_credentials_blob ditolak" "42501" "permission denied for table tenant_payment_profiles" "BEGIN; SET LOCAL ROLE atago_owner_reader; SET LOCAL app.current_session_id = '${DP_SESS_OWNER_T1}'; SELECT encrypted_credentials_blob FROM atago.tenant_payment_profiles; COMMIT;"
+run_expect_fail "Owner SELECT * pada profil ditolak (kolom kredensial tertutup)" "42501" "permission denied for table tenant_payment_profiles" "BEGIN; SET LOCAL ROLE atago_owner_reader; SET LOCAL app.current_session_id = '${DP_SESS_OWNER_T1}'; SELECT * FROM atago.tenant_payment_profiles; COMMIT;"
+run_expect_fail "Owner INSERT settlement ditolak" "42501" "permission denied for table digital_payment_settlements" "BEGIN; SET LOCAL ROLE atago_owner_reader; SET LOCAL app.current_session_id = '${DP_SESS_OWNER_T1}'; INSERT INTO atago.digital_payment_settlements (tenant_id, event_id, location_id, clearing_channel, settlement_bank_account, settlement_mode, external_ref, gross_minor, mdr_fee_minor, net_settled_minor, note, occurred_at_us) VALUES ('${D1_T1}', '${DP_EVN}', '${F3F_LOC1}', 'EDC_DEBIT', 'BANK_TRANSFER', 'CLEARING_SETTLEMENT', 'X', 1, 0, 1, '', 1); COMMIT;"
+
+for tbl in tenant_payment_profiles digital_payment_intents payment_webhook_deliveries; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_projector "${tbl}" "$p" false; done
+done
+for p in SELECT INSERT; do d1_expect_priv atago_projector digital_payment_settlements "$p" true; done
+for p in UPDATE DELETE; do d1_expect_priv atago_projector digital_payment_settlements "$p" false; done
+dp_expect_col atago_projector digital_payment_settlements needs_review UPDATE true
+dp_expect_col atago_projector digital_payment_settlements gross_minor UPDATE false
+dp_expect_col atago_projector digital_payment_settlements external_ref UPDATE false
+
+DP_TRG=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND ((tgrelid = 'atago.digital_payment_settlements'::regclass AND tgname = 'trg_digital_payment_settlements_guard') OR (tgrelid = 'atago.digital_payment_intents'::regclass AND tgname = 'trg_digital_payment_intents_active_profile'));")
+dp_expect_eq "pemicu 0048 lengkap" "$DP_TRG" "2"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, location_id, routing_mode, provider_code, provider_sub_account_id, masked_payout_account, lifecycle_status, encrypted_credentials_blob) VALUES
+  ('${D1_T1}', '${DP_PROF_ACTIVE}', NULL, 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'SUB-1', '****1234', 'ACTIVE', NULL),
+  ('${D1_T1}', '${DP_PROF_DRAIN}', '${F3F_LOC1}', 'TENANT_OWNED_CREDENTIALS', 'mock_sim', NULL, NULL, 'DRAINING_ONLY', decode('0102', 'hex')),
+  ('${D1_T1}', '${DP_PROF_PENDING}', NULL, 'PLATFORM_SUB_ACCOUNT', 'mock_sim', NULL, NULL, 'PENDING_KYC', NULL),
+  ('${D1_T1}', '${DP_PROF_SUSP}', NULL, 'PLATFORM_SUB_ACCOUNT', 'mock_sim', NULL, NULL, 'SUSPENDED', NULL),
+  ('${D1_T2}', '${DP_PROF_T2}', NULL, 'TENANT_OWNED_CREDENTIALS', 'mock_sim', NULL, NULL, 'ACTIVE', decode('0304', 'hex'));
+INSERT INTO atago.digital_payment_intents (tenant_id, intent_id, profile_id, location_id, provider_code, external_ref, channel_kind, method_code, gross_minor, provider_sub_account_id, payment_instruction, status, expires_at_us) VALUES
+  ('${D1_T1}', '${DP_INTENT1}', '${DP_PROF_ACTIVE}', '${F3F_LOC1}', 'mock_sim', 'INT-1', 'DYNAMIC_QRIS', 'BANK_QRIS', 100000, 'SUB-1', 'qr-string', 'PENDING', 1000);
+INSERT INTO atago.payment_webhook_deliveries (tenant_id, provider_code, delivery_key, payload_sha256, source_kind, external_ref, received_at_us, processing_status) VALUES
+  ('${D1_T1}', 'mock_sim', 'DLV-1', decode(repeat('ab', 32), 'hex'), 'WEBHOOK', 'INT-1', 1000, 'RECEIVED');
+INSERT INTO atago.digital_payment_settlements (tenant_id, event_id, location_id, clearing_channel, settlement_bank_account, settlement_mode, external_ref, gross_minor, mdr_fee_minor, net_settled_minor, intent_id, note, occurred_at_us, needs_review) VALUES
+  ('${D1_T1}', '${DP_EV1}', '${F3F_LOC1}', 'EDC_DEBIT', 'BANK_TRANSFER', 'CLEARING_SETTLEMENT', 'ED-1', 50000, 0, 50000, NULL, '', 1000, false),
+  ('${D1_T1}', '${DP_EV2}', '${F3F_LOC1}', 'QRIS_STATIC', 'BANK_QRIS', 'STATIC_MDR_DEDUCTION', 'BATCH-S', 200000, 1400, 198600, NULL, '', 1001, false),
+  ('${D1_T1}', '${DP_EV3}', '${F3F_LOC1}', 'VIRTUAL_ACCOUNT', 'BANK_TRANSFER', 'ORPHAN_OVERPAYMENT', 'VA-1', 30000, 300, 29700, '${DP_INTENT1}', '', 1002, true),
+  ('${D1_T2}', '${DP_EV4}', '${F3F_LOC1}', 'EDC_DEBIT', 'BANK_TRANSFER', 'CLEARING_SETTLEMENT', 'ED-1', 7000, 0, 7000, NULL, '', 1003, false);
+SQL
+
+dp_expect_eq "Owner toko 1 melihat 3 settlement" "$(dp_owner_count "${DP_SESS_OWNER_T1}" digital_payment_settlements)" "3"
+dp_expect_eq "Owner toko 2 melihat 1 settlement" "$(dp_owner_count "${DP_SESS_OWNER_T2}" digital_payment_settlements)" "1"
+dp_expect_eq "Owner toko 1 melihat 4 profil" "$(dp_owner_count "${DP_SESS_OWNER_T1}" tenant_payment_profiles)" "4"
+dp_expect_eq "Owner toko 2 melihat 1 profil" "$(dp_owner_count "${DP_SESS_OWNER_T2}" tenant_payment_profiles)" "1"
+dp_expect_eq "Owner toko 1 melihat 1 intent" "$(dp_owner_count "${DP_SESS_OWNER_T1}" digital_payment_intents)" "1"
+dp_expect_eq "Owner toko 2 melihat 0 intent" "$(dp_owner_count "${DP_SESS_OWNER_T2}" digital_payment_intents)" "0"
+dp_expect_eq "Owner toko 1 melihat 1 pengiriman webhook" "$(dp_owner_count "${DP_SESS_OWNER_T1}" payment_webhook_deliveries)" "1"
+dp_expect_eq "Owner toko 2 melihat 0 pengiriman webhook" "$(dp_owner_count "${DP_SESS_OWNER_T2}" payment_webhook_deliveries)" "0"
+
+run_expect_fail "PLATFORM_SUB_ACCOUNT dengan blob kredensial ditolak" "23514" "chk_payment_profiles_platform_no_blob" "INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, routing_mode, provider_code, lifecycle_status, encrypted_credentials_blob) VALUES ('${D1_T1}', '${DP_PROF_NEW}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'ACTIVE', decode('01', 'hex'));"
+run_expect_fail "lifecycle_status tidak sah ditolak" "23514" "tenant_payment_profiles_lifecycle_status_check" "INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, routing_mode, provider_code, lifecycle_status) VALUES ('${D1_T1}', '${DP_PROF_NEW}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'DELETED');"
+run_expect_fail "routing_mode tidak sah ditolak" "23514" "tenant_payment_profiles_routing_mode_check" "INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, routing_mode, provider_code, lifecycle_status) VALUES ('${D1_T1}', '${DP_PROF_NEW}', 'SHARED', 'mock_sim', 'ACTIVE');"
+run_expect_fail "profile_id nol ditolak" "23514" "tenant_payment_profiles_profile_id_check" "INSERT INTO atago.tenant_payment_profiles (tenant_id, profile_id, routing_mode, provider_code, lifecycle_status) VALUES ('${D1_T1}', '${D1_ZERO}', 'PLATFORM_SUB_ACCOUNT', 'mock_sim', 'ACTIVE');"
+
+run_expect_fail "intent pada profil DRAINING_ONLY ditolak" "23514" "requires an ACTIVE payment profile" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_DRAIN}" INT-D DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "intent pada profil PENDING_KYC ditolak" "23514" "requires an ACTIVE payment profile" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_PENDING}" INT-P DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "intent pada profil SUSPENDED ditolak" "23514" "requires an ACTIVE payment profile" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_SUSP}" INT-S DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "intent pada profil yang tidak ada ditolak" "23503" "violates foreign key constraint" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_NEW}" INT-N DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "intent toko 2 memakai profil toko 1 ditolak" "23503" "violates foreign key constraint" "$(dp_intent_sql "${D1_T2}" "${DP_INTENT2}" "${DP_PROF_ACTIVE}" INT-X DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "external_ref intent ganda per penyedia ditolak" "23505" "duplicate key value violates unique constraint" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_ACTIVE}" INT-1 DYNAMIC_QRIS BANK_QRIS 1000)"
+run_expect_fail "gross_minor intent nol ditolak" "23514" "digital_payment_intents_gross_minor_check" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_ACTIVE}" INT-Z DYNAMIC_QRIS BANK_QRIS 0)"
+run_expect_fail "VIRTUAL_ACCOUNT dengan BANK_QRIS ditolak" "23514" "chk_payment_intents_va_bank" "$(dp_intent_sql "${D1_T1}" "${DP_INTENT2}" "${DP_PROF_ACTIVE}" INT-V VIRTUAL_ACCOUNT BANK_QRIS 1000)"
+run_expect_fail "status intent tidak sah ditolak" "23514" "digital_payment_intents_status_check" "UPDATE atago.digital_payment_intents SET status = 'LOST' WHERE tenant_id = '${D1_T1}'::uuid;"
+
+run_expect_fail "pengiriman webhook ganda ditolak (idempotensi)" "23505" "payment_webhook_deliveries_pkey" "INSERT INTO atago.payment_webhook_deliveries (tenant_id, provider_code, delivery_key, payload_sha256, source_kind, external_ref, received_at_us, processing_status) VALUES ('${D1_T1}', 'mock_sim', 'DLV-1', decode(repeat('ab', 32), 'hex'), 'ACTIVE_PULL', 'INT-1', 2000, 'RECEIVED');"
+run_expect_fail "payload_sha256 bukan 32 byte ditolak" "23514" "payment_webhook_deliveries_payload_sha256_check" "INSERT INTO atago.payment_webhook_deliveries (tenant_id, provider_code, delivery_key, payload_sha256, source_kind, external_ref, received_at_us, processing_status) VALUES ('${D1_T1}', 'mock_sim', 'DLV-2', decode('abab', 'hex'), 'WEBHOOK', 'INT-1', 2000, 'RECEIVED');"
+run_expect_fail "source_kind tidak sah ditolak" "23514" "payment_webhook_deliveries_source_kind_check" "INSERT INTO atago.payment_webhook_deliveries (tenant_id, provider_code, delivery_key, payload_sha256, source_kind, external_ref, received_at_us, processing_status) VALUES ('${D1_T1}', 'mock_sim', 'DLV-3', decode(repeat('ab', 32), 'hex'), 'EMAIL', 'INT-1', 2000, 'RECEIVED');"
+run_expect_fail "processing_status huruf kecil ditolak" "23514" "payment_webhook_deliveries_processing_status_check" "INSERT INTO atago.payment_webhook_deliveries (tenant_id, provider_code, delivery_key, payload_sha256, source_kind, external_ref, received_at_us, processing_status) VALUES ('${D1_T1}', 'mock_sim', 'DLV-4', decode(repeat('ab', 32), 'hex'), 'WEBHOOK', 'INT-1', 2000, 'received');"
+
+run_expect_fail "QRIS_STATIC pada CLEARING_SETTLEMENT ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" QRIS_STATIC BANK_QRIS CLEARING_SETTLEMENT R1 100 0 100 NULL false)"
+run_expect_fail "STATIC_MDR_DEDUCTION dengan MDR 0 ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" QRIS_STATIC BANK_QRIS STATIC_MDR_DEDUCTION R2 100 0 100 NULL false)"
+run_expect_fail "STATIC_MDR_DEDUCTION dengan intent_id ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" QRIS_STATIC BANK_QRIS STATIC_MDR_DEDUCTION R3 100 10 90 "'${DP_INTENT1}'" false)"
+run_expect_fail "VIRTUAL_ACCOUNT dengan BANK_QRIS ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" VIRTUAL_ACCOUNT BANK_QRIS CLEARING_SETTLEMENT R4 100 0 100 NULL false)"
+run_expect_fail "EDC_CREDIT dengan BANK_QRIS ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" EDC_CREDIT BANK_QRIS CLEARING_SETTLEMENT R5 100 0 100 NULL false)"
+run_expect_fail "ORPHAN_OVERPAYMENT tanpa intent_id ditolak" "23514" "chk_digital_settlements_matrix" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" QRIS_DYNAMIC BANK_QRIS ORPHAN_OVERPAYMENT R6 100 0 100 NULL true)"
+run_expect_fail "ORPHAN_OVERPAYMENT tanpa needs_review ditolak" "23514" "chk_digital_settlements_orphan_review" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" QRIS_DYNAMIC BANK_QRIS ORPHAN_OVERPAYMENT R7 100 0 100 "'${DP_INTENT1}'" false)"
+run_expect_fail "gross tidak sama net + mdr ditolak" "23514" "chk_digital_settlements_gross_split" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" EDC_DEBIT BANK_TRANSFER CLEARING_SETTLEMENT R8 100 0 50 NULL false)"
+run_expect_fail "location_id nol pada settlement ditolak" "23514" "digital_payment_settlements_location_id_check" "$(dp_settle_sql "${DP_EVN}" "${D1_ZERO}" EDC_DEBIT BANK_TRANSFER CLEARING_SETTLEMENT R9 100 0 100 NULL false)"
+run_expect_fail "external_ref settlement kosong ditolak" "23514" "digital_payment_settlements_external_ref_check" "$(dp_settle_sql "${DP_EVN}" "${F3F_LOC1}" EDC_DEBIT BANK_TRANSFER CLEARING_SETTLEMENT ' ' 100 0 100 NULL false)"
+
+run_expect_fail "UPDATE gross_minor settlement ditolak pemicu" "42501" "only allows setting needs_review to true" "UPDATE atago.digital_payment_settlements SET gross_minor = gross_minor + 1 WHERE tenant_id = '${D1_T1}'::uuid AND event_id = '${DP_EV1}'::uuid;"
+run_expect_fail "UPDATE needs_review ke false ditolak pemicu" "42501" "only allows setting needs_review to true" "UPDATE atago.digital_payment_settlements SET needs_review = false WHERE tenant_id = '${D1_T1}'::uuid AND event_id = '${DP_EV3}'::uuid;"
+run_expect_fail "UPDATE note bersama needs_review ditolak pemicu" "42501" "only allows setting needs_review to true" "UPDATE atago.digital_payment_settlements SET needs_review = true, note = 'diubah' WHERE tenant_id = '${D1_T1}'::uuid AND event_id = '${DP_EV1}'::uuid;"
+run_expect_fail "DELETE settlement ditolak pemicu" "42501" "digital_payment_settlements forbids DELETE" "DELETE FROM atago.digital_payment_settlements WHERE tenant_id = '${D1_T1}'::uuid;"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.digital_payment_settlements SET needs_review = true WHERE tenant_id = '${D1_T1}'::uuid AND event_id = '${DP_EV1}'::uuid;"
+DP_FLAGGED=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM atago.digital_payment_settlements WHERE tenant_id = '${D1_T1}'::uuid AND needs_review;")
+dp_expect_eq "menyalakan needs_review diizinkan" "$DP_FLAGGED" "2"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "$(dp_intent_sql "${D1_T1}" "${DP_INTENT3}" "${DP_PROF_ACTIVE}" INT-OK DYNAMIC_QRIS BANK_QRIS 1000)"
+# --- akhir blok 12B-4 beta ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048 lulus)"

@@ -211,6 +211,7 @@ pub(crate) fn project_sale_reversal_v2(
             prior_returns,
         },
     )?;
+    crate::digital_payment_writer::flag_reversal_after_settlement(tx, tenant, &sale.payment_legs)?;
     mark_reversed(tx, tenant, parent, event_id)?;
     Ok(*sale.location_id.as_bytes())
 }

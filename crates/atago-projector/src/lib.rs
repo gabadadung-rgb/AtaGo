@@ -38,6 +38,7 @@ pub mod cli;
 pub mod container_writer;
 pub mod cost_mac;
 mod daily_rollup_writer;
+mod digital_payment_writer;
 pub mod error;
 pub mod lww_projector;
 pub mod master_lww;

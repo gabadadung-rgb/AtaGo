@@ -546,3 +546,32 @@ fn build_type_registry_registers_all_three_3h_types_with_exact_policies(
     }
     Ok(())
 }
+
+#[test]
+fn build_type_registry_registers_digital_payment_settled_with_exact_policies(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use atago_core::digital_payment_common::EVENT_TYPE_DIGITAL_PAYMENT_SETTLED;
+
+    let config = sample_config().map_err(|e| format!("{e:?}"))?;
+    let registry = build_type_registry(&config).map_err(|e| format!("{e:?}"))?;
+    let view = |schema| PayloadView {
+        schema,
+        event_type: EVENT_TYPE_DIGITAL_PAYMENT_SETTLED,
+        actor_id: ActorId::from_bytes([0xaa; 16]),
+    };
+    assert_eq!(check_known_type(&view(1), &registry), Ok(()));
+    assert_eq!(
+        check_known_type(&view(2), &registry),
+        Err(RejectCode::UnknownType)
+    );
+    assert!(!registry.requires_step_up(EVENT_TYPE_DIGITAL_PAYMENT_SETTLED));
+    assert_eq!(
+        registry.time_policy(EVENT_TYPE_DIGITAL_PAYMENT_SETTLED),
+        TimePolicy::StrictLww
+    );
+    assert_eq!(
+        registry.journal_policy(EVENT_TYPE_DIGITAL_PAYMENT_SETTLED),
+        JournalPolicy::Required
+    );
+    Ok(())
+}

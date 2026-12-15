@@ -116,5 +116,6 @@ cargo test -p atago-projector --test db_ar_credit_epsilon -- --ignored --nocaptu
 cargo test -p atago-projector --test db_container -- --ignored --nocapture --test-threads=1
 cargo test -p atago-projector --test db_daily_rollups -- --ignored --nocapture --test-threads=1
 cargo test -p atago-projector --test db_checkpoint_v6 -- --ignored --nocapture --test-threads=1
+cargo test -p atago-projector --test db_digital_payment -- --ignored --nocapture --test-threads=1
 
 printf '\n=== PROJECTOR DATABASE E2E TEST PASSED ===\n'

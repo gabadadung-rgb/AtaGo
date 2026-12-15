@@ -67,6 +67,7 @@ pub struct ProjectionBatchReport {
     pub general_journals_projected: usize,
     pub master_events_projected: usize,
     pub stock_events_projected: usize,
+    pub digital_payments_projected: usize,
 }
 
 fn uuid_from_row(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
@@ -1926,6 +1927,7 @@ fn project_general_journal_event(
         || crate::shift_treasury_writer::is_shift_treasury_event_type(&parent_type)
         || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
         || crate::container_writer::is_container_event_type(&parent_type)
+        || crate::digital_payment_writer::is_digital_payment_event_type(&parent_type)
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -2431,6 +2433,23 @@ pub fn run_projection_batch(
                         &entries,
                     )?;
                 }
+            }
+            dp_type if crate::digital_payment_writer::is_digital_payment_event_type(dp_type) => {
+                let input = crate::digital_payment_writer::DigitalPaymentEventInput {
+                    occurred_at_us,
+                    event_id: &event_id,
+                    payload: &payload,
+                    ledger_entries: &entries,
+                    journal_policy: &journal_policy,
+                };
+                crate::digital_payment_writer::project_digital_payment_settled(
+                    &mut tx,
+                    tenant_bytes,
+                    &root,
+                    &input,
+                )?;
+                report.digital_payments_projected =
+                    report.digital_payments_projected.saturating_add(1);
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)

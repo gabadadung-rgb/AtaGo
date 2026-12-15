@@ -1,0 +1,19 @@
+//! Aggregated type registration for Fase 12B-4 digital payment event types (ADR-0170 R5).
+
+use crate::digital_payment_common::{
+    DIGITAL_PAYMENT_SCHEMA_VERSION, EVENT_TYPE_DIGITAL_PAYMENT_SETTLED,
+};
+use crate::error::DomainError;
+use crate::type_registry::{JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry};
+
+/// Registers `digital_payment_settled` (RFC 12B-4 section 4.1): schema 1, `StrictLww`,
+/// `Required` journal, and no step-up.
+pub fn register_12b4_types(registry: &mut TypeRegistry) -> Result<(), DomainError> {
+    registry.register_with_all_policies(
+        EVENT_TYPE_DIGITAL_PAYMENT_SETTLED,
+        &[DIGITAL_PAYMENT_SCHEMA_VERSION],
+        StepUpPolicy::NotRequired,
+        TimePolicy::StrictLww,
+        JournalPolicy::Required,
+    )
+}

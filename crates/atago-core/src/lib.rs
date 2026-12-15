@@ -128,6 +128,7 @@ pub mod treasury_transfer;
 pub mod type_registry;
 pub mod type_registry_12b1a;
 pub mod type_registry_12b2;
+pub mod type_registry_12b4;
 pub mod type_registry_3f;
 pub mod type_registry_3h;
 pub mod vault_blob;

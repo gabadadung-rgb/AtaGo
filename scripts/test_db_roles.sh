@@ -2077,5 +2077,39 @@ dp_expect_eq "menyalakan needs_review diizinkan" "$DP_FLAGGED" "2"
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "$(dp_intent_sql "${D1_T1}" "${DP_INTENT3}" "${DP_PROF_ACTIVE}" INT-OK DYNAMIC_QRIS BANK_QRIS 1000)"
 # --- akhir blok 12B-4 beta ---
+# --- Fase 12B-4 irisan gamma 1a (migrasi 0049, batas sesi Owner laporan, E-249) ---
+OG_T1='019a1101-0000-7000-8000-000000000001'
+OG_T2='019a1101-0000-7000-8000-000000000002'
+OG_A1='019a1101-0000-7000-8000-0000000000a1'
+OG_A2='019a1101-0000-7000-8000-0000000000a2'
+og_priv() { # role
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT has_function_privilege('$1', 'atago.current_lane_b_session()', 'EXECUTE')::text;"
+}
+og_tenants() { # session_id -> tenant yang dikembalikan batas Owner bagi atago_owner_reader ('-' jika kosong)
+  sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[0-9a-f-]+$'
+BEGIN;
+SET LOCAL ROLE atago_owner_reader;
+SET LOCAL app.current_session_id = '$1';
+SELECT COALESCE(string_agg(tenant_id::text, ','), '-') FROM atago.current_lane_b_session();
+COMMIT;
+SQL
+}
+og_expect() { # label got want
+  [[ "$2" == "$3" ]] || { echo "GAGAL: $1 seharusnya $3 tetapi $2" >&2; exit 1; }
+}
+og_expect "EXECUTE current_lane_b_session atago_owner_reader" "$(og_priv atago_owner_reader)" "true"
+og_expect "EXECUTE current_lane_b_session atago_cashier_reader" "$(og_priv atago_cashier_reader)" "false"
+og_expect "EXECUTE current_lane_b_session atago_api_user" "$(og_priv atago_api_user)" "false"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.actors SET role_name = 'OWNER' WHERE tenant_id = '${OG_T1}'::uuid AND actor_id = '${OG_A1}'::uuid;"
+og_expect "sesi OWNER tenant 1 hanya melihat tenant 1" "$(og_tenants "${DP_SESS_OWNER_T1}")" "${OG_T1}"
+og_expect "sesi OWNER dengan aktor non-OWNER ditolak" "$(og_tenants "${DP_SESS_OWNER_T2}")" "-"
+og_expect "sesi kasir ditolak batas Owner" "$(og_tenants "${DP_SESS_CASHIER}")" "-"
+og_expect "sesi API ditolak batas Owner" "$(og_tenants "${DP_SESS_API}")" "-"
+og_expect "sesi acak ditolak batas Owner" "$(og_tenants '019a1101-0000-7000-8000-00000000ffff')" "-"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.actors SET role_name = 'OWNER' WHERE tenant_id = '${OG_T2}'::uuid AND actor_id = '${OG_A2}'::uuid;"
+og_expect "sesi OWNER tenant 2 hanya melihat tenant 2" "$(og_tenants "${DP_SESS_OWNER_T2}")" "${OG_T2}"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.sessions SET revoked_at = now() WHERE session_id = '${DP_SESS_OWNER_T1}'::uuid;"
+og_expect "sesi OWNER yang dicabut ditolak" "$(og_tenants "${DP_SESS_OWNER_T1}")" "-"
+# --- akhir blok 12B-4 gamma 1a ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048 lulus)"
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049 lulus)"

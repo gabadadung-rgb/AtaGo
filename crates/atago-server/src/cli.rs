@@ -13,11 +13,12 @@ use crate::cli_roster::{
 use crate::http_transport::{build_jalur_a_router, ServerAppState};
 use crate::lane_b_session::AuthDbConnector;
 use crate::owner_keys::{EmptyOwnerPubResolver, FileOwnerPubMap, OwnerPubResolver};
+use crate::owner_report_session::OwnerReportConnector;
 use crate::tls_server::{
     bind_jalur_a_listener_with_mtls, serve_on_listener, validate_server_client_mtls,
     validate_server_tls_mode, DbSslMode, PostgresApiConnector, PostgresAuthConnector,
-    ServerClientMtlsConfig, ServerDbConfig, ServerTlsMode, StartupConfigError, DEFAULT_BIND_HOST,
-    DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
+    PostgresOwnerReportConnector, ServerClientMtlsConfig, ServerDbConfig, ServerTlsMode,
+    StartupConfigError, DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, DEFAULT_DB_PORT,
 };
 use crate::vt_signer::{
     load_openbao_vt_config, parse_vt_mtls_crl_params, validate_vt_mtls_crl_params,
@@ -52,6 +53,8 @@ const FLAG_DB_SSL_MODE: &str = "--db-ssl-mode";
 const FLAG_DB_SSL_ROOT_CERT: &str = "--db-ssl-root-cert";
 const FLAG_AUTH_DB_USER: &str = "--auth-db-user";
 const FLAG_AUTH_DB_PASSWORD_FILE: &str = "--auth-db-password-file";
+const FLAG_OWNER_DB_USER: &str = "--owner-db-user";
+const FLAG_OWNER_DB_PASSWORD_FILE: &str = "--owner-db-password-file";
 const FLAG_OWNER_KEYS: &str = "--owner-keys";
 const FLAG_VT_KMS_URL: &str = "--vt-kms-url";
 const FLAG_VT_KMS_TOKEN_FILE: &str = "--vt-kms-token-file";
@@ -91,6 +94,8 @@ Opsi database:
 Opsi Jalur B (opsional, wajib TLS 1.3):
   --auth-db-user <USER>              Peran database Jalur B (misal atago_auth_user)
   --auth-db-password-file <PATH>     Berkas satu baris kata sandi peran auth
+  --owner-db-user <USER>             Peran database laporan owner (misal atago_owner_reader)
+  --owner-db-password-file <PATH>    Berkas satu baris kata sandi peran owner
   --owner-keys <PATH>                Berkas peta kunci publik Ed25519 pemilik tenant
   --vt-kms-url <URL>                 Alamat OpenBao Transit KMS untuk WEB_VIRTUAL_TERMINAL
   --vt-kms-token-file <PATH>         Berkas satu baris token KMS VT
@@ -139,6 +144,7 @@ pub struct ServerCliArgs {
     pub client_mtls: Option<ServerClientMtlsConfig>,
     pub db: ServerDbConfig,
     pub auth_db: Option<ServerDbConfig>,
+    pub owner_report_db: Option<ServerDbConfig>,
     pub owner_keys_path: Option<PathBuf>,
     pub vt_kms: Option<VtKmsCliConfig>,
     pub roster_kms: Option<RosterKmsCliConfig>,
@@ -233,6 +239,8 @@ struct RawServerCliBuilder {
     db_ssl_root_cert: Option<PathBuf>,
     auth_db_user: Option<String>,
     auth_db_password_file: Option<PathBuf>,
+    owner_db_user: Option<String>,
+    owner_db_password_file: Option<PathBuf>,
     owner_keys: Option<PathBuf>,
     vt_kms_url: Option<String>,
     vt_kms_token_file: Option<PathBuf>,
@@ -396,6 +404,18 @@ where
                     v,
                 )?;
             }
+            FLAG_OWNER_DB_USER => {
+                let v = next_arg_value(&mut iter, FLAG_OWNER_DB_USER)?;
+                set_unique_string(&mut builder.owner_db_user, FLAG_OWNER_DB_USER, v)?;
+            }
+            FLAG_OWNER_DB_PASSWORD_FILE => {
+                let v = next_arg_value(&mut iter, FLAG_OWNER_DB_PASSWORD_FILE)?;
+                set_unique_path(
+                    &mut builder.owner_db_password_file,
+                    FLAG_OWNER_DB_PASSWORD_FILE,
+                    v,
+                )?;
+            }
             FLAG_OWNER_KEYS => {
                 let v = next_arg_value(&mut iter, FLAG_OWNER_KEYS)?;
                 set_unique_path(&mut builder.owner_keys, FLAG_OWNER_KEYS, v)?;
@@ -474,6 +494,34 @@ where
     finish_server_args(builder)
 }
 
+fn resolve_optional_role_db(
+    base: &ServerDbConfig,
+    user: Option<String>,
+    password_file: Option<PathBuf>,
+    missing_user_err: StartupConfigError,
+) -> Result<Option<ServerDbConfig>, ServerCliParseError> {
+    if password_file.is_some() && user.is_none() {
+        return Err(ServerCliParseError::Startup(missing_user_err));
+    }
+    match user {
+        Some(role_user) => {
+            let cfg = ServerDbConfig {
+                host: base.host.clone(),
+                port: base.port,
+                dbname: base.dbname.clone(),
+                user: role_user,
+                password_file,
+                ssl_mode: base.ssl_mode,
+                ssl_root_cert: base.ssl_root_cert.clone(),
+            };
+            crate::tls_server::validate_server_db_config(&cfg)
+                .map_err(ServerCliParseError::Startup)?;
+            Ok(Some(cfg))
+        }
+        None => Ok(None),
+    }
+}
+
 fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, ServerCliParseError> {
     let db_host = b
         .db_host
@@ -517,35 +565,26 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         || b.vt_kms_dev_mldsa_prefix.is_some()
         || b.vt_kms_actor_ed_prefix.is_some()
         || b.vt_webauthn_origin.is_some();
+    let any_owner_db_flag = b.owner_db_user.is_some() || b.owner_db_password_file.is_some();
     if matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp)
-        && (b.auth_db_user.is_some() || b.owner_keys.is_some() || any_vt_flag)
+        && (b.auth_db_user.is_some() || any_owner_db_flag || b.owner_keys.is_some() || any_vt_flag)
     {
         return Err(ServerCliParseError::Startup(
             StartupConfigError::TlsRequiredForLaneB,
         ));
     }
-    if b.auth_db_password_file.is_some() && b.auth_db_user.is_none() {
-        return Err(ServerCliParseError::Startup(
-            StartupConfigError::AuthDbPasswordWithoutUser,
-        ));
-    }
-    let auth_db = match b.auth_db_user {
-        Some(auth_user) => {
-            let cfg = ServerDbConfig {
-                host: db.host.clone(),
-                port: db.port,
-                dbname: db.dbname.clone(),
-                user: auth_user,
-                password_file: b.auth_db_password_file,
-                ssl_mode: db.ssl_mode,
-                ssl_root_cert: db.ssl_root_cert.clone(),
-            };
-            crate::tls_server::validate_server_db_config(&cfg)
-                .map_err(ServerCliParseError::Startup)?;
-            Some(cfg)
-        }
-        None => None,
-    };
+    let auth_db = resolve_optional_role_db(
+        &db,
+        b.auth_db_user,
+        b.auth_db_password_file,
+        StartupConfigError::AuthDbPasswordWithoutUser,
+    )?;
+    let owner_report_db = resolve_optional_role_db(
+        &db,
+        b.owner_db_user,
+        b.owner_db_password_file,
+        StartupConfigError::OwnerDbPasswordWithoutUser,
+    )?;
     let vt_kms = if any_vt_flag {
         let url = b
             .vt_kms_url
@@ -620,6 +659,7 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         client_mtls,
         db,
         auth_db,
+        owner_report_db,
         owner_keys_path: b.owner_keys,
         vt_kms,
         roster_kms,
@@ -694,6 +734,11 @@ pub fn build_app_state_from_args(
         let auth_conn: Arc<dyn AuthDbConnector> =
             Arc::new(PostgresAuthConnector::from_config(auth_cfg)?);
         state = state.with_auth_connector(auth_conn);
+    }
+    if let Some(owner_cfg) = parsed.owner_report_db.clone() {
+        let owner_conn: Arc<dyn OwnerReportConnector> =
+            Arc::new(PostgresOwnerReportConnector::from_config(owner_cfg)?);
+        state = state.with_owner_report_connector(owner_conn);
     }
     let owner_keys: Arc<dyn OwnerPubResolver> = match parsed.owner_keys_path.as_deref() {
         Some(path) => {

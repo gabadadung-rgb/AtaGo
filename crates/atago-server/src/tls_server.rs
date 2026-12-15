@@ -28,6 +28,7 @@ use tower::Service;
 use crate::api_error::{map_lane_b_pg_error, map_pg_error, ServerError};
 use crate::http_transport::ApiDbConnector;
 use crate::lane_b_session::{begin_lane_b_tx, AuthDbConnector, LaneBSession, VerifiedLaneBTx};
+use crate::owner_report_session::{begin_owner_read_tx, OwnerReportConnector, VerifiedOwnerReadTx};
 use crate::session::{begin_api_tx, ApiSession, VerifiedApiTx};
 
 /// Default bind host (loopback only).
@@ -138,6 +139,7 @@ pub enum StartupConfigError {
     },
     TlsRequiredForLaneB,
     AuthDbPasswordWithoutUser,
+    OwnerDbPasswordWithoutUser,
     OwnerKeysLoadFailed {
         path: String,
         io_kind: ErrorKind,
@@ -210,11 +212,15 @@ impl fmt::Display for StartupConfigError {
             ),
             Self::TlsRequiredForLaneB => write!(
                 f,
-                "Opsi Jalur B (--auth-db-user / --owner-keys) wajib memakai TLS dan tidak dapat digabung dengan --allow-insecure-loopback-http. Proses belum dimulai."
+                "Opsi Jalur B (--auth-db-user / --owner-db-user / --owner-keys) wajib memakai TLS dan tidak dapat digabung dengan --allow-insecure-loopback-http. Proses belum dimulai."
             ),
             Self::AuthDbPasswordWithoutUser => write!(
                 f,
                 "Opsi --auth-db-password-file memerlukan --auth-db-user. Proses belum dimulai."
+            ),
+            Self::OwnerDbPasswordWithoutUser => write!(
+                f,
+                "Opsi --owner-db-password-file memerlukan --owner-db-user. Proses belum dimulai."
             ),
             Self::OwnerKeysLoadFailed { path, io_kind } => write!(
                 f,
@@ -577,6 +583,34 @@ impl AuthDbConnector for PostgresAuthConnector {
         op(&mut tx)?;
         tx.commit().map_err(|e| map_lane_b_pg_error(&e))?;
         Ok(())
+    }
+}
+
+/// Read-only PostgreSQL connector for `atago_owner_reader` (Owner reports, E-249).
+#[derive(Debug, Clone)]
+pub struct PostgresOwnerReportConnector {
+    inner: PostgresApiConnector,
+}
+
+impl PostgresOwnerReportConnector {
+    /// Validates database TLS settings and reads the optional password file once at startup.
+    pub fn from_config(config: ServerDbConfig) -> Result<Self, StartupConfigError> {
+        Ok(Self {
+            inner: PostgresApiConnector::from_config(config)?,
+        })
+    }
+}
+
+impl OwnerReportConnector for PostgresOwnerReportConnector {
+    fn run_owner_read(
+        &self,
+        session: &LaneBSession,
+        op: &mut (dyn FnMut(&mut VerifiedOwnerReadTx<'_>) -> Result<(), ServerError> + Send),
+    ) -> Result<(), ServerError> {
+        let mut client = self.inner.connect()?;
+        let mut tx = begin_owner_read_tx(&mut client, session)?;
+        op(&mut tx)?;
+        tx.commit()
     }
 }
 

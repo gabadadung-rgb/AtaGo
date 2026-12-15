@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use atago_core::owner_report_common::OwnerReportError;
 use http::StatusCode;
 
 use crate::protocol::MAX_SYNC_BATCH_LEN;
@@ -40,6 +41,9 @@ pub enum ServerError {
     Conflict,
     ResourceNotFound,
     DomainRuleRejected,
+    ReportSourceTooLarge { max: usize },
+    OwnerReportConnectorUnavailable,
+    OwnerReportRejected(OwnerReportError),
     InvalidQuarantineRelease,
     InvalidQuarantineDismiss,
     InvalidWebAuthnCredential,
@@ -85,6 +89,9 @@ impl ServerError {
             Self::Conflict => "CONFLICT",
             Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
             Self::DomainRuleRejected => "DOMAIN_RULE_REJECTED",
+            Self::ReportSourceTooLarge { .. } => "REPORT_SOURCE_TOO_LARGE",
+            Self::OwnerReportConnectorUnavailable => "OWNER_REPORT_UNAVAILABLE",
+            Self::OwnerReportRejected(err) => owner_report_error_code(*err),
             Self::InvalidQuarantineRelease => "INVALID_QUARANTINE_RELEASE",
             Self::InvalidQuarantineDismiss => "INVALID_QUARANTINE_DISMISS",
             Self::InvalidWebAuthnCredential => "INVALID_WEBAUTHN_CREDENTIAL",
@@ -125,6 +132,7 @@ impl ServerError {
             Self::InvalidEnrollmentPublicKey
             | Self::InvalidCapabilityCertificate
             | Self::DomainRuleRejected
+            | Self::ReportSourceTooLarge { .. }
             | Self::InvalidQuarantineRelease
             | Self::InvalidQuarantineDismiss
             | Self::InvalidWebAuthnCredential
@@ -132,7 +140,9 @@ impl ServerError {
             Self::DatabaseUnavailable
             | Self::LaneBAuthConnectorUnavailable
             | Self::VtKmsSignerUnavailable
-            | Self::RosterSignerUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::RosterSignerUnavailable
+            | Self::OwnerReportConnectorUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OwnerReportRejected(err) => owner_report_status_code(*err),
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -145,6 +155,15 @@ impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyBatch => write!(f, "Batch sinkronisasi tidak boleh kosong."),
+            Self::ReportSourceTooLarge { max } => write!(
+                f,
+                "Data sumber laporan melebihi batas {max} baris. Persempit tanggal atau pilih satu cabang, lalu coba lagi."
+            ),
+            Self::OwnerReportConnectorUnavailable => write!(
+                f,
+                "Layanan pembacaan laporan pemilik belum tersedia pada konfigurasi server ini."
+            ),
+            Self::OwnerReportRejected(err) => write!(f, "{err}"),
             Self::BatchTooLarge { count, max } => write!(
                 f,
                 "Jumlah event dalam satu batch ({count}) melebihi batas maksimum {max}."
@@ -397,5 +416,33 @@ pub(crate) fn map_lane_b_pg_error(error: &postgres::Error) -> ServerError {
         ServerError::DatabaseOther {
             sqlstate: String::new(),
         }
+    }
+}
+
+const fn owner_report_error_code(err: OwnerReportError) -> &'static str {
+    match err {
+        OwnerReportError::RangeTooLarge => "REPORT_RANGE_TOO_LARGE",
+        OwnerReportError::InvalidDateRange => "REPORT_INVALID_DATE_RANGE",
+        OwnerReportError::InvalidPageLimit => "REPORT_INVALID_PAGE_LIMIT",
+        OwnerReportError::TooManyAccounts => "REPORT_TOO_MANY_ACCOUNTS",
+        OwnerReportError::AmountOverflow => "REPORT_AMOUNT_OVERFLOW",
+        OwnerReportError::LedgerImbalance => "REPORT_LEDGER_IMBALANCE",
+        OwnerReportError::InvalidDate => "REPORT_INVALID_DATE",
+        OwnerReportError::InvalidLocationId => "REPORT_INVALID_LOCATION_ID",
+        OwnerReportError::NegativeAmount => "REPORT_NEGATIVE_AMOUNT",
+    }
+}
+
+const fn owner_report_status_code(err: OwnerReportError) -> StatusCode {
+    match err {
+        OwnerReportError::RangeTooLarge
+        | OwnerReportError::InvalidDateRange
+        | OwnerReportError::InvalidPageLimit
+        | OwnerReportError::TooManyAccounts
+        | OwnerReportError::InvalidDate
+        | OwnerReportError::InvalidLocationId => StatusCode::UNPROCESSABLE_ENTITY,
+        OwnerReportError::AmountOverflow
+        | OwnerReportError::LedgerImbalance
+        | OwnerReportError::NegativeAmount => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

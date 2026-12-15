@@ -31,6 +31,10 @@ use crate::lane_b_session::AuthDbConnector;
 use crate::lane_b_vt_events::MAX_VT_EVENT_BODY_BYTES;
 use crate::lane_b_wire::MAX_LANE_B_BODY_BYTES;
 use crate::owner_keys::{EmptyOwnerPubResolver, OwnerPubResolver};
+use crate::owner_report_http::{
+    handle_owner_report_aging, handle_owner_report_inventory_valuation,
+};
+use crate::owner_report_session::OwnerReportConnector;
 use crate::protocol::default_step_up_types;
 use crate::roster_signer::StoreRosterSigner;
 use crate::session::{ApiSession, VerifiedApiTx};
@@ -88,6 +92,10 @@ pub const ROUTE_LANE_B_WEBAUTHN_REVOKE: &str = "/v1/b/webauthn/revoke";
 pub const ROUTE_LANE_B_VT_CHALLENGE: &str = "/v1/b/vt/challenge";
 /// HTTP route for Jalur B WEB_VIRTUAL_TERMINAL FIDO2 + KMS event submission.
 pub const ROUTE_LANE_B_VT_EVENTS: &str = "/v1/b/vt/events";
+/// HTTP route for Owner Report 3: AR/AP Aging (RFC 12B-4 §8.1, E-250).
+pub const ROUTE_OWNER_REPORT_AGING: &str = "/v1/owner/reports/aging";
+/// HTTP route for Owner Report 4: FEFO/MAC Inventory Valuation (RFC 12B-4 §8.1, E-250).
+pub const ROUTE_OWNER_REPORT_INVENTORY_VALUATION: &str = "/v1/owner/reports/inventory-valuation";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -119,6 +127,7 @@ pub trait ApiDbConnector: Send + Sync + 'static {
 pub struct ServerAppState<C: ApiDbConnector> {
     pub connector: Arc<C>,
     pub auth_connector: Option<Arc<dyn AuthDbConnector>>,
+    pub owner_report_connector: Option<Arc<dyn OwnerReportConnector>>,
     pub owner_keys: Arc<dyn OwnerPubResolver>,
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
@@ -136,6 +145,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
         Self {
             connector: Arc::clone(&self.connector),
             auth_connector: self.auth_connector.as_ref().map(Arc::clone),
+            owner_report_connector: self.owner_report_connector.as_ref().map(Arc::clone),
             owner_keys: Arc::clone(&self.owner_keys),
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
             roster_signer: self.roster_signer.as_ref().map(Arc::clone),
@@ -156,6 +166,7 @@ impl<C: ApiDbConnector> ServerAppState<C> {
         Self {
             connector,
             auth_connector: None,
+            owner_report_connector: None,
             owner_keys: Arc::new(EmptyOwnerPubResolver),
             vt_signer: None,
             roster_signer: None,
@@ -184,6 +195,12 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     /// Attaches the Jalur B `atago_auth_user` PostgreSQL connector.
     pub fn with_auth_connector(mut self, auth_connector: Arc<dyn AuthDbConnector>) -> Self {
         self.auth_connector = Some(auth_connector);
+        self
+    }
+
+    /// Attaches the read-only `atago_owner_reader` PostgreSQL connector for Owner reports.
+    pub fn with_owner_report_connector(mut self, connector: Arc<dyn OwnerReportConnector>) -> Self {
+        self.owner_report_connector = Some(connector);
         self
     }
 
@@ -278,6 +295,14 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
             post(handle_lane_b_vt_challenge::<C>),
         )
         .route(ROUTE_LANE_B_VT_EVENTS, post(handle_lane_b_vt_events::<C>))
+        .route(
+            ROUTE_OWNER_REPORT_AGING,
+            post(handle_owner_report_aging::<C>),
+        )
+        .route(
+            ROUTE_OWNER_REPORT_INVENTORY_VALUATION,
+            post(handle_owner_report_inventory_valuation::<C>),
+        )
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(
             state.clone(),

@@ -178,7 +178,9 @@ name = "atago-sim"
 version = "0.1.0"
 dependencies = [
  "atago-admit",
+ "atago-client-engine",
  "atago-core",
+ "atago-server",
  "atago-vault-sql",
  "blake3",
  "ed25519-dalek",

@@ -16,3 +16,7 @@ atago-vault-sql = { path = "../atago-vault-sql", version = "0.1.0" }
 blake3 = "1.8.7"
 ed25519-dalek = "3.0.0"
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+atago-client-engine = { path = "../atago-client-engine", version = "0.1.0" }
+atago-server = { path = "../atago-server", version = "0.1.0" }

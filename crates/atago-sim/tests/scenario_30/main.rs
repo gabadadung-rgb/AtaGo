@@ -35,6 +35,10 @@ use atago_core::digital_payment_common::{
     DIGITAL_PAYMENT_SCHEMA_VERSION, EVENT_TYPE_DIGITAL_PAYMENT_SETTLED,
 };
 use atago_core::ids::{DeviceId, EventId, Hash32};
+use atago_core::ppob_common::{
+    EVENT_TYPE_PPOB_DEPOSIT_TOPUP, EVENT_TYPE_PPOB_REFUND, EVENT_TYPE_PPOB_SALE,
+    EVENT_TYPE_PPOB_SETTLED, PPOB_SCHEMA_VERSION,
+};
 use atago_core::tender_saga_takeover::{
     EVENT_TYPE_TENDER_SAGA_TAKEOVER, TENDER_SAGA_TAKEOVER_SCHEMA_VERSION,
 };
@@ -119,6 +123,10 @@ fn sim_world_registers_12b4_event_types() -> Result<(), SimError> {
             TENDER_SAGA_TAKEOVER_SCHEMA_VERSION,
             EVENT_TYPE_TENDER_SAGA_TAKEOVER,
         ),
+        (PPOB_SCHEMA_VERSION, EVENT_TYPE_PPOB_DEPOSIT_TOPUP),
+        (PPOB_SCHEMA_VERSION, EVENT_TYPE_PPOB_SALE),
+        (PPOB_SCHEMA_VERSION, EVENT_TYPE_PPOB_SETTLED),
+        (PPOB_SCHEMA_VERSION, EVENT_TYPE_PPOB_REFUND),
     ] {
         let outcome = probe_unenrolled_device(&mut world, &mut rng, schema, event_type)?;
         assert_eq!(

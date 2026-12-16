@@ -71,6 +71,7 @@ pub struct ProjectionBatchReport {
     pub master_events_projected: usize,
     pub stock_events_projected: usize,
     pub digital_payments_projected: usize,
+    pub ppob_events_projected: usize,
 }
 
 fn uuid_from_row(row: &Row, idx: usize) -> Result<[u8; UUID_LEN], ProjectorError> {
@@ -1931,6 +1932,7 @@ fn project_general_journal_event(
         || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
         || crate::container_writer::is_container_event_type(&parent_type)
         || crate::digital_payment_writer::is_digital_payment_event_type(&parent_type)
+        || crate::ppob_writer::is_ppob_event_type(&parent_type)
         || parent_type == EVENT_TYPE_TENDER_SAGA_TAKEOVER
     {
         return Err(ProjectorError::InvalidReversalTarget);
@@ -2454,6 +2456,18 @@ pub fn run_projection_batch(
                 )?;
                 report.digital_payments_projected =
                     report.digital_payments_projected.saturating_add(1);
+            }
+            ppob_type if crate::ppob_writer::is_ppob_event_type(ppob_type) => {
+                let input = crate::ppob_writer::PpobEventInput {
+                    event_type: ppob_type,
+                    occurred_at_us,
+                    event_id: &event_id,
+                    payload: &payload,
+                    ledger_entries: &entries,
+                    journal_policy: &journal_policy,
+                };
+                crate::ppob_writer::project_ppob_event(&mut tx, tenant_bytes, &root, &input)?;
+                report.ppob_events_projected = report.ppob_events_projected.saturating_add(1);
             }
             EVENT_TYPE_TENDER_SAGA_TAKEOVER => {
                 let payload_rows = extract_journal_rows(&root)

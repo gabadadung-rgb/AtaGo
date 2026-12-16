@@ -575,3 +575,37 @@ fn build_type_registry_registers_digital_payment_settled_with_exact_policies(
     );
     Ok(())
 }
+
+#[test]
+fn build_type_registry_registers_all_four_ppob_types_with_exact_policies(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use atago_core::ppob_common::{
+        EVENT_TYPE_PPOB_DEPOSIT_TOPUP, EVENT_TYPE_PPOB_REFUND, EVENT_TYPE_PPOB_SALE,
+        EVENT_TYPE_PPOB_SETTLED,
+    };
+
+    let config = sample_config().map_err(|e| format!("{e:?}"))?;
+    let registry = build_type_registry(&config).map_err(|e| format!("{e:?}"))?;
+    let cases = [
+        (EVENT_TYPE_PPOB_DEPOSIT_TOPUP, true),
+        (EVENT_TYPE_PPOB_SALE, false),
+        (EVENT_TYPE_PPOB_SETTLED, false),
+        (EVENT_TYPE_PPOB_REFUND, true),
+    ];
+    for (event_type, step_up) in cases {
+        let view = |schema| PayloadView {
+            schema,
+            event_type,
+            actor_id: ActorId::from_bytes([0xaa; 16]),
+        };
+        assert_eq!(check_known_type(&view(1), &registry), Ok(()));
+        assert_eq!(
+            check_known_type(&view(2), &registry),
+            Err(RejectCode::UnknownType)
+        );
+        assert_eq!(registry.requires_step_up(event_type), step_up);
+        assert_eq!(registry.time_policy(event_type), TimePolicy::StrictLww);
+        assert_eq!(registry.journal_policy(event_type), JournalPolicy::Required);
+    }
+    Ok(())
+}

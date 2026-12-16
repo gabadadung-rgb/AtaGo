@@ -45,6 +45,7 @@ pub mod lww_projector;
 pub mod master_lww;
 pub mod master_writer;
 pub mod pncounter;
+mod ppob_writer;
 mod sale_allocation;
 mod sale_payment_leg_writer;
 mod sale_restore;

@@ -2338,5 +2338,132 @@ SQL
 )
 dp_expect_eq "dp_evaluate_gateway_delivery SETTLED tanpa sale ditahan (E-254)" "$G3_EVAL_HOLD" "HELD_PENDING_SALE|PENDING_SALE"
 # --- akhir blok 12B-4 gamma 3 ---
+# --- Fase 12B-4 irisan delta 1 (migrasi 0052, PPOB Non-Custodial, FORCE RLS, & 8 RPC SECURITY DEFINER) ---
+D1P_PROF1='019a1201-0000-7000-8000-000000000011'
+D1P_INT1='019a1201-0000-7000-8000-000000000021'
+D1P_INT2='019a1201-0000-7000-8000-000000000022'
+D1P_INT3='019a1201-0000-7000-8000-000000000023'
+D1P_SALE1='019a1201-0000-7000-8000-000000000031'
+D1P_SET1='019a1201-0000-7000-8000-000000000032'
+D1P_REF1='019a1201-0000-7000-8000-000000000033'
+D1P_THASH="$(printf 'ab%.0s' {1..32})"
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051 lulus)"
+for tbl in tenant_ppob_profiles ppob_provider_sku_map ppob_intents ppob_transactions; do
+  D1P_RLS=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT c.relrowsecurity::text || '|' || c.relforcerowsecurity::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'atago' AND c.relname = '${tbl}';")
+  dp_expect_eq "${tbl} ENABLE+FORCE RLS" "$D1P_RLS" "true|true"
+  D1P_POL=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'atago' AND tablename = '${tbl}' AND policyname = 'tenant_isolation';")
+  dp_expect_eq "${tbl} kebijakan tenant_isolation" "$D1P_POL" "1"
+  for role in atago_cashier_reader atago_api_user; do
+    for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+done
+
+for role in atago_owner_reader atago_auditor; do
+  dp_expect_col "$role" tenant_ppob_profiles topup_va_display SELECT true
+  dp_expect_col "$role" tenant_ppob_profiles encrypted_credentials_blob SELECT false
+  for tbl in ppob_provider_sku_map ppob_intents ppob_transactions; do
+    d1_expect_priv "$role" "$tbl" SELECT true
+    for p in INSERT UPDATE DELETE; do d1_expect_priv "$role" "$tbl" "$p" false; done
+  done
+done
+
+for tbl in tenant_ppob_profiles ppob_provider_sku_map ppob_intents; do
+  for p in SELECT INSERT UPDATE DELETE; do d1_expect_priv atago_projector "$tbl" "$p" false; done
+done
+d1_expect_priv atago_projector ppob_transactions SELECT true
+d1_expect_priv atago_projector ppob_transactions INSERT true
+d1_expect_priv atago_projector ppob_transactions DELETE false
+dp_expect_col atago_projector ppob_transactions biller_status UPDATE true
+dp_expect_col atago_projector ppob_transactions event_id UPDATE false
+
+D1P_AUTH_FNS=(
+  "atago.ppob_lane_b_upsert_profile(uuid,uuid,uuid,text,text,text,text,text,bytea)"
+  "atago.ppob_lane_b_upsert_sku_map(uuid,text,text,text,text,bigint,bigint,bigint,boolean)"
+  "atago.ppob_resolve_intent_by_external_ref(text,text,text)"
+  "atago.ppob_evaluate_biller_delivery(uuid,uuid,text,text,bytea,text,text,bigint,bigint,text)"
+  "atago.ppob_settler_commit_event(uuid,uuid,text,text,uuid,uuid,uuid,bytea,bytea,bigint,bytea,bytea,bytea,bytea,text)"
+)
+D1P_API_FNS=(
+  "atago.ppob_api_prepare_intent(uuid,uuid,uuid,uuid,text,text)"
+  "atago.ppob_api_persist_intent(uuid,uuid,uuid,uuid,text,text,text,text,text,text,bytea,bigint,bigint,bigint,bigint,text,bigint)"
+  "atago.ppob_api_get_intent(uuid,uuid)"
+)
+
+for fn in "${D1P_AUTH_FNS[@]}"; do
+  g3_expect_fn atago_auth_user "$fn" true
+  for r in atago_api_user atago_cashier_reader atago_owner_reader atago_projector atago_auditor; do
+    g3_expect_fn "$r" "$fn" false
+  done
+done
+for fn in "${D1P_API_FNS[@]}"; do
+  g3_expect_fn atago_api_user "$fn" true
+  for r in atago_auth_user atago_cashier_reader atago_owner_reader atago_projector atago_auditor; do
+    g3_expect_fn "$r" "$fn" false
+  done
+done
+for r in atago_auth_user atago_api_user atago_cashier_reader atago_owner_reader atago_projector atago_auditor; do
+  g3_expect_fn "$r" "atago.ppob_internal_require_session(uuid,boolean)" false
+done
+
+# Uji RPC Owner profil & SKU map: tolak sesi API, tolak TENANT_OWNED_CREDENTIALS (E-257), sukses OWNER.
+run_expect_fail "ppob_lane_b_upsert_profile dengan sesi API ditolak" "42501" "active Jalur B OWNER session required" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.ppob_lane_b_upsert_profile('${D1_T1}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_ppob', 'SUB-AGENT-1', 'VA ••••8899', 'ACTIVE', NULL); COMMIT;"
+run_expect_fail "ppob_lane_b_upsert_profile menolak TENANT_OWNED_CREDENTIALS (E-257)" "P0001" "TENANT_OWNED_CREDENTIALS is not supported" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.ppob_lane_b_upsert_profile('${D1_T1}', '${D1P_PROF1}', '${F3F_LOC1}', 'TENANT_OWNED_CREDENTIALS', 'mock_ppob', 'SUB-AGENT-1', 'VA ••••8899', 'ACTIVE', decode('0102', 'hex')); COMMIT;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.ppob_lane_b_upsert_profile('${D1_T1}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_ppob', 'SUB-AGENT-1', 'VA ••••8899', 'ACTIVE', NULL);
+SELECT * FROM atago.ppob_lane_b_upsert_sku_map('${D1_T1}', 'PLN_TOKEN_50K', 'PREPAID', 'mock_ppob', 'VND-PLN-50', 50150, 52500, 2500, true);
+SELECT * FROM atago.ppob_lane_b_upsert_sku_map('${D1_T1}', 'PLN_LOSS_50K', 'PREPAID', 'mock_ppob', 'VND-PLN-LOSS', 53000, 52500, 2500, true);
+COMMIT;
+SQL
+
+# Uji RPC API intent: pagar below-cost (0% HPP bocor), simpan intent, & DRAINING_ONLY.
+run_expect_fail "ppob_api_prepare_intent dengan sesi OWNER ditolak" "42501" "active API session required" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.ppob_api_prepare_intent('${D1_T1}', '${D1P_INT1}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLN_TOKEN_50K', 'PREPAID'); COMMIT;"
+run_expect_fail "ppob_api_prepare_intent menolak SKU jual-rugi (below_cost_guard)" "P0001" "below_cost_guard" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.ppob_api_prepare_intent('${D1_T1}', '${D1P_INT2}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLN_LOSS_50K', 'PREPAID'); COMMIT;"
+run_expect_fail "ppob_api_persist_intent menolak quoted_biller_cost_minor > sell_price_minor" "P0001" "below_cost_guard" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.ppob_api_persist_intent('${D1_T1}', '${D1P_INT2}', '${D1P_PROF1}', '${F3F_LOC1}', 'mock_ppob', 'SUB-AGENT-1', 'ppob_ref_loss', 'PLN_TOKEN_50K', 'PREPAID', '5312••••7890', decode('${D1P_THASH}', 'hex'), 50000, 2500, 52500, 52501, NULL, 9999999999999); COMMIT;"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_api_user;
+SET LOCAL app.current_session_id = '${DP_SESS_API}';
+SELECT * FROM atago.ppob_api_prepare_intent('${D1_T1}', '${D1P_INT1}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLN_TOKEN_50K', 'PREPAID');
+SELECT * FROM atago.ppob_api_persist_intent('${D1_T1}', '${D1P_INT1}', '${D1P_PROF1}', '${F3F_LOC1}', 'mock_ppob', 'SUB-AGENT-1', 'ppob_ref_001', 'PLN_TOKEN_50K', 'PREPAID', '5312••••7890', decode('${D1P_THASH}', 'hex'), 50000, 2500, 52500, 50150, NULL, 9999999999999);
+SELECT * FROM atago.ppob_api_get_intent('${D1_T1}', '${D1P_INT1}');
+COMMIT;
+SQL
+
+# Transisi profil ke DRAINING_ONLY menolak intent baru tetapi tetap mengizinkan rekonsiliasi webhook.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.ppob_lane_b_upsert_profile('${D1_T1}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLATFORM_SUB_ACCOUNT', 'mock_ppob', 'SUB-AGENT-1', 'VA ••••8899', 'DRAINING_ONLY', NULL);
+COMMIT;
+SQL
+run_expect_fail "ppob_api_prepare_intent pada profil DRAINING_ONLY ditolak" "P0001" "ppob profile is not ACTIVE" "BEGIN; SET LOCAL ROLE atago_api_user; SET LOCAL app.current_session_id = '${DP_SESS_API}'; SELECT * FROM atago.ppob_api_prepare_intent('${D1_T1}', '${D1P_INT3}', '${D1P_PROF1}', '${F3F_LOC1}', 'PLN_TOKEN_50K', 'PREPAID'); COMMIT;"
+
+# Uji webhook evaluasi: SUCCESS sebelum ppob_sale -> HELD_PENDING_SALE; setelah ppob_sale -> READY_TO_SETTLE; pemicu ppob_transactions.
+D1P_HOLD=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[A-Z_]+\|'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT action || '|' || COALESCE(hold_reason, '-') FROM atago.ppob_evaluate_biller_delivery('${D1_T1}', '${D1P_INT1}', 'mock_ppob', 'ppob-dlv-1', decode(repeat('dd', 32), 'hex'), 'WEBHOOK', 'SUCCESS', 7000, 50150, '1111-2222-3333');
+COMMIT;
+SQL
+)
+dp_expect_eq "ppob_evaluate_biller_delivery sebelum ppob_sale ditahan HELD_PENDING_SALE" "$D1P_HOLD" "HELD_PENDING_SALE|PENDING_SALE"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "INSERT INTO atago.ppob_transactions (tenant_id, event_id, intent_id, location_id, product_code, product_kind, sell_price_minor, biller_status, occurred_at_us, needs_review) VALUES ('${D1_T1}', '${D1P_SALE1}', '${D1P_INT1}', '${F3F_LOC1}', 'PLN_TOKEN_50K', 'PREPAID', 52500, 'PENDING', 7100, true);"
+run_expect_fail "DELETE ppob_transactions ditolak pemicu" "42501" "ppob_transactions forbids DELETE" "DELETE FROM atago.ppob_transactions WHERE tenant_id = '${D1_T1}'::uuid;"
+run_expect_fail "menurunkan needs_review ppob_transactions ditolak pemicu" "42501" "needs_review cannot be cleared" "UPDATE atago.ppob_transactions SET needs_review = false WHERE tenant_id = '${D1_T1}'::uuid AND event_id = '${D1P_SALE1}'::uuid;"
+
+D1P_READY=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^[A-Z_]+\|'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SELECT action || '|' || sale_event_id::text FROM atago.ppob_evaluate_biller_delivery('${D1_T1}', '${D1P_INT1}', 'mock_ppob', 'ppob-dlv-2', decode(repeat('ee', 32), 'hex'), 'ACTIVE_PULL', 'SUCCESS', 7200, 50150, '1111-2222-3333');
+COMMIT;
+SQL
+)
+dp_expect_eq "ppob_evaluate_biller_delivery sesudah ppob_sale menghasilkan READY_TO_SETTLE" "$D1P_READY" "READY_TO_SETTLE|${D1P_SALE1}"
+# --- akhir blok 12B-4 delta 1 ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051, PPOB Non-Custodial 0052 lulus)"

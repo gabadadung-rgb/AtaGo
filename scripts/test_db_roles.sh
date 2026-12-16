@@ -2474,23 +2474,23 @@ BEGIN
         RAISE EXCEPTION 'atago_api_user missing EXECUTE on ppob_api_verify_intent_target_hash';
     END IF;
     IF has_function_privilege('atago_cashier_reader', 'atago.ppob_api_verify_intent_target_hash(uuid, uuid, bytea)', 'EXECUTE')
-       OR has_function_privilege('PUBLIC', 'atago.ppob_api_verify_intent_target_hash(uuid, uuid, bytea)', 'EXECUTE') THEN
+       OR has_function_privilege('public', 'atago.ppob_api_verify_intent_target_hash(uuid, uuid, bytea)', 'EXECUTE') THEN
         RAISE EXCEPTION 'unsafe EXECUTE privilege on ppob_api_verify_intent_target_hash';
     END IF;
 END
 $$;
 SQL
 
-D2P_HASH_MATCH=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^(t|f)\|(t|f)$'
+D2P_HASH_MATCH=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^(true|false)\|(true|false)$'
 BEGIN;
 SET LOCAL ROLE atago_api_user;
-SELECT set_config('app.current_session_id', '${D1_SESS_API}', true);
-SELECT atago.ppob_api_verify_intent_target_hash('${D1_T1}', '${D1P_INT1}', decode(repeat('cc', 32), 'hex'))::text
+SET LOCAL app.current_session_id = '${DP_SESS_API}';
+SELECT atago.ppob_api_verify_intent_target_hash('${D1_T1}', '${D1P_INT1}', decode('${D1P_THASH}', 'hex'))::text
     || '|' || atago.ppob_api_verify_intent_target_hash('${D1_T1}', '${D1P_INT1}', decode(repeat('cd', 32), 'hex'))::text;
 COMMIT;
 SQL
 )
-dp_expect_eq "ppob_api_verify_intent_target_hash cocok=t dan tidak-cocok=f" "$D2P_HASH_MATCH" "t|f"
+dp_expect_eq "ppob_api_verify_intent_target_hash cocok=true dan tidak-cocok=false" "$D2P_HASH_MATCH" "true|false"
 # --- akhir blok 12B-4 delta 2 ---
 
 echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051, PPOB Non-Custodial 0052 & verifikasi target_hash 0053 lulus)"

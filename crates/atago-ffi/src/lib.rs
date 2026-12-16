@@ -17,6 +17,8 @@
 pub mod convert;
 pub mod formatting;
 pub mod ios;
+pub mod ppob_convert;
+pub mod ppob_types;
 pub mod types;
 
 uniffi::setup_scaffolding!();
@@ -122,6 +124,7 @@ impl FfiEngineHandle {
             parked_carts: Vec::new(),
             active_tender_saga: None,
             claimable_tender_sagas: Vec::new(),
+            active_ppob_intent: None,
             last_receipt: None,
             outbox: FfiOutboxSummaryView {
                 pending_count: 0,
@@ -148,6 +151,7 @@ impl FfiEngineHandle {
         state.parked_carts.clear();
         state.active_tender_saga = None;
         state.claimable_tender_sagas.clear();
+        state.active_ppob_intent = None;
         state.operational_alerts.clear();
         state.last_receipt = None;
     }

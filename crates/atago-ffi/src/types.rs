@@ -1,5 +1,7 @@
 use zeroize::Zeroizing;
 
+use crate::ppob_types::{FfiPpobIntentView, FfiReceiptPpobDetailsView};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiVaultStatus {
     NotProvisioned,
@@ -63,6 +65,7 @@ pub enum FfiReceiptKind {
     ContainerLoanReturn,
     ContainerDepositRefund,
     SupplierContainerExchange,
+    PpobReceipt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -298,6 +301,7 @@ pub struct FfiReceiptViewState {
     pub total_formatted: String,
     pub payment_legs: Vec<FfiReceiptPaymentLegView>,
     pub container_summary: Vec<FfiReceiptContainerSummaryView>,
+    pub ppob_details: Option<FfiReceiptPpobDetailsView>,
     pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub cash_received_formatted: Option<String>,
@@ -334,6 +338,7 @@ pub struct FfiAppViewState {
     pub parked_carts: Vec<FfiParkedCartSummaryView>,
     pub active_tender_saga: Option<FfiTenderSagaView>,
     pub claimable_tender_sagas: Vec<FfiClaimableTenderSagaView>,
+    pub active_ppob_intent: Option<FfiPpobIntentView>,
     pub last_receipt: Option<FfiReceiptViewState>,
     pub outbox: FfiOutboxSummaryView,
     pub operational_alerts: Vec<FfiOperationalAlertView>,

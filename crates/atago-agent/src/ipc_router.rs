@@ -46,10 +46,10 @@ struct CachedCheckoutRecord {
 /// Shared runtime state backing the local TLS 1.3 loopback agent server.
 pub struct LocalAgentRuntime<P, R> {
     config: AgentConfig,
-    engine: ClientEngineHandle,
-    pin_prompter: P,
-    credential_resolver: R,
-    peripheral_hal: PosPeripheralHal,
+    pub(crate) engine: ClientEngineHandle,
+    pub(crate) pin_prompter: P,
+    pub(crate) credential_resolver: R,
+    pub(crate) peripheral_hal: PosPeripheralHal,
     pairing_token_hex: Zeroizing<String>,
     session_cookie_hex: Zeroizing<String>,
     allowed_hosts: Vec<String>,
@@ -170,6 +170,14 @@ where
             ("POST", "/api/v1/recovery/abandon") => self.route_recovery_abandon(&req.body).await,
             ("POST", "/api/v1/peripheral/print-last") => self.route_peripheral_print_last().await,
             ("POST", "/api/v1/peripheral/open-drawer") => self.route_peripheral_open_drawer().await,
+            ("POST", "/api/v1/ppob/inquiry") => self.route_ppob_inquiry(&req.body).await,
+            ("POST", "/api/v1/ppob/execute") => self.route_ppob_execute(&req.body).await,
+            ("POST", "/api/v1/ppob/status") => self.route_ppob_status(&req.body).await,
+            ("POST", "/api/v1/ppob/sale") => self.route_ppob_sale(&req.body).await,
+            ("POST", "/api/v1/ppob/refund") => self.route_ppob_refund(&req.body).await,
+            ("POST", "/api/v1/ppob/deposit-topup") => {
+                self.route_ppob_deposit_topup(&req.body).await
+            }
             _ => json_error_response(404, "ROUTE_NOT_FOUND", "Endpoint lokal tidak ditemukan."),
         }
     }
@@ -1265,7 +1273,7 @@ fn base_security_headers() -> Vec<(String, String)> {
     ]
 }
 
-fn json_ok_response(body_json: String, origin: Option<&str>) -> HttpRawResponse {
+pub(crate) fn json_ok_response(body_json: String, origin: Option<&str>) -> HttpRawResponse {
     let mut headers = base_security_headers();
     headers.push((
         "Content-Type".to_owned(),
@@ -1320,7 +1328,7 @@ fn json_error_response(status: u16, code: &str, message: &str) -> HttpRawRespons
     }
 }
 
-fn agent_err_to_http(err: &AgentError) -> HttpRawResponse {
+pub(crate) fn agent_err_to_http(err: &AgentError) -> HttpRawResponse {
     match err {
         AgentError::UnauthorizedOriginOrPairingToken
         | AgentError::StaticUiIntegrityFailed
@@ -1344,7 +1352,7 @@ fn agent_err_to_http(err: &AgentError) -> HttpRawResponse {
     }
 }
 
-fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
+pub(crate) fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
     match err {
         ClientEngineError::VaultLocked
         | ClientEngineError::SessionLocked(_)
@@ -1383,7 +1391,7 @@ fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
 // --- Zero-dependency, float-free, bounded JSON object parser for local IPC payloads ---
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Int(i64),
@@ -1391,7 +1399,9 @@ enum JsonVal {
     Str(String),
 }
 
-fn parse_json_object_bounded(raw: &[u8]) -> Result<BTreeMap<String, JsonVal>, AgentError> {
+pub(crate) fn parse_json_object_bounded(
+    raw: &[u8],
+) -> Result<BTreeMap<String, JsonVal>, AgentError> {
     if raw.len() > MAX_LOCAL_IPC_BODY_BYTES {
         return Err(AgentError::PeripheralIoFailed(
             "Ukuran muatan JSON melebihi 1 MiB.".to_owned(),
@@ -1631,21 +1641,24 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
-fn opt_string(map: &BTreeMap<String, JsonVal>, key: &str) -> Option<String> {
+pub(crate) fn opt_string(map: &BTreeMap<String, JsonVal>, key: &str) -> Option<String> {
     match map.get(key) {
         Some(JsonVal::Str(s)) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn opt_bool(map: &BTreeMap<String, JsonVal>, key: &str) -> Option<bool> {
+pub(crate) fn opt_bool(map: &BTreeMap<String, JsonVal>, key: &str) -> Option<bool> {
     match map.get(key) {
         Some(JsonVal::Bool(b)) => Some(*b),
         _ => None,
     }
 }
 
-fn opt_i64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<Option<i64>, AgentError> {
+pub(crate) fn opt_i64(
+    map: &BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<i64>, AgentError> {
     match map.get(key) {
         None | Some(JsonVal::Null) => Ok(None),
         Some(JsonVal::Int(v)) => Ok(Some(*v)),
@@ -1658,7 +1671,7 @@ fn opt_i64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<Option<i64>, Ag
     }
 }
 
-fn req_u64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, AgentError> {
+pub(crate) fn req_u64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, AgentError> {
     match map.get(key) {
         Some(JsonVal::Uint(u)) => Ok(*u),
         Some(JsonVal::Int(v)) if *v >= 0 => u64::try_from(*v)
@@ -1687,7 +1700,7 @@ fn req_event_id(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<EventId, A
     }
 }
 
-fn parse_hex_uuid(raw: &str) -> Result<[u8; 16], AgentError> {
+pub(crate) fn parse_hex_uuid(raw: &str) -> Result<[u8; 16], AgentError> {
     let compact: String = raw.trim().chars().filter(|c| *c != '-').collect();
     if compact.len() != 32 {
         return Err(AgentError::PeripheralIoFailed(
@@ -1727,7 +1740,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 
 // --- Sanitized JSON serialization of AppViewState (never leaks PIN, DEK, or signing seeds) ---
 
-fn serialize_app_view_state(state: &AppViewState) -> String {
+pub(crate) fn serialize_app_view_state(state: &AppViewState) -> String {
     let vault_status = match state.vault_status {
         VaultUiStatus::NotProvisioned => "NOT_PROVISIONED",
         VaultUiStatus::Locked => "LOCKED",
@@ -1762,6 +1775,8 @@ fn serialize_app_view_state(state: &AppViewState) -> String {
         state.cart.total_minor,
         state.cart.total_lines,
     );
+    let ppob_intent_json =
+        crate::ppob_ipc::serialize_opt_ppob_intent(state.active_ppob_intent.as_ref());
     let receipt_json = state
         .last_receipt
         .as_ref()
@@ -1784,6 +1799,7 @@ fn serialize_app_view_state(state: &AppViewState) -> String {
         \"device_id\":{},\
         \"catalog\":{},\
         \"cart\":{},\
+        \"active_ppob_intent\":{},\
         \"last_receipt\":{},\
         \"outbox\":{},\
         \"last_sync_error\":{}\
@@ -1798,6 +1814,7 @@ fn serialize_app_view_state(state: &AppViewState) -> String {
         json_quote(&hex16(state.device_id.as_bytes())),
         catalog_json,
         cart_json,
+        ppob_intent_json,
         receipt_json,
         outbox_json,
         sync_err_json,
@@ -1867,6 +1884,7 @@ fn serialize_receipt(r: &ReceiptViewState) -> String {
         ReceiptKind::ContainerLoanReturn => "CONTAINER_LOAN_RETURN",
         ReceiptKind::ContainerDepositRefund => "CONTAINER_DEPOSIT_REFUND",
         ReceiptKind::SupplierContainerExchange => "SUPPLIER_CONTAINER_EXCHANGE",
+        ReceiptKind::PpobReceipt => "PPOB_RECEIPT",
     };
     let approver = r
         .approver_actor_id
@@ -1882,10 +1900,11 @@ fn serialize_receipt(r: &ReceiptViewState) -> String {
     let change = r
         .change_minor
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    let ppob_details_json = crate::ppob_ipc::serialize_opt_ppob_details(r.ppob_details.as_ref());
     let lines_json: Vec<String> = r.escpos_lines.iter().map(|l| json_quote(l)).collect();
 
     format!(
-        "{{\"receipt_id\":{},\"kind\":{},\"store_name\":{},\"occurred_at_micros\":{},\"cashier_actor_id\":{},\"approver_actor_id\":{},\"reversal_of\":{},\"total_minor\":{},\"cash_received_minor\":{},\"change_minor\":{},\"escpos_lines\":[{}],\"escpos_text\":{}}}",
+        "{{\"receipt_id\":{},\"kind\":{},\"store_name\":{},\"occurred_at_micros\":{},\"cashier_actor_id\":{},\"approver_actor_id\":{},\"reversal_of\":{},\"total_minor\":{},\"cash_received_minor\":{},\"change_minor\":{},\"ppob_details\":{},\"escpos_lines\":[{}],\"escpos_text\":{}}}",
         json_quote(&hex16(r.receipt_id.as_bytes())),
         json_quote(kind),
         json_quote(&r.store_name),
@@ -1896,6 +1915,7 @@ fn serialize_receipt(r: &ReceiptViewState) -> String {
         r.total_minor,
         cash,
         change,
+        ppob_details_json,
         lines_json.join(","),
         json_quote(&r.escpos_text)
     )
@@ -1914,7 +1934,7 @@ fn serialize_outbox(outbox: &OutboxSummaryView) -> String {
     )
 }
 
-fn hex16(bytes: &[u8; 16]) -> String {
+pub(crate) fn hex16(bytes: &[u8; 16]) -> String {
     const HEX: [u8; 16] = *b"0123456789abcdef";
     let mut out = String::with_capacity(32);
     for b in bytes {
@@ -1928,7 +1948,7 @@ fn hex16(bytes: &[u8; 16]) -> String {
     out
 }
 
-fn json_quote(raw: &str) -> String {
+pub(crate) fn json_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().saturating_add(2));
     out.push('"');
     for ch in raw.chars() {

@@ -25,7 +25,7 @@ use crate::wire_client::JalurASyncClient;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
-enum WorkerMessage {
+pub(crate) enum WorkerMessage {
     Dispatch {
         intent: Box<Intent>,
         reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
@@ -378,6 +378,15 @@ where
         return handle_dp_network_message(core, intent, reply, rx, event_tx, state_tx, interval)
             .await;
     }
+    if matches!(
+        intent,
+        Intent::PpobInquiry(_) | Intent::ExecutePpobOrder(_) | Intent::PollPpobOrderStatus { .. }
+    ) {
+        return crate::worker_ppob::handle_ppob_network_message(
+            core, intent, reply, rx, event_tx, state_tx, interval,
+        )
+        .await;
+    }
     match core.dispatch_local(intent) {
         Ok(output) => {
             publish_output(&output, event_tx, state_tx);
@@ -546,7 +555,7 @@ async fn close_session_with_error(
     }
 }
 
-fn publish_command_error<S, P, D, E, T>(
+pub(crate) fn publish_command_error<S, P, D, E, T>(
     core: &ClientEngineCore<S, P, D, E, T>,
     command_name: &'static str,
     error: &ClientEngineError,
@@ -738,7 +747,7 @@ where
     (core.apply_roster_fetch(epoch, res), true)
 }
 
-async fn await_preemptible<TOut, S, P, D, E, T>(
+pub(crate) async fn await_preemptible<TOut, S, P, D, E, T>(
     fut: impl Future<Output = Result<TOut, ClientEngineError>>,
     core: &mut ClientEngineCore<S, P, D, E, T>,
     rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
@@ -955,7 +964,7 @@ fn publish_output(
     }
 }
 
-const fn intent_label(intent: &Intent) -> &'static str {
+pub(crate) const fn intent_label(intent: &Intent) -> &'static str {
     match intent {
         Intent::ProvisionVault(_) => "provision_vault",
         Intent::UnlockVault(_) => "unlock_vault",
@@ -1005,6 +1014,12 @@ const fn intent_label(intent: &Intent) -> &'static str {
         Intent::AbortTenderSaga => "abort_tender_saga",
         Intent::RecordTenderLegCompensation(_) => "record_tender_leg_compensation",
         Intent::TakeoverTenderSaga(_) => "takeover_tender_saga",
+        Intent::PpobInquiry(_) => "ppob_inquiry",
+        Intent::ExecutePpobOrder(_) => "execute_ppob_order",
+        Intent::PollPpobOrderStatus { .. } => "poll_ppob_order_status",
+        Intent::RecordPpobSale(_) => "record_ppob_sale",
+        Intent::RecordPpobRefund(_) => "record_ppob_refund",
+        Intent::RecordPpobDepositTopup(_) => "record_ppob_deposit_topup",
     }
 }
 

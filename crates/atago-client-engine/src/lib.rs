@@ -44,6 +44,9 @@ pub mod peer_hlc;
 pub mod peer_ingest;
 pub mod peer_roster;
 pub mod peer_verify;
+pub mod ppob_receipt;
+pub mod ppob_types;
+pub mod ppob_wire;
 pub mod receipt;
 pub mod session;
 pub mod spki_tls;
@@ -51,6 +54,7 @@ mod storage_maintenance;
 pub mod types;
 pub mod wire_client;
 pub mod worker;
+mod worker_ppob;
 
 pub use crate::constants::{
     DEFAULT_ZSTD_LEVEL, MAX_HTTP_RESPONSE_BYTES, MAX_SPKI_PIN_COUNT, MAX_SYNC_BATCH_EVENTS,
@@ -112,6 +116,15 @@ pub use crate::peer_roster::{
 };
 pub use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
+};
+pub use crate::ppob_types::{
+    mask_client_customer_target, ClientPpobBillerStatus, ClientPpobIntentSnapshot,
+    PpobDepositTopupRequest, PpobExecuteInput, PpobInquiryInput, PpobRefundRequest,
+    PpobSaleRequest, ReceiptPpobDetailsView,
+};
+pub use crate::ppob_wire::{
+    decode_client_ppob_intent_reply, encode_client_ppob_execute_request,
+    encode_client_ppob_inquiry_request, encode_client_ppob_status_request,
 };
 pub use crate::receipt::{
     ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView, ReceiptPaymentLegView,

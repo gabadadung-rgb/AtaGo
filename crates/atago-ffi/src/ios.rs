@@ -133,6 +133,7 @@ pub fn build_initial_ios_state(config: FfiIosEngineConfig) -> FfiAppViewState {
         parked_carts: Vec::new(),
         active_tender_saga: None,
         claimable_tender_sagas: Vec::new(),
+        active_ppob_intent: None,
         last_receipt: None,
         outbox: FfiOutboxSummaryView {
             pending_count: 0,

@@ -46,6 +46,10 @@ pub const ROUTE_SYNC_ROSTER: &str = "/v1/sync/roster";
 pub const ROUTE_DP_INTENTS_CREATE: &str = "/v1/digital-payments/intents/create";
 pub const ROUTE_DP_INTENTS_STATUS: &str = "/v1/digital-payments/intents/status";
 pub const ROUTE_DP_INTENTS_CANCEL: &str = "/v1/digital-payments/intents/cancel";
+/// POS PPOB Non-Custodial routes (`12B-4δ2`, `E-250`, `E-267`, `E-268`).
+pub const ROUTE_PPOB_INQUIRY: &str = "/v1/ppob/inquiry";
+pub const ROUTE_PPOB_EXECUTE: &str = "/v1/ppob/execute";
+pub const ROUTE_PPOB_STATUS: &str = "/v1/ppob/status";
 
 /// Minimum interval between automatic store roster fetches (24 hours).
 pub const ROSTER_REFRESH_MIN_INTERVAL_MICROS: i64 = MICROS_PER_DAY;

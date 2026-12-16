@@ -3,6 +3,8 @@
 mod blackbox_hooks;
 pub(crate) mod lan_sync;
 mod parked_carts_hooks;
+mod ppob_flows;
+mod ppob_online_flows;
 mod sale_v2_flows;
 mod special_flows;
 mod tender_saga_flows;
@@ -268,6 +270,8 @@ where
     receipt_seq_counter: u64,
     intent_receipts: BTreeMap<[u8; 16], CachedIntentReceipt>,
     last_receipt: Option<ReceiptViewState>,
+    active_ppob_intent: Option<crate::ppob_types::ClientPpobIntentSnapshot>,
+    last_ppob_receipt_intent_id: Option<[u8; atago_core::constants::UUID_LEN]>,
     last_sync_error: Option<String>,
     sync_client: Option<JalurASyncClient>,
     edc_port: Option<Arc<dyn EdcTerminalPort>>,
@@ -362,6 +366,8 @@ where
             receipt_seq_counter: 0,
             intent_receipts: BTreeMap::new(),
             last_receipt: None,
+            active_ppob_intent: None,
+            last_ppob_receipt_intent_id: None,
             last_sync_error: None,
             sync_client,
             edc_port: None,
@@ -792,10 +798,18 @@ where
                 self.handle_record_tender_leg_compensation(req)
             }
             Intent::TakeoverTenderSaga(req) => self.handle_takeover_tender_saga(*req),
+            Intent::RecordPpobSale(req) => self.handle_record_ppob_sale(*req, events),
+            Intent::RecordPpobRefund(req) => self.handle_record_ppob_refund(*req, events),
+            Intent::RecordPpobDepositTopup(req) => self.handle_record_ppob_deposit_topup(*req),
             Intent::CreateDigitalPaymentLeg { .. }
             | Intent::PollDigitalPaymentLeg { .. }
             | Intent::CancelDigitalPaymentLeg { .. } => Err(ClientEngineError::InvalidConfig(
                 "Operasi pembayaran digital daring dijalankan lewat worker asinkron".to_owned(),
+            )),
+            Intent::PpobInquiry(_)
+            | Intent::ExecutePpobOrder(_)
+            | Intent::PollPpobOrderStatus { .. } => Err(ClientEngineError::InvalidConfig(
+                "Operasi PPOB daring dijalankan lewat worker asinkron".to_owned(),
             )),
             Intent::SyncNow => Err(ClientEngineError::InvalidConfig(
                 "SyncNow dijalankan lewat worker asinkron".to_owned(),
@@ -814,6 +828,9 @@ where
                 | Intent::CreateDigitalPaymentLeg { .. }
                 | Intent::PollDigitalPaymentLeg { .. }
                 | Intent::CancelDigitalPaymentLeg { .. }
+                | Intent::PpobInquiry(_)
+                | Intent::ExecutePpobOrder(_)
+                | Intent::PollPpobOrderStatus { .. }
         ) {
             return self.dispatch_local(intent);
         }
@@ -843,6 +860,11 @@ where
             }
             Intent::CancelDigitalPaymentLeg { intent_id } => {
                 self.run_dp_cancel_sequence(intent_id).await
+            }
+            Intent::PpobInquiry(req) => self.run_ppob_inquiry_sequence(*req).await,
+            Intent::ExecutePpobOrder(req) => self.run_ppob_execute_sequence(*req).await,
+            Intent::PollPpobOrderStatus { intent_id } => {
+                self.run_ppob_poll_sequence(intent_id).await
             }
             _ => Err(ClientEngineError::TenderSagaInvalidState),
         };
@@ -1682,6 +1704,7 @@ where
             total_minor: cart_view.total_minor,
             payment_legs: Vec::new(),
             container_summary: Vec::new(),
+            ppob_details: None,
             note: None,
             cash_received_minor,
             change_minor,
@@ -2214,6 +2237,8 @@ where
         self.cart.clear();
         self.intent_receipts.clear();
         self.last_receipt = None;
+        self.active_ppob_intent = None;
+        self.last_ppob_receipt_intent_id = None;
         self.last_lock_reason = Some(reason);
         self.lan_registry.close_all();
         self.blackbox_note_lock(reason);
@@ -2313,6 +2338,9 @@ where
             parked_carts,
             active_tender_saga,
             claimable_tender_sagas,
+            active_ppob_intent: (vault_status == VaultUiStatus::Unlocked)
+                .then(|| self.active_ppob_intent.clone())
+                .flatten(),
             selected_customer: None,
             last_receipt: (vault_status == VaultUiStatus::Unlocked)
                 .then(|| self.last_receipt.clone())
@@ -2520,6 +2548,7 @@ fn assemble_void_receipt(
         total_minor,
         payment_legs: Vec::new(),
         container_summary: Vec::new(),
+        ppob_details: None,
         note: None,
         cash_received_minor: None,
         change_minor: None,

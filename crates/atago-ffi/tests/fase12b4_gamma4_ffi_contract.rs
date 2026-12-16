@@ -133,6 +133,7 @@ fn ffi_app_view_state_carries_tender_saga_claimable_list_and_enforces_zero_hpp(
         parked_carts: Vec::new(),
         active_tender_saga: Some(active_saga),
         claimable_tender_sagas: vec![claimable],
+        active_ppob_intent: None,
         selected_customer: None,
         last_receipt: None,
         outbox: OutboxSummaryView::default(),

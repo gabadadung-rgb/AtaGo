@@ -29,7 +29,8 @@ use crate::constants::{
     CONTENT_ENCODING_ZSTD, DEFAULT_ZSTD_LEVEL, HEADER_DEVICE_ID, HEADER_TENANT_ID,
     MAX_HTTP_RESPONSE_BYTES, MAX_PEER_DICT_IDS, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES,
     MEDIA_TYPE_CBOR, ROUTE_DP_INTENTS_CANCEL, ROUTE_DP_INTENTS_CREATE, ROUTE_DP_INTENTS_STATUS,
-    ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+    ROUTE_PPOB_EXECUTE, ROUTE_PPOB_INQUIRY, ROUTE_PPOB_STATUS, ROUTE_SYNC_INGEST,
+    ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
 };
 use crate::digital_payment_wire::{
     decode_client_dp_intent_reply, encode_client_dp_create_request,
@@ -37,6 +38,11 @@ use crate::digital_payment_wire::{
     MAX_DP_PLAIN_CBOR_BYTES,
 };
 use crate::error::ClientEngineError;
+use crate::ppob_types::{ClientPpobIntentSnapshot, PpobExecuteInput, PpobInquiryInput};
+use crate::ppob_wire::{
+    decode_client_ppob_intent_reply, encode_client_ppob_execute_request,
+    encode_client_ppob_inquiry_request, encode_client_ppob_status_request,
+};
 use crate::spki_tls::{
     build_strict_tls13_connector, connect_pinned_tls13, validate_https_endpoint,
     ParsedHttpsEndpoint, SpkiPinSet,
@@ -226,6 +232,36 @@ impl JalurASyncClient {
             .post_plain_cbor(ROUTE_DP_INTENTS_CANCEL, &raw_cbor)
             .await?;
         decode_client_dp_intent_reply(&resp)
+    }
+
+    /// Queries a POSTPAID PPOB bill via `POST /v1/ppob/inquiry` (Zero-HPP, TLS 1.3 + SPKI).
+    pub async fn post_ppob_inquiry(
+        &self,
+        input: &PpobInquiryInput,
+    ) -> Result<ClientPpobIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_ppob_inquiry_request(input)?;
+        let resp = self.post_plain_cbor(ROUTE_PPOB_INQUIRY, &raw_cbor).await?;
+        decode_client_ppob_intent_reply(&resp)
+    }
+
+    /// Executes a PREPAID or POSTPAID PPOB order via `POST /v1/ppob/execute` (Zero-HPP).
+    pub async fn post_ppob_execute(
+        &self,
+        input: &PpobExecuteInput,
+    ) -> Result<ClientPpobIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_ppob_execute_request(input)?;
+        let resp = self.post_plain_cbor(ROUTE_PPOB_EXECUTE, &raw_cbor).await?;
+        decode_client_ppob_intent_reply(&resp)
+    }
+
+    /// Polls PPOB fulfillment status (Active Pull) via `POST /v1/ppob/status` (Zero-HPP).
+    pub async fn post_ppob_status(
+        &self,
+        intent_id: &[u8; UUID_LEN],
+    ) -> Result<ClientPpobIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_ppob_status_request(intent_id)?;
+        let resp = self.post_plain_cbor(ROUTE_PPOB_STATUS, &raw_cbor).await?;
+        decode_client_ppob_intent_reply(&resp)
     }
 
     async fn post_plain_cbor(

@@ -42,6 +42,7 @@ use atago_core::type_registry::{
 };
 use atago_core::type_registry_12b1a::register_12b1a_types;
 use atago_core::type_registry_12b2::register_12b2_types;
+use atago_core::type_registry_12b4::register_12b4_client_ppob_types;
 use atago_core::type_registry_3f::register_3f_types;
 use atago_core::type_registry_3h::register_3h_types;
 use atago_vault_sql::guarded::GuardedDb;
@@ -90,6 +91,7 @@ pub fn pos_type_registry() -> Result<TypeRegistry, DomainError> {
     register_3f_types(&mut registry)?;
     register_3h_types(&mut registry)?;
     register_tender_saga_takeover_type(&mut registry)?;
+    register_12b4_client_ppob_types(&mut registry)?;
     Ok(registry)
 }
 

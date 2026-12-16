@@ -16,6 +16,7 @@ pub mod config;
 pub mod ipc_router;
 pub mod peripheral_hal;
 pub mod pin_dialog;
+mod ppob_ipc;
 pub mod static_ui;
 pub mod tls_loopback;
 

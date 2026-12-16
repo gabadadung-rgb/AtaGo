@@ -39,6 +39,10 @@ use crate::digital_payment_wire::ClientDpChannel;
 use crate::edc_port::{EcrCardKind, StandaloneEdcSlipInput};
 use crate::lan_transport::LanRuntimeConfig;
 use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
+use crate::ppob_types::{
+    ClientPpobIntentSnapshot, PpobDepositTopupRequest, PpobExecuteInput, PpobInquiryInput,
+    PpobRefundRequest, PpobSaleRequest,
+};
 use crate::receipt::ReceiptViewState;
 use crate::session::OwnerCostItemView;
 use crate::spki_tls::SpkiPinSet;
@@ -755,6 +759,7 @@ pub struct AppViewState {
     pub parked_carts: Vec<ParkedCartSummaryView>,
     pub active_tender_saga: Option<TenderSagaView>,
     pub claimable_tender_sagas: Vec<ClaimableTenderSagaView>,
+    pub active_ppob_intent: Option<ClientPpobIntentSnapshot>,
     pub selected_customer: Option<CustomerSummaryView>,
     pub last_receipt: Option<ReceiptViewState>,
     pub outbox: OutboxSummaryView,
@@ -900,6 +905,14 @@ pub enum Intent {
     AbortTenderSaga,
     RecordTenderLegCompensation(RecordCompensationRequest),
     TakeoverTenderSaga(Box<TakeoverTenderSagaRequest>),
+    PpobInquiry(Box<PpobInquiryInput>),
+    ExecutePpobOrder(Box<PpobExecuteInput>),
+    PollPpobOrderStatus {
+        intent_id: [u8; 16],
+    },
+    RecordPpobSale(Box<PpobSaleRequest>),
+    RecordPpobRefund(Box<PpobRefundRequest>),
+    RecordPpobDepositTopup(Box<PpobDepositTopupRequest>),
 }
 
 impl fmt::Debug for Intent {
@@ -1073,6 +1086,17 @@ impl fmt::Debug for Intent {
                 .finish(),
             Self::TakeoverTenderSaga(req) => {
                 f.debug_tuple("TakeoverTenderSaga").field(req).finish()
+            }
+            Self::PpobInquiry(req) => f.debug_tuple("PpobInquiry").field(req).finish(),
+            Self::ExecutePpobOrder(req) => f.debug_tuple("ExecutePpobOrder").field(req).finish(),
+            Self::PollPpobOrderStatus { intent_id } => f
+                .debug_struct("PollPpobOrderStatus")
+                .field("intent_id", intent_id)
+                .finish(),
+            Self::RecordPpobSale(req) => f.debug_tuple("RecordPpobSale").field(req).finish(),
+            Self::RecordPpobRefund(req) => f.debug_tuple("RecordPpobRefund").field(req).finish(),
+            Self::RecordPpobDepositTopup(req) => {
+                f.debug_tuple("RecordPpobDepositTopup").field(req).finish()
             }
         }
     }

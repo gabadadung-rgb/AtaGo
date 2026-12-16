@@ -432,6 +432,7 @@ pub(super) fn build_saga_receipt_from_params(
             .map_err(|_| ClientEngineError::InvalidPaymentPlan)?,
         payment_legs,
         container_summary: p.container_summary,
+        ppob_details: None,
         note: p.note,
         cash_received_minor: p.req.cash_received_minor,
         change_minor: p.change_minor,

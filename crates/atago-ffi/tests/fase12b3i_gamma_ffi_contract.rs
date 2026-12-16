@@ -81,6 +81,7 @@ fn sample_receipt(kind: ReceiptKind) -> ReceiptViewState {
                 amount_minor: 20_000,
             },
         ],
+        ppob_details: None,
         container_summary: vec![ReceiptContainerSummaryView {
             container_item_id: ItemId::from_bytes([0x82; 16]),
             item_name: "Tabung 3kg".to_owned(),
@@ -268,6 +269,7 @@ fn ffi_app_view_state_conversion_carries_parked_carts_alerts_receipt_and_zero_hp
         }],
         active_tender_saga: None,
         claimable_tender_sagas: Vec::new(),
+        active_ppob_intent: None,
         selected_customer: None,
         last_receipt: Some(sample_receipt(ReceiptKind::Sale)),
         outbox: OutboxSummaryView {

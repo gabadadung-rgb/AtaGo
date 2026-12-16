@@ -6,6 +6,7 @@ use atago_core::ids::{ActorId, EventId, ItemId};
 use atago_core::pos_m1::QTY_SCALE;
 
 use crate::constants::RECEIPT_WIDTH_CHARS;
+use crate::ppob_types::ReceiptPpobDetailsView;
 
 /// All cashier-facing thermal receipt & proof kinds (`ADR-0169` D5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum ReceiptKind {
     ContainerLoanReturn,
     ContainerDepositRefund,
     SupplierContainerExchange,
+    PpobReceipt,
 }
 
 /// One line item on a thermal receipt.
@@ -69,6 +71,7 @@ pub struct ReceiptViewState {
     pub total_minor: i64,
     pub payment_legs: Vec<ReceiptPaymentLegView>,
     pub container_summary: Vec<ReceiptContainerSummaryView>,
+    pub ppob_details: Option<ReceiptPpobDetailsView>,
     pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub change_minor: Option<i64>,
@@ -95,6 +98,7 @@ pub struct BuildReceiptInput {
     pub total_minor: i64,
     pub payment_legs: Vec<ReceiptPaymentLegView>,
     pub container_summary: Vec<ReceiptContainerSummaryView>,
+    pub ppob_details: Option<ReceiptPpobDetailsView>,
     pub note: Option<String>,
     pub cash_received_minor: Option<i64>,
     pub change_minor: Option<i64>,
@@ -107,6 +111,7 @@ pub fn build_receipt_view(input: BuildReceiptInput) -> ReceiptViewState {
     push_receipt_header(&mut escpos_lines, &input, &separator);
     push_receipt_items(&mut escpos_lines, input.kind, &input.lines, &separator);
     push_receipt_containers(&mut escpos_lines, &input.container_summary, &separator);
+    crate::ppob_receipt::push_ppob_details(&mut escpos_lines, &input, &separator);
     push_receipt_totals(&mut escpos_lines, &input, &separator);
 
     let escpos_text = escpos_lines.join("\n");
@@ -128,6 +133,7 @@ pub fn build_receipt_view(input: BuildReceiptInput) -> ReceiptViewState {
         total_minor: input.total_minor,
         payment_legs: input.payment_legs,
         container_summary: input.container_summary,
+        ppob_details: input.ppob_details,
         note: input.note,
         cash_received_minor: input.cash_received_minor,
         change_minor: input.change_minor,
@@ -146,6 +152,7 @@ const fn receipt_title(kind: ReceiptKind) -> &'static str {
         ReceiptKind::ContainerLoanReturn => "BUKTI KEMBALI WADAH",
         ReceiptKind::ContainerDepositRefund => "BUKTI REFUND JAMINAN",
         ReceiptKind::SupplierContainerExchange => "BUKTI TUKAR WADAH AGEN",
+        ReceiptKind::PpobReceipt => "STRUK TRANSAKSI PPOB",
     }
 }
 
@@ -159,6 +166,7 @@ const fn receipt_total_label(kind: ReceiptKind) -> &'static str {
         ReceiptKind::ContainerLoanReturn => "TOTAL WADAH",
         ReceiptKind::ContainerDepositRefund => "TOTAL REFUND",
         ReceiptKind::SupplierContainerExchange => "TOTAL TUKAR",
+        ReceiptKind::PpobReceipt => "TOTAL BAYAR",
     }
 }
 
@@ -277,6 +285,7 @@ fn push_receipt_adjustments(out: &mut Vec<String>, input: &BuildReceiptInput) {
 
 fn push_receipt_totals(out: &mut Vec<String>, input: &BuildReceiptInput, separator: &str) {
     push_receipt_adjustments(out, input);
+    crate::ppob_receipt::push_ppob_amounts(out, input);
     let total_str = match input.kind {
         ReceiptKind::SaleReversal | ReceiptKind::SalesReturn => {
             format!("-{}", format_idr_minor(input.total_minor))
@@ -309,6 +318,7 @@ fn push_receipt_totals(out: &mut Vec<String>, input: &BuildReceiptInput, separat
             RECEIPT_WIDTH_CHARS,
         ));
     }
+    crate::ppob_receipt::push_ppob_token(out, input, separator);
     if let Some(ref note) = input.note {
         if !note.is_empty() {
             out.push(truncate_chars(
@@ -381,7 +391,7 @@ fn center_text(text: &str, width: usize) -> String {
     format!("{}{trimmed}", " ".repeat(pad))
 }
 
-fn format_two_col(left: &str, right: &str, width: usize) -> String {
+pub(crate) fn format_two_col(left: &str, right: &str, width: usize) -> String {
     let right_len = right.chars().count();
     if right_len >= width {
         return truncate_chars(right, width);

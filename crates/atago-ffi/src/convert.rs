@@ -84,6 +84,7 @@ pub const fn from_engine_receipt_kind(kind: ReceiptKind) -> FfiReceiptKind {
         ReceiptKind::ContainerLoanReturn => FfiReceiptKind::ContainerLoanReturn,
         ReceiptKind::ContainerDepositRefund => FfiReceiptKind::ContainerDepositRefund,
         ReceiptKind::SupplierContainerExchange => FfiReceiptKind::SupplierContainerExchange,
+        ReceiptKind::PpobReceipt => FfiReceiptKind::PpobReceipt,
     }
 }
 
@@ -177,6 +178,7 @@ pub fn from_engine_receipt_view(receipt: &ReceiptViewState) -> FfiReceiptViewSta
             .iter()
             .map(from_engine_receipt_container)
             .collect(),
+        ppob_details: crate::ppob_convert::opt_details(&receipt.ppob_details),
         note: receipt.note.clone(),
         cash_received_minor: receipt.cash_received_minor,
         cash_received_formatted: receipt.cash_received_minor.map(format_idr_minor),
@@ -217,6 +219,7 @@ pub fn from_engine_app_view_state(state: &AppViewState) -> FfiAppViewState {
             .iter()
             .map(from_engine_claimable_tender_saga)
             .collect(),
+        active_ppob_intent: crate::ppob_convert::opt_intent(&state.active_ppob_intent),
         last_receipt: state.last_receipt.as_ref().map(from_engine_receipt_view),
         outbox: from_engine_outbox_summary(&state.outbox),
         operational_alerts: state

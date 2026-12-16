@@ -461,7 +461,19 @@ fn zero_hpp_client_crates_never_reference_ppob_settled_or_biller_cost() -> std::
     let crates_dir = manifest_dir
         .parent()
         .ok_or_else(|| std::io::Error::other("missing crates parent directory"))?;
-    let forbidden = ["ppob_settled", "PpobSettled", "biller_cost_minor"];
+    let forbidden = [
+        "ppob_settled",
+        "PpobSettled",
+        "EVENT_TYPE_PPOB_SETTLED",
+        "biller_cost_minor",
+        "quoted_biller_cost_minor",
+        "latest_biller_cost_minor",
+        "PPOB_BILLER_COST",
+        "ACCOUNT_PPOB_BILLER_COST",
+        "register_12b4_ppob_types",
+        "register_12b4_types",
+        "owner_report",
+    ];
     for crate_name in [
         "atago-client-engine",
         "atago-ffi",

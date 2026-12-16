@@ -77,6 +77,8 @@ pub enum ClientEngineError {
     TenderSagaTakeoverNotAllowed,
     EcrInquiryRequiredBeforeRetry,
     EdcPort(EdcPortError),
+    PpobInvalidRequest,
+    PpobIntentMismatch,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -253,6 +255,14 @@ impl fmt::Display for ClientEngineError {
                 "Transaksi EDC sebelumnya belum pasti. Jalankan pemeriksaan transaksi terakhir sebelum mencoba pembayaran ulang."
             ),
             Self::EdcPort(err) => err.fmt(f),
+            Self::PpobInvalidRequest => write!(
+                f,
+                "Parameter transaksi PPOB belum lengkap atau tidak sesuai ketentuan."
+            ),
+            Self::PpobIntentMismatch => write!(
+                f,
+                "Respons server PPOB tidak cocok dengan transaksi yang sedang diproses."
+            ),
         }
     }
 }

@@ -43,6 +43,11 @@ use crate::owner_report_http::{
 use crate::owner_report_session::OwnerReportConnector;
 use crate::payment_gateway_port::GatewayAdapterRegistry;
 use crate::payment_gateway_types::ServerRuntimeProfile;
+use crate::ppob_biller_port::PpobBillerRegistry;
+use crate::ppob_http::{
+    handle_ppob_execute, handle_ppob_inquiry, handle_ppob_profile_upsert,
+    handle_ppob_sku_map_upsert, handle_ppob_status, handle_ppob_webhook,
+};
 use crate::protocol::default_step_up_types;
 use crate::roster_signer::StoreRosterSigner;
 use crate::session::{ApiSession, VerifiedApiTx};
@@ -122,6 +127,18 @@ pub const ROUTE_DP_INTENTS_STATUS: &str = "/v1/digital-payments/intents/status";
 pub const ROUTE_DP_INTENTS_CANCEL: &str = "/v1/digital-payments/intents/cancel";
 /// HTTP route for verified vendor payment webhooks (64 KiB cap, pre-tx crypto).
 pub const ROUTE_DP_WEBHOOK_PROVIDER: &str = "/v1/webhooks/payment/{provider}";
+/// HTTP route for Owner PPOB profile upsert (RFC 12B-4 §8.1, E-250, E-267).
+pub const ROUTE_LANE_B_PPOB_PROFILE_UPSERT: &str = "/v1/b/ppob/profiles/upsert";
+/// HTTP route for Owner PPOB SKU map upsert (E-250, E-267).
+pub const ROUTE_LANE_B_PPOB_SKU_MAP_UPSERT: &str = "/v1/b/ppob/sku-map/upsert";
+/// HTTP route for device API PPOB POSTPAID inquiry (E-250, E-267).
+pub const ROUTE_PPOB_INQUIRY: &str = "/v1/ppob/inquiry";
+/// HTTP route for device API PPOB PREPAID/POSTPAID execute (E-250, E-267).
+pub const ROUTE_PPOB_EXECUTE: &str = "/v1/ppob/execute";
+/// HTTP route for device API PPOB status + Active Pull (E-250, E-267).
+pub const ROUTE_PPOB_STATUS: &str = "/v1/ppob/status";
+/// HTTP route for verified PPOB biller webhooks (64 KiB cap, pre-tx crypto).
+pub const ROUTE_PPOB_WEBHOOK_PROVIDER: &str = "/v1/webhooks/ppob/{provider}";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -158,6 +175,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
     pub gateway_registry: Arc<GatewayAdapterRegistry>,
+    pub ppob_registry: Arc<PpobBillerRegistry>,
     pub settler_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub vt_webauthn_origin: Option<String>,
     pub step_up_types: Arc<BTreeSet<String>>,
@@ -178,6 +196,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
             roster_signer: self.roster_signer.as_ref().map(Arc::clone),
             gateway_registry: Arc::clone(&self.gateway_registry),
+            ppob_registry: Arc::clone(&self.ppob_registry),
             settler_signer: self.settler_signer.as_ref().map(Arc::clone),
             vt_webauthn_origin: self.vt_webauthn_origin.clone(),
             step_up_types: Arc::clone(&self.step_up_types),
@@ -203,6 +222,7 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             gateway_registry: Arc::new(GatewayAdapterRegistry::new(
                 ServerRuntimeProfile::Production,
             )),
+            ppob_registry: Arc::new(PpobBillerRegistry::new(ServerRuntimeProfile::Production)),
             settler_signer: None,
             vt_webauthn_origin: None,
             step_up_types: Arc::new(default_step_up_types()),
@@ -264,6 +284,12 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     /// Overrides the payment gateway adapter registry (production CLI stays fail-closed `Production`).
     pub fn with_gateway_registry(mut self, registry: Arc<GatewayAdapterRegistry>) -> Self {
         self.gateway_registry = registry;
+        self
+    }
+
+    /// Overrides the PPOB biller adapter registry (production CLI stays fail-closed `Production`).
+    pub fn with_ppob_registry(mut self, registry: Arc<PpobBillerRegistry>) -> Self {
+        self.ppob_registry = registry;
         self
     }
 
@@ -373,6 +399,18 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(ROUTE_DP_INTENTS_STATUS, post(handle_dp_intent_status::<C>))
         .route(ROUTE_DP_INTENTS_CANCEL, post(handle_dp_intent_cancel::<C>))
         .route(ROUTE_DP_WEBHOOK_PROVIDER, post(handle_dp_webhook::<C>))
+        .route(
+            ROUTE_LANE_B_PPOB_PROFILE_UPSERT,
+            post(handle_ppob_profile_upsert::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_PPOB_SKU_MAP_UPSERT,
+            post(handle_ppob_sku_map_upsert::<C>),
+        )
+        .route(ROUTE_PPOB_INQUIRY, post(handle_ppob_inquiry::<C>))
+        .route(ROUTE_PPOB_EXECUTE, post(handle_ppob_execute::<C>))
+        .route(ROUTE_PPOB_STATUS, post(handle_ppob_status::<C>))
+        .route(ROUTE_PPOB_WEBHOOK_PROVIDER, post(handle_ppob_webhook::<C>))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(
             state.clone(),

@@ -323,7 +323,7 @@ pub(crate) async fn handle_owner_report_income_statement<C: ApiDbConnector>(
             Ok(())
         })?;
         let (sources, now) = loaded.ok_or(ServerError::InternalServerError)?;
-        let report = compute_income_statement(&IncomeStatementInput {
+        let mut report = compute_income_statement(&IncomeStatementInput {
             from_date_utc: &req.from_date_utc,
             to_date_utc: &req.to_date_utc,
             location_id: req.location_id,
@@ -333,6 +333,10 @@ pub(crate) async fn handle_owner_report_income_statement<C: ApiDbConnector>(
             mdr_settlements: &sources.mdr_settlements,
         })
         .map_err(ServerError::OwnerReportRejected)?;
+        report.needs_review_count = report
+            .needs_review_count
+            .checked_add(sources.ppob_needs_review_count)
+            .ok_or(ServerError::InternalServerError)?;
         encode_income_statement_reply(&report, now)
     })
     .await

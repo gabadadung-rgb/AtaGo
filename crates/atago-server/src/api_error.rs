@@ -6,6 +6,7 @@ use atago_core::owner_report_common::OwnerReportError;
 use http::StatusCode;
 
 use crate::payment_gateway_error::PaymentGatewayError;
+use crate::ppob_biller_error::PpobBillerError;
 use crate::protocol::MAX_SYNC_BATCH_LEN;
 
 /// Errors returned by Jalur A transport, wire decoding, and session-scoped PostgreSQL operations.
@@ -54,6 +55,7 @@ pub enum ServerError {
     RosterSignerUnavailable,
     GatewaySettlerSignerUnavailable,
     PaymentGateway(PaymentGatewayError),
+    PpobBiller(PpobBillerError),
     InternalServerError,
 }
 
@@ -104,6 +106,7 @@ impl ServerError {
             Self::RosterSignerUnavailable => "ROSTER_SIGNER_UNAVAILABLE",
             Self::GatewaySettlerSignerUnavailable => "GATEWAY_SETTLER_SIGNER_UNAVAILABLE",
             Self::PaymentGateway(err) => err.error_code(),
+            Self::PpobBiller(err) => err.error_code(),
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -150,6 +153,7 @@ impl ServerError {
             | Self::OwnerReportConnectorUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::OwnerReportRejected(err) => owner_report_status_code(*err),
             Self::PaymentGateway(err) => err.status_code(),
+            Self::PpobBiller(err) => err.status_code(),
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -275,6 +279,7 @@ impl fmt::Display for ServerError {
                 "Layanan penandatanganan penyelesaian pembayaran digital belum tersedia. Silakan coba lagi beberapa saat lagi."
             ),
             Self::PaymentGateway(err) => write!(f, "{err}"),
+            Self::PpobBiller(err) => write!(f, "{err}"),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."

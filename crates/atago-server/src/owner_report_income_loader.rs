@@ -52,6 +52,7 @@ pub struct IncomeStatementSources {
     pub sale_cogs_allocations: Vec<SaleCogsAllocationInput>,
     pub return_cogs_restocks: Vec<ReturnCogsRestockInput>,
     pub mdr_settlements: Vec<MdrSettlementInput>,
+    pub ppob_needs_review_count: u64,
 }
 
 fn load_income_rollups(
@@ -188,7 +189,28 @@ fn load_mdr_settlements(
         .collect()
 }
 
-/// Loads the four source slices of Report 1 under `MAX_REPORT_SOURCE_ROWS`.
+fn load_ppob_needs_review_count(
+    tx: &mut VerifiedOwnerReadTx<'_>,
+    budget: &mut RowBudget,
+    from: &str,
+    to: &str,
+    scope: &Option<String>,
+) -> Result<u64, ServerError> {
+    let sql = format!(
+        "SELECT 1 \
+         FROM atago.ppob_transactions \
+         WHERE {UTC_DAY_EXPR_SQL} BETWEEN $1::text::date AND $2::text::date \
+           AND ($3::text IS NULL OR location_id = $3::text::uuid) \
+           AND needs_review \
+         ORDER BY occurred_at_us, event_id \
+         LIMIT $4"
+    );
+    let limit = budget.query_limit()?;
+    let rows = run_budgeted_query(tx, budget, &sql, &[&from, &to, scope, &limit])?;
+    u64::try_from(rows.len()).map_err(|_| ServerError::InternalServerError)
+}
+
+/// Loads the source slices of Report 1 under `MAX_REPORT_SOURCE_ROWS`.
 pub fn load_income_sources(
     tx: &mut VerifiedOwnerReadTx<'_>,
     from_date_utc: &str,
@@ -233,5 +255,12 @@ pub fn load_income_sources_with_limit(
             &scope,
         )?,
         mdr_settlements: load_mdr_settlements(tx, &mut budget, from_date_utc, to_date_utc, &scope)?,
+        ppob_needs_review_count: load_ppob_needs_review_count(
+            tx,
+            &mut budget,
+            from_date_utc,
+            to_date_utc,
+            &scope,
+        )?,
     })
 }

@@ -242,3 +242,39 @@ Commit kode **`0785803`**:
 
 ### Batas Bukti
 Belum mencakup: `TenderSaga` & ratifikasi wire `E-258` (`12B-4γ4`); Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).
+
+---
+
+## 13. Adendum γ4 (2026-12-16): `TenderSaga`, Ratifikasi Wire `E-258`, `EdcTerminalPort`, & Integrasi Klien Pembayaran Digital
+
+### Konteks
+Menuntaskan irisan kelima dari urutan `E-260` (`12B-4γ4`): meratifikasi format wire event `tender_saga_takeover` + `bill_snapshot_digest` (`E-258`), menambahkan persistensi SQLCipher `tender_sagas` pada `atago-vault-sql`, mengimplementasikan mesin status `TenderSaga` beserta adaptor EDC Mode 1/Mode 2 dan klien HTTPS TLS 1.3 + SPKI pinning atas rute `12B-4γ3` pada `atago-client-engine`, serta menyelaraskan kontrak tampilan UniFFI (`atago-ffi`) tanpa menyentuh zona beku maupun `Cargo.toml`.
+
+### Keputusan
+Diratifikasi pemilik 2026-12-16 (`D1`–`D7` beserta 4 catatan wajib) dan dicatat sebagai **`E-265`**:
+1. **Ratifikasi wire `tender_saga_takeover` & `bill_snapshot_digest` (`D1`, `E-258`):** `crates/atago-core/src/tender_saga_takeover.rs` menetapkan tipe event `tender_saga_takeover` (`schema = 1`, `JournalPolicy::Forbidden`, `step_up_required = true`, `body.ext.tender_saga`, dan `bill_snapshot_digest = BLAKE3("ATAGO_BILL_SNAPSHOT_V1:" || canonical_bill_cbor)`), didaftarkan otomatis di `register_12b4_types` (`atago-core` & `atago-admit`). Proyektor (`atago-projector/src/worker.rs`) memvalidasi `FORBIDDEN`, 0 baris jurnal, mem-parsing payload, mencatat status `ACTIVE` pada `projected_events`, serta menolak `general_reversal` atas event takeover.
+2. **Persistensi SQLCipher `tender_sagas` & mesin status `TenderSaga` (`D2`, Catatan #1):** tabel `tender_sagas` pada `atago-vault-sql` menyimpan snapshot tagihan beku + daftar kaki tender per `(tenant_id, owner_actor_id)` di bawah kunci DEK SQLCipher. Mesin status pada `atago-client-engine` menegakkan *Price Freeze*, *No Silent Drop*, *External-First / Residual-Last*, ruang pembulatan tunai (`E-230`), pelestarian lintas *idle lock* 5 menit, pembersihan draf lokal pada `ShiftChange` sambil mempertahankan saga berkaki eksternal pada `claimable_tender_sagas` + peringatan `TenderSagaTakeoverNeeded` untuk alih shift ber-Step-Up Supervisor (`TakeoverTenderSaga`), serta pemutusan permanen pada `PinWipe`. Pembatalan (`AbortTenderSaga`) dilarang diam-diam bila masih ada kaki `EcrInquiryRequired` atau `PendingGateway*`; bila `intents/cancel` mengembalikan `409 Conflict` karena pembayaran sudah masuk (`E-252`), worker mengambil status terbaru (`intents/status`), menaikkan kaki ke `Captured`, dan masuk `CompensatingRequired`.
+3. **EDC Mode 1 Standalone & Mode 2 `EdcTerminalPort` (`D3`):** `crates/atago-client-engine/src/edc_port.rs` memvalidasi slip non-sensitif dengan *PCI-DSS Zero-Scope* (menolak PAN 13–19 digit dan penanda Track 1/2) serta write-ahead `EcrInquiryRequired` sebelum panggilan `ecr_sale` untuk mencegah penagihan ganda (*double charge*) bila koneksi terminal terputus hingga `ecr_last_tx_inquiry` selesai.
+4. **Klien wire CBOR `γ3` 1:1 & VA eksplisit (`D4`, Catatan #2):** `crates/atago-client-engine/src/digital_payment_wire.rs` dan `JalurASyncClient::post_plain_cbor` mengunci seluruh field request/response `/v1/digital-payments/intents/{create,status,cancel}` 1:1 terhadap `atago-server/src/digital_payment_wire.rs` (plain deterministic CBOR tanpa zstd, boolean `Uint(0|1)`, batas `payment_instruction` `1..=1024` byte sesuai `E-264`, wajib TLS 1.3 + SPKI pinning). Untuk `VIRTUAL_ACCOUNT`, `AuthorizeVirtualAccountInvoice` menandai kaki siap segel dengan catatan struk `"MENUNGGU PEMBAYARAN VA"` (31 karakter dengan awalan `"Catatan: "`, utuh dalam 32 kolom ESC/POS 58mm) dan ditolak untuk `DYNAMIC_QRIS`.
+5. **Sinkronisasi UniFFI Zero-HPP (`D5`–`D7`):** `atago-ffi` menambahkan varian `DigitalClearing`/`EdcDebit`/`EdcCredit`, alert `TenderSagaTakeoverNeeded`/`TakeoverTenderSaga`, serta view `FfiTenderSagaView` & `FfiClaimableTenderSagaView` (format IDR integer-only bebas HPP), sekaligus mengosongkan slice saga pada `clear_locked_view_state` (`E-226`). `atago-agent`, `atago-wasm`, dan seluruh `Cargo.toml` tidak diubah.
+
+### Alternatif yang Ditolak
+1. **Mengizinkan `AbortTenderSaga` membatalkan saga secara lokal saat kaki QRIS/ECR masih `PENDING`.** Berisiko *double charge* atau dana pelanggan masuk tanpa jejak kompensasi (`Catatan #1`, `E-252`).
+2. **Menambahkan dependensi `Cargo.toml` baru untuk harness E2E.** Tidak diperlukan karena `atago-client-engine` sudah memiliki `atago-server` di `[dev-dependencies]`.
+
+### Konsekuensi
+Alur pembayaran digital & EDC di sisi klien (offline split-tender EDC + tunai, ECR write-ahead inquiry, QRIS/VA daring melalui TLS 1.3 + SPKI pinning, kompensasi pembatalan, *idle lock* 5 menit, dan *takeover* lintas shift ber-Step-Up Supervisor yang lolos `atago_core::admit(Production)` dan `atago-projector`) kini lengkap dan siap diuji pada Skenario 30 deterministik `atago-sim` (`12B-4γ5`).
+
+### Bukti
+Commit kode **`0dd8db5`**:
+- `atago-core`: `fase12b4_gamma4_takeover_contract` **`3/3`** lulus (termasuk verifikasi `admit(AdmitProfile::Production)` nyata); regresi `atago-admit` `tenant_loop_pure` **`12/12`** lulus.
+- `atago-vault-sql`: `tender_sagas` **`2/2`** & regresi `parked_carts` **`2/2`** lulus.
+- `atago-client-engine`: `fase12b4_gamma4_tender_saga` **`4/4`** lulus (offline split EDC + `E-230` rounding + Price Freeze + PCI-DSS + Mode 2 ECR inquiry lock + idle lock + takeover Step-Up + kompensasi + PIN wipe + `admit(Production)`) dan `fase12b4_gamma4_online_gateway_e2e` **`4/4`** lulus (wire 1:1 `γ3`/`E-264`, QRIS create idempoten/poll/split cash/seal, cancel pending vs cancel `409`/paid `E-252` -> `CompensatingRequired`, serta VA authorize + struk ESC/POS).
+- `atago-ffi`: `fase12b4_gamma4_ffi_contract` **`2/2`** + regresi `fase12b3i_gamma_ffi_contract` **`3/3`** + `ios_ffi_contract` **`4/4`** lulus.
+- `scripts/gates.sh` penuh **`13/13` LULUS** (11 gerbang lokal via `CARGO_BUILD_JOBS=2 ./scripts/gates.sh` + `./scripts/check_deny.sh` `OK check_deny` + `./scripts/test_check_deny.sh` `68 lolos, 0 gagal`).
+- `./scripts/check_secrets.sh` lulus (`1151` berkas, mode penuh) & `--staged` (`38` berkas).
+- `CARGO_BUILD_JOBS=2 ./scripts/test_db_projector.sh` lulus penuh pada PG18 (termasuk `db_tender_saga_takeover` **`1/1`**) & `./scripts/test_db_worker.sh` lulus penuh pada PG18 (`./scripts/test_db_roles.sh` tidak dijalankan karena meminta kata sandi `sudo` interaktif; 0 migrasi/role disentuh).
+- Audit kode produksi: `0` atribut `#[allow(` dan `0` pola terlarang (`unwrap`/`expect`/`panic`/`todo`/`unimplemented`/`unsafe`) pada seluruh kode baru/diubah; 0 sentuhan pada zona beku & `Cargo.toml`.
+
+### Batas Bukti
+Belum mencakup: Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).

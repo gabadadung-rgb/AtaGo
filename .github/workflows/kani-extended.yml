@@ -1,0 +1,49 @@
+name: AtaGO Formal Kani Extended (6h)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kani_crate:
+        description: "Pilih crate untuk Formal Kani Extended (hingga ~6 jam per crate)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - atago-core
+          - atago-projector
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-extended-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani-atago-core:
+    name: "[B] Formal Kani (atago-core, max 6h)"
+    if: inputs.kani_crate == 'all' || inputs.kani_crate == 'atago-core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Kani on atago-core
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: "-p atago-core"
+
+  kani-atago-projector:
+    name: "[B] Formal Kani (atago-projector, max 6h)"
+    if: inputs.kani_crate == 'all' || inputs.kani_crate == 'atago-projector'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Kani on atago-projector
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: "-p atago-projector"

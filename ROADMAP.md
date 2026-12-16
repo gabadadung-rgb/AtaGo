@@ -2,7 +2,7 @@
 
 **Acuan Arsitektur Tunggal:** `docs/SAD-v0.5.0.md` (`ADR-0001` s.d. `ADR-0162`)
 **Kontrak Bisnis Multi-Industri:** `docs/rfc/multi-industry-kernel-and-sembako-contract.md` (`12B-0 v5` + errata `E-001`..`E-174`)
-**Kontrak Sidecar AI:** `docs/rfc/atago-neuro-v0.md`
+**Kontrak Sidecar AI:** `docs/rfc/atago-neuro-v1.md` *(menggantikan `atago-neuro-v0.md`)*
 **Aturan Eksekusi:** Wajib mengikuti siklus 4 tahap `CLAUDE.md` (*Plan Only* $\rightarrow$ *Clean & Defensive Implementation* $\rightarrow$ *Machine Gates `13/13` `scripts/gates.sh`* $\rightarrow$ *Adversarial Self-Review*).
 
 ---
@@ -107,8 +107,8 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - [x] **12B-4δ1 — Kontrak inti PPOB Non-Custodial, migrasi `0052`, & proyektor (`ADR-0170` §15, commit `eaf6042`):** 4 event CBOR murni (`ppob_deposit_topup`, `ppob_sale`, `ppob_settled` khusus server/Zero-HPP, `ppob_refund`) + pemisah `b":"` pada `target_hash` (`E-267` `Q1-1b`), migrasi tunggal `0052_fase12b4d_ppob_non_custodial.sql` (`497` baris: 4 tabel `FORCE RLS` + `REVOKE ALL`, hak `SELECT` per kolom, trigger anti-mutasi, & 8 RPC `SECURITY DEFINER`), proyektor atomik `ppob_writer.rs` (Opsi A `SAD §4.5`, proyeksi kaki `ppob_sale` ke `sale_payment_legs` tetap `ACTIVE`, blokir `general_reversal`), pendaftaran di `atago-admit` & `atago-sim`, errata `E-267`, uji `fase12b4_delta1_ppob_contract` 8/8, `db_ppob` 4/4 (`test_db_projector.sh`), `test_db_worker.sh`, verifikasi blok `0052` `test_db_roles.sh` di klaster PG18 terisolasi, `./scripts/check_secrets.sh`, serta `./scripts/gates.sh` penuh 13/13 lulus (sisa `12B-4δ2` server/biller & `12B-4δ3` klien/FFI/simulasi).
   - [x] **12B-4δ2 — Server Jalur B PPOB, `PpobBillerPort`, migrasi `0053`, jembatan `GATEWAY_SETTLER`, & integrasi Laporan 1 (`ADR-0170` §16, commit `826bf90`):** `PpobBillerPort` + `PpobBillerRegistry` (*fail-closed* `Production`) + `MockSimPpobBiller` (`mock_ppob`, `HMAC-SHA256` waktu-konstan, `Zeroizing`, batas `64 KiB`/`±300` dtk), 6 rute HTTPS TLS 1.3 (`/v1/b/ppob/{profiles/upsert,sku-map/upsert}`, `/v1/ppob/{inquiry,execute,status}`, `/v1/webhooks/ppob/{provider}`), Below-Cost Guard Zero-HPP (`PPOB_BELOW_COST_BLOCKED`), pemaskingan `mask_customer_target`, migrasi aditif `0053_fase12b4d2_ppob_target_hash_verify.sql` (`ppob_api_verify_intent_target_hash`, Opsi B) + wajib `serial_or_token` non-kosong pada `SUCCESS`, jembatan 3-fase `GATEWAY_SETTLER` (`ppob_settler.rs` -> `sync_inbox`), integrasi `ppob_transactions.needs_review` pada Laporan 1 (`owner_report_income_loader.rs`), errata `E-268`, uji `ppob_biller_port_pure` 5/5, `test_db_worker.sh` penuh 24 suite PG18.7 termasuk `db_ppob_server` 2/2 (`atago_admit::process_batch` nyata), `./scripts/check_secrets.sh`, serta `./scripts/gates.sh` penuh 13/13 lulus (dilanjutkan & ditutup oleh `12B-4δ3`).
   - [x] **12B-4δ3 — Integrasi Klien/FFI/Agent Zero-HPP, `ReceiptKind::PpobReceipt` 32 kolom, penguncian `pos_type_registry()`, perluasan penjaga `R2`, Skenario 31 deterministik, & penutupan `12B-4` (`ADR-0170` §17, errata `E-269`):** `pos_type_registry()` memanggil `register_12b4_client_ppob_types` & menolak `ppob_settled` *fail-closed*; modul klien `ppob_{types,wire,receipt}.rs`, `engine_core/ppob_{flows,online_flows}.rs`, & `worker_ppob.rs` + struk ESC/POS 32 kolom *wrap* Token/SN bebas HPP; perluasan penjaga `R2` di `fase12b4_delta1_ppob_contract.rs` (8/8); `atago-ffi` (`ppob_{types,convert}.rs`, `FfiReceiptKind::PpobReceipt`, pembersihan sesi terkunci) & `atago-agent` (`ppob_ipc.rs` 6 rute + OS PIN Step-Up + cetak/laci pasca-commit); Skenario 31 deterministik (`crates/atago-sim/tests/scenario_31/`, 7 berkas `< 500` baris, determinisme seed `12031` vs `12032`, `sim_all` 6/6); `./scripts/check_secrets.sh` (`1205` berkas) & `./scripts/gates.sh` penuh 13/13 lulus.
-- [ ] **`12B-5` — *Onboarding* Lapangan, Migrasi Saldo Awal, & Kesiapan Pilot:**
-  - Alur *bootstrapping* toko baru (saldo awal kas, stok/batch awal, saldo awal piutang/utang), mode latihan kasir terisolasi tanpa mengotori buku besar produksi, dan paket kesiapan uji coba lapangan warung/toko.
+- [ ] **`12B-5` — *Onboarding* Lapangan, Preset Industri (Sembako / TB / F&B), Migrasi Saldo Awal, & Kesiapan Pilot** *(dieksekusi setelah `13A`–`13B` agar menunggangi `DraftTicket::BootstrapAndStockIn`)*:
+  - Alur *bootstrapping* toko baru bertahap (*Sell First, Reconcile Later*: saldo awal kas, stok/batch awal, saldo awal piutang/utang, serta *auto-katalog* dari foto nota/kemasan via `13A`–`13B`), preset profil industri tanpa mengubah `atago-core`, mode latihan kasir terisolasi tanpa mengotori buku besar produksi, dan paket kesiapan uji coba lapangan warung/toko.
 
 ---
 
@@ -141,14 +141,18 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 
 ---
 
-## 5. Fase 13 — Sidecar AI Terisolasi (`atago-neuro v0`)
+## 5. Fase 13 — Sidecar AI Terisolasi (`atago-neuro v1`)
 
-- [ ] **`13A` — Mesin Deterministik `Tier-0` & `SymbolicCritic` (`atago-neuro-core`):**
-  - Pencarian katalog/intent berbasis `aho-corasick`/BM25 bebas float (`f32`/`f64`), GBNF grammar, `RoleScopedNeuroBridge` (`CashierContextView` vs `OwnerContextView` `ZeroizeOnDrop`), dan `DraftTicket` konfirmasi 1-ketuk manusia.
-- [ ] **`13B` — Sensor OCR `(x, y)` Nota Kulakan / Kasbon:**
-  - Pra-proses gambar `< 2 MB` + parsing koordinat *bounding box* `(x, y)` dari OCR ke draf transaksi `stock_in` / `ap_settlement` / `debt_settlement` yang divalidasi `SymbolicCritic` (`QTY_SCALE = 10_000`, `amount_minor`).
-- [ ] **`13C` — SLM Opsional *Gated* RAM (`~1B Q4_K_M`) & Cloud Escalation Kelas B:**
-  - *Single-Slot FSM* (`CancellationToken < 50 ms`) untuk perangkat RAM memadai, *fail-open* penuh ke input manual kasir (`0 ms` lag), dan eskalasi opsional pada Backoffice Kelas B.
+*Urutan eksekusi MVP tertanam AI: **`13A` $\rightarrow$ `13B` $\rightarrow$ `12B-5` (Pilot)**, dilanjutkan **`13C`** pasca-pilot di balik antarmuka `HeavyBrainPort` yang sama (`docs/rfc/atago-neuro-v1.md`).*
+
+- [ ] **`13A` — Pure Rust Neuro-Symbolic Core & *Vanishing AI* (`atago-neuro-core`, `atago-neuro-memory`, `atago-neuro-eval`, `0 MB` ML — sebelum `12B-5`):**
+  - `RoleScopedNeuroBridge` (`CashierContextView` vs `OwnerContextView` `ZeroizeOnDrop` + `epoch_session_gen`), *2D Layout AST* (`0..=10_000` integer), *Algebraic Self-Healing OCR Solver*, *HDC `10.000-bit`* (`XOR`/`POPCNT`), *Zero-Float `SymbolicCritic`* (`QTY_SCALE = 10_000`, `amount_minor`) + *Confidence Router*, *Episodic Alias Graph & Supplier Prior* (SQLCipher per peran), *Non-Turing Bounded DAG Crystallizer* (`rkyv` + *gas limit* + *auto-demote*), & *Golden Benchmark* (`>= 200` kasus).
+- [ ] **`13B` — OS Sensors `(x, y)`, Sandbox `:neuro`, *Proof-Carrying `DraftTicket`*, & `HeavyBrainPort` Cloud VLM (sebelum `12B-5`):**
+  - `SensorAdapter` (ML Kit / Apple Vision `(x, y)` + pra-proses `< 2 MB` + STT), proses OS terisolasi `:neuro` (`isolatedProcess`, *fail-open* kasir `0 ms`, `CancellationToken < 50 ms`), *Proof-Carrying `DraftTicket`* (*Attention-Budget UX* + `BootstrapAndStockIn` untuk `12B-5`), *Interactive Crop-Assist* + *Deferred Encrypted VLM Inbox* untuk warung 1-HP offline, serta adaptor Cloud VLM (`/v1/b/ai/...` *opt-in*, *Allowlist PII Redactor*, dedup `BLAKE3`, kuota tenant).
+- [ ] **`13C` — *Sovereign Alien Engine* di Balik `HeavyBrainPort` (Pasca-Pilot `12B-5`, `Apache-2.0`/`MIT`):**
+  - **`13C-1`:** *Epoch-Anchored Living State* (`RWKV-7`, *state* `~16–24 MB` $O(1)$ terpisah per peran, *re-seed* bersih di `Checkpoint Epoch V6`).
+  - **`13C-2`:** *Vocab Surgery* Indonesia (~16k–24k) + *Sensitivity-Aware Mixed Quant* + `T-MAC` *Lookup-Table* + *Dynamic Catalog-Compiled Grammar* + *Zero-Trust Streaming OTA* (`BLAKE3`/`Ed25519`, `manifest_seq` monoton, `kill_switch_mask`, *crash-loop guard*).
+  - **`13C-3`:** *LAN Tensor-Swarm* (Teks 14B & VLM 7B–11B) di atas `12A` `mTLS 1.3 + X25519MLKEM768` dengan *Role-Bound Swarm* + *Numeric Blindness Wrapper* (anti *activation inversion* Zero-HPP).
 
 ---
 

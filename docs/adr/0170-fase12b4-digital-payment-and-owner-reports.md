@@ -1,7 +1,7 @@
 # ADR-0170: Fase 12B-4 — Pembayaran Digital Multi-Kanal, Multi-Payment Saga, PPOB Non-Custodial, & Laporan Owner Multi-Cabang
 
 - **Tanggal:** 2026-12-14
-- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`. Irisan **`12B-4γ1b`** (proyeksi `0050`, proyektor & *backfill* idempoten, pencocok kliring `E-248`, serta pemuat/wire/endpoint Laporan 1, 2, dan 5) selesai pada commit `6141109`. Irisan **`12B-4γ2`** (`PaymentGatewayPort`, `GatewayAdapterRegistry`, tipe domain/galat, penolakan `TENANT_OWNED_CREDENTIALS`, & adaptor `mock_sim` *fail-closed* di produksi) selesai pada commit `255a614`; sisa `γ3`–`γ5` dan `δ` belum dikerjakan.
+- **Status:** **Diratifikasi pemilik 2026-12-14** untuk `D1`–`D8` (§2, §6). Seluruh irisan **`12B-4α` (`α1`–`α4`, lapisan murni `atago-core`) selesai**: `α1` (`D2`–`D4`) pada commit `d7e2379`, `α2` (`D5` + validator `E-229`) pada commit `d80b5d5`, `α3` (`D6` laporan 1–2 + `D8` + `R2`) pada commit `91b2e15`, dan `α4` (`D6` laporan 3–5 + paginasi kursor deterministik + `R2`) pada commit `494ec79`. Irisan **`12B-4β`** selesai pada commit `2149826`. Irisan **`12B-4γ1a`** (batas sesi Owner `0049`, pemuat & endpoint Laporan 3–4, wire CBOR/zstd, & flag CLI) selesai pada commit `e56a4c3`. Irisan **`12B-4γ1b`** (proyeksi `0050`, proyektor & *backfill* idempoten, pencocok kliring `E-248`, serta pemuat/wire/endpoint Laporan 1, 2, dan 5) selesai pada commit `6141109`. Irisan **`12B-4γ2`** (`PaymentGatewayPort`, `GatewayAdapterRegistry`, tipe domain/galat, penolakan `TENANT_OWNED_CREDENTIALS`, & adaptor `mock_sim` *fail-closed* di produksi) selesai pada commit `255a614`. Irisan **`12B-4γ3`** (migrasi `0051`, rute pembayaran digital, *webhook* pra-transaksi, & jembatan `GATEWAY_SETTLER`) selesai pada commit `0785803`. Irisan **`12B-4γ4`** (`TenderSaga`, ratifikasi wire `E-258`, `EdcTerminalPort`, & integrasi klien/UniFFI) selesai pada commit `0dd8db5`. Irisan **`12B-4γ5`** (Skenario 30 deterministik `atago-sim`) selesai pada commit `7749ecc`, sehingga seluruh rangkaian **`12B-4γ`** selesai; sisa **`12B-4δ`** (PPOB) dan adaptor vendor produksi (`bi_snap`/`aggregator_hmac`, `E-257`) belum dikerjakan.
 - **Basis commit:** `3036cac` (draf ADR: `d9fe531`)
 - **Acuan:** `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md` (§2, §4, §6, §7, §8.3); `docs/SAD-v0.5.0.md` §4, §8.2; `docs/adr/0163-k1-compile-time-zero-hpp-typestate-session.md`; `docs/adr/0168-fase12b3-checkpoint-v6-and-mmr.md`; `docs/adr/0169-fase12b3i-thin-ui-and-deterministic-sim.md`; `docs/rfc/12B-0-v5-errata.md`; `CLAUDE.md`.
 
@@ -278,3 +278,41 @@ Commit kode **`0dd8db5`**:
 
 ### Batas Bukti
 Belum mencakup: Skenario 30 `atago-sim` (`12B-4γ5`); modul PPOB & migrasi `0052` (`12B-4δ`); serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).
+
+---
+
+## 14. Adendum γ5 (2026-12-16): Skenario 30 Deterministik Pembayaran Digital & `TenderSaga` di `atago-sim`
+
+### Konteks
+Menuntaskan irisan penutup rangkaian `12B-4γ` (`E-260`, bagian `γ5`): menambahkan Skenario 30 deterministik pada `atago-sim` yang menguji secara terpadu mesin klien nyata `ClientEngineCore` (`TenderSaga`, EDC Mode 1/Mode 2, *idle lock*, *shift change*, *step-up takeover*, kompensasi, `PinWipe`), adaptor gateway deterministik `MockSimPaymentGateway`, serta pendaftaran dan penerimaan `digital_payment_settled` & `tender_saga_takeover` pada `SimWorld` (`admit(Production)`) tanpa menyentuh zona beku maupun menambah crate pihak ketiga.
+
+### Keputusan
+Diratifikasi pemilik (`D1`–`D8`) dan dicatat sebagai **`E-266`**:
+1. **Batas dependensi & lokasi uji (`D1`, `D2`):** `atago-client-engine` dan `atago-server` hanya ditambahkan di `[dev-dependencies]` `crates/atago-sim/Cargo.toml` (`+2` baris internal di `Cargo.lock`, `0` crate pihak ketiga baru, tanpa siklus). Skenario 30 ditempatkan sebagai *integration test* modular `crates/atago-sim/tests/scenario_30/` (`14` berkas `< 500` baris, seluruh fungsi `<= 40` baris) agar dijalankan otomatis oleh `cargo test --workspace` tanpa memperlebar dependensi produksi `atago-sim`. `crates/atago-sim/src/world.rs` memanggil `register_12b4_types(&mut registry)` agar `digital_payment_settled` dan `tender_saga_takeover` terdaftar di `SimWorld`.
+2. **Pemodelan deterministik bebas jaringan (`D3`, `D4`):** tanpa soket atau TLS; alur gateway dijalankan langsung lewat `MockSimPaymentGateway` (`TestSimulation`) dengan jam terkendali dan *settler* dimodelkan melalui encoder `atago_core::digital_payment_journal_match` serta perangkat simulasi `SimClient` (`sync_inbox -> admit(Production)`), tanpa menyalin aturan SQL `HELD`/orphan ke simulator.
+3. **Cakupan invarian Skenario 30 (`D5`):**
+   - **Sisi klien (`ClientEngineCore` + SQLCipher temp):** split tender EDC Debit + EDC Kredit + tunai berpembulatan (`E-230` *rounding headroom*), *Price Freeze* & *No Silent Drop*, *External-First / Residual-Last*, isolasi *PCI-DSS Zero-Scope* (PAN 16-digit serta Track 1/2 `%B...` dan `;...=...`), Mode 2 ECR terputus -> retry/abort terblokir -> `InquireLastEcrTx` menagih tepat sekali, *idle lock* 5 menit yang memulihkan saga bagi kasir sama, *shift change* yang membersihkan draf lokal sambil mengekspos saga berkaki eksternal di `claimable_tender_sagas`, *step-up takeover* (`tender_saga_takeover` diterima `SimWorld`), kompensasi `EdcVoid`, dan `PinWipe` (`InvalidPin { remaining }` menurun -> `PinWipeRequired` + event `SessionLocked(PinWipe)` -> PIN benar tetap ditolak `PinWipeRequired`).
+   - **Sisi gateway & buku besar:** penolakan `Production` (`MockAdapterForbiddenInProduction`, `E-257`) dan `TENANT_OWNED_CREDENTIALS`; siklus intent QRIS Dinamis, VA, pembatalan, dan kedaluwarsa (`MIN_INTENT_TTL_US` -> `Expired` + `IntentNotCancellable`); *webhook* terverifikasi beserta 3 uji negatif (tanda tangan rusak, timestamp kedaluwarsa, muatan `> 64 KiB`); penjualan daring/statis berformat `sale` schema 2 yang wajib lolos `parse_and_validate_sale_v2_with_journal`; penerbitan ketiga varian `SettlementMode` (`ClearingSettlement`, `StaticMdrDeduction` `E-229`, dan `OrphanOverpayment` `E-253` dari *webhook* bertanda tangan atas intent yang telah `Cancelled`) bersumber dari hasil terverifikasi `verify_and_parse_webhook`/`query_status` dan kaki EDC teramati; *replay* mengembalikan `AlreadyApplied` tanpa menambah baris ledger; seluruh saldo `CLEARING_*` bersih nol; serta total debit = kredit, MDR, dan liabilitas *orphan* cocok persis.
+4. **Determinisme digest & kebersihan SQLCipher (`D6`):** seed utama `12030` (bit-identik lintas dua kali jalan) dibandingkan dengan seed `12031` (berbeda); digest BLAKE3 menggabungkan digest `SimWorld` dengan seluruh metrik teramati nyata tanpa byte tanda tangan; direktori SQLCipher sementara dibuat unik per panggilan dan dihapus otomatis saat `drop`.
+
+### Alternatif yang Ditolak
+1. **Menambahkan `atago-client-engine` dan `atago-server` sebagai dependensi produksi `[dependencies]` `atago-sim`.** Memperlebar graf kompilasi normal `atago-sim` dan tidak diperlukan untuk pengujian integrasi (`D1`, `D2`).
+2. **Menyalin aturan SQL `HELD`/orphan proyektor ke dalam `SimWorld` atau memakai body `sale` schema 1 buatan tangan.** Menduplikasi logika basis data (`D4`) dan gagal membuktikan kesesuaian penuh kontrak schema 2 `sale_journal_match`.
+
+### Konsekuensi
+Rangkaian **`12B-4γ` (`γ1a`–`γ5`)** kini selesai sepenuhnya dengan bukti simulasi deterministik lintas klien, gateway `mock_sim`, dan buku besar `admit(Production)` yang ikut berjalan otomatis di gerbang workspace.
+
+### Bukti
+Commit kode **`7749ecc`**:
+- `cargo test -p atago-sim --test scenario_30`: **`2/2`** lulus (`sim_world_registers_12b4_event_types`, `scenario_30_is_bit_identical_for_same_seed_and_varies_across_seeds`).
+- `cargo test -p atago-sim --test sim_all`: **`6/6`** lulus (regresi Skenario 1–29 utuh).
+- `./scripts/gates.sh` penuh **`13/13` LULUS** (`fmt`, `secrets` `1166` berkas, `produksi`, `clippy` 0 peringatan, `test`, `test workspace` termasuk `scenario_30` `2/2` & `sim_all` `6/6`, `core no getrandom`, seluruh uji gerbang, serta `cargo-deny`).
+- `./scripts/check_secrets.sh` lulus (`1166` berkas, mode penuh) & `--staged` lulus sebelum masing-masing commit.
+- Suite PostgreSQL 18 (`D7`): `./scripts/test_db_roles.sh` (`0001..0051`), `./scripts/test_db_projector.sh` (termasuk `db_digital_payment` `9/9`, `db_owner_report_projections` `4/4`, `db_tender_saga_takeover` `1/1`), dan `./scripts/test_db_worker.sh` (PostgreSQL 18.7, termasuk `db_owner_report` `11/11`, `db_owner_report_extra` `3/3`, `db_digital_payment_gateway` `4/4`) seluruhnya lulus.
+- Audit higiene & batas ukuran: `14` berkas di `crates/atago-sim/tests/scenario_30/` seluruhnya `< 500` baris, `0` fungsi `> 40` baris, `0` `#[allow(`, `0` `unwrap`/`expect`/`panic`/`todo`/`unimplemented` di S30 dan `crates/atago-sim/src/world.rs`, serta `0` sentuhan pada zona beku.
+
+### Batas Bukti
+- Skenario 30 tidak membuktikan proyektor PostgreSQL, keputusan SQL `HELD`/orphan, orkestrasi *settler* server, maupun transpor TLS (bagian tersebut dibuktikan oleh suite PG18 pada `12B-4β` dan `12B-4γ3`).
+- Adaptor `mock_sim` tidak memindahkan status intent dari `Cancelled` ke `OrphanOverpaid`; bukti *orphan* di Skenario 30 adalah verifikasi *webhook* bertanda tangan `OrphanOverpaid` atas intent yang sebelumnya dibuat dan dibatalkan (`Cancelled`), bukan hasil `query_status`.
+- Skenario 29 lama di `atago-sim` masih memakai body `sale`/`sales_return` tanpa `body.ext` dan sengaja tidak diubah agar regresi historis tetap utuh.
+- Belum mencakup modul PPOB & migrasi `0052` (`12B-4δ`) serta adaptor vendor produksi `bi_snap` dan `aggregator_hmac` (`E-257`).

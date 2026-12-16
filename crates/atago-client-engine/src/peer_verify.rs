@@ -36,6 +36,7 @@ use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
 use atago_core::sales_return::register_sales_return_type;
 use atago_core::signature::verify_ed25519;
 use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort};
+use atago_core::tender_saga_takeover::register_tender_saga_takeover_type;
 use atago_core::type_registry::{
     check_known_type, JournalPolicy, StepUpPolicy, TimePolicy, TypeRegistry,
 };
@@ -88,6 +89,7 @@ pub fn pos_type_registry() -> Result<TypeRegistry, DomainError> {
     register_sales_return_type(&mut registry)?;
     register_3f_types(&mut registry)?;
     register_3h_types(&mut registry)?;
+    register_tender_saga_takeover_type(&mut registry)?;
     Ok(registry)
 }
 

@@ -120,6 +120,8 @@ impl FfiEngineHandle {
                 total_lines: 0,
             },
             parked_carts: Vec::new(),
+            active_tender_saga: None,
+            claimable_tender_sagas: Vec::new(),
             last_receipt: None,
             outbox: FfiOutboxSummaryView {
                 pending_count: 0,
@@ -144,6 +146,8 @@ impl FfiEngineHandle {
             total_lines: 0,
         };
         state.parked_carts.clear();
+        state.active_tender_saga = None;
+        state.claimable_tender_sagas.clear();
         state.operational_alerts.clear();
         state.last_receipt = None;
     }

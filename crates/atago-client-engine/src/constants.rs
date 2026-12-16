@@ -42,6 +42,10 @@ pub use atago_zstd_frame::MAX_DICT_ID_LIST_LEN as MAX_PEER_DICT_IDS;
 pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
 pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";
 pub const ROUTE_SYNC_ROSTER: &str = "/v1/sync/roster";
+/// POS digital payment intent routes (`12B-4γ3`, `E-250`, `E-252`).
+pub const ROUTE_DP_INTENTS_CREATE: &str = "/v1/digital-payments/intents/create";
+pub const ROUTE_DP_INTENTS_STATUS: &str = "/v1/digital-payments/intents/status";
+pub const ROUTE_DP_INTENTS_CANCEL: &str = "/v1/digital-payments/intents/cancel";
 
 /// Minimum interval between automatic store roster fetches (24 hours).
 pub const ROSTER_REFRESH_MIN_INTERVAL_MICROS: i64 = MICROS_PER_DAY;

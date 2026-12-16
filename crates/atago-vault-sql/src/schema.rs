@@ -160,3 +160,28 @@ pub const INDEX_PARKED_CARTS_ACTOR_SLOT: &str = "
     CREATE INDEX IF NOT EXISTS idx_parked_carts_actor_slot
     ON parked_carts(tenant_id, actor_id, slot_kind, updated_at);
 ";
+
+/// Encrypted local `TenderSaga` state machine persisted across idle lock & shift change (`RFC 12B-4 §2.4`).
+pub const CREATE_TENDER_SAGAS: &str = "
+    CREATE TABLE IF NOT EXISTS tender_sagas (
+        tenant_id              BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        saga_id                BLOB NOT NULL CHECK (length(saga_id) = 16),
+        owner_actor_id         BLOB NOT NULL CHECK (length(owner_actor_id) = 16),
+        status                 TEXT NOT NULL CHECK (status IN (
+            'DRAFT_CART', 'COLLECTING_TENDERS', 'READY_TO_SEAL', 'SEALED',
+            'COMPENSATING_REQUIRED', 'ABORTED_COMPENSATED'
+        )),
+        bill_snapshot_digest   BLOB NOT NULL CHECK (length(bill_snapshot_digest) = 32),
+        net_payable_minor      INTEGER NOT NULL CHECK (net_payable_minor >= 1),
+        captured_external_legs INTEGER NOT NULL DEFAULT 0 CHECK (captured_external_legs >= 0),
+        pending_external_legs  INTEGER NOT NULL DEFAULT 0 CHECK (pending_external_legs >= 0),
+        payload_cbor           BLOB NOT NULL CHECK (length(payload_cbor) > 0),
+        updated_at             INTEGER NOT NULL CHECK (updated_at >= 0),
+        PRIMARY KEY (tenant_id, saga_id)
+    );
+";
+
+pub const INDEX_TENDER_SAGAS_TENANT_OWNER_STATUS: &str = "
+    CREATE INDEX IF NOT EXISTS idx_tender_sagas_tenant_owner_status
+    ON tender_sagas(tenant_id, owner_actor_id, status, updated_at);
+";

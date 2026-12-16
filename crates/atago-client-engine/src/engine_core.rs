@@ -5,6 +5,10 @@ pub(crate) mod lan_sync;
 mod parked_carts_hooks;
 mod sale_v2_flows;
 mod special_flows;
+mod tender_saga_flows;
+mod tender_saga_seal;
+mod tender_saga_support;
+mod tender_saga_takeover_flows;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -69,6 +73,7 @@ use crate::constants::{
     MAX_CART_LINES, MAX_SYNC_BATCH_EVENTS, OWNER_HPP_CAPABILITY_ACTION,
     ROSTER_REFRESH_MIN_INTERVAL_MICROS,
 };
+use crate::edc_port::EdcTerminalPort;
 use crate::error::ClientEngineError;
 use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_transport::{LanSession, LanTransportError};
@@ -265,6 +270,7 @@ where
     last_receipt: Option<ReceiptViewState>,
     last_sync_error: Option<String>,
     sync_client: Option<JalurASyncClient>,
+    edc_port: Option<Arc<dyn EdcTerminalPort>>,
     lan_roster_verifier: Option<Arc<DynamicRosterVerifier>>,
     lan_registry: LanSessionRegistry,
     last_storage_maintenance_micros: Option<u64>,
@@ -358,6 +364,7 @@ where
             last_receipt: None,
             last_sync_error: None,
             sync_client,
+            edc_port: None,
             lan_roster_verifier: None,
             lan_registry: LanSessionRegistry::new(),
             last_storage_maintenance_micros: None,
@@ -367,6 +374,11 @@ where
 
     pub fn set_lan_roster_verifier(&mut self, verifier: Arc<DynamicRosterVerifier>) {
         self.lan_roster_verifier = Some(verifier);
+    }
+
+    /// Injects an Integrated ECR terminal port (`RFC 12B-4 §2.3` Mode 2).
+    pub fn set_edc_terminal_port(&mut self, port: Arc<dyn EdcTerminalPort>) {
+        self.edc_port = Some(port);
     }
 
     /// Shares the registry the handle registers LAN sessions in, so a vault lock can close them.
@@ -549,6 +561,7 @@ where
     /// Locks the vault immediately on shift change and wipes DEK & actor key from RAM.
     pub fn lock_shift_change(&mut self) -> DispatchOutput {
         self.clear_auto_idle_cart_before_shift_change();
+        self.discard_uncommitted_sagas_before_shift_change();
         if let Some(guard) = self.guard.as_mut() {
             match self.key_page.as_ref() {
                 Some(page) => {
@@ -681,7 +694,10 @@ where
             Intent::DiscardParkedCart { cart_id } => self.handle_discard_parked_cart(cart_id),
             Intent::CheckoutSale {
                 cash_received_minor,
-            } => self.handle_checkout_sale(cash_received_minor, events),
+            } => {
+                self.ensure_no_frozen_tender_saga()?;
+                self.handle_checkout_sale(cash_received_minor, events)
+            }
             Intent::CheckoutSaleWithHooks {
                 client_intent_id,
                 cash_received_minor,
@@ -691,6 +707,7 @@ where
                 customer_id,
                 step_up,
             } => {
+                self.ensure_no_frozen_tender_saga()?;
                 if payment_legs.is_empty()
                     && rounding_minor == 0
                     && manual_discount_minor == 0
@@ -711,7 +728,10 @@ where
                     self.handle_checkout_sale_v2(req, events)
                 }
             }
-            Intent::CheckoutSaleV2(req) => self.handle_checkout_sale_v2(*req, events),
+            Intent::CheckoutSaleV2(req) => {
+                self.ensure_no_frozen_tender_saga()?;
+                self.handle_checkout_sale_v2(*req, events)
+            }
             Intent::VoidSale {
                 parent_event_id,
                 approver,
@@ -742,18 +762,59 @@ where
             Intent::IngestPeerEnvelope { envelope_cbor } => {
                 self.handle_ingest_peer_envelope(envelope_cbor)
             }
+            Intent::BeginTenderSaga(req) => self.handle_begin_tender_saga(*req),
+            Intent::CaptureStandaloneEdcLeg { amount_minor, slip } => {
+                self.handle_capture_standalone_edc_leg(amount_minor, slip)
+            }
+            Intent::CaptureEcrEdcLeg {
+                amount_minor,
+                card_kind,
+                ecr_idempotency_key,
+            } => self.handle_capture_ecr_edc_leg(amount_minor, card_kind, ecr_idempotency_key),
+            Intent::InquireLastEcrTx { leg_id } => self.handle_inquire_last_ecr_tx(leg_id),
+            Intent::AuthorizeVirtualAccountInvoice { intent_id } => {
+                self.handle_authorize_va_invoice(intent_id)
+            }
+            Intent::AddResidualTenderLeg {
+                method,
+                amount_minor,
+                external_ref,
+            } => self.handle_add_residual_tender_leg(method, amount_minor, external_ref),
+            Intent::RemoveUnsealedLocalLeg { leg_id } => {
+                self.handle_remove_unsealed_local_leg(leg_id)
+            }
+            Intent::SealTenderSaga {
+                cash_received_minor,
+                step_up,
+            } => self.handle_seal_tender_saga(cash_received_minor, step_up, events),
+            Intent::AbortTenderSaga => self.handle_abort_tender_saga(),
+            Intent::RecordTenderLegCompensation(req) => {
+                self.handle_record_tender_leg_compensation(req)
+            }
+            Intent::TakeoverTenderSaga(req) => self.handle_takeover_tender_saga(*req),
+            Intent::CreateDigitalPaymentLeg { .. }
+            | Intent::PollDigitalPaymentLeg { .. }
+            | Intent::CancelDigitalPaymentLeg { .. } => Err(ClientEngineError::InvalidConfig(
+                "Operasi pembayaran digital daring dijalankan lewat worker asinkron".to_owned(),
+            )),
             Intent::SyncNow => Err(ClientEngineError::InvalidConfig(
                 "SyncNow dijalankan lewat worker asinkron".to_owned(),
             )),
         }
     }
 
-    /// Executes full intent including Jalur A sync (for single-owner direct tests).
+    /// Executes full intent including Jalur A sync and online digital payment intents.
     pub async fn dispatch(
         &mut self,
         intent: Intent,
     ) -> Result<DispatchOutput, (ClientEngineError, Vec<EngineEvent>)> {
-        if !matches!(intent, Intent::SyncNow) {
+        if !matches!(
+            intent,
+            Intent::SyncNow
+                | Intent::CreateDigitalPaymentLeg { .. }
+                | Intent::PollDigitalPaymentLeg { .. }
+                | Intent::CancelDigitalPaymentLeg { .. }
+        ) {
             return self.dispatch_local(intent);
         }
         let mut events = Vec::new();
@@ -765,7 +826,27 @@ where
             events.push(lock_evt);
             return Err((ClientEngineError::SessionLocked(reason), events));
         }
-        match self.run_sync_sequence().await {
+        let res = match intent {
+            Intent::SyncNow => self.run_sync_sequence().await,
+            Intent::CreateDigitalPaymentLeg {
+                intent_id,
+                profile_id,
+                channel,
+                amount_minor,
+                ttl_us,
+            } => {
+                self.run_dp_create_sequence(intent_id, profile_id, channel, amount_minor, ttl_us)
+                    .await
+            }
+            Intent::PollDigitalPaymentLeg { intent_id } => {
+                self.run_dp_poll_sequence(intent_id).await
+            }
+            Intent::CancelDigitalPaymentLeg { intent_id } => {
+                self.run_dp_cancel_sequence(intent_id).await
+            }
+            _ => Err(ClientEngineError::TenderSagaInvalidState),
+        };
+        match res {
             Ok(out) => Ok(out),
             Err(err) => {
                 if let Some(lock_evt) = self.poll_lock_state() {
@@ -774,6 +855,59 @@ where
                 Err((err, events))
             }
         }
+    }
+
+    async fn run_dp_create_sequence(
+        &mut self,
+        intent_id: [u8; 16],
+        profile_id: [u8; 16],
+        channel: crate::digital_payment_wire::ClientDpChannel,
+        amount_minor: i64,
+        ttl_us: Option<i64>,
+    ) -> Result<DispatchOutput, ClientEngineError> {
+        let prep =
+            self.prepare_dp_create_leg(intent_id, profile_id, channel, amount_minor, ttl_us)?;
+        let reply = prep.client.post_dp_intent_create(&prep.input).await?;
+        self.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, false)?;
+        let state = self.build_view_state();
+        Ok(DispatchOutput {
+            events: vec![EngineEvent::StateUpdated(state.clone())],
+            state,
+        })
+    }
+
+    async fn run_dp_poll_sequence(
+        &mut self,
+        intent_id: [u8; 16],
+    ) -> Result<DispatchOutput, ClientEngineError> {
+        let prep = self.prepare_dp_lookup_leg(intent_id)?;
+        let reply = prep.client.post_dp_intent_status(&prep.intent_id).await?;
+        self.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, false)?;
+        let state = self.build_view_state();
+        Ok(DispatchOutput {
+            events: vec![EngineEvent::StateUpdated(state.clone())],
+            state,
+        })
+    }
+
+    async fn run_dp_cancel_sequence(
+        &mut self,
+        intent_id: [u8; 16],
+    ) -> Result<DispatchOutput, ClientEngineError> {
+        let prep = self.prepare_dp_lookup_leg(intent_id)?;
+        let reply = match prep.client.post_dp_intent_cancel(&prep.intent_id).await {
+            Ok(rep) => rep,
+            Err(ClientEngineError::ServerRejectedHttp { status: 409, .. }) => {
+                prep.client.post_dp_intent_status(&prep.intent_id).await?
+            }
+            Err(err) => return Err(err),
+        };
+        self.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, true)?;
+        let state = self.build_view_state();
+        Ok(DispatchOutput {
+            events: vec![EngineEvent::StateUpdated(state.clone())],
+            state,
+        })
     }
 
     async fn run_sync_sequence(&mut self) -> Result<DispatchOutput, ClientEngineError> {
@@ -1182,6 +1316,7 @@ where
         self.guard = Some(guard);
         self.active_session = Some(session);
         self.restore_auto_idle_cart_for_active_actor();
+        self.restore_active_saga_cart_for_active_actor();
         self.last_lock_reason = None;
         self.last_sync_error = None;
         self.blackbox_record(BlackboxCode::VaultUnlocked, 0);
@@ -1429,6 +1564,7 @@ where
         }
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         let row = self.load_sellable_item(now, &item_id)?;
+        self.ensure_no_frozen_tender_saga()?;
         let current = self.cart.get(&item_id).copied().unwrap_or(0);
         let next_qty = current
             .checked_add(qty_scaled)
@@ -1449,6 +1585,7 @@ where
     ) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
+        self.ensure_no_frozen_tender_saga()?;
         if qty_scaled == 0 {
             self.cart.remove(&item_id);
             self.persist_active_cart_auto_idle(now)?;
@@ -1467,6 +1604,7 @@ where
     fn handle_remove_cart_item(&mut self, item_id: ItemId) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
+        self.ensure_no_frozen_tender_saga()?;
         self.cart.remove(&item_id);
         self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
@@ -1475,6 +1613,7 @@ where
     fn handle_clear_cart(&mut self) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
+        self.ensure_no_frozen_tender_saga()?;
         self.cart.clear();
         self.persist_active_cart_auto_idle(now)?;
         self.touch_unlocked(now)
@@ -2110,27 +2249,47 @@ where
 
     fn build_view_state(&self) -> AppViewState {
         let vault_status = self.current_vault_ui_status();
-        let (catalog, cart, parked_carts, outbox, operational_alerts) =
-            if vault_status == VaultUiStatus::Unlocked {
-                let catalog = self.build_catalog_views();
-                let cart = self.build_cart_view().unwrap_or_default();
-                let parked_carts = self.build_parked_cart_views();
-                let outbox = self
-                    .guard
-                    .as_ref()
-                    .and_then(|g| build_outbox_summary(g).ok())
-                    .unwrap_or_default();
-                let operational_alerts = self.build_live_operational_alerts(&catalog, &outbox);
-                (catalog, cart, parked_carts, outbox, operational_alerts)
-            } else {
-                (
-                    Vec::new(),
-                    CartViewState::default(),
-                    Vec::new(),
-                    OutboxSummaryView::default(),
-                    Vec::new(),
-                )
-            };
+        let (
+            catalog,
+            cart,
+            parked_carts,
+            active_tender_saga,
+            claimable_tender_sagas,
+            outbox,
+            operational_alerts,
+        ) = if vault_status == VaultUiStatus::Unlocked {
+            let catalog = self.build_catalog_views();
+            let cart = self.build_cart_view().unwrap_or_default();
+            let parked_carts = self.build_parked_cart_views();
+            let active_tender_saga = self.build_active_tender_saga_view();
+            let claimable_tender_sagas = self.build_claimable_tender_saga_views();
+            let outbox = self
+                .guard
+                .as_ref()
+                .and_then(|g| build_outbox_summary(g).ok())
+                .unwrap_or_default();
+            let operational_alerts =
+                self.build_live_operational_alerts(&catalog, &outbox, claimable_tender_sagas.len());
+            (
+                catalog,
+                cart,
+                parked_carts,
+                active_tender_saga,
+                claimable_tender_sagas,
+                outbox,
+                operational_alerts,
+            )
+        } else {
+            (
+                Vec::new(),
+                CartViewState::default(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                OutboxSummaryView::default(),
+                Vec::new(),
+            )
+        };
         AppViewState {
             session_epoch: self.session_epoch,
             capabilities: self.config.capabilities,
@@ -2152,6 +2311,8 @@ where
             catalog,
             cart,
             parked_carts,
+            active_tender_saga,
+            claimable_tender_sagas,
             selected_customer: None,
             last_receipt: (vault_status == VaultUiStatus::Unlocked)
                 .then(|| self.last_receipt.clone())

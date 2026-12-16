@@ -28,7 +28,13 @@ use zeroize::Zeroizing;
 use crate::constants::{
     CONTENT_ENCODING_ZSTD, DEFAULT_ZSTD_LEVEL, HEADER_DEVICE_ID, HEADER_TENANT_ID,
     MAX_HTTP_RESPONSE_BYTES, MAX_PEER_DICT_IDS, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES,
-    MEDIA_TYPE_CBOR, ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+    MEDIA_TYPE_CBOR, ROUTE_DP_INTENTS_CANCEL, ROUTE_DP_INTENTS_CREATE, ROUTE_DP_INTENTS_STATUS,
+    ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+};
+use crate::digital_payment_wire::{
+    decode_client_dp_intent_reply, encode_client_dp_create_request,
+    encode_client_dp_lookup_request, ClientCreateDpIntentInput, ClientDpIntentSnapshot,
+    MAX_DP_PLAIN_CBOR_BYTES,
 };
 use crate::error::ClientEngineError;
 use crate::spki_tls::{
@@ -186,6 +192,63 @@ impl JalurASyncClient {
         }
     }
 
+    /// Creates or idempotently retrieves a digital payment intent (`POST /v1/digital-payments/intents/create`).
+    pub async fn post_dp_intent_create(
+        &self,
+        input: &ClientCreateDpIntentInput,
+    ) -> Result<ClientDpIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_dp_create_request(input)?;
+        let resp = self
+            .post_plain_cbor(ROUTE_DP_INTENTS_CREATE, &raw_cbor)
+            .await?;
+        decode_client_dp_intent_reply(&resp)
+    }
+
+    /// Queries digital payment intent status + server Active Pull (`POST /v1/digital-payments/intents/status`).
+    pub async fn post_dp_intent_status(
+        &self,
+        intent_id: &[u8; UUID_LEN],
+    ) -> Result<ClientDpIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_dp_lookup_request(intent_id)?;
+        let resp = self
+            .post_plain_cbor(ROUTE_DP_INTENTS_STATUS, &raw_cbor)
+            .await?;
+        decode_client_dp_intent_reply(&resp)
+    }
+
+    /// Cancels a `PENDING` digital payment intent (`POST /v1/digital-payments/intents/cancel`, `E-252`).
+    pub async fn post_dp_intent_cancel(
+        &self,
+        intent_id: &[u8; UUID_LEN],
+    ) -> Result<ClientDpIntentSnapshot, ClientEngineError> {
+        let raw_cbor = encode_client_dp_lookup_request(intent_id)?;
+        let resp = self
+            .post_plain_cbor(ROUTE_DP_INTENTS_CANCEL, &raw_cbor)
+            .await?;
+        decode_client_dp_intent_reply(&resp)
+    }
+
+    async fn post_plain_cbor(
+        &self,
+        route: &str,
+        raw_cbor: &[u8],
+    ) -> Result<Vec<u8>, ClientEngineError> {
+        if raw_cbor.len() > MAX_DP_PLAIN_CBOR_BYTES {
+            return Err(ClientEngineError::PayloadTooLarge);
+        }
+        let mut tls_stream =
+            connect_pinned_tls13(&self.connector, &self.endpoint, &self.spki_pins).await?;
+        let uri = self.endpoint.route_path(route);
+        self.write_http_post_with_encoding(&mut tls_stream, &uri, raw_cbor, None)
+            .await?;
+        let (status, body_bytes) = read_http_response(&mut tls_stream).await?;
+        let _ = tls_stream.shutdown().await;
+        if status == HTTP_STATUS_OK {
+            return Ok(body_bytes);
+        }
+        Err(parse_error_response(status, &body_bytes))
+    }
+
     async fn post_zstd_cbor(
         &self,
         route: &str,
@@ -239,6 +302,22 @@ impl JalurASyncClient {
         uri: &str,
         compressed_body: &[u8],
     ) -> Result<(), ClientEngineError> {
+        self.write_http_post_with_encoding(
+            stream,
+            uri,
+            compressed_body,
+            Some(CONTENT_ENCODING_ZSTD),
+        )
+        .await
+    }
+
+    async fn write_http_post_with_encoding(
+        &self,
+        stream: &mut SslStream<TcpStream>,
+        uri: &str,
+        body: &[u8],
+        content_encoding: Option<&str>,
+    ) -> Result<(), ClientEngineError> {
         validate_header_component(uri)?;
         validate_header_component(&self.endpoint.host_header)?;
         validate_header_component(self.bearer_session_id.as_str())?;
@@ -248,6 +327,10 @@ impl JalurASyncClient {
             return Err(ClientEngineError::InvalidEndpointUrl);
         }
 
+        let encoding_line = match content_encoding {
+            Some(enc) => format!("Content-Encoding: {enc}\r\n"),
+            None => String::new(),
+        };
         let head = Zeroizing::new(format!(
             "POST {uri} HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -255,7 +338,7 @@ impl JalurASyncClient {
              {HEADER_TENANT_ID}: {}\r\n\
              {HEADER_DEVICE_ID}: {}\r\n\
              Content-Type: {MEDIA_TYPE_CBOR}\r\n\
-             Content-Encoding: {CONTENT_ENCODING_ZSTD}\r\n\
+             {encoding_line}\
              Content-Length: {}\r\n\
              Connection: close\r\n\
              \r\n",
@@ -263,10 +346,10 @@ impl JalurASyncClient {
             self.bearer_session_id.as_str(),
             self.tenant_hex,
             self.device_hex,
-            compressed_body.len(),
+            body.len(),
         ));
         write_all_with_timeout(stream, head.as_bytes()).await?;
-        write_all_with_timeout(stream, compressed_body).await?;
+        write_all_with_timeout(stream, body).await?;
         tokio::time::timeout(REQUEST_TIMEOUT, stream.flush())
             .await
             .map_err(|_| ClientEngineError::HttpTransportFailed)?

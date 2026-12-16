@@ -11,6 +11,7 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::signer::DeviceSignerPort;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::edc_port::EdcTerminalPort;
 use crate::engine_core::lan_sync::CoreLanSyncStore;
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
@@ -39,6 +40,9 @@ enum WorkerMessage {
     },
     SetLanRosterVerifier {
         verifier: Arc<DynamicRosterVerifier>,
+    },
+    SetEdcTerminalPort {
+        port: Arc<dyn EdcTerminalPort>,
     },
     ReadDeviceMldsaPublicKey {
         reply: oneshot::Sender<
@@ -227,6 +231,10 @@ impl ClientEngineHandle {
             .send(WorkerMessage::SetLanRosterVerifier { verifier });
     }
 
+    pub fn set_edc_terminal_port(&self, port: Arc<dyn EdcTerminalPort>) {
+        let _ = self.tx.send(WorkerMessage::SetEdcTerminalPort { port });
+    }
+
     /// Registers a LAN session so locking the vault or changing shift closes it (`ADR-0144` 2.6).
     /// A newer session of the same peer closes the older one.
     pub fn register_lan_session(&self, session: &LanSession) -> LanSessionRegistration {
@@ -274,6 +282,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::SetLanRosterVerifier { verifier } => {
                         core.set_lan_roster_verifier(verifier);
+                    }
+                    WorkerMessage::SetEdcTerminalPort { port } => {
+                        core.set_edc_terminal_port(port);
                     }
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
@@ -357,6 +368,15 @@ where
     let cmd_name = intent_label(&intent);
     if matches!(intent, Intent::SyncNow) {
         return handle_sync_message(core, reply, rx, event_tx, state_tx, interval).await;
+    }
+    if matches!(
+        intent,
+        Intent::CreateDigitalPaymentLeg { .. }
+            | Intent::PollDigitalPaymentLeg { .. }
+            | Intent::CancelDigitalPaymentLeg { .. }
+    ) {
+        return handle_dp_network_message(core, intent, reply, rx, event_tx, state_tx, interval)
+            .await;
     }
     match core.dispatch_local(intent) {
         Ok(output) => {
@@ -760,6 +780,9 @@ where
                     WorkerMessage::SetLanRosterVerifier { verifier } => {
                         core.set_lan_roster_verifier(verifier);
                     }
+                    WorkerMessage::SetEdcTerminalPort { port } => {
+                        core.set_edc_terminal_port(port);
+                    }
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
                     }
@@ -859,6 +882,9 @@ where
                     }
                     WorkerMessage::SetLanRosterVerifier { verifier } => {
                         core.borrow_mut().set_lan_roster_verifier(verifier);
+                    }
+                    WorkerMessage::SetEdcTerminalPort { port } => {
+                        core.borrow_mut().set_edc_terminal_port(port);
                     }
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let key = core.borrow_mut().device_mldsa65_public_key();
@@ -965,6 +991,181 @@ const fn intent_label(intent: &Intent) -> &'static str {
         Intent::AbandonRecoveryEvent { .. } => "abandon_recovery_event",
         Intent::LoadStoreRoster { .. } => "load_store_roster",
         Intent::IngestPeerEnvelope { .. } => "ingest_peer_envelope",
+        Intent::BeginTenderSaga(_) => "begin_tender_saga",
+        Intent::CaptureStandaloneEdcLeg { .. } => "capture_standalone_edc_leg",
+        Intent::CaptureEcrEdcLeg { .. } => "capture_ecr_edc_leg",
+        Intent::InquireLastEcrTx { .. } => "inquire_last_ecr_tx",
+        Intent::CreateDigitalPaymentLeg { .. } => "create_digital_payment_leg",
+        Intent::PollDigitalPaymentLeg { .. } => "poll_digital_payment_leg",
+        Intent::CancelDigitalPaymentLeg { .. } => "cancel_digital_payment_leg",
+        Intent::AuthorizeVirtualAccountInvoice { .. } => "authorize_virtual_account_invoice",
+        Intent::AddResidualTenderLeg { .. } => "add_residual_tender_leg",
+        Intent::RemoveUnsealedLocalLeg { .. } => "remove_unsealed_local_leg",
+        Intent::SealTenderSaga { .. } => "seal_tender_saga",
+        Intent::AbortTenderSaga => "abort_tender_saga",
+        Intent::RecordTenderLegCompensation(_) => "record_tender_leg_compensation",
+        Intent::TakeoverTenderSaga(_) => "takeover_tender_saga",
+    }
+}
+
+async fn handle_dp_network_message<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    intent: Intent,
+    reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> bool
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    let cmd_name = intent_label(&intent);
+    let (res, keep_running) =
+        run_cancellable_dp_intent(core, intent, rx, event_tx, state_tx, interval).await;
+    match res {
+        Ok(state) => {
+            let _ = state_tx.send(state.clone());
+            let _ = event_tx.send(EngineEvent::StateUpdated(state.clone()));
+            let _ = reply.send(Ok(state));
+        }
+        Err(err) => {
+            publish_command_error(core, cmd_name, &err, event_tx, state_tx);
+            let _ = reply.send(Err(err));
+        }
+    }
+    keep_running
+}
+
+async fn run_cancellable_dp_intent<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    intent: Intent,
+    rx: &mut mpsc::UnboundedReceiver<WorkerMessage>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+    state_tx: &watch::Sender<AppViewState>,
+    interval: &mut tokio::time::Interval,
+) -> (Result<AppViewState, ClientEngineError>, bool)
+where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    match intent {
+        Intent::CreateDigitalPaymentLeg {
+            intent_id,
+            profile_id,
+            channel,
+            amount_minor,
+            ttl_us,
+        } => {
+            let prep = match core.prepare_dp_create_leg(
+                intent_id,
+                profile_id,
+                channel,
+                amount_minor,
+                ttl_us,
+            ) {
+                Ok(p) => p,
+                Err(err) => return (Err(err), true),
+            };
+            let (res, keep) = await_preemptible(
+                prep.client.post_dp_intent_create(&prep.input),
+                core,
+                rx,
+                event_tx,
+                state_tx,
+                interval,
+            )
+            .await;
+            if !keep {
+                return (Err(ClientEngineError::WorkerChannelClosed), false);
+            }
+            let reply = match res {
+                Ok(r) => r,
+                Err(err) => return (Err(err), true),
+            };
+            if let Err(err) = core.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, false) {
+                return (Err(err), true);
+            }
+            (Ok(core.view_state()), true)
+        }
+        Intent::PollDigitalPaymentLeg { intent_id } => {
+            let prep = match core.prepare_dp_lookup_leg(intent_id) {
+                Ok(p) => p,
+                Err(err) => return (Err(err), true),
+            };
+            let (res, keep) = await_preemptible(
+                prep.client.post_dp_intent_status(&prep.intent_id),
+                core,
+                rx,
+                event_tx,
+                state_tx,
+                interval,
+            )
+            .await;
+            if !keep {
+                return (Err(ClientEngineError::WorkerChannelClosed), false);
+            }
+            let reply = match res {
+                Ok(r) => r,
+                Err(err) => return (Err(err), true),
+            };
+            if let Err(err) = core.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, false) {
+                return (Err(err), true);
+            }
+            (Ok(core.view_state()), true)
+        }
+        Intent::CancelDigitalPaymentLeg { intent_id } => {
+            let prep = match core.prepare_dp_lookup_leg(intent_id) {
+                Ok(p) => p,
+                Err(err) => return (Err(err), true),
+            };
+            let (res, keep) = await_preemptible(
+                prep.client.post_dp_intent_cancel(&prep.intent_id),
+                core,
+                rx,
+                event_tx,
+                state_tx,
+                interval,
+            )
+            .await;
+            if !keep {
+                return (Err(ClientEngineError::WorkerChannelClosed), false);
+            }
+            let reply = match res {
+                Ok(r) => r,
+                Err(ClientEngineError::ServerRejectedHttp { status: 409, .. }) => {
+                    let (poll_res, keep2) = await_preemptible(
+                        prep.client.post_dp_intent_status(&prep.intent_id),
+                        core,
+                        rx,
+                        event_tx,
+                        state_tx,
+                        interval,
+                    )
+                    .await;
+                    if !keep2 {
+                        return (Err(ClientEngineError::WorkerChannelClosed), false);
+                    }
+                    match poll_res {
+                        Ok(r) => r,
+                        Err(err) => return (Err(err), true),
+                    }
+                }
+                Err(err) => return (Err(err), true),
+            };
+            if let Err(err) = core.apply_dp_intent_reply(prep.epoch, prep.saga_id, &reply, true) {
+                return (Err(err), true);
+            }
+            (Ok(core.view_state()), true)
+        }
+        _ => (Err(ClientEngineError::TenderSagaInvalidState), true),
     }
 }
 

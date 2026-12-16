@@ -20,9 +20,11 @@ use atago_core::pos_m1::{
 use atago_core::sale_container::ContainerRow;
 use atago_core::sale_journal_match::{
     parse_and_validate_sale_v2_with_journal, ACCOUNT_AR_RECEIVABLE, ACCOUNT_BANK_QRIS,
-    ACCOUNT_BANK_TRANSFER, ACCOUNT_CASH_DRAWER, ACCOUNT_CONTAINER_DEPOSIT, ACCOUNT_CONTAINER_SALES,
-    ACCOUNT_CUSTOMER_ADVANCE_LIABILITY, ACCOUNT_ROUNDING_GAIN, ACCOUNT_ROUNDING_LOSS,
-    ACCOUNT_SALES, ACCOUNT_SALES_DISCOUNT, ACCOUNT_SERVICE_CHARGE_PAYABLE, ACCOUNT_TAX_PAYABLE,
+    ACCOUNT_BANK_TRANSFER, ACCOUNT_CASH_DRAWER, ACCOUNT_CLEARING_DIGITAL_PAYMENT,
+    ACCOUNT_CLEARING_EDC_CREDIT, ACCOUNT_CLEARING_EDC_DEBIT, ACCOUNT_CONTAINER_DEPOSIT,
+    ACCOUNT_CONTAINER_SALES, ACCOUNT_CUSTOMER_ADVANCE_LIABILITY, ACCOUNT_ROUNDING_GAIN,
+    ACCOUNT_ROUNDING_LOSS, ACCOUNT_SALES, ACCOUNT_SALES_DISCOUNT, ACCOUNT_SERVICE_CHARGE_PAYABLE,
+    ACCOUNT_TAX_PAYABLE,
 };
 use atago_core::sale_pricing::{RoundingDirection, TaxMode};
 use atago_core::sale_v2::{PriceBookCode, SaleV2, EVENT_TYPE_SALE_AUTHORIZED, EVENT_TYPE_SALE_V2};
@@ -45,11 +47,11 @@ const BPS_SCALE: u128 = 10_000;
 const DIR_DEBIT: &str = "DEBIT";
 const DIR_CREDIT: &str = "CREDIT";
 
-struct ComputedBill {
-    gross_items_minor: u64,
-    service_charge_minor: u64,
-    tax_minor: u64,
-    net_payable_minor: u64,
+pub(super) struct ComputedBill {
+    pub(super) gross_items_minor: u64,
+    pub(super) service_charge_minor: u64,
+    pub(super) tax_minor: u64,
+    pub(super) net_payable_minor: u64,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -249,12 +251,12 @@ where
         Ok(loc)
     }
 
-    fn next_receipt_seq(&mut self) -> u64 {
+    pub(super) fn next_receipt_seq(&mut self) -> u64 {
         self.receipt_seq_counter = self.receipt_seq_counter.saturating_add(1);
         self.receipt_seq_counter
     }
 
-    fn build_v2_journal_rows(
+    pub(super) fn build_v2_journal_rows(
         &mut self,
         req: &SaleV2CheckoutRequest,
         bill: &ComputedBill,
@@ -303,7 +305,10 @@ where
         Ok(rows)
     }
 
-    fn build_container_summary(&self, rows: &[ContainerRow]) -> Vec<ReceiptContainerSummaryView> {
+    pub(super) fn build_container_summary(
+        &self,
+        rows: &[ContainerRow],
+    ) -> Vec<ReceiptContainerSummaryView> {
         let catalog_rows = self
             .guard
             .as_ref()
@@ -430,7 +435,7 @@ fn add_v2_credit_rows(
     Ok(())
 }
 
-fn compute_v2_bill(
+pub(super) fn compute_v2_bill(
     lines: &[CartLineView],
     req: &SaleV2CheckoutRequest,
 ) -> Result<ComputedBill, ClientEngineError> {
@@ -510,7 +515,7 @@ fn divide_half_up(numerator: u128, denom: u128) -> Result<u64, ClientEngineError
     u64::try_from(rounded).map_err(|_| ClientEngineError::InvalidPaymentPlan)
 }
 
-fn compute_v2_cash_change(
+pub(super) fn compute_v2_cash_change(
     req: &SaleV2CheckoutRequest,
     net_payable_minor: u64,
 ) -> Result<Option<i64>, ClientEngineError> {
@@ -536,6 +541,33 @@ fn compute_v2_cash_change(
     Ok(Some(cash_received - required_cash))
 }
 
+pub(super) struct SaleV2BodyWithRefsArgs<'a> {
+    pub(super) actor_id: ActorId,
+    pub(super) location_id: [u8; UUID_LEN],
+    pub(super) receipt_seq: u64,
+    pub(super) cart_lines: &'a [CartLineView],
+    pub(super) req: &'a SaleV2CheckoutRequest,
+    pub(super) external_refs: &'a [String],
+    pub(super) bill: &'a ComputedBill,
+    pub(super) entries: &'a [JournalRow],
+}
+
+pub(super) fn encode_sale_v2_body_with_refs(
+    args: &SaleV2BodyWithRefsArgs<'_>,
+) -> Result<Vec<u8>, ClientEngineError> {
+    let line_maps = build_v2_line_maps(args.cart_lines)?;
+    let leg_maps = build_v2_leg_maps_with_refs(&args.req.payment_legs, args.external_refs)?;
+    encode_sale_v2_body_inner(
+        args.actor_id,
+        args.location_id,
+        args.receipt_seq,
+        (line_maps, leg_maps),
+        args.req,
+        args.bill,
+        args.entries,
+    )
+}
+
 fn encode_sale_v2_body(
     actor_id: ActorId,
     location_id: [u8; UUID_LEN],
@@ -547,6 +579,32 @@ fn encode_sale_v2_body(
 ) -> Result<Vec<u8>, ClientEngineError> {
     let line_maps = build_v2_line_maps(cart_lines)?;
     let leg_maps = build_v2_leg_maps(&req.payment_legs)?;
+    encode_sale_v2_body_inner(
+        actor_id,
+        location_id,
+        receipt_seq,
+        (line_maps, leg_maps),
+        req,
+        bill,
+        entries,
+    )
+}
+
+type LineAndLegMaps<'a> = (
+    Vec<Vec<(&'static str, CborValue<'a>)>>,
+    Vec<Vec<(&'static str, CborValue<'a>)>>,
+);
+
+fn encode_sale_v2_body_inner<'a>(
+    actor_id: ActorId,
+    location_id: [u8; UUID_LEN],
+    receipt_seq: u64,
+    maps: LineAndLegMaps<'a>,
+    req: &'a SaleV2CheckoutRequest,
+    bill: &ComputedBill,
+    entries: &'a [JournalRow],
+) -> Result<Vec<u8>, ClientEngineError> {
+    let (line_maps, leg_maps) = maps;
     let mut pack_fields = vec![
         ("client_intent_id", CborValue::Bytes(&req.client_intent_id)),
         ("lines", CborValue::MapList(line_maps)),
@@ -667,6 +725,29 @@ fn build_v2_line_maps<'a>(
             ("serial_numbers", CborValue::TextList(Vec::new())),
             ("unit_price_minor", CborValue::Uint(unit_price)),
             ("uom_code", CborValue::Text(&line.uom_code)),
+        ]);
+    }
+    Ok(out)
+}
+
+fn build_v2_leg_maps_with_refs<'a>(
+    legs: &[PaymentLegInput],
+    refs: &'a [String],
+) -> Result<Vec<Vec<(&'static str, CborValue<'a>)>>, ClientEngineError> {
+    if legs.len() != refs.len() {
+        return Err(ClientEngineError::InvalidPaymentPlan);
+    }
+    let mut out = Vec::with_capacity(legs.len());
+    for (leg, ext_ref) in legs.iter().zip(refs.iter()) {
+        let amount =
+            u64::try_from(leg.amount_minor).map_err(|_| ClientEngineError::InvalidPaymentPlan)?;
+        out.push(vec![
+            ("amount_minor", CborValue::Uint(amount)),
+            ("external_ref", CborValue::Text(ext_ref.as_str())),
+            (
+                "method_code",
+                CborValue::Text(payment_method_code(leg.method)),
+            ),
         ]);
     }
     Ok(out)
@@ -967,13 +1048,32 @@ const fn rounding_dir_str(dir: RoundingDirection) -> &'static str {
     }
 }
 
-const fn payment_method_code(method: PaymentMethodKind) -> &'static str {
+pub(super) const fn payment_method_code(method: PaymentMethodKind) -> &'static str {
     match method {
         PaymentMethodKind::Cash => "CASH",
         PaymentMethodKind::BankQris => "BANK_QRIS",
         PaymentMethodKind::BankTransfer => "BANK_TRANSFER",
         PaymentMethodKind::ArCredit => "AR_CREDIT",
         PaymentMethodKind::CustomerAdvance => "CUSTOMER_ADVANCE",
+        PaymentMethodKind::DigitalClearing => "DIGITAL_CLEARING",
+        PaymentMethodKind::EdcDebit => "EDC_DEBIT",
+        PaymentMethodKind::EdcCredit => "EDC_CREDIT",
+    }
+}
+
+pub(super) fn parse_payment_method_code(
+    code: &str,
+) -> Result<PaymentMethodKind, ClientEngineError> {
+    match code {
+        "CASH" => Ok(PaymentMethodKind::Cash),
+        "BANK_QRIS" => Ok(PaymentMethodKind::BankQris),
+        "BANK_TRANSFER" => Ok(PaymentMethodKind::BankTransfer),
+        "AR_CREDIT" => Ok(PaymentMethodKind::ArCredit),
+        "CUSTOMER_ADVANCE" => Ok(PaymentMethodKind::CustomerAdvance),
+        "DIGITAL_CLEARING" => Ok(PaymentMethodKind::DigitalClearing),
+        "EDC_DEBIT" => Ok(PaymentMethodKind::EdcDebit),
+        "EDC_CREDIT" => Ok(PaymentMethodKind::EdcCredit),
+        _ => Err(ClientEngineError::InvalidPaymentPlan),
     }
 }
 
@@ -984,16 +1084,22 @@ const fn payment_method_account(method: PaymentMethodKind) -> &'static str {
         PaymentMethodKind::BankTransfer => ACCOUNT_BANK_TRANSFER,
         PaymentMethodKind::ArCredit => ACCOUNT_AR_RECEIVABLE,
         PaymentMethodKind::CustomerAdvance => ACCOUNT_CUSTOMER_ADVANCE_LIABILITY,
+        PaymentMethodKind::DigitalClearing => ACCOUNT_CLEARING_DIGITAL_PAYMENT,
+        PaymentMethodKind::EdcDebit => ACCOUNT_CLEARING_EDC_DEBIT,
+        PaymentMethodKind::EdcCredit => ACCOUNT_CLEARING_EDC_CREDIT,
     }
 }
 
-const fn payment_method_label(method: PaymentMethodKind) -> &'static str {
+pub(super) const fn payment_method_label(method: PaymentMethodKind) -> &'static str {
     match method {
         PaymentMethodKind::Cash => "Tunai",
         PaymentMethodKind::BankQris => "QRIS",
         PaymentMethodKind::BankTransfer => "Transfer",
         PaymentMethodKind::ArCredit => "Kasbon",
         PaymentMethodKind::CustomerAdvance => "Uang Muka",
+        PaymentMethodKind::DigitalClearing => "Pembayaran Digital",
+        PaymentMethodKind::EdcDebit => "EDC Debit",
+        PaymentMethodKind::EdcCredit => "EDC Kredit",
     }
 }
 

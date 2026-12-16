@@ -266,6 +266,8 @@ fn ffi_app_view_state_conversion_carries_parked_carts_alerts_receipt_and_zero_hp
             total_minor: 75_000,
             updated_at_micros: 1_700_000_000_000_000,
         }],
+        active_tender_saga: None,
+        claimable_tender_sagas: Vec::new(),
         selected_customer: None,
         last_receipt: Some(sample_receipt(ReceiptKind::Sale)),
         outbox: OutboxSummaryView {

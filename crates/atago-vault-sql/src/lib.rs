@@ -23,6 +23,8 @@ pub mod record;
 pub mod recovery;
 pub mod schema;
 pub mod snapshot;
+pub mod tender_sagas;
+pub(crate) mod tender_sagas_codec;
 pub mod vacuum;
 
 use atago_core::constants::VAULT_DEK_LEN;
@@ -146,6 +148,8 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_OWNER_SNAPSHOT_BLOB,
         schema::CREATE_PARKED_CARTS,
         schema::INDEX_PARKED_CARTS_ACTOR_SLOT,
+        schema::CREATE_TENDER_SAGAS,
+        schema::INDEX_TENDER_SAGAS_TENANT_OWNER_STATUS,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

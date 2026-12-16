@@ -1020,4 +1020,74 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         let db = self.ensure_unlocked_db_mut(session, now)?;
         crate::parked_carts::delete_manual_parked_cart(db, tenant_id, actor_id, cart_id)
     }
+
+    /// Upserts a `TenderSaga` record durably in SQLCipher (`RFC 12B-4 §2.4`).
+    pub fn upsert_tender_saga<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        record: &crate::tender_sagas::TenderSagaRecord,
+    ) -> Result<(), DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::tender_sagas::upsert_tender_saga(db, record)
+    }
+
+    /// Loads the active non-terminal `TenderSaga` owned by `(tenant_id, owner_actor_id)`.
+    pub fn load_active_tender_saga(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        owner_actor_id: &atago_core::ids::ActorId,
+    ) -> Result<Option<crate::tender_sagas::TenderSagaRecord>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::tender_sagas::load_active_saga_for_actor(db, tenant_id, owner_actor_id)
+    }
+
+    /// Loads one `TenderSaga` by `(tenant_id, saga_id)`.
+    pub fn load_tender_saga_by_id(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        saga_id: &[u8; UUID_LEN],
+    ) -> Result<Option<crate::tender_sagas::TenderSagaRecord>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::tender_sagas::load_saga_by_id(db, tenant_id, saga_id)
+    }
+
+    /// Lists other actors' non-terminal sagas carrying captured or pending external legs.
+    pub fn list_claimable_tender_sagas(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        active_actor_id: &atago_core::ids::ActorId,
+    ) -> Result<Vec<crate::tender_sagas::TenderSagaRecord>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::tender_sagas::list_claimable_sagas_for_other_actors(db, tenant_id, active_actor_id)
+    }
+
+    /// Discards uncommitted local-only draft sagas of `owner_actor_id` on shift change.
+    pub fn discard_uncommitted_draft_sagas<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        owner_actor_id: &atago_core::ids::ActorId,
+    ) -> Result<usize, DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::tender_sagas::discard_uncommitted_draft_sagas_for_actor(
+            db,
+            tenant_id,
+            owner_actor_id,
+        )
+    }
+
+    /// Deletes one uncommitted draft saga (requires zero captured and zero pending external legs).
+    pub fn delete_uncommitted_tender_saga<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        owner_actor_id: &atago_core::ids::ActorId,
+        saga_id: &[u8; UUID_LEN],
+    ) -> Result<bool, DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::tender_sagas::delete_uncommitted_saga(db, tenant_id, owner_actor_id, saga_id)
+    }
 }

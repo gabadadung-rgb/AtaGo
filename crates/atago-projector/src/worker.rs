@@ -30,6 +30,9 @@ use atago_core::pos_m1::{
 };
 use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
 use atago_core::sales_return::EVENT_TYPE_SALES_RETURN;
+use atago_core::tender_saga_takeover::{
+    parse_tender_saga_takeover, EVENT_TYPE_TENDER_SAGA_TAKEOVER,
+};
 use postgres::{Client, IsolationLevel, Row, Transaction};
 
 use crate::checkpoint::{
@@ -1928,6 +1931,7 @@ fn project_general_journal_event(
         || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
         || crate::container_writer::is_container_event_type(&parent_type)
         || crate::digital_payment_writer::is_digital_payment_event_type(&parent_type)
+        || parent_type == EVENT_TYPE_TENDER_SAGA_TAKEOVER
     {
         return Err(ProjectorError::InvalidReversalTarget);
     }
@@ -2450,6 +2454,33 @@ pub fn run_projection_batch(
                 )?;
                 report.digital_payments_projected =
                     report.digital_payments_projected.saturating_add(1);
+            }
+            EVENT_TYPE_TENDER_SAGA_TAKEOVER => {
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                let reversal_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                if reversal_of.is_some() {
+                    return Err(ProjectorError::InvalidReversalTarget);
+                }
+                let _ = parse_tender_saga_takeover(&payload)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                let event_bytes: &[u8] = event_id.as_bytes();
+                tx.execute(
+                    "INSERT INTO atago.projected_events ( \
+                         tenant_id, event_id, event_type, status, reversed_by_event_id \
+                     ) VALUES ( \
+                         encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
+                     )",
+                    &[&tenant_bytes, &event_bytes, &EVENT_TYPE_TENDER_SAGA_TAKEOVER],
+                )
+                .map_err(|e| map_pg_error(&e))?;
+                report.events_skipped_or_ignored =
+                    report.events_skipped_or_ignored.saturating_add(1);
             }
             other_type => {
                 let payload_rows = extract_journal_rows(&root)

@@ -17,7 +17,10 @@ use atago_vault_sql::parked_carts::{
 use atago_vault_sql::recovery::OutboxStatus;
 
 use super::{extract_envelope_payload, ActiveSession, ClientEngineCore, EngineGuard};
-use crate::diagnostics::{build_operational_alerts, OperationalAlertCounts, OperationalAlertView};
+use crate::diagnostics::{
+    append_claimable_saga_alert, build_operational_alerts, OperationalAlertCounts,
+    OperationalAlertView,
+};
 use crate::error::ClientEngineError;
 use crate::types::{CatalogItemView, OutboxSummaryView, ParkedCartSummaryView, TimeSource};
 
@@ -90,6 +93,7 @@ where
     ) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
+        self.ensure_no_frozen_tender_saga()?;
         if self.cart.is_empty() {
             return Err(ClientEngineError::EmptyCart);
         }
@@ -138,6 +142,7 @@ where
     ) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
+        self.ensure_no_frozen_tender_saga()?;
         if !self.cart.is_empty() {
             return Err(ClientEngineError::ActiveCartNotEmpty);
         }
@@ -226,18 +231,21 @@ where
         &self,
         catalog: &[CatalogItemView],
         outbox: &OutboxSummaryView,
+        claimable_saga_count: usize,
     ) -> Vec<OperationalAlertView> {
         let pending_causal_count = self
             .guard
             .as_ref()
             .map_or(0, count_pending_causal_reversals);
         let oversell_item_count = catalog.iter().filter(|item| item.oversell_flag).count();
-        build_operational_alerts(OperationalAlertCounts {
+        let mut alerts = build_operational_alerts(OperationalAlertCounts {
             recovery_needed_count: outbox.recoverable_events.len(),
             quarantine_count: self.quarantined_ids.len(),
             pending_causal_count,
             oversell_item_count,
-        })
+        });
+        append_claimable_saga_alert(&mut alerts, claimable_saga_count);
+        alerts
     }
 
     fn cart_as_parked_lines(&self) -> Vec<ParkedCartLine> {

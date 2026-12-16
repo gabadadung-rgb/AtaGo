@@ -4,6 +4,7 @@ use std::fmt;
 
 use atago_core::error::DomainError;
 
+use crate::edc_port::EdcPortError;
 use crate::lan_bucket_sync::LanSyncError;
 use crate::lan_transport::LanTransportError;
 use crate::peer_verify::PeerVerifyError;
@@ -67,6 +68,15 @@ pub enum ClientEngineError {
     PeerVerify(PeerVerifyError),
     OwnerRoleRequired,
     WorkerChannelClosed,
+    TenderSagaActiveCartFrozen,
+    TenderSagaNotFound,
+    TenderSagaInvalidState,
+    TenderSagaExternalBeforeResidual,
+    TenderSagaPendingLegMustResolve,
+    TenderSagaCompensationRequired,
+    TenderSagaTakeoverNotAllowed,
+    EcrInquiryRequiredBeforeRetry,
+    EdcPort(EdcPortError),
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -213,11 +223,47 @@ impl fmt::Display for ClientEngineError {
                 "Sesi kasir tidak memiliki hak akses pemilik untuk data HPP atau modal."
             ),
             Self::WorkerChannelClosed => write!(f, "Utas pekerja mesin klien sudah berhenti."),
+            Self::TenderSagaActiveCartFrozen => write!(
+                f,
+                "Tagihan sedang terkunci pada sesi pembayaran bertahap. Selesaikan atau batalkan pembayaran bertahap terlebih dahulu."
+            ),
+            Self::TenderSagaNotFound => write!(f, "Sesi pembayaran bertahap tidak ditemukan."),
+            Self::TenderSagaInvalidState => write!(
+                f,
+                "Status sesi pembayaran bertahap belum memenuhi syarat untuk tindakan ini."
+            ),
+            Self::TenderSagaExternalBeforeResidual => write!(
+                f,
+                "Kaki pembayaran eksternal harus ditangkap sebelum menambahkan pembayaran penutup lokal."
+            ),
+            Self::TenderSagaPendingLegMustResolve => write!(
+                f,
+                "Masih ada pembayaran eksternal yang menunggu konfirmasi. Periksa atau batalkan pembayaran tersebut terlebih dahulu."
+            ),
+            Self::TenderSagaCompensationRequired => write!(
+                f,
+                "Masih ada dana eksternal tertangkap yang belum dicatat kompensasinya."
+            ),
+            Self::TenderSagaTakeoverNotAllowed => write!(
+                f,
+                "Pengambilalihan sesi pembayaran bertahap memerlukan sesi berbeda, dana eksternal tertangkap, dan keranjang aktif yang kosong."
+            ),
+            Self::EcrInquiryRequiredBeforeRetry => write!(
+                f,
+                "Transaksi EDC sebelumnya belum pasti. Jalankan pemeriksaan transaksi terakhir sebelum mencoba pembayaran ulang."
+            ),
+            Self::EdcPort(err) => err.fmt(f),
         }
     }
 }
 
 impl std::error::Error for ClientEngineError {}
+
+impl From<EdcPortError> for ClientEngineError {
+    fn from(value: EdcPortError) -> Self {
+        Self::EdcPort(value)
+    }
+}
 
 impl From<LanTransportError> for ClientEngineError {
     fn from(value: LanTransportError) -> Self {

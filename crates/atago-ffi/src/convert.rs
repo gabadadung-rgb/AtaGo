@@ -2,22 +2,24 @@
 //! (`SAD §6.2, §8.2; ADR-0169` 3I-gamma). Strictly Zero-HPP and zero floating-point arithmetic.
 
 use atago_client_engine::{
-    AppViewState, CartLineView, CartViewState, CatalogItemView, EnabledCapabilities,
-    OperationalAlertKind, OperationalAlertView, OutboxSummaryView, ParkedCartSummaryView,
-    PaymentMethodKind, QtyInputRule, ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView,
-    ReceiptPaymentLegView, ReceiptViewState, RecoveryActionKind, SessionLockReason, StepUpReason,
-    UomOptionView, VaultUiStatus,
+    AppViewState, CartLineView, CartViewState, CatalogItemView, ClaimableTenderSagaView,
+    EnabledCapabilities, OperationalAlertKind, OperationalAlertView, OutboxSummaryView,
+    ParkedCartSummaryView, PaymentMethodKind, QtyInputRule, ReceiptContainerSummaryView,
+    ReceiptKind, ReceiptLineView, ReceiptPaymentLegView, ReceiptViewState, RecoveryActionKind,
+    SessionLockReason, StepUpReason, TenderCompensationKind, TenderLegStatus, TenderLegView,
+    TenderSagaStatus, TenderSagaView, UomOptionView, VaultUiStatus,
 };
 use atago_core::vault_policy::ProtectionLevel;
 
 use crate::formatting::{format_idr_minor, format_qty_scaled, format_signed_qty_scaled};
 use crate::types::{
-    FfiAppViewState, FfiCartLineView, FfiCartViewState, FfiCatalogItemView, FfiEnabledCapabilities,
-    FfiOperationalAlertKind, FfiOperationalAlertView, FfiOutboxSummaryView,
-    FfiParkedCartSummaryView, FfiPaymentMethodKind, FfiProtectionLevel, FfiQtyInputRule,
-    FfiReceiptContainerSummaryView, FfiReceiptKind, FfiReceiptLineView, FfiReceiptPaymentLegView,
-    FfiReceiptViewState, FfiRecoveryActionKind, FfiSessionLockReason, FfiStepUpReason,
-    FfiUomOptionView, FfiVaultStatus,
+    FfiAppViewState, FfiCartLineView, FfiCartViewState, FfiCatalogItemView,
+    FfiClaimableTenderSagaView, FfiEnabledCapabilities, FfiOperationalAlertKind,
+    FfiOperationalAlertView, FfiOutboxSummaryView, FfiParkedCartSummaryView, FfiPaymentMethodKind,
+    FfiProtectionLevel, FfiQtyInputRule, FfiReceiptContainerSummaryView, FfiReceiptKind,
+    FfiReceiptLineView, FfiReceiptPaymentLegView, FfiReceiptViewState, FfiRecoveryActionKind,
+    FfiSessionLockReason, FfiStepUpReason, FfiTenderCompensationKind, FfiTenderLegStatus,
+    FfiTenderLegView, FfiTenderSagaStatus, FfiTenderSagaView, FfiUomOptionView, FfiVaultStatus,
 };
 
 pub const fn from_engine_payment_method(method: PaymentMethodKind) -> FfiPaymentMethodKind {
@@ -27,6 +29,9 @@ pub const fn from_engine_payment_method(method: PaymentMethodKind) -> FfiPayment
         PaymentMethodKind::BankTransfer => FfiPaymentMethodKind::BankTransfer,
         PaymentMethodKind::ArCredit => FfiPaymentMethodKind::ArCredit,
         PaymentMethodKind::CustomerAdvance => FfiPaymentMethodKind::CustomerAdvance,
+        PaymentMethodKind::DigitalClearing => FfiPaymentMethodKind::DigitalClearing,
+        PaymentMethodKind::EdcDebit => FfiPaymentMethodKind::EdcDebit,
+        PaymentMethodKind::EdcCredit => FfiPaymentMethodKind::EdcCredit,
     }
 }
 
@@ -37,6 +42,9 @@ pub const fn to_engine_payment_method(method: FfiPaymentMethodKind) -> PaymentMe
         FfiPaymentMethodKind::BankTransfer => PaymentMethodKind::BankTransfer,
         FfiPaymentMethodKind::ArCredit => PaymentMethodKind::ArCredit,
         FfiPaymentMethodKind::CustomerAdvance => PaymentMethodKind::CustomerAdvance,
+        FfiPaymentMethodKind::DigitalClearing => PaymentMethodKind::DigitalClearing,
+        FfiPaymentMethodKind::EdcDebit => PaymentMethodKind::EdcDebit,
+        FfiPaymentMethodKind::EdcCredit => PaymentMethodKind::EdcCredit,
     }
 }
 
@@ -91,6 +99,9 @@ pub const fn from_engine_alert_kind(kind: OperationalAlertKind) -> FfiOperationa
         OperationalAlertKind::StockOversellDetected => {
             FfiOperationalAlertKind::StockOversellDetected
         }
+        OperationalAlertKind::TenderSagaTakeoverNeeded => {
+            FfiOperationalAlertKind::TenderSagaTakeoverNeeded
+        }
     }
 }
 
@@ -102,6 +113,7 @@ pub const fn from_engine_recovery_action(action: RecoveryActionKind) -> FfiRecov
         RecoveryActionKind::NotifyOwnerForReview => FfiRecoveryActionKind::NotifyOwnerForReview,
         RecoveryActionKind::SyncNow => FfiRecoveryActionKind::SyncNow,
         RecoveryActionKind::ScheduleStockCheck => FfiRecoveryActionKind::ScheduleStockCheck,
+        RecoveryActionKind::TakeoverTenderSaga => FfiRecoveryActionKind::TakeoverTenderSaga,
     }
 }
 
@@ -195,6 +207,15 @@ pub fn from_engine_app_view_state(state: &AppViewState) -> FfiAppViewState {
             .parked_carts
             .iter()
             .map(from_engine_parked_cart_summary)
+            .collect(),
+        active_tender_saga: state
+            .active_tender_saga
+            .as_ref()
+            .map(from_engine_tender_saga_view),
+        claimable_tender_sagas: state
+            .claimable_tender_sagas
+            .iter()
+            .map(from_engine_claimable_tender_saga)
             .collect(),
         last_receipt: state.last_receipt.as_ref().map(from_engine_receipt_view),
         outbox: from_engine_outbox_summary(&state.outbox),
@@ -361,9 +382,107 @@ fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+pub const fn from_engine_tender_saga_status(status: TenderSagaStatus) -> FfiTenderSagaStatus {
+    match status {
+        TenderSagaStatus::DraftCart => FfiTenderSagaStatus::DraftCart,
+        TenderSagaStatus::CollectingTenders => FfiTenderSagaStatus::CollectingTenders,
+        TenderSagaStatus::ReadyToSeal => FfiTenderSagaStatus::ReadyToSeal,
+        TenderSagaStatus::Sealed => FfiTenderSagaStatus::Sealed,
+        TenderSagaStatus::CompensatingRequired => FfiTenderSagaStatus::CompensatingRequired,
+        TenderSagaStatus::AbortedCompensated => FfiTenderSagaStatus::AbortedCompensated,
+    }
+}
+
+pub const fn from_engine_tender_leg_status(status: TenderLegStatus) -> FfiTenderLegStatus {
+    match status {
+        TenderLegStatus::PendingGatewayCreate => FfiTenderLegStatus::PendingGatewayCreate,
+        TenderLegStatus::PendingGatewayPayment => FfiTenderLegStatus::PendingGatewayPayment,
+        TenderLegStatus::EcrInquiryRequired => FfiTenderLegStatus::EcrInquiryRequired,
+        TenderLegStatus::Captured => FfiTenderLegStatus::Captured,
+        TenderLegStatus::Cancelled => FfiTenderLegStatus::Cancelled,
+        TenderLegStatus::Compensated => FfiTenderLegStatus::Compensated,
+    }
+}
+
+pub const fn from_engine_compensation_kind(
+    kind: TenderCompensationKind,
+) -> FfiTenderCompensationKind {
+    match kind {
+        TenderCompensationKind::EdcVoid => FfiTenderCompensationKind::EdcVoid,
+        TenderCompensationKind::CustomerDepositConversion => {
+            FfiTenderCompensationKind::CustomerDepositConversion
+        }
+        TenderCompensationKind::ManualRefund => FfiTenderCompensationKind::ManualRefund,
+    }
+}
+
+pub fn from_engine_tender_leg_view(leg: &TenderLegView) -> FfiTenderLegView {
+    FfiTenderLegView {
+        leg_id_hex: encode_hex_16(&leg.leg_id),
+        method: from_engine_payment_method(leg.method),
+        amount_minor: leg.amount_minor,
+        amount_formatted: format_idr_minor(leg.amount_minor),
+        external_ref: leg.external_ref.clone(),
+        status: from_engine_tender_leg_status(leg.status),
+        payment_instruction: leg.payment_instruction.clone(),
+        expires_at_us: leg.expires_at_us,
+        va_invoice_authorized: leg.va_invoice_authorized,
+        compensation_kind: leg.compensation_kind.map(from_engine_compensation_kind),
+        compensation_reference: leg.compensation_reference.clone(),
+    }
+}
+
+pub fn from_engine_tender_saga_view(saga: &TenderSagaView) -> FfiTenderSagaView {
+    FfiTenderSagaView {
+        saga_id_hex: encode_hex_16(&saga.saga_id),
+        owner_actor_id_hex: encode_hex_16(saga.owner_actor_id.as_bytes()),
+        status: from_engine_tender_saga_status(saga.status),
+        bill_snapshot_digest_hex: encode_hex_bytes(&saga.bill_snapshot_digest),
+        net_payable_minor: saga.net_payable_minor,
+        net_payable_formatted: format_idr_minor(saga.net_payable_minor),
+        captured_total_minor: saga.captured_total_minor,
+        captured_total_formatted: format_idr_minor(saga.captured_total_minor),
+        remaining_payable_minor: saga.remaining_payable_minor,
+        remaining_payable_formatted: format_idr_minor(saga.remaining_payable_minor),
+        captured_external_legs_count: usize_to_u64(saga.captured_external_legs_count),
+        pending_external_legs_count: usize_to_u64(saga.pending_external_legs_count),
+        price_frozen: saga.price_frozen,
+        legs: saga.legs.iter().map(from_engine_tender_leg_view).collect(),
+        sealed_sale_event_id_hex: saga
+            .sealed_sale_event_id
+            .as_ref()
+            .map(|id| encode_hex_16(id.as_bytes())),
+        takeover_event_id_hex: saga
+            .takeover_event_id
+            .as_ref()
+            .map(|id| encode_hex_16(id.as_bytes())),
+    }
+}
+
+pub fn from_engine_claimable_tender_saga(
+    saga: &ClaimableTenderSagaView,
+) -> FfiClaimableTenderSagaView {
+    FfiClaimableTenderSagaView {
+        saga_id_hex: encode_hex_16(&saga.saga_id),
+        from_actor_id_hex: encode_hex_16(saga.from_actor_id.as_bytes()),
+        status: from_engine_tender_saga_status(saga.status),
+        net_payable_minor: saga.net_payable_minor,
+        net_payable_formatted: format_idr_minor(saga.net_payable_minor),
+        captured_total_minor: saga.captured_total_minor,
+        captured_total_formatted: format_idr_minor(saga.captured_total_minor),
+        captured_external_legs_count: usize_to_u64(saga.captured_external_legs_count),
+        pending_external_legs_count: usize_to_u64(saga.pending_external_legs_count),
+        updated_at_micros: saga.updated_at_micros,
+    }
+}
+
 fn encode_hex_16(bytes: &[u8; 16]) -> String {
+    encode_hex_bytes(bytes)
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
     const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
         if let Some(hi) = HEX.get(usize::from(b >> 4)) {
             out.push(char::from(*hi));

@@ -11,6 +11,7 @@ pub enum OperationalAlertKind {
     OwnerReviewQuarantine,
     PendingCausalReversal,
     StockOversellDetected,
+    TenderSagaTakeoverNeeded,
 }
 
 /// Single structured recovery action paired with an [`OperationalAlertView`].
@@ -20,6 +21,7 @@ pub enum RecoveryActionKind {
     NotifyOwnerForReview,
     SyncNow,
     ScheduleStockCheck,
+    TakeoverTenderSaga,
 }
 
 /// Raw counts collected by the engine before mapping into cashier-safe alerts.
@@ -88,4 +90,19 @@ pub fn build_operational_alerts(counts: OperationalAlertCounts) -> Vec<Operation
         });
     }
     alerts
+}
+
+/// Appends a neutral Indonesian alert when claimable cross-shift `TenderSaga` rows exist.
+pub fn append_claimable_saga_alert(alerts: &mut Vec<OperationalAlertView>, claimable_count: usize) {
+    if claimable_count == 0 {
+        return;
+    }
+    alerts.push(OperationalAlertView {
+        kind: OperationalAlertKind::TenderSagaTakeoverNeeded,
+        title: "Transaksi pembayaran bertahap perlu pengambilalihan".to_owned(),
+        message: "Terdapat transaksi pembayaran bertahap dari shift sebelumnya dengan dana eksternal tertangkap yang memerlukan pengambilalihan supervisor.".to_owned(),
+        action: RecoveryActionKind::TakeoverTenderSaga,
+        action_label: "Ambil alih transaksi dengan persetujuan supervisor".to_owned(),
+        affected_count: claimable_count,
+    });
 }

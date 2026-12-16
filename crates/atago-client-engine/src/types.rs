@@ -23,16 +23,20 @@ use atago_core::sale_v2::PriceBookCode;
 use atago_core::sales_return::RefundMethod;
 use atago_core::signer::SoftwareEd25519ActorSigner;
 use atago_core::supplier_container_exchange::SupplierContainerExchangeRow;
+use atago_core::tender_saga_takeover::TenderSagaTakeoverOutcome;
 use atago_core::vault_policy::{ProtectionLevel, VaultPolicyOptions};
 use atago_vault_platform::MemlockStatus;
 use atago_vault_sql::projection::{
     LwwCatalogEpochCheckpoint, LwwCatalogSnapshotItem, LwwServerTailEvent,
 };
 use atago_vault_sql::recovery::{OutboxStatus, ReconcileReport};
+use atago_vault_sql::tender_sagas::{TenderCompensationKind, TenderLegStatus, TenderSagaStatus};
 use zeroize::Zeroizing;
 
 use crate::constants::{DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_WORKER_TICK_MILLIS};
 use crate::diagnostics::OperationalAlertView;
+use crate::digital_payment_wire::ClientDpChannel;
+use crate::edc_port::{EcrCardKind, StandaloneEdcSlipInput};
 use crate::lan_transport::LanRuntimeConfig;
 use crate::peer_roster::{RosterStatusView, StoreRosterSnapshot};
 use crate::receipt::ReceiptViewState;
@@ -480,7 +484,7 @@ pub struct SyncReport {
     pub reconcile: ReconcileReport,
 }
 
-/// Payment leg kind aligned with `multi-industry-kernel-and-sembako-contract.md` §4.2.
+/// Payment leg kind aligned with `RFC 12B-4 §2.3` (`E-231`, 8 methods).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentMethodKind {
     Cash,
@@ -488,6 +492,9 @@ pub enum PaymentMethodKind {
     BankTransfer,
     ArCredit,
     CustomerAdvance,
+    DigitalClearing,
+    EdcDebit,
+    EdcCredit,
 }
 
 /// Single payment leg (`amount_minor > 0`).
@@ -640,6 +647,95 @@ pub struct SupplierContainerExchangeRequest {
     pub ap_supplier_minor: u64,
 }
 
+/// Cashier-safe view of one tender leg inside an active [`TenderSagaView`] (Zero-HPP, Zero-PAN).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenderLegView {
+    pub leg_id: [u8; 16],
+    pub method: PaymentMethodKind,
+    pub amount_minor: i64,
+    pub external_ref: String,
+    pub status: TenderLegStatus,
+    pub payment_instruction: Option<String>,
+    pub expires_at_us: Option<i64>,
+    pub va_invoice_authorized: bool,
+    pub compensation_kind: Option<TenderCompensationKind>,
+    pub compensation_reference: Option<String>,
+}
+
+/// Cashier-safe view of the active multi-payment `TenderSaga` (`RFC 12B-4 §2.4`, Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenderSagaView {
+    pub saga_id: [u8; 16],
+    pub owner_actor_id: ActorId,
+    pub status: TenderSagaStatus,
+    pub bill_snapshot_digest: [u8; 32],
+    pub net_payable_minor: i64,
+    pub captured_total_minor: i64,
+    pub remaining_payable_minor: i64,
+    pub captured_external_legs_count: usize,
+    pub pending_external_legs_count: usize,
+    pub price_frozen: bool,
+    pub legs: Vec<TenderLegView>,
+    pub sealed_sale_event_id: Option<EventId>,
+    pub takeover_event_id: Option<EventId>,
+}
+
+/// Cashier-safe summary of a cross-shift `TenderSaga` awaiting supervisor takeover (`E-258`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimableTenderSagaView {
+    pub saga_id: [u8; 16],
+    pub from_actor_id: ActorId,
+    pub status: TenderSagaStatus,
+    pub net_payable_minor: i64,
+    pub captured_total_minor: i64,
+    pub captured_external_legs_count: usize,
+    pub pending_external_legs_count: usize,
+    pub updated_at_micros: i64,
+}
+
+/// Parameters to start a persistent `TenderSaga` over the current cart (`RFC 12B-4 §2.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeginTenderSagaRequest {
+    pub saga_id: [u8; 16],
+    pub order_label: String,
+    pub price_book_code: PriceBookCode,
+    pub customer_id: Option<[u8; 16]>,
+    pub tax_mode: TaxMode,
+    pub service_charge_bps: u64,
+    pub tax_bps: u64,
+    pub manual_discount_minor: u64,
+    pub rounding_direction: RoundingDirection,
+    pub rounding_minor: u64,
+    pub containers: Vec<ContainerRow>,
+    pub container_sales_minor: u64,
+    pub container_deposit_minor: u64,
+}
+
+/// Parameters to record compensation evidence for a captured external leg during saga abort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordCompensationRequest {
+    pub leg_id: [u8; 16],
+    pub kind: TenderCompensationKind,
+    pub reference: String,
+}
+
+/// Parameters for supervisor step-up takeover of another cashier's `TenderSaga` (`E-258`).
+pub struct TakeoverTenderSagaRequest {
+    pub saga_id: [u8; 16],
+    pub outcome: TenderSagaTakeoverOutcome,
+    pub note: String,
+    pub approver: StepUpApproverCredentials,
+}
+
+impl fmt::Debug for TakeoverTenderSagaRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TakeoverTenderSagaRequest")
+            .field("saga_id", &self.saga_id)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
+}
+
 /// Full deterministic view snapshot rendered by thin UIs (`Kotlin`, `Swift`, `Slint/Iced`, `TS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppViewState {
@@ -657,6 +753,8 @@ pub struct AppViewState {
     pub catalog: Vec<CatalogItemView>,
     pub cart: CartViewState,
     pub parked_carts: Vec<ParkedCartSummaryView>,
+    pub active_tender_saga: Option<TenderSagaView>,
+    pub claimable_tender_sagas: Vec<ClaimableTenderSagaView>,
     pub selected_customer: Option<CustomerSummaryView>,
     pub last_receipt: Option<ReceiptViewState>,
     pub outbox: OutboxSummaryView,
@@ -758,6 +856,50 @@ pub enum Intent {
     IngestPeerEnvelope {
         envelope_cbor: Vec<u8>,
     },
+    BeginTenderSaga(Box<BeginTenderSagaRequest>),
+    CaptureStandaloneEdcLeg {
+        amount_minor: i64,
+        slip: StandaloneEdcSlipInput,
+    },
+    CaptureEcrEdcLeg {
+        amount_minor: i64,
+        card_kind: EcrCardKind,
+        ecr_idempotency_key: String,
+    },
+    InquireLastEcrTx {
+        leg_id: [u8; 16],
+    },
+    CreateDigitalPaymentLeg {
+        intent_id: [u8; 16],
+        profile_id: [u8; 16],
+        channel: ClientDpChannel,
+        amount_minor: i64,
+        ttl_us: Option<i64>,
+    },
+    PollDigitalPaymentLeg {
+        intent_id: [u8; 16],
+    },
+    CancelDigitalPaymentLeg {
+        intent_id: [u8; 16],
+    },
+    AuthorizeVirtualAccountInvoice {
+        intent_id: [u8; 16],
+    },
+    AddResidualTenderLeg {
+        method: PaymentMethodKind,
+        amount_minor: i64,
+        external_ref: String,
+    },
+    RemoveUnsealedLocalLeg {
+        leg_id: [u8; 16],
+    },
+    SealTenderSaga {
+        cash_received_minor: Option<i64>,
+        step_up: Option<(StepUpApproverCredentials, StepUpMetadata)>,
+    },
+    AbortTenderSaga,
+    RecordTenderLegCompensation(RecordCompensationRequest),
+    TakeoverTenderSaga(Box<TakeoverTenderSagaRequest>),
 }
 
 impl fmt::Debug for Intent {
@@ -869,6 +1011,69 @@ impl fmt::Debug for Intent {
                 .debug_struct("IngestPeerEnvelope")
                 .field("bytes_len", &envelope_cbor.len())
                 .finish(),
+            Self::BeginTenderSaga(req) => f.debug_tuple("BeginTenderSaga").field(req).finish(),
+            Self::CaptureStandaloneEdcLeg { amount_minor, .. } => f
+                .debug_struct("CaptureStandaloneEdcLeg")
+                .field("amount_minor", amount_minor)
+                .finish(),
+            Self::CaptureEcrEdcLeg {
+                amount_minor,
+                card_kind,
+                ..
+            } => f
+                .debug_struct("CaptureEcrEdcLeg")
+                .field("amount_minor", amount_minor)
+                .field("card_kind", card_kind)
+                .finish(),
+            Self::InquireLastEcrTx { leg_id } => f
+                .debug_struct("InquireLastEcrTx")
+                .field("leg_id", leg_id)
+                .finish(),
+            Self::CreateDigitalPaymentLeg {
+                intent_id,
+                channel,
+                amount_minor,
+                ..
+            } => f
+                .debug_struct("CreateDigitalPaymentLeg")
+                .field("intent_id", intent_id)
+                .field("channel", channel)
+                .field("amount_minor", amount_minor)
+                .finish(),
+            Self::PollDigitalPaymentLeg { intent_id } => f
+                .debug_struct("PollDigitalPaymentLeg")
+                .field("intent_id", intent_id)
+                .finish(),
+            Self::CancelDigitalPaymentLeg { intent_id } => f
+                .debug_struct("CancelDigitalPaymentLeg")
+                .field("intent_id", intent_id)
+                .finish(),
+            Self::AuthorizeVirtualAccountInvoice { intent_id } => f
+                .debug_struct("AuthorizeVirtualAccountInvoice")
+                .field("intent_id", intent_id)
+                .finish(),
+            Self::AddResidualTenderLeg {
+                method,
+                amount_minor,
+                ..
+            } => f
+                .debug_struct("AddResidualTenderLeg")
+                .field("method", method)
+                .field("amount_minor", amount_minor)
+                .finish(),
+            Self::RemoveUnsealedLocalLeg { leg_id } => f
+                .debug_struct("RemoveUnsealedLocalLeg")
+                .field("leg_id", leg_id)
+                .finish(),
+            Self::SealTenderSaga { .. } => write!(f, "SealTenderSaga(..)"),
+            Self::AbortTenderSaga => write!(f, "AbortTenderSaga"),
+            Self::RecordTenderLegCompensation(req) => f
+                .debug_tuple("RecordTenderLegCompensation")
+                .field(req)
+                .finish(),
+            Self::TakeoverTenderSaga(req) => {
+                f.debug_tuple("TakeoverTenderSaga").field(req).finish()
+            }
         }
     }
 }

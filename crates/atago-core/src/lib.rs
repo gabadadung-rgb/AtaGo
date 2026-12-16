@@ -123,6 +123,7 @@ pub mod stock_journal_match;
 pub mod stock_movement_common;
 pub mod stock_transfer;
 pub mod supplier_container_exchange;
+pub mod tender_saga_takeover;
 pub mod treasury_expense;
 pub mod treasury_transfer;
 pub mod type_registry;

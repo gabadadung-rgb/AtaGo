@@ -24,6 +24,8 @@ pub mod blackbox_slots;
 pub mod blackbox_writer;
 pub mod constants;
 pub mod diagnostics;
+pub mod digital_payment_wire;
+pub mod edc_port;
 pub mod engine_core;
 pub mod error;
 pub mod lan_body_codec;
@@ -56,8 +58,17 @@ pub use crate::constants::{
     RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
 };
 pub use crate::diagnostics::{
-    build_operational_alerts, OperationalAlertCounts, OperationalAlertKind, OperationalAlertView,
-    RecoveryActionKind,
+    append_claimable_saga_alert, build_operational_alerts, OperationalAlertCounts,
+    OperationalAlertKind, OperationalAlertView, RecoveryActionKind,
+};
+pub use crate::digital_payment_wire::{
+    ClientCreateDpIntentInput, ClientDpChannel, ClientDpIntentSnapshot, ClientDpIntentStatus,
+    MAX_CLIENT_PAYMENT_INSTRUCTION_BYTES, MAX_DP_PLAIN_CBOR_BYTES,
+};
+pub use crate::edc_port::{
+    contains_forbidden_pci_pattern, format_edc_external_ref, validate_and_format_ecr_slip_ref,
+    validate_and_format_standalone_edc_ref, EcrApprovedSlip, EcrCardKind, EcrInquiryRequest,
+    EcrSaleRequest, EcrTxOutcome, EdcPortError, EdcTerminalPort, StandaloneEdcSlipInput,
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
@@ -111,21 +122,25 @@ pub use crate::session::{
 };
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
 pub use crate::types::{
-    ActorCredentials, AppViewState, CartLineView, CartViewState, CatalogItemView,
-    ContainerDepositRefundRequest, ContainerLoanReturnRequest, ContainerPolicyView,
-    CustomerCreditStatus, CustomerDepositRequest, CustomerSummaryView, DebtSettlementRequest,
-    EnabledCapabilities, EngineEvent, EngineRuntimeConfig, Intent, JalurASyncConfig,
-    OutboxSummaryView, OwnerSessionProof, ParkedCartSummaryView, PaymentLegInput,
-    PaymentMethodKind, PriceTierView, ProvisionVaultRequest, QtyInputRule, RecoverableEventView,
+    ActorCredentials, AppViewState, BeginTenderSagaRequest, CartLineView, CartViewState,
+    CatalogItemView, ClaimableTenderSagaView, ContainerDepositRefundRequest,
+    ContainerLoanReturnRequest, ContainerPolicyView, CustomerCreditStatus, CustomerDepositRequest,
+    CustomerSummaryView, DebtSettlementRequest, EnabledCapabilities, EngineEvent,
+    EngineRuntimeConfig, Intent, JalurASyncConfig, OutboxSummaryView, OwnerSessionProof,
+    ParkedCartSummaryView, PaymentLegInput, PaymentMethodKind, PriceTierView,
+    ProvisionVaultRequest, QtyInputRule, RecordCompensationRequest, RecoverableEventView,
     SaleV2CheckoutRequest, SalesReturnLineInput, SalesReturnRequest, SessionLockReason,
     SessionServerAnchor, StepUpApproverCredentials, StepUpMetadata, StepUpReason,
-    SupplierContainerExchangeRequest, SyncReport, SystemTimeSource, TimeSource,
-    UnlockOwnerVaultRequest, UnlockVaultRequest, UomOptionView, VaultUiStatus,
-    MAX_LOCAL_FORWARD_JUMP_US,
+    SupplierContainerExchangeRequest, SyncReport, SystemTimeSource, TakeoverTenderSagaRequest,
+    TenderLegView, TenderSagaView, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest,
+    UomOptionView, VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
 };
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;
 pub use atago_vault_platform::{
     DynSecretMemoryLocker, MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker,
     SecretMemoryLocker,
+};
+pub use atago_vault_sql::tender_sagas::{
+    TenderCompensationKind, TenderLegStatus, TenderSagaStatus,
 };

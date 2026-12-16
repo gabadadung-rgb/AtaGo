@@ -36,6 +36,9 @@ pub enum FfiPaymentMethodKind {
     BankTransfer,
     ArCredit,
     CustomerAdvance,
+    DigitalClearing,
+    EdcDebit,
+    EdcCredit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -68,6 +71,7 @@ pub enum FfiOperationalAlertKind {
     OwnerReviewQuarantine,
     PendingCausalReversal,
     StockOversellDetected,
+    TenderSagaTakeoverNeeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -76,6 +80,86 @@ pub enum FfiRecoveryActionKind {
     NotifyOwnerForReview,
     SyncNow,
     ScheduleStockCheck,
+    TakeoverTenderSaga,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTenderSagaStatus {
+    DraftCart,
+    CollectingTenders,
+    ReadyToSeal,
+    Sealed,
+    CompensatingRequired,
+    AbortedCompensated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTenderLegStatus {
+    PendingGatewayCreate,
+    PendingGatewayPayment,
+    EcrInquiryRequired,
+    Captured,
+    Cancelled,
+    Compensated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTenderCompensationKind {
+    EdcVoid,
+    CustomerDepositConversion,
+    ManualRefund,
+}
+
+/// Cashier-safe view of a single tender leg inside an active `TenderSaga` (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTenderLegView {
+    pub leg_id_hex: String,
+    pub method: FfiPaymentMethodKind,
+    pub amount_minor: i64,
+    pub amount_formatted: String,
+    pub external_ref: String,
+    pub status: FfiTenderLegStatus,
+    pub payment_instruction: Option<String>,
+    pub expires_at_us: Option<i64>,
+    pub va_invoice_authorized: bool,
+    pub compensation_kind: Option<FfiTenderCompensationKind>,
+    pub compensation_reference: Option<String>,
+}
+
+/// Cashier-safe view of the active multi-payment `TenderSaga` (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTenderSagaView {
+    pub saga_id_hex: String,
+    pub owner_actor_id_hex: String,
+    pub status: FfiTenderSagaStatus,
+    pub bill_snapshot_digest_hex: String,
+    pub net_payable_minor: i64,
+    pub net_payable_formatted: String,
+    pub captured_total_minor: i64,
+    pub captured_total_formatted: String,
+    pub remaining_payable_minor: i64,
+    pub remaining_payable_formatted: String,
+    pub captured_external_legs_count: u64,
+    pub pending_external_legs_count: u64,
+    pub price_frozen: bool,
+    pub legs: Vec<FfiTenderLegView>,
+    pub sealed_sale_event_id_hex: Option<String>,
+    pub takeover_event_id_hex: Option<String>,
+}
+
+/// Summary of an unfinished `TenderSaga` from a prior shift requiring supervisor takeover.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiClaimableTenderSagaView {
+    pub saga_id_hex: String,
+    pub from_actor_id_hex: String,
+    pub status: FfiTenderSagaStatus,
+    pub net_payable_minor: i64,
+    pub net_payable_formatted: String,
+    pub captured_total_minor: i64,
+    pub captured_total_formatted: String,
+    pub captured_external_legs_count: u64,
+    pub pending_external_legs_count: u64,
+    pub updated_at_micros: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -248,6 +332,8 @@ pub struct FfiAppViewState {
     pub catalog: Vec<FfiCatalogItemView>,
     pub cart: FfiCartViewState,
     pub parked_carts: Vec<FfiParkedCartSummaryView>,
+    pub active_tender_saga: Option<FfiTenderSagaView>,
+    pub claimable_tender_sagas: Vec<FfiClaimableTenderSagaView>,
     pub last_receipt: Option<FfiReceiptViewState>,
     pub outbox: FfiOutboxSummaryView,
     pub operational_alerts: Vec<FfiOperationalAlertView>,

@@ -1,0 +1,13 @@
+[package]
+name = "atago-neuro-memory"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO role-separated SQLCipher episodic memory and non-Turing rkyv DAG crystallizer (Fase 13A, ADR-0172)"
+
+[dependencies]
+atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
+blake3 = "1.8.7"
+rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "little_endian"] }
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher"] }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

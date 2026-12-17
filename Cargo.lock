@@ -141,6 +141,34 @@ name = "atago-memlock-sys"
 version = "0.1.0"
 
 [[package]]
+name = "atago-neuro-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "zeroize",
+]
+
+[[package]]
+name = "atago-neuro-eval"
+version = "0.1.0"
+dependencies = [
+ "atago-core",
+ "atago-neuro-core",
+ "atago-neuro-memory",
+]
+
+[[package]]
+name = "atago-neuro-memory"
+version = "0.1.0"
+dependencies = [
+ "atago-neuro-core",
+ "blake3",
+ "rkyv",
+ "rusqlite",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-projector"
 version = "0.1.0"
 dependencies = [

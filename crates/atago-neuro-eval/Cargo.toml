@@ -1,0 +1,13 @@
+[package]
+name = "atago-neuro-eval"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO deterministic golden benchmark and parity harness for atago-neuro (Fase 13A, ADR-0172)"
+
+[dependencies]
+atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
+atago-neuro-memory = { path = "../atago-neuro-memory", version = "0.1.0" }
+
+[dev-dependencies]
+atago-core = { path = "../atago-core", version = "0.1.0" }

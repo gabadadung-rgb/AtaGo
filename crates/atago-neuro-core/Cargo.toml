@@ -1,0 +1,10 @@
+[package]
+name = "atago-neuro-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO pure Rust neuro-symbolic core, Zero-HPP role bridge, and Proof-Carrying DraftTicket (Fase 13A, ADR-0172)"
+
+[dependencies]
+blake3 = "1.8.7"
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

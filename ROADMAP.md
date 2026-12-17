@@ -1,8 +1,9 @@
 # ROADMAP: AtaGO Platform
 
-**Acuan Arsitektur Tunggal:** `docs/SAD-v0.5.0.md` (`ADR-0001` s.d. `ADR-0162`)
+**Acuan Arsitektur Tunggal:** `docs/SAD-v0.5.0.md` (`ADR-0001` s.d. `ADR-0171`)
 **Kontrak Bisnis Multi-Industri:** `docs/rfc/multi-industry-kernel-and-sembako-contract.md` (`12B-0 v5` + errata `E-001`..`E-174`)
 **Kontrak Sidecar AI:** `docs/rfc/atago-neuro-v1.md` *(menggantikan `atago-neuro-v0.md`)*
+**Kontrak Eksoskeleton Ekstrem & Frontier:** `docs/rfc/exoskeleton-extreme-and-frontier-v1.md` (`ADR-0171`, addendum `ADR-0162`)
 **Aturan Eksekusi:** Wajib mengikuti siklus 4 tahap `CLAUDE.md` (*Plan Only* $\rightarrow$ *Clean & Defensive Implementation* $\rightarrow$ *Machine Gates `13/13` `scripts/gates.sh`* $\rightarrow$ *Adversarial Self-Review*).
 
 ---
@@ -107,36 +108,41 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - [x] **12B-4δ1 — Kontrak inti PPOB Non-Custodial, migrasi `0052`, & proyektor (`ADR-0170` §15, commit `eaf6042`):** 4 event CBOR murni (`ppob_deposit_topup`, `ppob_sale`, `ppob_settled` khusus server/Zero-HPP, `ppob_refund`) + pemisah `b":"` pada `target_hash` (`E-267` `Q1-1b`), migrasi tunggal `0052_fase12b4d_ppob_non_custodial.sql` (`497` baris: 4 tabel `FORCE RLS` + `REVOKE ALL`, hak `SELECT` per kolom, trigger anti-mutasi, & 8 RPC `SECURITY DEFINER`), proyektor atomik `ppob_writer.rs` (Opsi A `SAD §4.5`, proyeksi kaki `ppob_sale` ke `sale_payment_legs` tetap `ACTIVE`, blokir `general_reversal`), pendaftaran di `atago-admit` & `atago-sim`, errata `E-267`, uji `fase12b4_delta1_ppob_contract` 8/8, `db_ppob` 4/4 (`test_db_projector.sh`), `test_db_worker.sh`, verifikasi blok `0052` `test_db_roles.sh` di klaster PG18 terisolasi, `./scripts/check_secrets.sh`, serta `./scripts/gates.sh` penuh 13/13 lulus (sisa `12B-4δ2` server/biller & `12B-4δ3` klien/FFI/simulasi).
   - [x] **12B-4δ2 — Server Jalur B PPOB, `PpobBillerPort`, migrasi `0053`, jembatan `GATEWAY_SETTLER`, & integrasi Laporan 1 (`ADR-0170` §16, commit `826bf90`):** `PpobBillerPort` + `PpobBillerRegistry` (*fail-closed* `Production`) + `MockSimPpobBiller` (`mock_ppob`, `HMAC-SHA256` waktu-konstan, `Zeroizing`, batas `64 KiB`/`±300` dtk), 6 rute HTTPS TLS 1.3 (`/v1/b/ppob/{profiles/upsert,sku-map/upsert}`, `/v1/ppob/{inquiry,execute,status}`, `/v1/webhooks/ppob/{provider}`), Below-Cost Guard Zero-HPP (`PPOB_BELOW_COST_BLOCKED`), pemaskingan `mask_customer_target`, migrasi aditif `0053_fase12b4d2_ppob_target_hash_verify.sql` (`ppob_api_verify_intent_target_hash`, Opsi B) + wajib `serial_or_token` non-kosong pada `SUCCESS`, jembatan 3-fase `GATEWAY_SETTLER` (`ppob_settler.rs` -> `sync_inbox`), integrasi `ppob_transactions.needs_review` pada Laporan 1 (`owner_report_income_loader.rs`), errata `E-268`, uji `ppob_biller_port_pure` 5/5, `test_db_worker.sh` penuh 24 suite PG18.7 termasuk `db_ppob_server` 2/2 (`atago_admit::process_batch` nyata), `./scripts/check_secrets.sh`, serta `./scripts/gates.sh` penuh 13/13 lulus (dilanjutkan & ditutup oleh `12B-4δ3`).
   - [x] **12B-4δ3 — Integrasi Klien/FFI/Agent Zero-HPP, `ReceiptKind::PpobReceipt` 32 kolom, penguncian `pos_type_registry()`, perluasan penjaga `R2`, Skenario 31 deterministik, & penutupan `12B-4` (`ADR-0170` §17, errata `E-269`):** `pos_type_registry()` memanggil `register_12b4_client_ppob_types` & menolak `ppob_settled` *fail-closed*; modul klien `ppob_{types,wire,receipt}.rs`, `engine_core/ppob_{flows,online_flows}.rs`, & `worker_ppob.rs` + struk ESC/POS 32 kolom *wrap* Token/SN bebas HPP; perluasan penjaga `R2` di `fase12b4_delta1_ppob_contract.rs` (8/8); `atago-ffi` (`ppob_{types,convert}.rs`, `FfiReceiptKind::PpobReceipt`, pembersihan sesi terkunci) & `atago-agent` (`ppob_ipc.rs` 6 rute + OS PIN Step-Up + cetak/laci pasca-commit); Skenario 31 deterministik (`crates/atago-sim/tests/scenario_31/`, 7 berkas `< 500` baris, determinisme seed `12031` vs `12032`, `sim_all` 6/6); `./scripts/check_secrets.sh` (`1205` berkas) & `./scripts/gates.sh` penuh 13/13 lulus.
-- [ ] **`12B-5` — *Onboarding* Lapangan, Preset Industri (Sembako / TB / F&B), Migrasi Saldo Awal, & Kesiapan Pilot** *(dieksekusi setelah `13A`–`13B` agar menunggangi `DraftTicket::BootstrapAndStockIn`)*:
-  - Alur *bootstrapping* toko baru bertahap (*Sell First, Reconcile Later*: saldo awal kas, stok/batch awal, saldo awal piutang/utang, serta *auto-katalog* dari foto nota/kemasan via `13A`–`13B`), preset profil industri tanpa mengubah `atago-core`, mode latihan kasir terisolasi tanpa mengotori buku besar produksi, dan paket kesiapan uji coba lapangan warung/toko.
+- [ ] **`12B-5` — *Onboarding* Lapangan, Preset Industri (Sembako / TB / F&B), Migrasi Saldo Awal, *90-Second Phone Rescue*, & Kesiapan Pilot** *(dieksekusi setelah `13A`–`13B` agar menunggangi `DraftTicket::BootstrapAndStockIn`)*:
+  - Alur *bootstrapping* toko baru bertahap (*Sell First, Reconcile Later*: saldo awal kas, stok/batch awal, saldo awal piutang/utang, serta *auto-katalog* dari foto nota/kemasan via `13A`–`13B`), preset profil industri tanpa mengubah `atago-core`, mode latihan kasir terisolasi tanpa mengotori buku besar produksi, pemulihan ganti HP rusak **`< 90 detik`** (*90-Second Panic-Free Phone Rescue* via snapshot `rkyv` + pencabutan atomik perangkat lama, `ADR-0171`), dan paket kesiapan uji coba lapangan warung/toko.
 
 ---
 
-## 4. Eksoskeleton Server, PostgreSQL 18, S3 WORM Parquet, & Sovereign Edge (Gelombang 2 & 3 `ADR-0162`)
+## 4. Eksoskeleton Ekstrem, PostgreSQL 18, S3 WORM Parquet, & Sovereign Edge (`ADR-0162` + `ADR-0171`)
 
-### 4.1 Gelombang 2 — Ingestion/Worker, Upgrade PostgreSQL 18, & Arsip Dingin Ter-Audit
-- [ ] **`S1` — Compile-Time KMS Seal (`AdmitResult<KmsSealed>`) & Paralel `verify_strict`:**
-  - Membungkus hasil `admit()` non-`REJECT` dengan tipe segel KMS wajib (`AdmitResult<KmsSealed>`) sebelum `apply_admitted()` + batch `UNNEST`, serta memparalelkan `ed25519_dalek::verify_strict` lintas inti via `rayon` (tetap mode ketat `SAD §4.9`).
-- [ ] **`S2` — `LMAX Single-Writer Ring Buffer` & `tenant_shard_map`:**
-  - Mengganti antrean worker dengan *single-writer ring buffer* per kelompok tenant (`hash(tenant_id) % num_ring_lanes`) di `atago-admit` untuk menghapus *lock contention* tanpa `pg_advisory_xact_lock`, serta menambah tabel direktori `tenant_shard_map` untuk *Cell Sharding* multi-klaster PostgreSQL 18.
-- [ ] **`S3` — Partisi Bertingkat PostgreSQL 18, `UUIDv7/ULID`, & `PgBouncer`:**
+### 4.0 Addendum Klien Sub-Milidetik (`K4`, `ADR-0171`)
+- [ ] **`K4` — *2-Layer LSM Catalog* (`100k SKU < 50 µs`) & *Speculative ML-DSA-65 Pipeline*:**
+  - Memisahkan *base snapshot* `rkyv` immutable (`mmap` *zero-copy*) dari *Fixed-Size Delta Overlay* untuk transaksi berjalan (menurunkan *write-amplification* flash `> 95%` di HP RAM 2–3 GB) serta memanaskan pipeline tanda tangan ML-DSA-65 di *background thread*.
+
+### 4.1 Gelombang 2 — Ingestion/Worker Ekstrem, Upgrade PostgreSQL 18, & Proyektor *In-Memory*
+- [ ] **`S1+` — `AdmitResult<KmsSealed>`, `Merkle-Batch KMS Seal V2` (Aditif), & Paralel `verify_strict` + SIMD ML-DSA-65:**
+  - Membungkus hasil `admit()` non-`REJECT` dengan `AdmitResult<KmsSealed>`, menambahkan segel batch aditif **`ATAGO_ADMIT_SEAL_V2`** (1 RTT KMS untuk hingga 250 event dalam jendela 2–5 ms, `V1` tetap valid di SQL & `atago-auditor`, throughput KMS `50×–250×`), serta memparalelkan `verify_strict` (`SAD §4.9`) & verifikasi ML-DSA-65 lintas inti.
+- [ ] **`S2+` — *Shared-Nothing Thread-per-Core* (`LMAX` + `io_uring` + Group-Commit `UNNEST`) & `tenant_shard_map`:**
+  - Mengikat 1 lane `LMAX` + cache `tenant_chain_heads` + koneksi PG18 + loop async `io_uring` per inti CPU tanpa `pg_advisory_xact_lock`, menggabungkan commit dalam jendela 2–5 ms menjadi **1 WAL `fsync`** `UNNEST` atomik, serta menambah tabel direktori `tenant_shard_map` untuk *Cell Sharding*.
+- [ ] **`S3+` — PostgreSQL 18 Native AIO (`io_method = io_uring`), Partisi Bertingkat, `UUIDv7/ULID`, & `PgBouncer`:**
+  - Mengaktifkan subsistem **PostgreSQL 18 Native Async I/O (`io_method = io_uring`)** di atas tata letak partisi di bawah:
   - Migrasi partisi harian `sync_inbox` (`pg_partman`) dengan pagar wajib `NOT EXISTS (... WHERE processed_at IS NULL)` sebelum `DROP PARTITION` (mencegah duplikasi penyimpanan tanda tangan ML-DSA-65 `3.309` byte).
   - **Dukungan Dekode *Fallback* Zstd (`SAD §7.1`):** Handler `/v1/sync/ingest` menerima baik bingkai *Zstd Dictionary* ber-`dict_id` maupun bingkai `zstd` standar tanpa kamus dari klien *offline* lama secara transparan sebelum menyisipkan batch ke partisi harian `sync_inbox`.
   - *Composite partitioning* `PARTITION BY RANGE (created_at)` + `SUBPARTITION BY HASH (tenant_id)` (`FILLFACTOR = 100`) pada `append_only_ledger`, `ledger_entries` (beserta indeks `uq_ledger_entries_tenant_entry_id`), `projected_events`, dan `sale_stock_allocations`, serta `HASH (tenant_id)` datar (`FILLFACTOR = 70`, *HOT updates*) pada tabel status mutabel, di atas blok disk Btrfs/ZFS `zstd`.
   - Kunci anti-*fork* lintas partisi waktu via *Compare-And-Swap* pada `tenant_chain_heads` (`ROW_COUNT = 1`) + `UNIQUE` per partisi, wajibkan generator `UUIDv7`/`ULID` kronologis (*append-right* B-Tree), serta pasang `PgBouncer` (*transaction pooling* + `SET LOCAL`) dan deklarasikan `current_tenant()` sebagai `STABLE`.
-- [ ] **`S4` — Bukti Inklusi MMR $O(\log N)$ & Arsip Dingin S3 WORM Parquet (`Garage`/`MinIO` + `DuckDB`):**
-  - Implementasi generator & verifikator bukti inklusi MMR (~500 byte) di `atago-auditor`.
+- [ ] **`S4+` — *In-Memory Deterministic Projector* (`< 50 ms` Lag), Bukti MMR $O(\log N)$, & Arsip S3 WORM Parquet (`Garage`/`MinIO` + `DuckDB`):**
+  - Menjalankan reduksi proyektor deterministik (`PN-Counter`, HPP MAC, `daily_account_rollups`, `MMR Peaks`) di RAM per lane dengan *bulk-flush* atomik bit-identik ke PG18 + `Checkpoint V6` (`< 50 ms` lag), disertai generator & verifikator bukti inklusi MMR (~500 byte) di `atago-auditor`.
   - *Exporter* arsip partisi buku besar >1 tahun (yang sudah tersegel `Checkpoint V6 + MMR` dan terverifikasi auditor) melalui `ALTER TABLE ... DETACH PARTITION` (amandemen `ADR-0134`, bukan `DELETE`) ke berkas **Apache Parquet (`ZSTD-9`)** di **`Garage` / `MinIO`** (*Object Lock `COMPLIANCE`* + `SSE-KMS`), bebas PII (`UU PDP`), disertai skrip kueri audit mandiri **`DuckDB`**.
 
 ### 4.2 Gelombang 3 — Sovereign Perimeter Edge, LAN `IBLT 1-RTT`, `Chaos DST`, & Observability
-- [ ] **`E1` — Sovereign Perimeter Edge (`atago-edge` Pingora + `atago-xdp` + `WireGuard` + PKI Mandiri):**
-  - Membangun filter kernel Linux `eBPF/XDP` (`aya` pada *crate* terisolasi `atago-xdp`) + `nftables` SYN cookies di node perimeter terpisah.
-  - Membangun proksi Rust `atago-edge` berbasis `Pingora` (`rustls` TLS 1.3), PKI mandiri (`OpenBao` / `step-ca`) untuk kontrol penuh **SPKI Pinning (`>= 2` pin)** tanpa ketergantungan vendor CDN, *GCRA rate limiter*, inspektor awal bingkai CBOR/`zstd` (`<= 1 MiB`), dan tantangan **BLAKE3 Proof-of-Work (PoW)** untuk Web Kelas B (tanpa *script* pihak ketiga, menjaga *Strict CSP*).
+- [ ] **`E1+` — Sovereign Perimeter Edge Ekstrem (`QUIC/HTTP3`, Wire-Chain Framing, & Protocol-Aware `XDP`):**
+  - Membangun filter kernel Linux **Protocol-Aware `eBPF/XDP` (`AF_XDP`)** (`aya` pada *crate* terisolasi `atago-xdp`, cek magic header `AGZ\x01` & batas ukuran di NIC untuk `10M+ pps`) + `nftables` SYN cookies di node perimeter terpisah.
+  - Membangun proksi Rust `atago-edge` berbasis `Pingora` (`rustls` TLS 1.3 + **QUIC/HTTP3 `0-RTT` & Connection Migration** Wi-Fi $\leftrightarrow$ 4G), *Wire-Chain Delta Framing* (murni transpor sebelum `sync_inbox`/`admit()`), PKI mandiri (`OpenBao` / `step-ca`) untuk **SPKI Pinning (`>= 2` pin)**, *GCRA rate limiter*, inspektor awal CBOR/`zstd` (`<= 1 MiB`), dan tantangan **BLAKE3 Proof-of-Work (PoW)** untuk Web Kelas B.
   - Mengonfigurasi *Zero-Trust Origin Cloaking* (`WireGuard` + `mTLS 1.3`) dengan menutup 100% port publik pada node *origin*.
 - [ ] **`E2` — Akselerasi LAN P2P `IBLT (1-RTT)`:**
   - Memasang pertukaran sketsa *Invertible Bloom Lookup Table* (IBLT) 1-RTT di depan protokol `Merkle-bucket` (`12A`) untuk rekonsiliasi $\le 500$ event dalam 1 putaran Wi-Fi, dengan *fallback* otomatis ke `Merkle-bucket` saat sketsa jenuh.
-- [ ] **`E3` — Full DST (`Chaos Injection`) & Observability Ringan (`Vector` + `VictoriaMetrics` + `VictoriaLogs`):**
-  - Menambahkan injeksi kekacauan deterministik (*clock jump*, partisi jaringan, disk penuh/korup, *crash* KMS/worker) di `atago-sim`.
+- [ ] **`E3` — Full DST (`Chaos Injection`), Gerbang Benchmark `atago-bench`, & Observability (`Vector` + `VictoriaMetrics` + `VictoriaLogs`):**
+  - Menambahkan injeksi kekacauan deterministik (*clock jump*, partisi jaringan, disk penuh/korup, *crash* KMS/worker) di `atago-sim` serta suite benchmark SLO keras **`atago-bench`** (`criterion` + load harness: `100k SKU < 50 µs`, `>= 30k–100k TPS/node`, *lag* `< 50 ms`).
   - Menyiapkan *pipeline* metrik dan log terstruktur ringan (`Vector` + `VictoriaMetrics` + `VictoriaLogs`) dengan penyaringan ketat bebas PIN/DEK/kunci/token/payload mentah.
 
 ---
@@ -148,7 +154,7 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 - [ ] **`13A` — Pure Rust Neuro-Symbolic Core & *Vanishing AI* (`atago-neuro-core`, `atago-neuro-memory`, `atago-neuro-eval`, `0 MB` ML — sebelum `12B-5`):**
   - `RoleScopedNeuroBridge` (`CashierContextView` vs `OwnerContextView` `ZeroizeOnDrop` + `epoch_session_gen`), *2D Layout AST* (`0..=10_000` integer), *Algebraic Self-Healing OCR Solver*, *HDC `10.000-bit`* (`XOR`/`POPCNT`), *Zero-Float `SymbolicCritic`* (`QTY_SCALE = 10_000`, `amount_minor`) + *Confidence Router*, *Episodic Alias Graph & Supplier Prior* (SQLCipher per peran), *Non-Turing Bounded DAG Crystallizer* (`rkyv` + *gas limit* + *auto-demote*), & *Golden Benchmark* (`>= 200` kasus).
 - [ ] **`13B` — OS Sensors `(x, y)`, Sandbox `:neuro`, *Proof-Carrying `DraftTicket`*, & `HeavyBrainPort` Cloud VLM (sebelum `12B-5`):**
-  - `SensorAdapter` (ML Kit / Apple Vision `(x, y)` + pra-proses `< 2 MB` + STT), proses OS terisolasi `:neuro` (`isolatedProcess`, *fail-open* kasir `0 ms`, `CancellationToken < 50 ms`), *Proof-Carrying `DraftTicket`* (*Attention-Budget UX* + `BootstrapAndStockIn` untuk `12B-5`), *Interactive Crop-Assist* + *Deferred Encrypted VLM Inbox* untuk warung 1-HP offline, serta adaptor Cloud VLM (`/v1/b/ai/...` *opt-in*, *Allowlist PII Redactor*, dedup `BLAKE3`, kuota tenant).
+  - `SensorAdapter` (ML Kit / Apple Vision `(x, y)` + pra-proses `< 2 MB` + STT untuk alur *Zero-UI Ambient Warung* bebas ketik dengan konfirmasi manusia wajib), proses OS terisolasi `:neuro` (`isolatedProcess`, *fail-open* kasir `0 ms`, `CancellationToken < 50 ms`), *Proof-Carrying `DraftTicket`* (*Attention-Budget UX* + `BootstrapAndStockIn` untuk `12B-5`), *Interactive Crop-Assist* + *Deferred Encrypted VLM Inbox* untuk warung 1-HP offline, serta adaptor Cloud VLM (`/v1/b/ai/...` *opt-in*, *Allowlist PII Redactor*, dedup `BLAKE3`, kuota tenant).
 - [ ] **`13C` — *Sovereign Alien Engine* di Balik `HeavyBrainPort` (Pasca-Pilot `12B-5`, `Apache-2.0`/`MIT`):**
   - **`13C-1`:** *Epoch-Anchored Living State* (`RWKV-7`, *state* `~16–24 MB` $O(1)$ terpisah per peran, *re-seed* bersih di `Checkpoint Epoch V6`).
   - **`13C-2`:** *Vocab Surgery* Indonesia (~16k–24k) + *Sensitivity-Aware Mixed Quant* + `T-MAC` *Lookup-Table* + *Dynamic Catalog-Compiled Grammar* + *Zero-Trust Streaming OTA* (`BLAKE3`/`Ed25519`, `manifest_seq` monoton, `kill_switch_mask`, *crash-loop guard*).
@@ -156,7 +162,22 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 
 ---
 
-## 6. Utang Teknis Terbuka, Batas Bukti Fisik, & Kesiapan Rilis
+## 6. Fase 14 — Ekstensi *Frontier Sovereign Commerce* (`ADR-0171`, Pasca-Pilot)
+
+*Seluruh modul Fase 14 bersifat 100% aditif di atas `atago-core`, `3F`/`3H`, `12A`, dan `Checkpoint V6 + MMR` tanpa mengubah satu byte pun kontrak `SAD §4` (`docs/rfc/exoskeleton-extreme-and-frontier-v1.md`).*
+
+- [ ] **`F1` — *Self-Organizing Acoustic & RF Mesh* (`atago-mesh-dtn`, Tahan Mati Sinyal/BTS):**
+  - *Ultrasonic* (`16.5–19.5 kHz`, FSK/Chirp + Reed-Solomon) khusus *zero-pairing handshake* `16–32` byte & *physical proximity proof* (fallback QR, mic *foreground opt-in*) $\rightarrow$ transfer massal BLE 5 / Wi-Fi Direct + **Opaque E2E Encrypted DTN Bundle** (`X25519MLKEM768 + XChaCha20-Poly1305` ke kunci server) + *Spray-and-Wait* (`L = 4`) + *Owner Data-Mule* + mini `BLAKE3 PoW` + batas cache `4 MiB` + *tombstone ACK*.
+- [ ] **`F2` — *Verifiable Credit Passport* (`MMR Proof`) & *Zero-Knowledge Business Proof* (`ZK-Proof`):**
+  - Ekspor bukti omzet/arus kas ringkas (`~50 KiB`) berjangkar `Checkpoint V6 + MMR` + bukti ambang **Zero-Knowledge** (*omzet > X, margin > Y, 0 void fiktif*) untuk bank/distributor tanpa membocorkan SKU, HPP, supplier, atau PII.
+- [ ] **`F3` — *Trustless B2B QR Handshake* & *Offline Multilateral Debt Clearing*:**
+  - Scan 1 QR *Signed Invoice* distributor $\rightarrow$ otomatis `stock_in` FEFO + HPP MAC + `AP_SUPPLIER` + tukar wadah `3H`; ditambah nota kredit/IOU offline bertanda tangan dua pihak berbatas limit dan kliring utang berantai **Multilateral Debt Netting** (*graph cycle clearing*, integer-only).
+- [ ] **`F4` — *Cryptographic Receipt Proof* & *What-If Time-Travel Simulator*:**
+  - QR komitmen kriptografi anti-void diam-diam pada struk thermal (sekaligus verifikasi garansi serial `12B-1B`) dan simulator *counterfactual* deterministik (*read-only sandbox* replay ledger) untuk eksperimen margin/harga/promo bagi Owner.
+
+---
+
+## 7. Utang Teknis Terbuka, Batas Bukti Fisik, & Kesiapan Rilis
 
 Butir-butir di bawah ini tidak menghalangi pengembangan kode saat ini, tetapi **wajib diselesaikan sebelum rilis produksi penuh**:
 

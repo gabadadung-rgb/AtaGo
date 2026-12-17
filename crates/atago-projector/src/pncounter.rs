@@ -75,21 +75,21 @@ impl StockPnCounter {
         let whole = abs_val / QTY_SCALE;
         let frac = abs_val % QTY_SCALE;
 
-        let mut rev_bytes = Vec::with_capacity(24);
+        let mut rev_chars = Vec::with_capacity(24);
 
         let mut f = frac;
         for _ in 0..4 {
             let digit = u8::try_from(f % 10).map_err(|_| ProjectorError::NumericOverflow)?;
-            rev_bytes.push(b'0'.saturating_add(digit));
+            rev_chars.push(char::from(b'0'.saturating_add(digit)));
             f /= 10;
         }
 
-        rev_bytes.push(b'.');
+        rev_chars.push('.');
 
         let mut w = whole;
         loop {
             let digit = u8::try_from(w % 10).map_err(|_| ProjectorError::NumericOverflow)?;
-            rev_bytes.push(b'0'.saturating_add(digit));
+            rev_chars.push(char::from(b'0'.saturating_add(digit)));
             w /= 10;
             if w == 0 {
                 break;
@@ -97,11 +97,14 @@ impl StockPnCounter {
         }
 
         if net < 0 {
-            rev_bytes.push(b'-');
+            rev_chars.push('-');
         }
 
-        rev_bytes.reverse();
-        String::from_utf8(rev_bytes).map_err(|_| ProjectorError::NumericOverflow)
+        let mut out = String::with_capacity(rev_chars.len());
+        while let Some(ch) = rev_chars.pop() {
+            out.push(ch);
+        }
+        Ok(out)
     }
 }
 

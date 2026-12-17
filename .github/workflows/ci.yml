@@ -48,7 +48,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install C++ toolchain for libfuzzer-sys check
-        run: sudo apt-get update && sudo apt-get install -y g++
+        run: |
+          if ! command -v g++ >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
+            sudo apt-get update && sudo apt-get install -y g++
+          fi
       - name: Check executable script modes & secrets
         run: |
           ./scripts/check_exec_modes.sh
@@ -91,6 +95,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install PostgreSQL 18 server, headers, libsodium, and Python test deps
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
           sudo apt-get update
           sudo apt-get install -y postgresql-common build-essential libsodium-dev openssl python3-blake3 python3-cryptography
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y

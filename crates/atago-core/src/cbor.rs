@@ -18,6 +18,9 @@ const AI_UINT8: u8 = 24;
 const AI_UINT16: u8 = 25;
 const AI_UINT32: u8 = 26;
 const AI_UINT64: u8 = 27;
+/// Encoder recursion ceiling kept just above `MAX_CBOR_NESTING_DEPTH` so
+/// tests can synthesize over-nested payloads while keeping recursion bounded.
+const MAX_CBOR_ENCODE_DEPTH: usize = MAX_CBOR_NESTING_DEPTH + 4;
 
 /// Value kinds accepted by the encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +38,7 @@ pub enum CborValue<'a> {
 /// Encode a value into deterministic CBOR bytes.
 pub fn encode(value: &CborValue<'_>) -> Result<Vec<u8>, DomainError> {
     let mut out = Vec::new();
-    write_value(value, &mut out)?;
+    write_value(value, &mut out, 0)?;
     Ok(out)
 }
 
@@ -84,13 +87,18 @@ fn write_text_list(items: &[&str], out: &mut Vec<u8>) -> Result<(), DomainError>
     Ok(())
 }
 
-fn write_map(entries: &[(&str, CborValue<'_>)], out: &mut Vec<u8>) -> Result<(), DomainError> {
+fn write_map(
+    entries: &[(&str, CborValue<'_>)],
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), DomainError> {
     let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
+    let child_depth = depth.saturating_add(1);
     for (key, value) in entries {
         let mut key_bytes = Vec::new();
         write_text(key, &mut key_bytes)?;
         let mut value_bytes = Vec::new();
-        write_value(value, &mut value_bytes)?;
+        write_value(value, &mut value_bytes, child_depth)?;
         encoded.push((key_bytes, value_bytes));
     }
     encoded.sort_by(|left, right| left.0.cmp(&right.0));
@@ -111,10 +119,15 @@ fn write_map(entries: &[(&str, CborValue<'_>)], out: &mut Vec<u8>) -> Result<(),
 fn write_map_list(
     rows: &[Vec<(&str, CborValue<'_>)>],
     out: &mut Vec<u8>,
+    depth: usize,
 ) -> Result<(), DomainError> {
     write_head(MAJOR_ARRAY, len_to_u64(rows.len())?, out);
+    let row_depth = depth.saturating_add(1);
     for row in rows {
-        write_map(row, out)?;
+        if row_depth > MAX_CBOR_ENCODE_DEPTH {
+            return Err(DomainError::MalformedCbor);
+        }
+        write_map(row, out, row_depth)?;
     }
     Ok(())
 }
@@ -163,7 +176,10 @@ pub(crate) fn encode_preencoded_map(entries: Vec<(&str, Vec<u8>)>) -> Result<Vec
     Ok(out)
 }
 
-fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainError> {
+fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>, depth: usize) -> Result<(), DomainError> {
+    if depth > MAX_CBOR_ENCODE_DEPTH {
+        return Err(DomainError::MalformedCbor);
+    }
     match value {
         CborValue::Uint(number) => {
             write_head(MAJOR_UINT, *number, out);
@@ -172,8 +188,8 @@ fn write_value(value: &CborValue<'_>, out: &mut Vec<u8>) -> Result<(), DomainErr
         CborValue::Text(text) => write_text(text, out),
         CborValue::Bytes(bytes) => write_bytes(bytes, out),
         CborValue::TextList(items) => write_text_list(items, out),
-        CborValue::MapList(rows) => write_map_list(rows, out),
-        CborValue::Map(entries) => write_map(entries, out),
+        CborValue::MapList(rows) => write_map_list(rows, out, depth),
+        CborValue::Map(entries) => write_map(entries, out, depth),
     }
 }
 

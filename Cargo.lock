@@ -155,6 +155,8 @@ dependencies = [
  "atago-core",
  "atago-neuro-core",
  "atago-neuro-memory",
+ "blake3",
+ "zeroize",
 ]
 
 [[package]]

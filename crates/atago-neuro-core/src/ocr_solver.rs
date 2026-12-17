@@ -12,6 +12,7 @@ use crate::holes::CropBbox;
 use crate::math::{compute_grand_total, compute_line_total};
 
 const QTY_FRAC_MAX_DIGITS: usize = 4;
+const AMOUNT_FRAC_MAX_DIGITS: usize = 2;
 
 /// Untrusted OCR text fields for one invoice line before algebraic verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +119,7 @@ pub fn parse_minor_exact(raw: &str) -> Result<i64, NeuroError> {
     }
     if let Some((int_part, frac_part)) = cleaned.split_once(',') {
         if frac_part.is_empty()
-            || frac_part.len() > QTY_FRAC_MAX_DIGITS
+            || frac_part.len() > AMOUNT_FRAC_MAX_DIGITS
             || !frac_part.bytes().all(|b| b == b'0')
         {
             return Err(NeuroError::InvalidAmount);

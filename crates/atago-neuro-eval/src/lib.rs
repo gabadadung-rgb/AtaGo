@@ -12,5 +12,18 @@
     clippy::fallible_impl_from
 )]
 
-/// Minimum deterministic benchmark case count required to close Fase `13A`.
-pub const NEURO_EVAL_MIN_BENCHMARK_CASES: usize = 200;
+pub mod catalog;
+pub mod corpus_adversarial;
+pub mod corpus_noisy;
+pub mod corpus_printed;
+pub mod corpus_security;
+pub mod corpus_slang;
+pub mod runner;
+pub mod types;
+
+pub use runner::{build_golden_corpus, run_golden_benchmark};
+pub use types::{
+    verify_dod_thresholds, AdversarialProbe, BusinessCluster, EvalCase, EvalCaseKind, EvalCategory,
+    EvalExpected, EvalGateFailure, EvalRoleTarget, EvalSummaryReport, LayoutAndRouteInput,
+    SecurityProbe, MIN_PRINTED_MATH_EXACT_BPS, NEURO_EVAL_MIN_BENCHMARK_CASES,
+};

@@ -1,0 +1,303 @@
+//! Physically separated role-scoped SQLCipher stores (`cashier` vs `owner`, ADR-0172).
+//!
+//! `CashierMemoryStore` only ever opens the cashier SQLCipher file and creates zero cost/prior
+//! tables; `OwnerMemoryStore` opens its own separate SQLCipher file with a domain-separated key.
+
+use std::fmt;
+use std::path::{Component, Path};
+
+use atago_neuro_core::constants::UUID_BYTES;
+use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
+use rusqlite::Connection;
+use zeroize::Zeroizing;
+
+use crate::error::NeuroMemoryError;
+
+/// Length in bytes of the master key material used to derive role-scoped SQLCipher keys.
+pub const NEURO_MASTER_KEY_LEN: usize = 32;
+
+/// `PRAGMA auto_vacuum` numeric value for `INCREMENTAL`.
+pub const AUTO_VACUUM_INCREMENTAL_MODE: i64 = 2;
+
+const CASHIER_KEY_DOMAIN: &str = "ATAGO_NEURO_CASHIER_SQLCIPHER_V1";
+const OWNER_KEY_DOMAIN: &str = "ATAGO_NEURO_OWNER_SQLCIPHER_V1";
+const PRAGMA_KEY_PREFIX: &str = "PRAGMA key = \"x'";
+const PRAGMA_KEY_SUFFIX: &str = "'\";";
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+const CASHIER_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS neuro_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cashier_alias_edges (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    alias_norm TEXT NOT NULL,
+    alias_display TEXT NOT NULL,
+    item_id BLOB NOT NULL CHECK(length(item_id) = 16),
+    weight_bps INTEGER NOT NULL CHECK(weight_bps >= 0 AND weight_bps <= 10000),
+    updated_epoch_gen INTEGER NOT NULL CHECK(updated_epoch_gen >= 1),
+    PRIMARY KEY (tenant_id, alias_norm)
+);
+CREATE TABLE IF NOT EXISTS cashier_dag_rules (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    rule_id BLOB NOT NULL CHECK(length(rule_id) = 16),
+    layout_signature BLOB NOT NULL CHECK(length(layout_signature) = 32),
+    status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'SUSPECT')),
+    blob BLOB NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0 CHECK(hit_count >= 0),
+    miss_count INTEGER NOT NULL DEFAULT 0 CHECK(miss_count >= 0),
+    created_epoch_gen INTEGER NOT NULL CHECK(created_epoch_gen >= 1),
+    PRIMARY KEY (tenant_id, rule_id)
+);
+";
+
+const OWNER_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS neuro_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS owner_alias_edges (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    alias_norm TEXT NOT NULL,
+    alias_display TEXT NOT NULL,
+    item_id BLOB NOT NULL CHECK(length(item_id) = 16),
+    weight_bps INTEGER NOT NULL CHECK(weight_bps >= 0 AND weight_bps <= 10000),
+    updated_epoch_gen INTEGER NOT NULL CHECK(updated_epoch_gen >= 1),
+    PRIMARY KEY (tenant_id, alias_norm)
+);
+CREATE TABLE IF NOT EXISTS owner_supplier_priors (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    layout_signature BLOB NOT NULL CHECK(length(layout_signature) = 32),
+    supplier_label TEXT NOT NULL,
+    item_x_max INTEGER NOT NULL,
+    qty_x_min INTEGER NOT NULL,
+    qty_x_max INTEGER NOT NULL,
+    price_x_min INTEGER NOT NULL,
+    price_x_max INTEGER NOT NULL,
+    total_x_min INTEGER NOT NULL,
+    default_tax_bps INTEGER NOT NULL CHECK(default_tax_bps >= 0 AND default_tax_bps <= 10000),
+    updated_epoch_gen INTEGER NOT NULL CHECK(updated_epoch_gen >= 1),
+    PRIMARY KEY (tenant_id, layout_signature)
+);
+CREATE TABLE IF NOT EXISTS owner_dag_rules (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    rule_id BLOB NOT NULL CHECK(length(rule_id) = 16),
+    layout_signature BLOB NOT NULL CHECK(length(layout_signature) = 32),
+    status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'SUSPECT')),
+    blob BLOB NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0 CHECK(hit_count >= 0),
+    miss_count INTEGER NOT NULL DEFAULT 0 CHECK(miss_count >= 0),
+    created_epoch_gen INTEGER NOT NULL CHECK(created_epoch_gen >= 1),
+    PRIMARY KEY (tenant_id, rule_id)
+);
+";
+
+/// Verifies that a filesystem path is non-empty and free of `..` path traversal segments.
+pub fn validate_db_path(path: &Path) -> Result<(), NeuroMemoryError> {
+    if path.as_os_str().is_empty() {
+        return Err(NeuroMemoryError::InvalidPath);
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(NeuroMemoryError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+/// Ensures cashier and owner SQLCipher files never resolve to the same physical path.
+pub fn ensure_distinct_role_paths(
+    cashier_path: &Path,
+    owner_path: &Path,
+) -> Result<(), NeuroMemoryError> {
+    validate_db_path(cashier_path)?;
+    validate_db_path(owner_path)?;
+    if cashier_path == owner_path {
+        return Err(NeuroMemoryError::SamePathForbidden);
+    }
+    Ok(())
+}
+
+fn derive_role_key(
+    master_key: &[u8; NEURO_MASTER_KEY_LEN],
+    role: NeuroRoleKind,
+) -> Zeroizing<[u8; NEURO_MASTER_KEY_LEN]> {
+    let domain = match role {
+        NeuroRoleKind::Cashier => CASHIER_KEY_DOMAIN,
+        NeuroRoleKind::Owner => OWNER_KEY_DOMAIN,
+    };
+    Zeroizing::new(blake3::derive_key(domain, master_key))
+}
+
+fn build_pragma_key(dek: &[u8; NEURO_MASTER_KEY_LEN]) -> Zeroizing<String> {
+    let cap = PRAGMA_KEY_PREFIX.len() + NEURO_MASTER_KEY_LEN * 2 + PRAGMA_KEY_SUFFIX.len();
+    let mut sql = Zeroizing::new(String::with_capacity(cap));
+    sql.push_str(PRAGMA_KEY_PREFIX);
+    for &byte in dek {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let Some(&c) = HEX_LUT.get(hi) {
+            sql.push(char::from(c));
+        }
+        if let Some(&c) = HEX_LUT.get(lo) {
+            sql.push(char::from(c));
+        }
+    }
+    sql.push_str(PRAGMA_KEY_SUFFIX);
+    sql
+}
+
+#[cfg(unix)]
+fn enforce_private_file_mode(path: &Path) -> Result<(), NeuroMemoryError> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(path, perms).map_err(|_| NeuroMemoryError::DatabaseOpenFailed)
+}
+
+#[cfg(not(unix))]
+fn enforce_private_file_mode(_path: &Path) -> Result<(), NeuroMemoryError> {
+    Ok(())
+}
+
+fn open_encrypted_role_connection(
+    path: &Path,
+    master_key: &[u8; NEURO_MASTER_KEY_LEN],
+    role: NeuroRoleKind,
+    schema_sql: &str,
+) -> Result<Connection, NeuroMemoryError> {
+    validate_db_path(path)?;
+    let conn = Connection::open(path).map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    let role_key = derive_role_key(master_key, role);
+    let pragma_key = build_pragma_key(&role_key);
+    conn.execute_batch(pragma_key.as_str())
+        .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    drop(pragma_key);
+    drop(role_key);
+
+    let table_count: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master;", [], |row| row.get(0))
+        .map_err(|_| NeuroMemoryError::DatabaseWrongKey)?;
+
+    if table_count == 0 {
+        // Set INCREMENTAL auto_vacuum strictly before creating the first table.
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+        .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    conn.execute_batch(schema_sql)
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+    enforce_private_file_mode(path)?;
+    Ok(conn)
+}
+
+fn require_tenant_and_role(
+    token: &SessionEpochToken,
+    expected_tenant: &[u8; UUID_BYTES],
+    expected_role: NeuroRoleKind,
+) -> Result<(), NeuroMemoryError> {
+    if token.role() != expected_role {
+        return Err(NeuroMemoryError::RoleViolation);
+    }
+    if token.tenant_id() != expected_tenant {
+        return Err(NeuroMemoryError::TenantMismatch);
+    }
+    Ok(())
+}
+
+/// Physically isolated SQLCipher memory store for `Cashier` sessions (Zero-HPP, zero owner tables).
+pub struct CashierMemoryStore {
+    conn: Connection,
+    tenant_id: [u8; UUID_BYTES],
+}
+
+impl CashierMemoryStore {
+    /// Opens or initializes the cashier-only SQLCipher file.
+    pub fn open(
+        cashier_db_path: &Path,
+        master_key: &[u8; NEURO_MASTER_KEY_LEN],
+        tenant_id: [u8; UUID_BYTES],
+    ) -> Result<Self, NeuroMemoryError> {
+        if tenant_id.iter().all(|b| *b == 0) {
+            return Err(NeuroMemoryError::TenantMismatch);
+        }
+        let conn = open_encrypted_role_connection(
+            cashier_db_path,
+            master_key,
+            NeuroRoleKind::Cashier,
+            CASHIER_SCHEMA_SQL,
+        )?;
+        Ok(Self { conn, tenant_id })
+    }
+
+    pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {
+        self.conn
+            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+    }
+
+    pub(crate) fn conn_for(
+        &self,
+        token: &SessionEpochToken,
+    ) -> Result<&Connection, NeuroMemoryError> {
+        require_tenant_and_role(token, &self.tenant_id, NeuroRoleKind::Cashier)?;
+        Ok(&self.conn)
+    }
+}
+
+impl fmt::Debug for CashierMemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CashierMemoryStore")
+            .field("tenant_id", &self.tenant_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Physically isolated SQLCipher memory store for `Owner` sessions (aliases, priors, and DAGs).
+pub struct OwnerMemoryStore {
+    conn: Connection,
+    tenant_id: [u8; UUID_BYTES],
+}
+
+impl OwnerMemoryStore {
+    /// Opens or initializes the owner-only SQLCipher file with a domain-separated key.
+    pub fn open(
+        owner_db_path: &Path,
+        master_key: &[u8; NEURO_MASTER_KEY_LEN],
+        tenant_id: [u8; UUID_BYTES],
+    ) -> Result<Self, NeuroMemoryError> {
+        if tenant_id.iter().all(|b| *b == 0) {
+            return Err(NeuroMemoryError::TenantMismatch);
+        }
+        let conn = open_encrypted_role_connection(
+            owner_db_path,
+            master_key,
+            NeuroRoleKind::Owner,
+            OWNER_SCHEMA_SQL,
+        )?;
+        Ok(Self { conn, tenant_id })
+    }
+
+    pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {
+        self.conn
+            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+    }
+
+    pub(crate) fn conn_for(
+        &self,
+        token: &SessionEpochToken,
+    ) -> Result<&Connection, NeuroMemoryError> {
+        require_tenant_and_role(token, &self.tenant_id, NeuroRoleKind::Owner)?;
+        Ok(&self.conn)
+    }
+}
+
+impl fmt::Debug for OwnerMemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnerMemoryStore")
+            .field("tenant_id", &self.tenant_id)
+            .finish_non_exhaustive()
+    }
+}

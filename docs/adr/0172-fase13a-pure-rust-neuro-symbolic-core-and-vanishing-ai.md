@@ -47,7 +47,8 @@ Sebelum memasuki `13B` (sensor OS, sandbox `:neuro`, *Interactive Crop-Assist*, 
 ## 5. Bukti
 
 - **`13A-α` (commit `50c41dc`):** 3 crate baru (`atago-neuro-core`, `atago-neuro-memory`, `atago-neuro-eval`, `0` dependensi eksternal baru, `deny.toml` utuh), `check_core_no_neuro` di `scripts/check_no_foundation.sh`, `LOCAL_UNLICENSED` di `scripts/check_deny.sh`, uji `alpha_isolation` 6/6 + 4/4 `compile_fail` doctest Zero-HPP + `alpha_constants_parity` 1/1, serta `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
-- *`13A-β` s.d. `13A-δ` menyusul.*
+- **`13A-β` (commit `414493c`):** `math.rs` (paritas *half-up* `12B-3` + tolak negatif/diskon berlebih), `layout_ast.rs` (`0..=10_000` integer + median slope + sweep-line + proyeksi histogram `x`), `ocr_solver.rs` (batas token `24` anti-DoS, `tax_minor`, pembulatan bertanda, *fail-closed* 2-solusi ambigu), `hdc.rs` (`10.000-bit` rotasi eksak mod `10_000` + `POPCNT`), `lexical_index.rs` (Aho-Corasick transisi vektor terurut hemat RAM + BM25 integer + fusi HDC), `critic.rs` (*Zero Hallucinated SKU*, *injection guard*, peringatan deviasi HPP khusus `OwnerScope`), & `router.rs`; uji `beta_engine` 7/7 + `beta_math_parity` 2/2 (210 pasangan `12B-3`) + `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
+- *`13A-γ` dan `13A-δ` menyusul.*
 
 ## 6. Batas Bukti
 

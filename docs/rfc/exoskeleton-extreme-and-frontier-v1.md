@@ -34,13 +34,14 @@ Every item in this RFC is **100% additive** and strictly preserves all AtaGO cor
 - Pin one `LMAX` ring lane + L1/L2-hot `tenant_chain_heads` cache + dedicated PG18 connection + async `io_uring` loop per physical CPU core (zero mutex, zero `pg_advisory_xact_lock`).
 - **Coalesced Micro-Batch `UNNEST` Group-Commit:** Commit `2–5 ms` worth of admitted events per lane in **one** atomic PostgreSQL 18 `UNNEST` transaction (**1 WAL `fsync`** per hundreds of events, 100% ACID).
 
-### 2.4 `S3+` — PostgreSQL 18 Native Async I/O
-- Enable **PostgreSQL 18 Native AIO (`io_method = io_uring`)** alongside daily `sync_inbox` partitioning (`pg_partman` + `processed_at IS NULL` guard), composite `RANGE(created_at)` + `HASH(tenant_id)` (`FILLFACTOR 100/70`), chronological `UUIDv7`/`ULID`, `PgBouncer` transaction pooling, and `current_tenant() STABLE`.
+### 2.4 `S3+` — Cell-First + Flat Monthly `RANGE` & PostgreSQL 18 Native Async I/O
+- **Supersede `RANGE × HASH` Subpartitioning:** Replace `SUBPARTITION BY HASH (tenant_id)` inside PG18 (which explodes to `~3.072` subpartitions/Cell and mixes whales with small warungs) with **Cell Sharding (`tenant_shard_map`, `5.000–10.000` active tenants/Cell or Dedicated Cell for whales)** plus **Flat Monthly `PARTITION BY RANGE (created_at)`** (`48` partitions total across 4 hot append-only tables, `FILLFACTOR = 100`, `FILLFACTOR = 70` on mutable tables).
+- Enable **PostgreSQL 18 Native AIO (`io_method = io_uring`)**, daily `sync_inbox` partitioning (`pg_partman` + `processed_at IS NULL` guard), chronological `UUIDv7`/`ULID`, `PgBouncer` transaction pooling, and `current_tenant() STABLE`.
 
 ### 2.5 `S4+` — In-Memory Deterministic Projector & Cold WORM Parquet
 - Run deterministic `atago-projector` state transitions (`PN-Counter`, HPP MAC, `daily_account_rollups`, `MMR Peaks`) in memory per lane with atomic periodic bulk-flushes (`200–500 ms`) to PostgreSQL 18 + `Checkpoint Epoch V6`.
   - Output tables and `Checkpoint V6` digests remain **100% bit-identical** to full ledger replay.
-  - *Target:* projection lag `< 50 ms` under peak load; $O(\log N)$ MMR proofs (`~500 B`) + `DETACH PARTITION` to `Garage`/`MinIO` WORM Parquet (`ZSTD-9`) + `DuckDB`.
+  - *Target:* projection lag `< 50 ms` under peak load; $O(\log N)$ MMR proofs (`~500 B`) + single monthly `DETACH PARTITION` to **Tenant-Clustered Parquet (`ORDER BY (tenant_id, created_at)`, `ZSTD-9`)** on `Garage`/`MinIO` WORM (`< 20 ms` single-tenant HTTP Range reads via `DuckDB`).
 
 ### 2.6 `E1+` — Sovereign Edge Extreme (`QUIC/HTTP3`, Wire-Chain Framing, Protocol-Aware `XDP`)
 - **QUIC / HTTP/3 (`0-RTT` + Connection Migration):** Keep cashier sync sessions alive seamlessly across flaky Wi-Fi $\leftrightarrow$ 4G handoffs in `atago-edge` (`Pingora`).
@@ -53,6 +54,18 @@ Every item in this RFC is **100% additive** and strictly preserves all AtaGO cor
   - Single-node `atago-admit` sustained `>= 30.000–100.000 TPS` (with `Seal V2` + `UNNEST` group-commit)
   - Projection lag `< 50 ms`
   - Zero fork, zero money loss under `Chaos DST` (`E3`).
+
+### 2.8 Future-Proof Low-Cost Storage & SQL Discipline (PG18 + Object-Store-Native + Client `DuckDB`)
+- **PG18 Physical SQL Optimizations (`0054+` / `S3+`):**
+  - Set `STORAGE EXTERNAL` on high-entropy signature columns (`sig_mldsa65`) to eliminate wasted TOAST compression CPU (`~15–25%` savings), and `STORAGE EXTENDED` + `COMPRESSION lz4` on CBOR `payload`.
+  - Run one-time `VACUUM FREEZE` on closed monthly append-only partitions (`0` ongoing autovacuum load, `0` XID wraparound risk, faster Index-Only Scans).
+  - Enforce set-based `INSERT ... SELECT FROM unnest(...)` (no per-row PL/pgSQL insert loops in batch RPCs), `tenant_id`-first composite indexes verified by `EXPLAIN (ANALYZE, BUFFERS)` for `FORCE RLS` + partition pruning, and leverage PG18 native B-Tree Skip Scan.
+- **SQLCipher Client Discipline (`K4`):** Keep `WAL`, `page_size = 4096`, bounded RAM page cache (`cache_size = -8000`), and `WITHOUT ROWID` / covering indexes on compact delta-overlay tables to minimize page re-encryption overhead on eMMC flash.
+- **Zero-Downtime Live Cell Move & Scale-to-Zero Object-Store-Native Tiering (`100.000+` Tenants at `< Rp 500/warung/mo`):**
+  - **Live Cell Move (Zero `DELETE`):** Promote growing whales to a Dedicated Cell (or rebalance Cells) by copying `Checkpoint V6 + MMR` + active epoch delta (`few MB`) and atomically flipping `tenant_shard_map` (`< 1 s`, invisible to offline-first cashiers); old Cell rows remain immutable until routine monthly `DETACH PARTITION` to WORM.
+  - **Scale-to-Zero WORM Tiering:** Treat `Garage`/S3 WORM (`Checkpoint V6 + MMR` + Tenant-Clustered Parquet `ZSTD-9`) as durable truth and PG18/NVMe as hot working cache; evict idle tenants after sealing and rehydrate on demand in `< 100 ms`.
+  - **Content-Addressed *Git-for-Money* Storage:** Address archived blocks by BLAKE3/`MMR` root hash for `0 ms` zero-copy time-travel branching (`What-If Simulator`, historical audits, training mode) and self-healing bit-rot immunity.
+  - **Zero-Server-CPU Analytics:** Run embedded `DuckDB` (WASM/native) directly on the Owner's device against tenant-clustered MMR-verified Parquet slices, offloading multi-year OLAP CPU from central servers to `0%`.
 
 ---
 

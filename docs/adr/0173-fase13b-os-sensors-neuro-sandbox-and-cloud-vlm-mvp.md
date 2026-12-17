@@ -1,0 +1,48 @@
+# ADR-0173: Fase 13B — Sensor OS `(x, y)`, Sandbox `:neuro`, *Proof-Carrying `DraftTicket`*, & Cloud VLM MVP Opt-In
+
+- **Status:** Diterima — Berjalan (`13B-α` selesai; `13B-β`–`13B-δ` menyusul)
+- **Tanggal:** 2026-12-18
+- **Acuan:** `docs/rfc/atago-neuro-v1.md`, `docs/SAD-v0.5.0.md` (`§2.1`, `§3.3`, `§6.1`, `§6.2`, `§8.2`, `§10`, `§12`, `§13`), `docs/adr/0172-fase13a-pure-rust-neuro-symbolic-core-and-vanishing-ai.md`, `ROADMAP.md`, `CLAUDE.md`
+
+---
+
+## 1. Konteks
+
+Setelah `Fase 13A` (`ADR-0172`) menyelesaikan inti neuro-simbolik Pure Rust (`0 MB` ML, `220/220` kasus benchmark emas), AtaGO memerlukan jembatan runtime klien-server sebelum `12B-5` (*onboarding* lapangan dan *auto-katalog* via `DraftTicket::BootstrapAndStockIn`): penutupan audit `13A-γ` terkait *anti-symlink* berkas SQLCipher, *Cluster-Scoped Prior Packs* 8 klaster, kontrak `SensorAdapter` OCR `(x, y)` + pra-proses citra `Luma8 < 2 MB` + STT ambient, *Single-Slot Bounded FSM* *fail-open* `0 ms` + protokol IPC proses terisolasi `:neuro`, *Deferred Encrypted VLM Inbox*, *Interactive Crop-Assist* 1-ketuk, *Structural Allowlist PII Redactor*, serta gerbang Cloud VLM *opt-in* `/v1/b/ai/...` bebas kebocoran katalog/HPP.
+
+## 2. Keputusan
+
+1. **Crate lokal baru `atago-neuro-runtime` (`0` dependensi eksternal baru, `deny.toml` tidak diubah):**
+   - Hanya bergantung pada `atago-neuro-core`, `blake3 = "1.8.7"`, dan `zeroize = "1.9.1"` (100% bebas `atago-core`, `openssl`, dan `tokio`).
+   - Didaftarkan pada `LOCAL_UNLICENSED` di `scripts/check_deny.sh` dan tercakup oleh `check_core_no_neuro` di `scripts/check_no_foundation.sh`.
+2. **Penutupan audit `13A-γ` pada `atago-neuro-memory` (`path_guard.rs`, Pure Safe Rust):**
+   - `AppNeuroPaths::from_canonical_app_dir` memvalidasi direktori aplikasi kanonis, menolak `..`, memeriksa `symlink_metadata` tiap segmen jalur, menolak symlink pre-planted pada berkas pendamping `-wal`, `-shm`, dan `-journal`, menegakkan mode `0o600` berkas + sidecar, serta memverifikasi identitas fisik pasca-buka `(dev, ino)` di Unix (`verify_distinct_stores`) untuk mencegah tabrakan *hardlink* `cashier` vs `owner`.
+3. ***Cluster-Scoped Prior Packs* (8 klaster bisnis, `atago-neuro-core`):**
+   - Paket statis `const` *read-only* tanpa bobot ML untuk 8 klaster (Sembako, Bahan Bangunan, F&B, Farmasi, Bengkel/Elektronik, Wadah Tukar, PPOB, Jasa/Laundry) meliputi alias UoM, slang lokal, dan petunjuk kolom dengan batas panjang normalisasi eksplisit.
+4. **Kontrak Sensor `(x, y)`, Pra-Proses `Luma8 < 2 MiB`, STT Ambient, *Bounded FSM*, & IPC `:neuro` (`atago-neuro-runtime`):**
+   - Pra-proses non-AI bekerja langsung pada bidang luminansi `Y8` (`Luma8`) dari HAL kamera OS dengan batas memori kerja keras `MAX_PREPROCESS_BYTES = 2_097_152` (dicek sebelum alokasi), kompensasi bayangan integer-only, deteksi baris, dan pembatalan kooperatif per 32 baris via `RuntimeCancelToken`.
+   - `BoundedNeuroFsm` menegakkan *single-slot* (`Idle -> SensorActive -> SensorDropped -> HeavyActive -> Evicted`), ikatan `epoch_session_gen`, eviksi *fail-open* `0 ms`, serta *crash-loop guard* (`2×` crash/OOM berturut-turut otomatis turun ke `DegradedManualTier0`).
+   - `NeuroIpcFrame` (`AGNR` v1, `BLAKE3`, `Drop` *zeroize*, `Debug` tersensor) membungkus perbatasan IPC proses terisolasi `:neuro` tanpa field `usize`.
+5. **Rencana Terkunci Sub-Irisan `13B-β`–`13B-δ`:**
+   - `13B-β`: `deferred_neuro_queue` terenkripsi di `OwnerMemoryStore` (`schema v2`), *Structural Allowlist PII Redactor* + verifikasi `preview_digest` terkonfirmasi manusia, integrasi `atago-client-engine` (pemetaan `confirm_draft_ticket` ke `Intent` aktual), `atago-ffi` Zero-HPP, & `atago-agent`.
+   - `13B-γ`: Migrasi `0054` (`FORCE RLS`, kunci dedup komposit `(tenant_id, provider_id, schema_version, request_blake3)` + filter `expires_at > now()`, `REVOKE ALL` kasir/API/PUBLIC), `HeavyBrainServerPort` + `MockSimVlm` *fail-closed* `ServerRuntimeProfile::Production`, dan rute CBOR TLS 1.3 `POST /v1/b/ai/*`.
+   - `13B-δ`: Kontrak sandbox `:neuro`, Skenario `32` deterministik di `atago-sim`, perluasan `atago-neuro-eval`, dan penutupan `ADR-0173`.
+
+## 3. Alternatif yang Ditolak
+
+- **Menambah crate decoder gambar (`image`, `png`, `jpeg-decoder`) atau `tokio`/`openssl` di `atago-neuro-runtime`:** Ditolak untuk menjaga `0` dependensi eksternal baru, `deny.toml` tetap utuh, dan anggaran memori `< 2 MiB` di perangkat RAM 2–3 GB.
+- **Memakai `unsafe` FFI `openat(O_NOFOLLOW)` di `atago-neuro-memory`:** Ditolak karena melanggar `#![forbid(unsafe_code)]`; penolakan symlink per segmen + sidecar `-wal`/`-shm`/`-journal` + verifikasi pasca-buka `(dev, ino)` dalam Pure Safe Rust dipilih sebagai keseimbangan aman.
+- **Menaruh `deferred_neuro_queue` di `atago-vault-sql` bersama tabel kasir:** Ditolak agar sesi kasir secara fisik tidak pernah membuka berkas penyimpanan antrean VLM milik Owner.
+
+## 4. Konsekuensi
+
+- Nol perubahan pada `SAD §4`, `atago_core::admit()`, Golden Vectors `001`–`005`, maupun `deny.toml`.
+- `atago-neuro-runtime` siap disambungkan ke `atago-client-engine`, `atago-ffi`, dan `atago-agent` pada `13B-β`.
+
+## 5. Bukti
+
+- **`13B-α` (commit `6d3f0ab`):** Crate `atago-neuro-runtime` (`0` dep eksternal baru, bebas `atago-core`/`openssl`/`tokio`), `path_guard.rs` (anti-symlink segmen & `-wal`/`-shm`/`-journal` + pasca-buka `(dev, ino)` Unix), `cluster_priors.rs` (8 klaster *read-only*), `preprocess.rs` (`Luma8 < 2 MiB` + cancel kooperatif), `ambient_stt.rs`, `fsm.rs` (*single-slot* + *crash-loop guard* `2×`), & `ipc_frame.rs` (`AGNR` + `BLAKE3` + `Zeroize`); uji `fase13b_alpha_path_guard` 3/3, `fase13b_alpha_cluster_priors` 2/2, `fase13b_alpha_runtime` 4/4, `atago-neuro-eval` `220/220` + `beta_math_parity` 2/2, `atago-sim` `sim_all` 6/6, serta `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
+
+## 6. Batas Bukti
+
+- *Peak RSS* fisik pada perangkat HP Android RAM 2–3 GB, akurasi kamera ML Kit Android / Apple Vision iOS nyata, latensi STT ambient di lingkungan toko bising, isolasi kill/OOM nyata Android `isolatedProcess=":neuro"`, serta adaptor HTTP vendor Cloud VLM eksternal produksi (di luar `MockSimVlm`) belum terverifikasi di WSL dan wajib diuji pada perangkat fisik / tahap integrasi vendor pasca-`13B`.

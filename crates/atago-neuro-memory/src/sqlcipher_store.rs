@@ -1,10 +1,10 @@
-//! Physically separated role-scoped SQLCipher stores (`cashier` vs `owner`, ADR-0172).
+//! Physically separated role-scoped SQLCipher stores (`cashier` vs `owner`, ADR-0172, ADR-0173).
 //!
 //! `CashierMemoryStore` only ever opens the cashier SQLCipher file and creates zero cost/prior
 //! tables; `OwnerMemoryStore` opens its own separate SQLCipher file with a domain-separated key.
 
 use std::fmt;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use atago_neuro_core::constants::UUID_BYTES;
 use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
@@ -12,6 +12,9 @@ use rusqlite::Connection;
 use zeroize::Zeroizing;
 
 use crate::error::NeuroMemoryError;
+use crate::path_guard::{verify_post_open_identity, AppNeuroPaths, OpenedFileIdentity};
+
+pub use crate::path_guard::{ensure_distinct_role_paths, validate_db_path};
 
 /// Length in bytes of the master key material used to derive role-scoped SQLCipher keys.
 pub const NEURO_MASTER_KEY_LEN: usize = 32;
@@ -93,32 +96,6 @@ CREATE TABLE IF NOT EXISTS owner_dag_rules (
 );
 ";
 
-/// Verifies that a filesystem path is non-empty and free of `..` path traversal segments.
-pub fn validate_db_path(path: &Path) -> Result<(), NeuroMemoryError> {
-    if path.as_os_str().is_empty() {
-        return Err(NeuroMemoryError::InvalidPath);
-    }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(NeuroMemoryError::InvalidPath);
-        }
-    }
-    Ok(())
-}
-
-/// Ensures cashier and owner SQLCipher files never resolve to the same physical path.
-pub fn ensure_distinct_role_paths(
-    cashier_path: &Path,
-    owner_path: &Path,
-) -> Result<(), NeuroMemoryError> {
-    validate_db_path(cashier_path)?;
-    validate_db_path(owner_path)?;
-    if cashier_path == owner_path {
-        return Err(NeuroMemoryError::SamePathForbidden);
-    }
-    Ok(())
-}
-
 fn derive_role_key(
     master_key: &[u8; NEURO_MASTER_KEY_LEN],
     role: NeuroRoleKind,
@@ -148,24 +125,12 @@ fn build_pragma_key(dek: &[u8; NEURO_MASTER_KEY_LEN]) -> Zeroizing<String> {
     sql
 }
 
-#[cfg(unix)]
-fn enforce_private_file_mode(path: &Path) -> Result<(), NeuroMemoryError> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms).map_err(|_| NeuroMemoryError::DatabaseOpenFailed)
-}
-
-#[cfg(not(unix))]
-fn enforce_private_file_mode(_path: &Path) -> Result<(), NeuroMemoryError> {
-    Ok(())
-}
-
 fn open_encrypted_role_connection(
     path: &Path,
     master_key: &[u8; NEURO_MASTER_KEY_LEN],
     role: NeuroRoleKind,
     schema_sql: &str,
-) -> Result<Connection, NeuroMemoryError> {
+) -> Result<(Connection, OpenedFileIdentity), NeuroMemoryError> {
     validate_db_path(path)?;
     let conn = Connection::open(path).map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     let role_key = derive_role_key(master_key, role);
@@ -180,7 +145,6 @@ fn open_encrypted_role_connection(
         .map_err(|_| NeuroMemoryError::DatabaseWrongKey)?;
 
     if table_count == 0 {
-        // Set INCREMENTAL auto_vacuum strictly before creating the first table.
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     }
@@ -188,8 +152,8 @@ fn open_encrypted_role_connection(
         .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     conn.execute_batch(schema_sql)
         .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
-    enforce_private_file_mode(path)?;
-    Ok(conn)
+    let opened_identity = verify_post_open_identity(path)?;
+    Ok((conn, opened_identity))
 }
 
 fn require_tenant_and_role(
@@ -206,10 +170,25 @@ fn require_tenant_and_role(
     Ok(())
 }
 
+/// Verifies post-open that an opened cashier store and owner store refer to distinct physical files.
+pub fn verify_distinct_stores(
+    cashier: &CashierMemoryStore,
+    owner: &OwnerMemoryStore,
+) -> Result<(), NeuroMemoryError> {
+    if !cashier
+        .opened_identity
+        .is_distinct_from(&owner.opened_identity)
+    {
+        return Err(NeuroMemoryError::SamePathForbidden);
+    }
+    Ok(())
+}
+
 /// Physically isolated SQLCipher memory store for `Cashier` sessions (Zero-HPP, zero owner tables).
 pub struct CashierMemoryStore {
     conn: Connection,
     tenant_id: [u8; UUID_BYTES],
+    opened_identity: OpenedFileIdentity,
 }
 
 impl CashierMemoryStore {
@@ -222,13 +201,26 @@ impl CashierMemoryStore {
         if tenant_id.iter().all(|b| *b == 0) {
             return Err(NeuroMemoryError::TenantMismatch);
         }
-        let conn = open_encrypted_role_connection(
+        let (conn, opened_identity) = open_encrypted_role_connection(
             cashier_db_path,
             master_key,
             NeuroRoleKind::Cashier,
             CASHIER_SCHEMA_SQL,
         )?;
-        Ok(Self { conn, tenant_id })
+        Ok(Self {
+            conn,
+            tenant_id,
+            opened_identity,
+        })
+    }
+
+    /// Opens the cashier SQLCipher file from validated canonical app paths.
+    pub fn open_in_app_dir(
+        paths: &AppNeuroPaths,
+        master_key: &[u8; NEURO_MASTER_KEY_LEN],
+        tenant_id: [u8; UUID_BYTES],
+    ) -> Result<Self, NeuroMemoryError> {
+        Self::open(paths.cashier_db(), master_key, tenant_id)
     }
 
     pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {
@@ -258,6 +250,7 @@ impl fmt::Debug for CashierMemoryStore {
 pub struct OwnerMemoryStore {
     conn: Connection,
     tenant_id: [u8; UUID_BYTES],
+    opened_identity: OpenedFileIdentity,
 }
 
 impl OwnerMemoryStore {
@@ -270,13 +263,26 @@ impl OwnerMemoryStore {
         if tenant_id.iter().all(|b| *b == 0) {
             return Err(NeuroMemoryError::TenantMismatch);
         }
-        let conn = open_encrypted_role_connection(
+        let (conn, opened_identity) = open_encrypted_role_connection(
             owner_db_path,
             master_key,
             NeuroRoleKind::Owner,
             OWNER_SCHEMA_SQL,
         )?;
-        Ok(Self { conn, tenant_id })
+        Ok(Self {
+            conn,
+            tenant_id,
+            opened_identity,
+        })
+    }
+
+    /// Opens the owner SQLCipher file from validated canonical app paths.
+    pub fn open_in_app_dir(
+        paths: &AppNeuroPaths,
+        master_key: &[u8; NEURO_MASTER_KEY_LEN],
+        tenant_id: [u8; UUID_BYTES],
+    ) -> Result<Self, NeuroMemoryError> {
+        Self::open(paths.owner_db(), master_key, tenant_id)
     }
 
     pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {

@@ -14,6 +14,8 @@
     clippy::fallible_impl_from
 )]
 
+pub mod cluster_priors;
+mod cluster_priors_data;
 pub mod constants;
 pub mod critic;
 pub mod draft_ticket;
@@ -29,6 +31,10 @@ pub mod role_bridge;
 pub mod role_context;
 pub mod router;
 
+pub use cluster_priors::{
+    cluster_prior_pack, BusinessCluster, ClusterPriorPack, ColumnRoleHint, StaticColumnHint,
+    StaticLexicalMapping, ALL_BUSINESS_CLUSTERS, MAX_NORMALIZED_PHRASE_BYTES,
+};
 pub use critic::{
     contains_injection_directive, validate_cashier_ticket, validate_owner_ticket, CriticConfig,
     CriticVerdict, CriticWarning, CriticWarningKind,

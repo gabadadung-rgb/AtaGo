@@ -171,6 +171,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-neuro-runtime"
+version = "0.1.0"
+dependencies = [
+ "atago-neuro-core",
+ "blake3",
+ "zeroize",
+]
+
+[[package]]
 name = "atago-projector"
 version = "0.1.0"
 dependencies = [

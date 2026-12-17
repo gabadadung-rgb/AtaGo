@@ -1,0 +1,11 @@
+[package]
+name = "atago-neuro-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AtaGO isolated :neuro runtime contracts, <2 MiB Luma8 preprocessing, STT ambient compiler, fail-open FSM, and IPC framing (ADR-0173)"
+
+[dependencies]
+atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
+blake3 = "1.8.7"
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

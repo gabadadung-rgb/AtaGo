@@ -75,21 +75,22 @@ impl StockPnCounter {
         let whole = abs_val / QTY_SCALE;
         let frac = abs_val % QTY_SCALE;
 
-        let mut rev_chars = Vec::with_capacity(24);
+        let mut rev_buf = [b'0'; MAX_NUMERIC_18_4_CHARS];
+        let mut len = 0usize;
 
         let mut f = frac;
-        for _ in 0..4 {
+        for _ in 0..NUMERIC_18_4_FRAC_DIGITS {
             let digit = u8::try_from(f % 10).map_err(|_| ProjectorError::NumericOverflow)?;
-            rev_chars.push(char::from(b'0'.saturating_add(digit)));
+            push_rev_ascii(&mut rev_buf, &mut len, b'0'.saturating_add(digit))?;
             f /= 10;
         }
 
-        rev_chars.push('.');
+        push_rev_ascii(&mut rev_buf, &mut len, b'.')?;
 
         let mut w = whole;
         loop {
             let digit = u8::try_from(w % 10).map_err(|_| ProjectorError::NumericOverflow)?;
-            rev_chars.push(char::from(b'0'.saturating_add(digit)));
+            push_rev_ascii(&mut rev_buf, &mut len, b'0'.saturating_add(digit))?;
             w /= 10;
             if w == 0 {
                 break;
@@ -97,14 +98,49 @@ impl StockPnCounter {
         }
 
         if net < 0 {
-            rev_chars.push('-');
+            push_rev_ascii(&mut rev_buf, &mut len, b'-')?;
         }
 
-        let mut out = String::with_capacity(rev_chars.len());
-        while let Some(ch) = rev_chars.pop() {
-            out.push(ch);
+        let mut out = String::with_capacity(MAX_NUMERIC_18_4_CHARS);
+        let mut idx = len;
+        while idx > 0 {
+            idx = idx.saturating_sub(1);
+            if let Some(&token) = rev_buf.get(idx) {
+                out.push_str(ascii_numeric_str(token));
+            }
         }
         Ok(out)
+    }
+}
+
+const MAX_NUMERIC_18_4_CHARS: usize = 24;
+const NUMERIC_18_4_FRAC_DIGITS: usize = 4;
+
+fn push_rev_ascii(
+    buf: &mut [u8; MAX_NUMERIC_18_4_CHARS],
+    len: &mut usize,
+    byte: u8,
+) -> Result<(), ProjectorError> {
+    let slot = buf.get_mut(*len).ok_or(ProjectorError::NumericOverflow)?;
+    *slot = byte;
+    *len = len.saturating_add(1);
+    Ok(())
+}
+
+fn ascii_numeric_str(byte: u8) -> &'static str {
+    match byte {
+        b'0' => "0",
+        b'1' => "1",
+        b'2' => "2",
+        b'3' => "3",
+        b'4' => "4",
+        b'5' => "5",
+        b'6' => "6",
+        b'7' => "7",
+        b'8' => "8",
+        b'9' => "9",
+        b'.' => ".",
+        _ => "-",
     }
 }
 

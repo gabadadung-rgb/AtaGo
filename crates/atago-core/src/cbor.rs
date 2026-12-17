@@ -21,6 +21,8 @@ const AI_UINT64: u8 = 27;
 /// Encoder recursion ceiling kept just above `MAX_CBOR_NESTING_DEPTH` so
 /// tests can synthesize over-nested payloads while keeping recursion bounded.
 const MAX_CBOR_ENCODE_DEPTH: usize = MAX_CBOR_NESTING_DEPTH + 4;
+/// Maximum encoded CBOR head size (1 initial byte + 8-byte u64 argument).
+const MAX_CBOR_HEAD_BYTES: usize = 9;
 
 /// Value kinds accepted by the encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,18 +97,20 @@ fn write_map(
     let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
     let child_depth = depth.saturating_add(1);
     for (key, value) in entries {
-        let mut key_bytes = Vec::new();
+        let mut key_bytes = Vec::with_capacity(key.len().saturating_add(MAX_CBOR_HEAD_BYTES));
         write_text(key, &mut key_bytes)?;
         let mut value_bytes = Vec::new();
         write_value(value, &mut value_bytes, child_depth)?;
         encoded.push((key_bytes, value_bytes));
     }
-    encoded.sort_by(|left, right| left.0.cmp(&right.0));
-    if encoded
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
-    {
-        return Err(DomainError::DuplicateMapKey);
+    if encoded.len() > 1 {
+        sort_encoded_entries(&mut encoded);
+        if encoded
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+        {
+            return Err(DomainError::DuplicateMapKey);
+        }
     }
     write_head(MAJOR_MAP, len_to_u64(encoded.len())?, out);
     for (key_bytes, value_bytes) in &encoded {
@@ -114,6 +118,27 @@ fn write_map(
         out.extend_from_slice(value_bytes);
     }
     Ok(())
+}
+
+fn sort_encoded_entries(encoded: &mut [(Vec<u8>, Vec<u8>)]) {
+    let len = encoded.len();
+    let mut i = 1usize;
+    while i < len {
+        let mut j = i;
+        while j > 0 {
+            let prev = j.saturating_sub(1);
+            let should_swap = match (encoded.get(prev), encoded.get(j)) {
+                (Some(left), Some(right)) => left.0 > right.0,
+                _ => false,
+            };
+            if !should_swap {
+                break;
+            }
+            encoded.swap(prev, j);
+            j = prev;
+        }
+        i = i.saturating_add(1);
+    }
 }
 
 fn write_map_list(

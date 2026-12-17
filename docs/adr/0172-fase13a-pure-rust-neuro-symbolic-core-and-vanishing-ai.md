@@ -1,6 +1,6 @@
 # ADR-0172: Fase 13A — Pure Rust Neuro-Symbolic Core & *Vanishing AI* (`0 MB` ML)
 
-- **Status:** Dalam implementasi (`13A-α` aktif; `13A-β`–`13A-δ` menyusul)
+- **Status:** Diterima — Selesai (`13A-α`–`13A-δ` lengkap; `13B`/`13C` menyusul)
 - **Tanggal:** 2026-12-17
 - **Acuan:** `docs/rfc/atago-neuro-v1.md`, `docs/SAD-v0.5.0.md` (`§3.3`, `§6.1`, `§10`, `§12`, `§13`), `ROADMAP.md`, `CLAUDE.md`
 
@@ -49,8 +49,15 @@ Sebelum memasuki `13B` (sensor OS, sandbox `:neuro`, *Interactive Crop-Assist*, 
 - **`13A-α` (commit `50c41dc`):** 3 crate baru (`atago-neuro-core`, `atago-neuro-memory`, `atago-neuro-eval`, `0` dependensi eksternal baru, `deny.toml` utuh), `check_core_no_neuro` di `scripts/check_no_foundation.sh`, `LOCAL_UNLICENSED` di `scripts/check_deny.sh`, uji `alpha_isolation` 6/6 + 4/4 `compile_fail` doctest Zero-HPP + `alpha_constants_parity` 1/1, serta `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
 - **`13A-β` (commit `414493c`):** `math.rs` (paritas *half-up* `12B-3` + tolak negatif/diskon berlebih), `layout_ast.rs` (`0..=10_000` integer + median slope + sweep-line + proyeksi histogram `x`), `ocr_solver.rs` (batas token `24` anti-DoS, `tax_minor`, pembulatan bertanda, *fail-closed* 2-solusi ambigu), `hdc.rs` (`10.000-bit` rotasi eksak mod `10_000` + `POPCNT`), `lexical_index.rs` (Aho-Corasick transisi vektor terurut hemat RAM + BM25 integer + fusi HDC), `critic.rs` (*Zero Hallucinated SKU*, *injection guard*, peringatan deviasi HPP khusus `OwnerScope`), & `router.rs`; uji `beta_engine` 7/7 + `beta_math_parity` 2/2 (210 pasangan `12B-3`) + `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
 - **`13A-γ` (commit `11ca758`):** `sqlcipher_store.rs` (2 berkas SQLCipher terpisah fisik `cashier` vs `owner`, derivasi kunci domain `BLAKE3`, `PRAGMA key` dalam `Zeroizing<String>`, `PRAGMA auto_vacuum = INCREMENTAL` sebelum `CREATE TABLE` pertama, mode `0600`), `alias_store.rs` (alias episodik per peran + supplier prior khusus Owner ber-`Zeroize` & `Debug` tersensor), `dag.rs` (*Non-Turing Bounded DAG* forward-only, tolak `find.is_empty()`, batas rewrite `256` byte, gas kumulatif `4_096` vs `4_097`), `dag_codec.rs` (`rkyv` `0` field `usize`, header `AGND` `42` byte + `BLAKE3`, salin ke `AlignedVec<16>` sebelum `rkyv::access`), & `crystallizer.rs` (*replay gate* + *auto-demote* `ACTIVE -> SUSPECT` pada drift/miss pertama, `Box<RouteOutcome>`); uji `gamma_store_and_dag` 3/3 + `gamma_crystallizer` 2/2 + `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
-- *`13A-δ` menyusul.*
+- **`13A-δ` (commit `91c2636`):** *Golden Benchmark* deterministik `220/220` kasus (`>= 200`) lintas 8 Klaster Bisnis AtaGO (Sembako, Bahan Bangunan, F&B, Farmasi, Bengkel/Elektronik, Wadah Tukar, PPOB, Jasa/Laundry) di `crates/atago-neuro-eval/` (`90/90` printed `10_000 bps >= 9_800 bps` dengan verifikasi eksak `grand_total_minor` & `qty_scaled`, `50/50` OCR berisik/miring/ambigu/DoS + penguncian `AMOUNT_FRAC_MAX_DIGITS = 2` di `ocr_solver.rs`, `35/35` slang/unknown/nonaktif/ambigu, `25/25` injeksi/malformed, `20/20` Zero-HPP/epoch/2-file SQLCipher/Crystallizer dengan `TempDirGuard` RAII, `0` *hallucinated SKU*, `verdict_digest` bit-identik 2× run, latensi `p95` integer di luar digest, scanner sumber 0 pelanggaran `f32`/`f64`/`unsafe`/`#[allow(`, serta `beta_math_parity` 2/2 aktif); `./scripts/gates.sh` penuh **13/13 LULUS** (0 warning).
 
 ## 6. Batas Bukti
 
 - Akurasi OCR foto nota lapangan nyata, performa memori/latensi perangkat Android RAM 3 GB, dan sandbox proses `:neuro` baru diverifikasi pada Fase `13B` bersama OS Sensors (ML Kit / Apple Vision).
+
+## Tindak Lanjut (Menuju `13B` / `13C`)
+
+### Peluang Ekspansi Menuju `13B` / `13C` (Di Luar Cakupan `13A`)
+- **Cluster-Scoped Prior Packs (8 Klaster):** Paket prior kosakata, satuan, dan pola kolom terpisah per klaster bisnis (Sembako, Bahan Bangunan, F&B, Farmasi, Bengkel/Elektronik, Wadah Tukar, PPOB, Jasa/Laundry) agar akurasi *cold-start* tinggi tanpa membebani RAM.
+- **Procedural Synthetic Receipt Fuzzer:** Generator nota sintetis prosedural deterministik untuk menguji ketahanan *Layout AST*, *Algebraic OCR Solver*, dan batas gas DAG pada kombinasi noise/kemiringan baru di luar 220 kasus emas `13A`.
+- **Anonymous Structural Layout Sharing:** Berbagi templat geometri tata letak distributor secara *opt-in* lintas warung (hanya koordinat kolom/header struktural, **tanpa** HPP, nominal transaksi, nama pelanggan, atau PII apa pun).

@@ -24,6 +24,7 @@ pub mod ipc_frame;
 pub mod pii_redactor;
 mod pii_wire;
 pub mod preprocess;
+pub mod sandbox;
 pub mod sensor;
 
 pub use ambient_stt::compile_stt_transcript;
@@ -37,6 +38,10 @@ pub use pii_redactor::{
     RedactionPreview,
 };
 pub use preprocess::{preprocess_luma_bounded, GrayImageView, PreprocessedLuma, RowBand};
+pub use sandbox::{
+    InProcessSimSandboxWorker, NeuroSandboxSupervisor, NeuroSandboxWorker, SandboxPrivilegeSpec,
+    SandboxResponse, WorkerFaultKind, NEURO_SANDBOX_PROCESS_NAME,
+};
 pub use sensor::{
     MockSensorAdapter, NormalizedBox, OcrFrameInput, SensorAdapter, SensorOcrToken,
     SensorSourceKind, SttTranscriptInput,

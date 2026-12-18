@@ -35,6 +35,8 @@ pub enum NeuroRuntimeError {
     HumanConfirmationRequired,
     PreviewDigestMismatch,
     InvalidConfirmedPayload,
+    SandboxPrivilegeViolation,
+    SandboxWorkerFault,
 }
 
 fn runtime_error_message(err: &NeuroRuntimeError) -> &'static str {
@@ -112,6 +114,12 @@ fn runtime_error_message(err: &NeuroRuntimeError) -> &'static str {
         }
         NeuroRuntimeError::InvalidConfirmedPayload => {
             "Muatan pengiriman nota daring rusak atau gagal verifikasi."
+        }
+        NeuroRuntimeError::SandboxPrivilegeViolation => {
+            "Konfigurasi proses terisolasi melanggar batas hak akses minimum."
+        }
+        NeuroRuntimeError::SandboxWorkerFault => {
+            "Proses bantuan cerdas terisolasi berhenti tak terduga; beralih ke jalur aman."
         }
     }
 }

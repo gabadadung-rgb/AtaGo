@@ -113,7 +113,12 @@ fn neuro_crate_sources_remain_zero_float_zero_unsafe_and_zero_allow() {
     let eval_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates_root = eval_manifest.parent().expect("crates dir");
     let mut violations = Vec::new();
-    for name in ["atago-neuro-core", "atago-neuro-memory", "atago-neuro-eval"] {
+    for name in [
+        "atago-neuro-core",
+        "atago-neuro-memory",
+        "atago-neuro-eval",
+        "atago-neuro-runtime",
+    ] {
         let src_dir = crates_root.join(name).join("src");
         assert!(src_dir.is_dir(), "missing src dir for {name}");
         scan_rust_src_dir(&src_dir, &mut violations);

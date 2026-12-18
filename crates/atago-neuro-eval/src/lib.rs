@@ -19,9 +19,11 @@ pub mod corpus_printed;
 pub mod corpus_security;
 pub mod corpus_slang;
 pub mod runner;
+pub mod runtime_eval;
 pub mod types;
 
 pub use runner::{build_golden_corpus, run_golden_benchmark};
+pub use runtime_eval::{run_runtime_13b_eval, Runtime13bEvalReport};
 pub use types::{
     verify_dod_thresholds, AdversarialProbe, BusinessCluster, EvalCase, EvalCaseKind, EvalCategory,
     EvalExpected, EvalGateFailure, EvalRoleTarget, EvalSummaryReport, LayoutAndRouteInput,

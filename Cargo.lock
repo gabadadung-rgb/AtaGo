@@ -162,6 +162,7 @@ dependencies = [
  "atago-core",
  "atago-neuro-core",
  "atago-neuro-memory",
+ "atago-neuro-runtime",
  "blake3",
  "zeroize",
 ]
@@ -227,6 +228,9 @@ dependencies = [
  "atago-admit",
  "atago-client-engine",
  "atago-core",
+ "atago-neuro-core",
+ "atago-neuro-memory",
+ "atago-neuro-runtime",
  "atago-server",
  "atago-vault-sql",
  "blake3",

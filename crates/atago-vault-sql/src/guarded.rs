@@ -54,6 +54,7 @@ use crate::snapshot::{CatalogSnapshotBytes, OwnerSnapshot, OwnerSnapshotBytes};
 use crate::LocalDb;
 
 mod onboarding_impl;
+mod owner_grosir_impl;
 pub use onboarding_impl::{AtomicQuickSkuCreateInput, AtomicQuickSkuMergeInput};
 
 /// Local database, actor signer, and ML-DSA-65 signer gated by [`VaultSessionPort`].

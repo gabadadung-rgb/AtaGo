@@ -28,6 +28,7 @@ pub mod digital_payment_wire;
 pub mod edc_port;
 pub mod engine_core;
 pub mod error;
+pub mod grosir;
 pub mod industry_preset;
 pub mod lan_body_codec;
 pub mod lan_bucket;

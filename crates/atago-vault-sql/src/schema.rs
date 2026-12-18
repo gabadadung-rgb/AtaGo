@@ -312,3 +312,18 @@ pub const TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE: &str = "
         SELECT RAISE(ABORT, 'owner_review_resolutions is append-only');
     END;
 ";
+
+/// Owner-only per-SKU margin policy (`RFC 12B-5 S2`, `ADR-0175`).
+/// Never exposed to `Session<Cashier>`, `atago-ffi`, `atago-agent`, or `atago-wasm`.
+pub const CREATE_OWNER_MARGIN_POLICIES: &str = "
+    CREATE TABLE IF NOT EXISTS owner_margin_policies (
+        tenant_id           BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        item_id             BLOB NOT NULL CHECK (length(item_id) = 16),
+        min_margin_bps      INTEGER NOT NULL CHECK (min_margin_bps BETWEEN 0 AND 9999),
+        rounding_step_minor INTEGER NOT NULL CHECK (rounding_step_minor IN (100, 500)),
+        volatile_commodity  INTEGER NOT NULL CHECK (volatile_commodity IN (0, 1)),
+        allow_loss_leader   INTEGER NOT NULL CHECK (allow_loss_leader IN (0, 1)),
+        updated_at          INTEGER NOT NULL CHECK (updated_at >= 0),
+        PRIMARY KEY (tenant_id, item_id)
+    );
+";

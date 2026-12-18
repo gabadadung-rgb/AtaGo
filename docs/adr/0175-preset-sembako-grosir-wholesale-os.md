@@ -40,7 +40,7 @@ Meratifikasi **`docs/rfc/12B-5-preset-sembako-grosir-contract.md`** (`S1`–`S6`
 
 ## 4. Daftar Bukti Verifikasi (Diisi Saat Eksekusi `12B-5α`–`12B-5δ`)
 
-- [ ] **`12B-5α`:** Profil `IndustryPreset::SembakoGrosir` (`S1`), 4 preset `cash_payout`, UoM *dual-mode*, & `./scripts/gates.sh` 13/13.
+- [x] **`12B-5α`:** Profil `IndustryPreset::SembakoGrosir` (`S1`), 4 preset `cash_payout`, UoM *dual-mode*, & `./scripts/gates.sh` 13/13.
 - [ ] **`12B-5β`:** *Live Margin Gravity* + *Dual-Basis Commodity Shield* + *Batch Reprice* LAN (`S2`), *Supplier Price-Creep & Missing-Bonus Guard* (`S3`), *Rolling 30-Detik Audit* (`S5`), & penjaga Zero-HPP `R2`.
 - [ ] **`12B-5γ`:** *Zone-Split Picking Slip* bebas harga + `TOTAL KOLI` + `[SALINAN #N]` + *Titip Sisa* (`S4`), & cermin `atago-ffi`/`atago-agent`.
 - [ ] **`12B-5δ`:** `Scenario 33` deterministik 2-seed (`atago-sim`) menyimulasikan siklus harian penuh toko grosir sembako, `./scripts/gates.sh` 13/13, & ratifikasi final `ADR-0175`.

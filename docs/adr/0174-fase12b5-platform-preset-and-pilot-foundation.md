@@ -46,7 +46,7 @@ Meratifikasi **`docs/rfc/12B-5-platform-preset-and-pilot-foundation.md`** (`P1`�
 
 ## 4. Daftar Bukti Verifikasi (Diisi Saat Eksekusi `12B-5α`–`12B-5δ`)
 
-- [ ] **`12B-5α`:** Kontrak `IndustryPreset`, Opsi B PPOB, *onboarding* bertahap, *Quick SKU* berpagar, penutupan `SPEC-12B1B-006`, & `./scripts/gates.sh` 13/13.
+- [x] **`12B-5α`:** Kontrak `IndustryPreset`, Opsi B PPOB, *onboarding* bertahap, *Quick SKU* berpagar, penutupan `SPEC-12B1B-006`, & `./scripts/gates.sh` 13/13.
 - [ ] **`12B-5β`:** Verifikasi integrasi platform dengan modul Owner-only `ADR-0175` & penjaga `R2`.
 - [ ] **`12B-5γ`:** `fulfillment_tickets` + uji merge monoton LAN P2P, uji negatif `Cashier` tolak `AwaitingPaymentCheck -> PendingPickup`, uji *auto-cleanup* sandbox (keluar / crash startup / `PinWipe`), *90-Second Phone Rescue*, & cermin `atago-ffi`/`atago-agent` (`< 500` baris/berkas).
 - [ ] **`12B-5δ`:** `Scenario 33` deterministik 2-seed (`atago-sim`), `check_secrets.sh`, `./scripts/gates.sh` 13/13, dan ratifikasi final `ADR-0174`.

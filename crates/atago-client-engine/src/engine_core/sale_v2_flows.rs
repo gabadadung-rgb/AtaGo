@@ -185,7 +185,7 @@ where
                 .map_err(|_| ClientEngineError::ParentSaleNotReversible)?;
         let mut replacement_ids = Vec::with_capacity(parent_entries.len());
         for _ in 0..parent_entries.len() {
-            replacement_ids.push(self.fresh_uuid_bytes()?);
+            replacement_ids.push(self.fresh_uuidv7_bytes(occurred_at)?);
         }
         let body_cbor = encode_flipped_reversal_body(
             actor_id,
@@ -285,10 +285,11 @@ where
         let mut credits: BTreeMap<&'static str, i64> = BTreeMap::new();
         add_v2_credit_rows(req, bill, &mut credits)?;
 
+        let entry_ts = self.time_source.now_unix_micros();
         let mut rows = Vec::with_capacity(debits.len() + credits.len());
         for (acct, amount) in debits {
             rows.push(JournalRow {
-                entry_id: self.fresh_uuid_bytes()?,
+                entry_id: self.fresh_uuidv7_bytes(entry_ts)?,
                 account_code: acct.to_owned(),
                 side: JournalSide::Debit,
                 amount_minor: amount,
@@ -296,7 +297,7 @@ where
         }
         for (acct, amount) in credits {
             rows.push(JournalRow {
-                entry_id: self.fresh_uuid_bytes()?,
+                entry_id: self.fresh_uuidv7_bytes(entry_ts)?,
                 account_code: acct.to_owned(),
                 side: JournalSide::Credit,
                 amount_minor: amount,

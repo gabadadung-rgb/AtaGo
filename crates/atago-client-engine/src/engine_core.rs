@@ -1076,7 +1076,14 @@ where
             .clone()
             .ok_or(ClientEngineError::SyncNotConfigured)?;
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        let pending_batch = guard.list_pending_envelopes(MAX_SYNC_BATCH_EVENTS)?;
+        let raw_pending = guard.list_pending_envelopes(MAX_SYNC_BATCH_EVENTS)?;
+        let pending_len = crate::wire_client::select_ingest_batch_prefix(
+            &raw_pending,
+            client.negotiated_dict_id(),
+        )?
+        .len();
+        let pending_batch: Vec<StoredOutboxEnvelope> =
+            raw_pending.into_iter().take(pending_len).collect();
         let mut poll_ids = Vec::new();
         for entry in guard.list_outbox_entries()? {
             if matches!(
@@ -1139,7 +1146,14 @@ where
         if missing_ids.is_empty() {
             Ok(Vec::new())
         } else {
-            Ok(guard.read_outbox_envelopes(&missing_ids)?)
+            let raw_missing = guard.read_outbox_envelopes(&missing_ids)?;
+            let dict_id = self
+                .sync_client
+                .as_ref()
+                .and_then(JalurASyncClient::negotiated_dict_id);
+            let take_len =
+                crate::wire_client::select_ingest_batch_prefix(&raw_missing, dict_id)?.len();
+            Ok(raw_missing.into_iter().take(take_len).collect())
         }
     }
 
@@ -1670,8 +1684,8 @@ where
 
         let sale_event_id = self.fresh_event_id(occurred_at)?;
         let journal_ids = SaleJournalIds {
-            debit_cash_entry_id: self.fresh_uuid_bytes()?,
-            credit_sales_entry_id: self.fresh_uuid_bytes()?,
+            debit_cash_entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
+            credit_sales_entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
         };
         let body_cbor = encode_sale_body(&SaleSpec {
             actor_id,
@@ -1757,7 +1771,7 @@ where
 
         let mut replacement_entry_ids = Vec::with_capacity(decoded_parent.entries.len());
         for _ in 0..decoded_parent.entries.len() {
-            replacement_entry_ids.push(self.fresh_uuid_bytes()?);
+            replacement_entry_ids.push(self.fresh_uuidv7_bytes(occurred_at)?);
         }
         let body_cbor = encode_sale_reversal_body(&SaleReversalSpec {
             actor_id,
@@ -2192,10 +2206,13 @@ where
         Ok(bytes)
     }
 
-    fn fresh_event_id(&mut self, occurred_at_micros: i64) -> Result<EventId, ClientEngineError> {
+    pub(super) fn fresh_uuidv7_bytes(
+        &mut self,
+        unix_micros: i64,
+    ) -> Result<[u8; 16], ClientEngineError> {
         let mut bytes = [0u8; 16];
         self.entropy.fill(&mut bytes)?;
-        let ms = u64::try_from(occurred_at_micros.max(0)).unwrap_or(0) / 1_000;
+        let ms = u64::try_from(unix_micros.max(0)).unwrap_or(0) / 1_000;
         let ts_bytes = ms.to_be_bytes();
         if let (Some(dst), Some(src)) = (bytes.get_mut(..6), ts_bytes.get(2..8)) {
             dst.copy_from_slice(src);
@@ -2206,7 +2223,16 @@ where
         if let Some(b8) = bytes.get_mut(8) {
             *b8 = (*b8 & 0x3f) | 0x80;
         }
-        Ok(EventId::from_bytes(bytes))
+        Ok(bytes)
+    }
+
+    pub(super) fn fresh_event_id(
+        &mut self,
+        occurred_at_micros: i64,
+    ) -> Result<EventId, ClientEngineError> {
+        Ok(EventId::from_bytes(
+            self.fresh_uuidv7_bytes(occurred_at_micros)?,
+        ))
     }
 
     fn is_sale_already_reversed_locally(
@@ -2696,7 +2722,7 @@ fn validate_opt_price(val: Option<i64>) -> Result<Option<u64>, ClientEngineError
     Ok(Some(u))
 }
 
-fn encode_catalog_upsert_body(
+pub(super) fn encode_catalog_upsert_body(
     actor_id: ActorId,
     item_id: ItemId,
     sku: Option<&str>,

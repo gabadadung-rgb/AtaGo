@@ -77,7 +77,7 @@ where
         let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
         let return_id = self.fresh_uuid_bytes()?;
         let total_refund = sum_sales_return_minor(&req)?;
-        let entries = self.build_sales_return_entries(&req, total_refund)?;
+        let entries = self.build_sales_return_entries(&req, total_refund, occurred_at)?;
         let body_cbor = encode_sales_return_body(
             actor_id,
             return_id,
@@ -170,8 +170,8 @@ where
             method: req.method,
             note: req.note.clone(),
         };
-        let debit_id = self.fresh_uuid_bytes()?;
-        let credit_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let full_payload =
             encode_customer_deposit_in(*actor_id.as_bytes(), &spec, debit_id, credit_id)?;
         let body_cbor = extract_body_cbor(&full_payload)?;
@@ -236,10 +236,10 @@ where
             ar_minor: req.ar_minor,
             advance_minor: req.advance_minor,
         };
-        let debit_id = self.fresh_uuid_bytes()?;
-        let ar_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let ar_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let adv_id = if req.advance_minor > 0 {
-            Some(self.fresh_uuid_bytes()?)
+            Some(self.fresh_uuidv7_bytes(occurred_at)?)
         } else {
             None
         };
@@ -373,8 +373,8 @@ where
             rows: req.rows.clone(),
         };
         let total_refund = spec.total_refund_minor()?;
-        let debit_id = self.fresh_uuid_bytes()?;
-        let credit_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let full_payload =
             encode_container_deposit_refund(*actor_id.as_bytes(), &spec, debit_id, credit_id)?;
         let body_cbor = extract_body_cbor(&full_payload)?;
@@ -453,7 +453,7 @@ where
             rows: req.rows.clone(),
         };
         let total_cost = spec.total_cost_minor()?;
-        let entries = self.build_supplier_exchange_entries(&req, total_cost)?;
+        let entries = self.build_supplier_exchange_entries(&req, total_cost, occurred_at)?;
         let full_payload =
             encode_supplier_container_exchange(*actor_id.as_bytes(), &spec, &entries)?;
         let body_cbor = extract_body_cbor(&full_payload)?;
@@ -559,13 +559,14 @@ where
         &mut self,
         req: &SalesReturnRequest,
         total_refund: u64,
+        occurred_at: i64,
     ) -> Result<Vec<JournalRow>, ClientEngineError> {
         if req.tax_refund_minor >= total_refund {
             return Err(ClientEngineError::InvalidPaymentPlan);
         }
         let sales_return_debit = total_refund - req.tax_refund_minor;
         let mut rows = vec![JournalRow {
-            entry_id: self.fresh_uuid_bytes()?,
+            entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
             account_code: ACCOUNT_SALES_RETURN.to_owned(),
             side: JournalSide::Debit,
             amount_minor: i64::try_from(sales_return_debit)
@@ -573,7 +574,7 @@ where
         }];
         if req.tax_refund_minor > 0 {
             rows.push(JournalRow {
-                entry_id: self.fresh_uuid_bytes()?,
+                entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
                 account_code: ACCOUNT_TAX_PAYABLE.to_owned(),
                 side: JournalSide::Debit,
                 amount_minor: i64::try_from(req.tax_refund_minor)
@@ -581,7 +582,7 @@ where
             });
         }
         rows.push(JournalRow {
-            entry_id: self.fresh_uuid_bytes()?,
+            entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
             account_code: refund_credit_account(req.refund_method).to_owned(),
             side: JournalSide::Credit,
             amount_minor: i64::try_from(total_refund)
@@ -594,11 +595,12 @@ where
         &mut self,
         req: &SupplierContainerExchangeRequest,
         total_cost: u64,
+        occurred_at: i64,
     ) -> Result<Vec<JournalRow>, ClientEngineError> {
         let total_i64 =
             i64::try_from(total_cost).map_err(|_| ClientEngineError::InvalidPaymentPlan)?;
         let mut rows = vec![JournalRow {
-            entry_id: self.fresh_uuid_bytes()?,
+            entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
             account_code: ACCOUNT_INVENTORY.to_owned(),
             side: JournalSide::Debit,
             amount_minor: total_i64,
@@ -610,7 +612,7 @@ where
         ] {
             if amt > 0 {
                 rows.push(JournalRow {
-                    entry_id: self.fresh_uuid_bytes()?,
+                    entry_id: self.fresh_uuidv7_bytes(occurred_at)?,
                     account_code: acct.to_owned(),
                     side: JournalSide::Credit,
                     amount_minor: i64::try_from(amt)

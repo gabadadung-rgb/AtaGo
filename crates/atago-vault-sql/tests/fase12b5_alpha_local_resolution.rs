@@ -238,3 +238,43 @@ fn locked_session_blocks_every_write_fail_closed() -> TestResult {
     assert!(!guard.is_open());
     Ok(())
 }
+
+#[test]
+fn review_resolution_point_lookup_works_beyond_2000_rows() -> TestResult {
+    let dir = TempDirGuard::new("review_2050")?;
+    let path = dir.0.join("vault.db");
+    let mut session = TestVaultSession::unlocked(DEK_BYTE);
+    let mut guard = open_guard(&path, &mut session)?;
+    let owner = actor(0x0F);
+    for idx in 0u32..2_050 {
+        let key = idx.to_be_bytes();
+        guard.append_review_resolution(
+            &mut session,
+            now(),
+            &NewReviewResolution {
+                tenant_id: &TENANT_A,
+                queue: ReviewQueueKind::Oversell,
+                item_key: &key,
+                resolution: ReviewResolutionKind::Reviewed,
+                resolved_by: &owner,
+                resolved_at_micros: i64::from(idx),
+            },
+        )?;
+    }
+    assert!(guard.has_review_resolution(
+        &TENANT_A,
+        ReviewQueueKind::Oversell,
+        &0u32.to_be_bytes()
+    )?);
+    assert!(guard.has_review_resolution(
+        &TENANT_A,
+        ReviewQueueKind::Oversell,
+        &2_049u32.to_be_bytes()
+    )?);
+    assert!(!guard.has_review_resolution(
+        &TENANT_A,
+        ReviewQueueKind::Oversell,
+        &9_999u32.to_be_bytes()
+    )?);
+    Ok(())
+}

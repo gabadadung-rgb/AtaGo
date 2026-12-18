@@ -7,17 +7,37 @@ use atago_core::constants::UUID_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
 use atago_core::ids::ActorId;
-use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort};
+use atago_core::ports::EntropyPort;
+use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort, DeviceSignerPort};
 use atago_core::vault_unlock::VaultSessionPort;
+use rusqlite::{Transaction, TransactionBehavior};
 
 use super::GuardedDb;
+use crate::map_statement_error;
 use crate::onboarding_steps::{OnboardingMarkOutcome, OnboardingStepInput, StoredOnboardingStep};
 use crate::preset_state::TenantPresetState;
 use crate::provisional_sku::{
-    NewProvisionalSku, ProvisionalInsertOutcome, ProvisionalQuotaUsage, ResolveProvisionalInput,
+    insert_provisional_sku_in_conn, resolve_provisional_sku_in_conn, NewProvisionalSku,
+    ProvisionalInsertOutcome, ProvisionalQuotaUsage, ResolveProvisionalInput,
     ResolveProvisionalOutcome, StoredProvisionalSku,
 };
-use crate::review_resolutions::{NewReviewResolution, ReviewQueueKind, StoredReviewResolution};
+use crate::record::{prepare_signed_record_payload, record_signed_in_tx, SignedRecordInput};
+use crate::review_resolutions::{
+    append_review_resolution_in_conn, NewReviewResolution, ReviewQueueKind, StoredReviewResolution,
+};
+
+/// Combined inputs for recording a Quick SKU event and its local quota row atomically.
+pub struct AtomicQuickSkuCreateInput<'a> {
+    pub signed: &'a SignedRecordInput<'a>,
+    pub provisional: &'a NewProvisionalSku<'a>,
+}
+
+/// Combined inputs for resolving a Quick SKU, signing its deactivation, and logging review.
+pub struct AtomicQuickSkuMergeInput<'a> {
+    pub signed: &'a SignedRecordInput<'a>,
+    pub resolve: &'a ResolveProvisionalInput<'a>,
+    pub review: &'a NewReviewResolution<'a>,
+}
 
 impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     /// Persists the effective preset state of `tenant_id`.
@@ -132,5 +152,113 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
     ) -> Result<Vec<StoredReviewResolution>, DomainError> {
         let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
         crate::review_resolutions::list_review_resolutions(db, tenant_id, queue)
+    }
+
+    /// Indexed existence check for one `(tenant_id, queue, item_key)` decision (no 2000-row cap).
+    pub fn has_review_resolution(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        queue: ReviewQueueKind,
+        item_key: &[u8],
+    ) -> Result<bool, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::review_resolutions::has_review_resolution(db, tenant_id, queue, item_key)
+    }
+
+    /// Atomically enforces quota, inserts `provisional_skus`, and signs `catalog_item_upsert`
+    /// in one `BEGIN IMMEDIATE` SQLCipher transaction (zero orphan events on failure).
+    pub fn record_provisional_sku_atomic<V: VaultSessionPort, D: DeviceSignerPort>(
+        &mut self,
+        session: &mut V,
+        device_signer: &D,
+        entropy: &mut dyn EntropyPort,
+        now: MonotonicMicros,
+        input: &AtomicQuickSkuCreateInput<'_>,
+    ) -> Result<ProvisionalInsertOutcome, DomainError> {
+        self.require_live_session(session, now)?;
+        let outcome = {
+            let (db, actor, mldsa) = self.require_signing_handles(device_signer)?;
+            let payload_cbor = prepare_signed_record_payload(actor, input.signed)?;
+            let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+                .map_err(map_statement_error)?;
+            let outcome = insert_provisional_sku_in_conn(&tx, input.provisional)?;
+            if matches!(outcome, ProvisionalInsertOutcome::Inserted { .. }) {
+                let _ = record_signed_in_tx(
+                    &tx,
+                    device_signer,
+                    mldsa,
+                    actor,
+                    entropy,
+                    input.signed,
+                    &payload_cbor,
+                )?;
+                tx.commit().map_err(map_statement_error)?;
+            }
+            outcome
+        };
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(outcome)
+    }
+
+    /// Atomically resolves `provisional_skus`, signs deactivation `catalog_item_upsert`,
+    /// and appends `owner_review_resolutions` in one `BEGIN IMMEDIATE` transaction.
+    pub fn record_merge_quick_sku_atomic<V: VaultSessionPort, D: DeviceSignerPort>(
+        &mut self,
+        session: &mut V,
+        device_signer: &D,
+        entropy: &mut dyn EntropyPort,
+        now: MonotonicMicros,
+        input: &AtomicQuickSkuMergeInput<'_>,
+    ) -> Result<ResolveProvisionalOutcome, DomainError> {
+        self.require_live_session(session, now)?;
+        let outcome = {
+            let (db, actor, mldsa) = self.require_signing_handles(device_signer)?;
+            let payload_cbor = prepare_signed_record_payload(actor, input.signed)?;
+            let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+                .map_err(map_statement_error)?;
+            let outcome = resolve_provisional_sku_in_conn(&tx, input.resolve)?;
+            if outcome == ResolveProvisionalOutcome::Resolved {
+                let _ = record_signed_in_tx(
+                    &tx,
+                    device_signer,
+                    mldsa,
+                    actor,
+                    entropy,
+                    input.signed,
+                    &payload_cbor,
+                )?;
+                append_review_resolution_in_conn(&tx, input.review)?;
+                tx.commit().map_err(map_statement_error)?;
+            }
+            outcome
+        };
+        if session.touch(now).is_err() {
+            self.purge_secrets();
+        }
+        Ok(outcome)
+    }
+
+    fn require_signing_handles<D: DeviceSignerPort>(
+        &self,
+        device_signer: &D,
+    ) -> Result<(&crate::LocalDb, &A, &M), DomainError> {
+        if device_signer.device_id() != self.device_id {
+            return Err(DomainError::LocalDeviceIdMismatch);
+        }
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let actor = self
+            .actor
+            .as_ref()
+            .ok_or(DomainError::ActorKeyUnavailable)?;
+        let mldsa = self
+            .mldsa
+            .as_ref()
+            .ok_or(DomainError::DeviceMldsaKeyUnavailable)?;
+        if mldsa.device_id() != self.device_id {
+            return Err(DomainError::LocalDeviceIdMismatch);
+        }
+        Ok((db, actor, mldsa))
     }
 }

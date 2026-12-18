@@ -265,8 +265,8 @@ where
             sell_price_minor: req.sell_price_minor,
             customer_admin_minor: req.customer_admin_minor,
         };
-        let debit_id = self.fresh_uuid_bytes()?;
-        let credit_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let payload = encode_ppob_sale(*actor_id.as_bytes(), &spec, debit_id, credit_id)?;
         let body_cbor = extract_body_bytes(&payload)?;
         let args = PpobRecordArgs {
@@ -320,8 +320,8 @@ where
             refund_minor: req.refund_minor,
             note: req.note.clone(),
         };
-        let debit_id = self.fresh_uuid_bytes()?;
-        let credit_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let payload = encode_ppob_refund(*actor_id.as_bytes(), &spec, debit_id, credit_id)?;
         let body_cbor = extract_body_bytes(&payload)?;
         let args = PpobRecordArgs {
@@ -360,8 +360,8 @@ where
             external_ref: req.external_ref,
             note: req.note,
         };
-        let debit_id = self.fresh_uuid_bytes()?;
-        let credit_id = self.fresh_uuid_bytes()?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
         let payload = encode_ppob_deposit_topup(*actor_id.as_bytes(), &spec, debit_id, credit_id)?;
         let body_cbor = extract_body_bytes(&payload)?;
         let args = PpobRecordArgs {

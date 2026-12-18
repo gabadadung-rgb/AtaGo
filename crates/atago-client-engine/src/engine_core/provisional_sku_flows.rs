@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use atago_core::catalog_lww::EVENT_TYPE_CATALOG_ITEM_UPSERT;
 use atago_core::constants::{MAX_AMOUNT_MINOR, UUID_LEN};
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
@@ -14,11 +15,13 @@ use atago_neuro_core::{
     AliasHint, CashierCatalogEntry, CatalogMatcher, DraftLine, DraftTicket, MatchedSku,
     SkuMatchCandidate, SkuMatchOutcome,
 };
+use atago_vault_sql::guarded::AtomicQuickSkuCreateInput;
 use atago_vault_sql::parked_carts::{
     ManualParkedCartInput, ParkedCartLine, AUTO_IDLE_CART_ID, MAX_MANUAL_PARKED_CARTS,
     MAX_PARKED_CART_LABEL_BYTES,
 };
 use atago_vault_sql::provisional_sku::{NewProvisionalSku, ProvisionalInsertOutcome};
+use atago_vault_sql::record::SignedRecordInput;
 
 use crate::constants::MAX_CART_LINES;
 use crate::engine_core::{ActiveSession, ClientEngineCore};
@@ -97,71 +100,13 @@ where
             })
     }
 
-    fn check_quick_sku_quota_available(
-        &self,
-        actor_id: &ActorId,
-        now_unix: i64,
-        daily_quota: u32,
-    ) -> Result<(), ClientEngineError> {
-        let usage = self
-            .guard
-            .as_ref()
-            .ok_or(ClientEngineError::VaultLocked)?
-            .provisional_usage_today(&self.config.tenant_id, actor_id, now_unix)?;
-        if usage.used_today >= daily_quota {
-            return Err(ClientEngineError::QuickSkuQuotaExceeded {
-                used: usage.used_today,
-                quota: daily_quota,
-            });
-        }
-        Ok(())
-    }
-
-    fn record_provisional_sku_row(
-        &mut self,
-        now: MonotonicMicros,
-        item_id: ItemId,
-        actor_id: &ActorId,
-        now_unix: i64,
-        daily_quota: u32,
-    ) -> Result<QuickSkuOutcome, ClientEngineError> {
-        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let outcome = guard.insert_provisional_sku(
-            &mut self.vault,
-            now,
-            &NewProvisionalSku {
-                tenant_id: &self.config.tenant_id,
-                item_id: *item_id.as_bytes(),
-                actor_id,
-                now_unix_micros: now_unix,
-                daily_quota,
-            },
-        )?;
-        match outcome {
-            ProvisionalInsertOutcome::Inserted {
-                utc_day_bucket,
-                used_today,
-            } => Ok(QuickSkuOutcome {
-                item_id,
-                utc_day_bucket,
-                used_today,
-                daily_quota,
-            }),
-            ProvisionalInsertOutcome::QuotaExceeded { quota, .. } => {
-                Err(ClientEngineError::QuickSkuQuotaExceeded { used: quota, quota })
-            }
-            ProvisionalInsertOutcome::AlreadyExists => Err(ClientEngineError::IdempotencyConflict),
-        }
-    }
-
-    /// Creates a guarded Quick/Provisional SKU: enforces `quick_sku_enabled`, duplicate check
-    /// acknowledgement, and anti-clock-rewind daily quota before emitting `catalog_item_upsert`.
+    /// Creates a guarded Quick/Provisional SKU atomically in one `BEGIN IMMEDIATE` transaction:
+    /// enforces `quick_sku_enabled`, duplicate acknowledgement, and anti-clock-rewind daily quota.
     pub fn create_quick_sku(
         &mut self,
         req: QuickSkuRequest,
     ) -> Result<QuickSkuOutcome, ClientEngineError> {
-        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
-        self.require_unlocked_guard(now)?;
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
         if !self.effective_capabilities().quick_sku_enabled {
             return Err(ClientEngineError::QuickSkuDisabled);
         }
@@ -171,23 +116,64 @@ where
         let (clean_sku, clean_name) =
             validate_quick_sku_fields(req.sku, req.item_name, req.selling_price_minor)?;
         let now_unix = self.require_non_negative_unix_micros()?;
-        let actor_id = self
-            .active_session
-            .as_ref()
-            .map(ActiveSession::actor_id)
-            .ok_or(ClientEngineError::VaultLocked)?;
         let daily_quota = self.effective_quick_sku_daily_quota();
-        self.check_quick_sku_quota_available(&actor_id, now_unix, daily_quota)?;
-
         let item_id = ItemId::from_bytes(self.fresh_uuid_bytes()?);
-        self.handle_upsert_catalog_item(
+        let sku_code = resolve_quick_sku_code(item_id, clean_sku);
+        let body_cbor = super::encode_catalog_upsert_body(
+            actor_id,
             item_id,
-            resolve_quick_sku_code(item_id, clean_sku),
-            Some(clean_name),
+            sku_code.as_deref(),
+            Some(clean_name.as_str()),
             Some(req.selling_price_minor),
             Some(true),
         )?;
-        self.record_provisional_sku_row(now, item_id, &actor_id, now_unix, daily_quota)
+        let event_id = self.fresh_event_id(occurred_at)?;
+        let signed = SignedRecordInput {
+            event_id,
+            schema: 1,
+            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            body_cbor: &body_cbor,
+            occurred_at_micros: occurred_at,
+            cert_validity,
+            step_up: None,
+        };
+        let provisional = NewProvisionalSku {
+            tenant_id: &self.config.tenant_id,
+            item_id: *item_id.as_bytes(),
+            actor_id: &actor_id,
+            now_unix_micros: now_unix,
+            daily_quota,
+        };
+        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let outcome = guard.record_provisional_sku_atomic(
+            &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
+            now,
+            &AtomicQuickSkuCreateInput {
+                signed: &signed,
+                provisional: &provisional,
+            },
+        )?;
+        match outcome {
+            ProvisionalInsertOutcome::Inserted {
+                utc_day_bucket,
+                used_today,
+            } => {
+                self.rebuild_active_projection(now)?;
+                self.touch_unlocked(now)?;
+                Ok(QuickSkuOutcome {
+                    item_id,
+                    utc_day_bucket,
+                    used_today,
+                    daily_quota,
+                })
+            }
+            ProvisionalInsertOutcome::QuotaExceeded { quota, .. } => {
+                Err(ClientEngineError::QuickSkuQuotaExceeded { used: quota, quota })
+            }
+            ProvisionalInsertOutcome::AlreadyExists => Err(ClientEngineError::IdempotencyConflict),
+        }
     }
 
     fn collect_staged_sale_lines(
@@ -231,7 +217,7 @@ where
     ) -> Result<i64, ClientEngineError> {
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
         let mut price_by_item = BTreeMap::new();
-        for row in guard.active_cashier_catalog_cache().unwrap_or_default() {
+        for row in guard.active_cashier_catalog_cache()? {
             if let Some(price) = row.selling_price_minor {
                 price_by_item.insert(row.item_id, price);
             }

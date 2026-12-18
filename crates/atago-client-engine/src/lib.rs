@@ -63,8 +63,9 @@ mod worker_ppob;
 
 pub use crate::constants::{
     DEFAULT_ZSTD_LEVEL, MAX_HTTP_RESPONSE_BYTES, MAX_SPKI_PIN_COUNT, MAX_SYNC_BATCH_EVENTS,
-    MAX_ZSTD_COMPRESSED_BYTES, MIN_SPKI_PIN_COUNT, OWNER_HPP_CAPABILITY_ACTION,
-    RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
+    MAX_SYNC_BATCH_UNCOMPRESSED_BYTES, MAX_ZSTD_COMPRESSED_BYTES, MIN_SPKI_PIN_COUNT,
+    OWNER_HPP_CAPABILITY_ACTION, RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
+    TARGET_SYNC_BATCH_COMPRESSED_BYTES,
 };
 pub use crate::diagnostics::{
     append_claimable_saga_alert, build_operational_alerts, OperationalAlertCounts,
@@ -156,10 +157,11 @@ pub use crate::receipt::{
     ReceiptViewState,
 };
 pub use crate::review_inbox::{
-    owner_inbox_pending_count, EmptySerialReviewSource, MergeQuickSkuOutcome, MergeQuickSkuRequest,
-    OnboardingProgress, OnboardingStepProgress, OversellReviewItem, OwnerReviewInbox,
-    QuickSkuReviewItem, ResolveReviewRequest, ResolveReviewTarget, SerialAnomalyKind,
-    SerialReviewItem, SerialReviewKey, SerialReviewSource, DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
+    oversell_review_storage_key, owner_inbox_pending_count, EmptySerialReviewSource,
+    MergeQuickSkuOutcome, MergeQuickSkuRequest, OnboardingProgress, OnboardingStepProgress,
+    OversellReviewItem, OwnerReviewInbox, QuickSkuReviewItem, ResolveReviewRequest,
+    ResolveReviewTarget, SerialAnomalyKind, SerialReviewItem, SerialReviewKey, SerialReviewSource,
+    DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
 };
 pub use crate::session::{
     Cashier, Owner, OwnerCostItemView, OwnerMarginSummary, Session, SessionRole, SessionRoleKind,

@@ -4,7 +4,7 @@
 use atago_core::constants::UUID_LEN;
 use atago_core::error::DomainError;
 use atago_core::ids::ActorId;
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local_ids::blob_to_id;
 use crate::{map_statement_error, LocalDb};
@@ -75,31 +75,62 @@ pub struct StoredReviewResolution {
     pub resolved_at_micros: i64,
 }
 
-/// Appends one decision; an identical repeat (same key and timestamp) is ignored idempotently.
-pub(crate) fn append_review_resolution(
-    db: &mut LocalDb,
+/// Appends one decision inside an open connection or transaction.
+pub(crate) fn append_review_resolution_in_conn(
+    conn: &Connection,
     input: &NewReviewResolution<'_>,
 ) -> Result<(), DomainError> {
     let key_len = input.item_key.len();
     if key_len == 0 || key_len > MAX_REVIEW_ITEM_KEY_BYTES || input.resolved_at_micros < 0 {
         return Err(DomainError::InvalidPosPayload);
     }
-    db.conn
-        .execute(
-            "INSERT OR IGNORE INTO owner_review_resolutions
-                (tenant_id, queue, item_key, resolution, resolved_by, resolved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                input.tenant_id.as_slice(),
-                input.queue.as_db_str(),
-                input.item_key,
-                input.resolution.as_db_str(),
-                input.resolved_by.as_bytes().as_slice(),
-                input.resolved_at_micros,
-            ],
-        )
-        .map_err(map_statement_error)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO owner_review_resolutions
+            (tenant_id, queue, item_key, resolution, resolved_by, resolved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            input.tenant_id.as_slice(),
+            input.queue.as_db_str(),
+            input.item_key,
+            input.resolution.as_db_str(),
+            input.resolved_by.as_bytes().as_slice(),
+            input.resolved_at_micros,
+        ],
+    )
+    .map_err(map_statement_error)?;
     Ok(())
+}
+
+/// Appends one decision; an identical repeat (same key and timestamp) is ignored idempotently.
+pub(crate) fn append_review_resolution(
+    db: &mut LocalDb,
+    input: &NewReviewResolution<'_>,
+) -> Result<(), DomainError> {
+    append_review_resolution_in_conn(&db.conn, input)
+}
+
+/// Indexed point lookup checking whether `(tenant_id, queue, item_key)` has any resolution.
+pub(crate) fn has_review_resolution(
+    db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    queue: ReviewQueueKind,
+    item_key: &[u8],
+) -> Result<bool, DomainError> {
+    if item_key.is_empty() || item_key.len() > MAX_REVIEW_ITEM_KEY_BYTES {
+        return Err(DomainError::InvalidPosPayload);
+    }
+    let found: Option<i64> = db
+        .conn
+        .query_row(
+            "SELECT 1 FROM owner_review_resolutions
+             WHERE tenant_id = ?1 AND queue = ?2 AND item_key = ?3
+             LIMIT 1",
+            params![tenant_id.as_slice(), queue.as_db_str(), item_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_statement_error)?;
+    Ok(found.is_some())
 }
 
 /// Lists decisions of one queue oldest first, bounded by [`MAX_REVIEW_RESOLUTIONS_LIST`].

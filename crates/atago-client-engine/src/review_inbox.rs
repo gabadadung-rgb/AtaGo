@@ -15,7 +15,18 @@ use crate::session::{Owner, Session};
 pub const DEFAULT_MERGE_ALIAS_WEIGHT_BPS: u16 = 9_500;
 const MAX_SERIAL_NUMBER_BYTES: usize = 128;
 const SERIAL_REVIEW_KEY_DOMAIN: &[u8] = b"ATAGO_SERIAL_REVIEW_KEY_V1:";
+const OVERSELL_REVIEW_KEY_DOMAIN: &[u8] = b"ATAGO_OVERSELL_REVIEW_KEY_V1:";
 const NIL_ID: [u8; UUID_LEN] = [0u8; UUID_LEN];
+
+/// Derives a fixed 32-byte domain-separated BLAKE3 storage key binding an oversell review
+/// resolution to `(item_id, stock_qty_scaled)` so recurring oversells resurface.
+pub fn oversell_review_storage_key(item_id: &ItemId, stock_qty_scaled: i64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(OVERSELL_REVIEW_KEY_DOMAIN);
+    hasher.update(item_id.as_bytes());
+    hasher.update(&stock_qty_scaled.to_be_bytes());
+    *hasher.finalize().as_bytes()
+}
 
 /// Classification of a serial anomaly surfaced in `OwnerReviewInbox` (`SPEC-12B1B-006`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

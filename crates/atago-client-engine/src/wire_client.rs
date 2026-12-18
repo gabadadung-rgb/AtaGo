@@ -27,10 +27,11 @@ use zeroize::Zeroizing;
 
 use crate::constants::{
     CONTENT_ENCODING_ZSTD, DEFAULT_ZSTD_LEVEL, HEADER_DEVICE_ID, HEADER_TENANT_ID,
-    MAX_HTTP_RESPONSE_BYTES, MAX_PEER_DICT_IDS, MAX_SYNC_BATCH_EVENTS, MAX_ZSTD_COMPRESSED_BYTES,
-    MEDIA_TYPE_CBOR, ROUTE_DP_INTENTS_CANCEL, ROUTE_DP_INTENTS_CREATE, ROUTE_DP_INTENTS_STATUS,
-    ROUTE_PPOB_EXECUTE, ROUTE_PPOB_INQUIRY, ROUTE_PPOB_STATUS, ROUTE_SYNC_INGEST,
-    ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+    MAX_HTTP_RESPONSE_BYTES, MAX_PEER_DICT_IDS, MAX_SYNC_BATCH_EVENTS,
+    MAX_SYNC_BATCH_UNCOMPRESSED_BYTES, MAX_ZSTD_COMPRESSED_BYTES, MEDIA_TYPE_CBOR,
+    ROUTE_DP_INTENTS_CANCEL, ROUTE_DP_INTENTS_CREATE, ROUTE_DP_INTENTS_STATUS, ROUTE_PPOB_EXECUTE,
+    ROUTE_PPOB_INQUIRY, ROUTE_PPOB_STATUS, ROUTE_SYNC_INGEST, ROUTE_SYNC_ROSTER, ROUTE_SYNC_STATUS,
+    TARGET_SYNC_BATCH_COMPRESSED_BYTES,
 };
 use crate::digital_payment_wire::{
     decode_client_dp_intent_reply, encode_client_dp_create_request,
@@ -731,6 +732,79 @@ struct WireEventOwned {
     sig_actor_ed25519: Vec<u8>,
     approver_actor_id: Option<Vec<u8>>,
     sig_approver_ed25519: Option<Vec<u8>>,
+}
+
+fn uncompressed_budget_limit(envelopes: &[StoredOutboxEnvelope]) -> usize {
+    let max_count = envelopes.len().min(MAX_SYNC_BATCH_EVENTS);
+    let mut est_bytes: usize = 32;
+    let mut count = 0usize;
+    for env in envelopes.iter().take(max_count) {
+        let item_bytes = env.envelope_cbor.len().saturating_add(16);
+        if count > 0 && est_bytes.saturating_add(item_bytes) > MAX_SYNC_BATCH_UNCOMPRESSED_BYTES {
+            break;
+        }
+        est_bytes = est_bytes.saturating_add(item_bytes);
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+fn prefix_fits_budget(
+    envelopes: &[StoredOutboxEnvelope],
+    count: usize,
+    dict_id: Option<u32>,
+    max_compressed: usize,
+) -> Result<bool, ClientEngineError> {
+    let slice = envelopes
+        .get(..count)
+        .ok_or(ClientEngineError::PayloadTooLarge)?;
+    let raw = encode_ingest_request_from_stored(slice)?;
+    if raw.len() > MAX_SYNC_BATCH_UNCOMPRESSED_BYTES && count > 1 {
+        return Ok(false);
+    }
+    match compress_zstd_dict_or_plain(&raw, dict_id, DEFAULT_ZSTD_LEVEL) {
+        Ok(compressed) => Ok(compressed.len() <= max_compressed),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Selects the largest prefix of `envelopes` fitting `MAX_SYNC_BATCH_EVENTS` (250),
+/// `MAX_SYNC_BATCH_UNCOMPRESSED_BYTES` (12 MiB), and `TARGET_SYNC_BATCH_COMPRESSED_BYTES`
+/// (1.5 MiB, allowing a single valid envelope up to `MAX_ZSTD_COMPRESSED_BYTES` = 2 MiB).
+pub fn select_ingest_batch_prefix(
+    envelopes: &[StoredOutboxEnvelope],
+    dict_id: Option<u32>,
+) -> Result<&[StoredOutboxEnvelope], ClientEngineError> {
+    if envelopes.is_empty() {
+        return Ok(&[]);
+    }
+    let upper = uncompressed_budget_limit(envelopes);
+    if prefix_fits_budget(
+        envelopes,
+        upper,
+        dict_id,
+        TARGET_SYNC_BATCH_COMPRESSED_BYTES,
+    )? {
+        return envelopes
+            .get(..upper)
+            .ok_or(ClientEngineError::PayloadTooLarge);
+    }
+    if !prefix_fits_budget(envelopes, 1, dict_id, MAX_ZSTD_COMPRESSED_BYTES)? {
+        return Err(ClientEngineError::PayloadTooLarge);
+    }
+    let mut lo = 1usize;
+    let mut hi = upper.saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if prefix_fits_budget(envelopes, mid, dict_id, TARGET_SYNC_BATCH_COMPRESSED_BYTES)? {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    envelopes
+        .get(..lo)
+        .ok_or(ClientEngineError::PayloadTooLarge)
 }
 
 /// Converts SQLCipher stored envelopes (`occurred_at`) into Jalur A wire requests (`occurred_at_us`).

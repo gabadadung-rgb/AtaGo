@@ -1,7 +1,6 @@
 //! Owner-only Quick SKU append-only merge & `OwnerReviewInbox` flows (`RFC 12B-5 P2`, `SPEC-12B1B-006`).
 
-use std::collections::BTreeSet;
-
+use atago_core::catalog_lww::EVENT_TYPE_CATALOG_ITEM_UPSERT;
 use atago_core::constants::UUID_LEN;
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
@@ -9,9 +8,11 @@ use atago_core::ids::{ActorId, ItemId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::signer::DeviceSignerPort;
 use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
+use atago_vault_sql::guarded::AtomicQuickSkuMergeInput;
 use atago_vault_sql::provisional_sku::{
     ProvisionalResolution, ProvisionalSkuStatus, ResolveProvisionalInput, ResolveProvisionalOutcome,
 };
+use atago_vault_sql::record::SignedRecordInput;
 use atago_vault_sql::review_resolutions::{
     NewReviewResolution, ReviewQueueKind, ReviewResolutionKind,
 };
@@ -19,9 +20,10 @@ use atago_vault_sql::review_resolutions::{
 use super::ClientEngineCore;
 use crate::error::ClientEngineError;
 use crate::review_inbox::{
-    EmptySerialReviewSource, MergeQuickSkuOutcome, MergeQuickSkuRequest, OversellReviewItem,
-    OwnerReviewInbox, QuickSkuReviewItem, ResolveReviewRequest, ResolveReviewTarget,
-    SerialReviewItem, SerialReviewKey, SerialReviewSource, DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
+    oversell_review_storage_key, EmptySerialReviewSource, MergeQuickSkuOutcome,
+    MergeQuickSkuRequest, OversellReviewItem, OwnerReviewInbox, QuickSkuReviewItem,
+    ResolveReviewRequest, ResolveReviewTarget, SerialReviewItem, SerialReviewKey,
+    SerialReviewSource, DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
 };
 use crate::types::TimeSource;
 
@@ -71,7 +73,8 @@ where
             return Ok(replay);
         }
         let (prov_stock, alias_text) = self.snapshot_provisional_for_merge(&req)?;
-        self.handle_upsert_catalog_item(req.provisional_item_id, None, None, None, Some(false))?;
+        self.commit_atomic_quick_sku_merge(now, unix_micros, owner_actor, &req)?;
+        self.rebuild_active_projection(now)?;
         let weight_bps = req
             .alias_weight_bps
             .unwrap_or(DEFAULT_MERGE_ALIAS_WEIGHT_BPS);
@@ -81,7 +84,6 @@ where
             req.canonical_item_id,
             weight_bps,
         );
-        self.record_merge_resolution(now, unix_micros, owner_actor, &req)?;
         self.touch_unlocked(now)?;
         Ok(MergeQuickSkuOutcome {
             provisional_item_id: req.provisional_item_id,
@@ -247,40 +249,65 @@ where
         Ok(())
     }
 
-    fn record_merge_resolution(
+    fn commit_atomic_quick_sku_merge(
         &mut self,
         now: MonotonicMicros,
         unix_micros: i64,
         owner_actor: ActorId,
         req: &MergeQuickSkuRequest,
     ) -> Result<(), ClientEngineError> {
+        let (_, occurred_at, _, cert_validity) = self.prepare_signed_write()?;
+        let body_cbor = super::encode_catalog_upsert_body(
+            owner_actor,
+            req.provisional_item_id,
+            None,
+            None,
+            None,
+            Some(false),
+        )?;
+        let event_id = self.fresh_event_id(occurred_at)?;
+        let signed = SignedRecordInput {
+            event_id,
+            schema: 1,
+            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            body_cbor: &body_cbor,
+            occurred_at_micros: occurred_at,
+            cert_validity,
+            step_up: None,
+        };
+        let resolve = ResolveProvisionalInput {
+            tenant_id: &self.config.tenant_id,
+            item_id: *req.provisional_item_id.as_bytes(),
+            resolution: ProvisionalResolution::MergedInto(*req.canonical_item_id.as_bytes()),
+            resolved_at_micros: unix_micros,
+        };
+        let review = NewReviewResolution {
+            tenant_id: &self.config.tenant_id,
+            queue: ReviewQueueKind::QuickSku,
+            item_key: req.provisional_item_id.as_bytes(),
+            resolution: ReviewResolutionKind::Reviewed,
+            resolved_by: &owner_actor,
+            resolved_at_micros: unix_micros,
+        };
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let outcome = guard.resolve_provisional_sku(
+        let outcome = guard.record_merge_quick_sku_atomic(
             &mut self.vault,
+            &self.device_signer,
+            &mut self.entropy,
             now,
-            &ResolveProvisionalInput {
-                tenant_id: &self.config.tenant_id,
-                item_id: *req.provisional_item_id.as_bytes(),
-                resolution: ProvisionalResolution::MergedInto(*req.canonical_item_id.as_bytes()),
-                resolved_at_micros: unix_micros,
+            &AtomicQuickSkuMergeInput {
+                signed: &signed,
+                resolve: &resolve,
+                review: &review,
             },
         )?;
-        if outcome == ResolveProvisionalOutcome::NotFound {
-            return Err(ClientEngineError::QuickSkuNotFound);
+        match outcome {
+            ResolveProvisionalOutcome::Resolved => Ok(()),
+            ResolveProvisionalOutcome::NotFound => Err(ClientEngineError::QuickSkuNotFound),
+            ResolveProvisionalOutcome::AlreadyResolved => {
+                Err(ClientEngineError::QuickSkuAlreadyResolved)
+            }
         }
-        guard.append_review_resolution(
-            &mut self.vault,
-            now,
-            &NewReviewResolution {
-                tenant_id: &self.config.tenant_id,
-                queue: ReviewQueueKind::QuickSku,
-                item_key: req.provisional_item_id.as_bytes(),
-                resolution: ReviewResolutionKind::Reviewed,
-                resolved_by: &owner_actor,
-                resolved_at_micros: unix_micros,
-            },
-        )?;
-        Ok(())
     }
 
     fn collect_pending_quick_skus(&self) -> Result<Vec<QuickSkuReviewItem>, ClientEngineError> {
@@ -305,15 +332,18 @@ where
 
     fn collect_pending_oversells(&self) -> Result<Vec<OversellReviewItem>, ClientEngineError> {
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        let resolved: BTreeSet<Vec<u8>> = guard
-            .list_review_resolutions(&self.config.tenant_id, ReviewQueueKind::Oversell)?
-            .into_iter()
-            .map(|r| r.item_key)
-            .collect();
         let rows = guard.active_cashier_catalog_cache()?;
         let mut out = Vec::new();
         for row in rows {
-            if row.oversell_flag && !resolved.contains(row.item_id.as_bytes().as_slice()) {
+            if !row.oversell_flag {
+                continue;
+            }
+            let key = oversell_review_storage_key(&row.item_id, row.stock_qty_scaled);
+            if !guard.has_review_resolution(
+                &self.config.tenant_id,
+                ReviewQueueKind::Oversell,
+                &key,
+            )? {
                 out.push(OversellReviewItem {
                     item_id: row.item_id,
                     sku: row.sku,
@@ -330,16 +360,15 @@ where
         serial_source: &R,
     ) -> Result<Vec<SerialReviewItem>, ClientEngineError> {
         let guard = self.guard.as_ref().ok_or(ClientEngineError::VaultLocked)?;
-        let resolved: BTreeSet<Vec<u8>> = guard
-            .list_review_resolutions(&self.config.tenant_id, ReviewQueueKind::SerialAnomaly)?
-            .into_iter()
-            .map(|r| r.item_key)
-            .collect();
         let incoming = serial_source.pending_serial_reviews(&self.config.tenant_id)?;
         let mut out = Vec::with_capacity(incoming.len());
         for item in incoming {
             let key = item.key.to_storage_key()?;
-            if !resolved.contains(&key) {
+            if !guard.has_review_resolution(
+                &self.config.tenant_id,
+                ReviewQueueKind::SerialAnomaly,
+                &key,
+            )? {
                 out.push(item);
             }
         }
@@ -416,13 +445,17 @@ where
             return Err(ClientEngineError::InvalidReviewKey);
         }
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let stock_qty = guard
+            .catalog_cache_item(&item_id)?
+            .map_or(0, |row| row.stock_qty_scaled);
+        let storage_key = oversell_review_storage_key(&item_id, stock_qty);
         guard.append_review_resolution(
             &mut self.vault,
             now,
             &NewReviewResolution {
                 tenant_id: &self.config.tenant_id,
                 queue: ReviewQueueKind::Oversell,
-                item_key: item_id.as_bytes(),
+                item_key: &storage_key,
                 resolution,
                 resolved_by: &owner_actor,
                 resolved_at_micros: unix_micros,
@@ -441,6 +474,10 @@ where
         serial_source: &mut R,
     ) -> Result<(), ClientEngineError> {
         let storage_key = key.to_storage_key()?;
+        if self.guard.is_none() {
+            return Err(ClientEngineError::VaultLocked);
+        }
+        serial_source.resolve_serial_review(&self.config.tenant_id, key, resolution)?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
         guard.append_review_resolution(
             &mut self.vault,
@@ -454,6 +491,6 @@ where
                 resolved_at_micros: unix_micros,
             },
         )?;
-        serial_source.resolve_serial_review(&self.config.tenant_id, key, resolution)
+        Ok(())
     }
 }

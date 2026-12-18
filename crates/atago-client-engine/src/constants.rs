@@ -29,6 +29,12 @@ pub const MAX_SYNC_BATCH_EVENTS: usize = 250;
 /// Maximum compressed Jalur A HTTP request body size (2 MiB, `ADR-0113`).
 pub const MAX_ZSTD_COMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum uncompressed CBOR byte budget per Jalur A ingest batch (12 MiB < 16 MiB frame cap).
+pub const MAX_SYNC_BATCH_UNCOMPRESSED_BYTES: usize = 12 * 1024 * 1024;
+
+/// Target compressed Jalur A ingest batch size (1.5 MiB < 2 MiB hard wire ceiling).
+pub const TARGET_SYNC_BATCH_COMPRESSED_BYTES: usize = 1536 * 1024;
+
 /// Maximum HTTP response body read from Jalur A endpoints (4 MiB).
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 

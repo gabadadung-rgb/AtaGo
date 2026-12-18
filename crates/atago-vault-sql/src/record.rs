@@ -308,6 +308,52 @@ fn open_stored_mldsa_signer(
     SoftwareMldsa65DeviceSigner::new(*device_id, seed)
 }
 
+/// Pre-validates timestamps, step-up actor separation, and payload CBOR before opening a tx.
+pub(crate) fn prepare_signed_record_payload<A: ActorSignerPort>(
+    actor_signer: &A,
+    input: &SignedRecordInput<'_>,
+) -> Result<Vec<u8>, DomainError> {
+    if input.occurred_at_micros < 0 {
+        return Err(DomainError::InvalidTimestamp);
+    }
+    let actor_id = actor_signer.actor_id();
+    validate_step_up_actor(&actor_id, input.step_up.as_ref())?;
+    encode_validated_payload(input.schema, input.event_type, input.body_cbor, &actor_id)
+}
+
+/// Signs and writes one event inside an already-open `BEGIN IMMEDIATE` transaction.
+pub(crate) fn record_signed_in_tx<
+    D: DeviceSignerPort,
+    M: DeviceMldsaSignerPort,
+    A: ActorSignerPort,
+>(
+    tx: &Transaction<'_>,
+    device_signer: &D,
+    mldsa_signer: &M,
+    actor_signer: &A,
+    entropy: &mut dyn EntropyPort,
+    input: &SignedRecordInput<'_>,
+    payload_cbor: &[u8],
+) -> Result<i64, DomainError> {
+    let device_id = device_signer.device_id();
+    if mldsa_signer.device_id() != device_id {
+        return Err(DomainError::LocalDeviceIdMismatch);
+    }
+    verify_tx_device_id(tx, &device_id)?;
+    if has_blocking_recovery_rows(tx)? {
+        return Err(DomainError::LocalChainRecoveryRequired);
+    }
+    sign_and_commit_event(
+        tx,
+        device_signer,
+        mldsa_signer,
+        actor_signer,
+        entropy,
+        input,
+        payload_cbor,
+    )
+}
+
 /// Atomically assembles the preimage, signs with device Ed25519, hedged ML-DSA-65, and actor
 /// (+ optional approver), encodes the deterministic CBOR envelope, and commits everything.
 pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: ActorSignerPort>(
@@ -318,25 +364,10 @@ pub(crate) fn record_signed<D: DeviceSignerPort, M: DeviceMldsaSignerPort, A: Ac
     entropy: &mut dyn EntropyPort,
     input: &SignedRecordInput<'_>,
 ) -> Result<i64, DomainError> {
-    if input.occurred_at_micros < 0 {
-        return Err(DomainError::InvalidTimestamp);
-    }
-    let actor_id = actor_signer.actor_id();
-    validate_step_up_actor(&actor_id, input.step_up.as_ref())?;
-    let payload_cbor =
-        encode_validated_payload(input.schema, input.event_type, input.body_cbor, &actor_id)?;
-
+    let payload_cbor = prepare_signed_record_payload(actor_signer, input)?;
     let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
         .map_err(map_statement_error)?;
-    let device_id = device_signer.device_id();
-    if mldsa_signer.device_id() != device_id {
-        return Err(DomainError::LocalDeviceIdMismatch);
-    }
-    verify_tx_device_id(&tx, &device_id)?;
-    if has_blocking_recovery_rows(&tx)? {
-        return Err(DomainError::LocalChainRecoveryRequired);
-    }
-    let effective_occurred_at = sign_and_commit_event(
+    let effective_occurred_at = record_signed_in_tx(
         &tx,
         device_signer,
         mldsa_signer,

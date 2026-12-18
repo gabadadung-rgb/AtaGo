@@ -165,38 +165,48 @@ fn count_in_bucket(
     u32::try_from(count).map_err(|_| DomainError::DatabaseCorrupt)
 }
 
-/// Registers a provisional SKU unless the actor's daily quota is already used up.
-pub(crate) fn insert_provisional_sku(
-    db: &mut LocalDb,
+/// Registers a provisional SKU inside an open transaction.
+pub(crate) fn insert_provisional_sku_in_conn(
+    conn: &Connection,
     input: &NewProvisionalSku<'_>,
 ) -> Result<ProvisionalInsertOutcome, DomainError> {
     if input.item_id == NIL_ID {
         return Err(DomainError::InvalidPosPayload);
     }
     let clock_bucket = utc_day_bucket(input.now_unix_micros)?;
-    let tx = db
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_statement_error)?;
-    if row_exists(&tx, input.tenant_id, &input.item_id)? {
+    if row_exists(conn, input.tenant_id, &input.item_id)? {
         return Ok(ProvisionalInsertOutcome::AlreadyExists);
     }
-    let last = last_bucket(&tx, input.tenant_id, input.actor_id)?;
+    let last = last_bucket(conn, input.tenant_id, input.actor_id)?;
     let bucket = effective_day_bucket(clock_bucket, last);
-    let used = count_in_bucket(&tx, input.tenant_id, input.actor_id, bucket)?;
+    let used = count_in_bucket(conn, input.tenant_id, input.actor_id, bucket)?;
     if used >= input.daily_quota {
-        let quota = input.daily_quota;
         return Ok(ProvisionalInsertOutcome::QuotaExceeded {
             utc_day_bucket: bucket,
-            quota,
+            quota: input.daily_quota,
         });
     }
-    insert_row(&tx, input, bucket)?;
-    tx.commit().map_err(map_statement_error)?;
+    insert_row(conn, input, bucket)?;
     Ok(ProvisionalInsertOutcome::Inserted {
         utc_day_bucket: bucket,
         used_today: used.saturating_add(1),
     })
+}
+
+/// Registers a provisional SKU unless the actor's daily quota is already used up.
+pub(crate) fn insert_provisional_sku(
+    db: &mut LocalDb,
+    input: &NewProvisionalSku<'_>,
+) -> Result<ProvisionalInsertOutcome, DomainError> {
+    let tx = db
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let outcome = insert_provisional_sku_in_conn(&tx, input)?;
+    if matches!(outcome, ProvisionalInsertOutcome::Inserted { .. }) {
+        tx.commit().map_err(map_statement_error)?;
+    }
+    Ok(outcome)
 }
 
 fn insert_row(
@@ -349,17 +359,13 @@ fn is_same_resolution(row: &StoredProvisionalSku, resolution: ProvisionalResolut
     }
 }
 
-/// Resolves one pending provisional SKU forwards (merge or dismiss); never reopens it.
-pub(crate) fn resolve_provisional_sku(
-    db: &mut LocalDb,
+/// Resolves one pending provisional SKU forwards inside an open transaction.
+pub(crate) fn resolve_provisional_sku_in_conn(
+    conn: &Connection,
     input: &ResolveProvisionalInput<'_>,
 ) -> Result<ResolveProvisionalOutcome, DomainError> {
     validate_resolution(input)?;
-    let tx = db
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_statement_error)?;
-    let Some(row) = load_in(&tx, input.tenant_id, &input.item_id)? else {
+    let Some(row) = load_in(conn, input.tenant_id, &input.item_id)? else {
         return Ok(ResolveProvisionalOutcome::NotFound);
     };
     if row.status != ProvisionalSkuStatus::PendingMerge {
@@ -373,7 +379,7 @@ pub(crate) fn resolve_provisional_sku(
         ProvisionalResolution::MergedInto(target) => (STATUS_MERGED, Some(target)),
         ProvisionalResolution::Dismissed => (STATUS_DISMISSED, None),
     };
-    tx.execute(
+    conn.execute(
         "UPDATE provisional_skus
          SET status = ?3, merged_into_item_id = ?4, resolved_at = ?5
          WHERE tenant_id = ?1 AND item_id = ?2 AND status = 'PENDING_MERGE'",
@@ -386,8 +392,23 @@ pub(crate) fn resolve_provisional_sku(
         ],
     )
     .map_err(map_statement_error)?;
-    tx.commit().map_err(map_statement_error)?;
     Ok(ResolveProvisionalOutcome::Resolved)
+}
+
+/// Resolves one pending provisional SKU forwards (merge or dismiss); never reopens it.
+pub(crate) fn resolve_provisional_sku(
+    db: &mut LocalDb,
+    input: &ResolveProvisionalInput<'_>,
+) -> Result<ResolveProvisionalOutcome, DomainError> {
+    let tx = db
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_statement_error)?;
+    let outcome = resolve_provisional_sku_in_conn(&tx, input)?;
+    if outcome == ResolveProvisionalOutcome::Resolved {
+        tx.commit().map_err(map_statement_error)?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

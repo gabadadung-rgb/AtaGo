@@ -28,6 +28,7 @@ pub mod digital_payment_wire;
 pub mod edc_port;
 pub mod engine_core;
 pub mod error;
+pub mod industry_preset;
 pub mod lan_body_codec;
 pub mod lan_bucket;
 pub mod lan_bucket_build;
@@ -49,7 +50,9 @@ pub mod peer_verify;
 pub mod ppob_receipt;
 pub mod ppob_types;
 pub mod ppob_wire;
+pub mod provisional_sku_types;
 pub mod receipt;
+pub mod review_inbox;
 pub mod session;
 pub mod spki_tls;
 mod storage_maintenance;
@@ -78,6 +81,11 @@ pub use crate::edc_port::{
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
+pub use crate::industry_preset::{
+    is_valid_cash_rounding_step, preset_spec, IndustryPresetId, IndustryPresetSpec, UomTemplate,
+    DEFAULT_CASH_ROUNDING_STEP_MINOR, PRESET_ID_SEMBAKO_GROSIR, QUICK_SKU_DAILY_QUOTA_PER_ACTOR,
+    WIDE_CASH_ROUNDING_STEP_MINOR,
+};
 pub use crate::lan_bucket::{
     bucket_hash, bucket_id_for, event_sig_digest, BucketEntry, LanBucketError, LAN_BUCKET_PREFIX,
     LAN_BUCKET_SPAN_MICROS,
@@ -140,9 +148,18 @@ pub use crate::ppob_wire::{
     decode_client_ppob_intent_reply, encode_client_ppob_execute_request,
     encode_client_ppob_inquiry_request, encode_client_ppob_status_request,
 };
+pub use crate::provisional_sku_types::{
+    DuplicateSuggestion, QuickSkuOutcome, QuickSkuRequest, StagedOrderOutcome,
+};
 pub use crate::receipt::{
     ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView, ReceiptPaymentLegView,
     ReceiptViewState,
+};
+pub use crate::review_inbox::{
+    owner_inbox_pending_count, EmptySerialReviewSource, MergeQuickSkuOutcome, MergeQuickSkuRequest,
+    OnboardingProgress, OnboardingStepProgress, OversellReviewItem, OwnerReviewInbox,
+    QuickSkuReviewItem, ResolveReviewRequest, ResolveReviewTarget, SerialAnomalyKind,
+    SerialReviewItem, SerialReviewKey, SerialReviewSource, DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
 };
 pub use crate::session::{
     Cashier, Owner, OwnerCostItemView, OwnerMarginSummary, Session, SessionRole, SessionRoleKind,
@@ -168,6 +185,9 @@ pub use atago_vault_platform::{
     DynSecretMemoryLocker, MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker,
     SecretMemoryLocker,
 };
+pub use atago_vault_sql::onboarding_steps::{OnboardingStepKind, OnboardingStepStatus};
+pub use atago_vault_sql::preset_state::{StoredCapabilityFlags, TenantPresetState};
+pub use atago_vault_sql::review_resolutions::{ReviewQueueKind, ReviewResolutionKind};
 pub use atago_vault_sql::tender_sagas::{
     TenderCompensationKind, TenderLegStatus, TenderSagaStatus,
 };

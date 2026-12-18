@@ -128,6 +128,7 @@ fn build_engine_config(dir: &Path, init: &PosEngineInit) -> EngineRuntimeConfig 
         wholesale_price_tiers: true,
         split_and_credit_payments: true,
         returnable_containers: true,
+        ..EnabledCapabilities::default()
     })
 }
 

@@ -225,6 +225,7 @@ fn ffi_app_view_state_conversion_carries_parked_carts_alerts_receipt_and_zero_hp
             wholesale_price_tiers: true,
             split_and_credit_payments: true,
             returnable_containers: true,
+            ..EnabledCapabilities::default()
         },
         vault_status: VaultUiStatus::Unlocked,
         lock_reason: None,

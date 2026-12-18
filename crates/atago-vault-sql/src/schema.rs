@@ -185,3 +185,130 @@ pub const INDEX_TENDER_SAGAS_TENANT_OWNER_STATUS: &str = "
     CREATE INDEX IF NOT EXISTS idx_tender_sagas_tenant_owner_status
     ON tender_sagas(tenant_id, owner_actor_id, status, updated_at);
 ";
+
+/// Persistent per-tenant industry preset state: effective preset, 8 capability flags, the Owner-set
+/// PPOB profile flag, and the cash rounding step (`RFC 12B-5 P1`). Carries no cost data.
+pub const CREATE_TENANT_PRESET_STATE: &str = "
+    CREATE TABLE IF NOT EXISTS tenant_preset_state (
+        tenant_id                 BLOB PRIMARY KEY CHECK (length(tenant_id) = 16),
+        preset_id                 TEXT NOT NULL CHECK (length(preset_id) BETWEEN 1 AND 64),
+        uom_packaging             INTEGER NOT NULL CHECK (uom_packaging IN (0, 1)),
+        fractional_scale_qty      INTEGER NOT NULL CHECK (fractional_scale_qty IN (0, 1)),
+        wholesale_price_tiers     INTEGER NOT NULL CHECK (wholesale_price_tiers IN (0, 1)),
+        split_and_credit_payments INTEGER NOT NULL CHECK (split_and_credit_payments IN (0, 1)),
+        returnable_containers     INTEGER NOT NULL CHECK (returnable_containers IN (0, 1)),
+        ppob_enabled              INTEGER NOT NULL CHECK (ppob_enabled IN (0, 1)),
+        fulfillment_picking_slip  INTEGER NOT NULL CHECK (fulfillment_picking_slip IN (0, 1)),
+        quick_sku_enabled         INTEGER NOT NULL CHECK (quick_sku_enabled IN (0, 1)),
+        ppob_profile_configured   INTEGER NOT NULL CHECK (ppob_profile_configured IN (0, 1)),
+        cash_rounding_step_minor  INTEGER NOT NULL CHECK (cash_rounding_step_minor >= 1),
+        updated_at                INTEGER NOT NULL CHECK (updated_at >= 0)
+    );
+";
+
+/// Local-only provisional (quick) SKU queue. The ledger only sees an ordinary `ItemId`
+/// (`RFC 12B-5 P2`); resolution is forward-only and rows are never deleted.
+pub const CREATE_PROVISIONAL_SKUS: &str = "
+    CREATE TABLE IF NOT EXISTS provisional_skus (
+        tenant_id           BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        item_id             BLOB NOT NULL CHECK (length(item_id) = 16),
+        actor_id            BLOB NOT NULL CHECK (length(actor_id) = 16),
+        utc_day_bucket      INTEGER NOT NULL CHECK (utc_day_bucket >= 0),
+        status              TEXT NOT NULL CHECK (status IN ('PENDING_MERGE', 'MERGED', 'DISMISSED')),
+        merged_into_item_id BLOB CHECK (merged_into_item_id IS NULL OR length(merged_into_item_id) = 16),
+        created_at          INTEGER NOT NULL CHECK (created_at >= 0),
+        resolved_at         INTEGER CHECK (resolved_at IS NULL OR resolved_at >= 0),
+        PRIMARY KEY (tenant_id, item_id),
+        CHECK ((status = 'MERGED') = (merged_into_item_id IS NOT NULL))
+    );
+";
+
+pub const INDEX_PROVISIONAL_SKUS_QUOTA: &str = "
+    CREATE INDEX IF NOT EXISTS idx_provisional_skus_quota
+    ON provisional_skus(tenant_id, actor_id, utc_day_bucket);
+";
+
+pub const INDEX_PROVISIONAL_SKUS_PENDING: &str = "
+    CREATE INDEX IF NOT EXISTS idx_provisional_skus_pending
+    ON provisional_skus(tenant_id, status, created_at);
+";
+
+pub const TRIGGER_PROVISIONAL_SKUS_GUARD_UPDATE: &str = "
+    CREATE TRIGGER IF NOT EXISTS guard_provisional_sku_update
+    BEFORE UPDATE ON provisional_skus
+    WHEN OLD.status <> 'PENDING_MERGE'
+      OR NEW.tenant_id <> OLD.tenant_id OR NEW.item_id <> OLD.item_id
+      OR NEW.actor_id <> OLD.actor_id OR NEW.utc_day_bucket <> OLD.utc_day_bucket
+      OR NEW.created_at <> OLD.created_at
+    BEGIN
+        SELECT RAISE(ABORT, 'provisional_skus resolution is forward-only');
+    END;
+";
+
+pub const TRIGGER_PROVISIONAL_SKUS_NO_DELETE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_provisional_sku_delete
+    BEFORE DELETE ON provisional_skus
+    BEGIN
+        SELECT RAISE(ABORT, 'provisional_skus is append-only');
+    END;
+";
+
+/// Staged opening-balance migration progress (`Sell First, Reconcile Later`, `RFC 12B-5 P2`).
+pub const CREATE_ONBOARDING_STEPS: &str = "
+    CREATE TABLE IF NOT EXISTS onboarding_steps (
+        tenant_id  BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        step       TEXT NOT NULL CHECK (step IN (
+            'OPENING_CASH', 'INITIAL_STOCK', 'OPENING_AR', 'OPENING_AP'
+        )),
+        status     TEXT NOT NULL CHECK (status IN ('PENDING', 'DONE')),
+        draft_id   BLOB CHECK (draft_id IS NULL OR length(draft_id) = 16),
+        updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+        PRIMARY KEY (tenant_id, step)
+    );
+";
+
+pub const TRIGGER_ONBOARDING_STEPS_DONE_IS_FINAL: &str = "
+    CREATE TRIGGER IF NOT EXISTS guard_onboarding_step_done
+    BEFORE UPDATE ON onboarding_steps
+    WHEN OLD.status = 'DONE'
+    BEGIN
+        SELECT RAISE(ABORT, 'onboarding step is already done');
+    END;
+";
+
+pub const TRIGGER_ONBOARDING_STEPS_NO_DELETE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_onboarding_step_delete
+    BEFORE DELETE ON onboarding_steps
+    BEGIN
+        SELECT RAISE(ABORT, 'onboarding_steps is append-only');
+    END;
+";
+
+/// Append-only history of Owner review decisions over the `OwnerReviewInbox` queues.
+pub const CREATE_OWNER_REVIEW_RESOLUTIONS: &str = "
+    CREATE TABLE IF NOT EXISTS owner_review_resolutions (
+        tenant_id   BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        queue       TEXT NOT NULL CHECK (queue IN ('QUICK_SKU', 'OVERSELL', 'SERIAL_ANOMALY')),
+        item_key    BLOB NOT NULL CHECK (length(item_key) BETWEEN 1 AND 64),
+        resolution  TEXT NOT NULL CHECK (resolution IN ('REVIEWED', 'DISMISSED')),
+        resolved_by BLOB NOT NULL CHECK (length(resolved_by) = 16),
+        resolved_at INTEGER NOT NULL CHECK (resolved_at >= 0),
+        PRIMARY KEY (tenant_id, queue, item_key, resolved_at)
+    );
+";
+
+pub const TRIGGER_REVIEW_RESOLUTIONS_NO_UPDATE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_review_resolution_update
+    BEFORE UPDATE ON owner_review_resolutions
+    BEGIN
+        SELECT RAISE(ABORT, 'owner_review_resolutions is append-only');
+    END;
+";
+
+pub const TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_review_resolution_delete
+    BEFORE DELETE ON owner_review_resolutions
+    BEGIN
+        SELECT RAISE(ABORT, 'owner_review_resolutions is append-only');
+    END;
+";

@@ -118,6 +118,7 @@ fn ffi_app_view_state_carries_tender_saga_claimable_list_and_enforces_zero_hpp(
             wholesale_price_tiers: true,
             split_and_credit_payments: true,
             returnable_containers: true,
+            ..EnabledCapabilities::default()
         },
         vault_status: VaultUiStatus::Unlocked,
         lock_reason: None,

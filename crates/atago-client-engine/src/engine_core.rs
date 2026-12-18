@@ -5,9 +5,13 @@ pub(crate) mod lan_sync;
 mod neuro_deferred_flows;
 mod neuro_draft_flows;
 mod neuro_host;
+mod onboarding_flows;
 mod parked_carts_hooks;
 mod ppob_flows;
 mod ppob_online_flows;
+mod preset_flows;
+mod provisional_sku_flows;
+mod review_inbox_flows;
 mod sale_v2_flows;
 mod special_flows;
 mod tender_saga_flows;
@@ -2327,7 +2331,7 @@ where
         };
         AppViewState {
             session_epoch: self.session_epoch,
-            capabilities: self.config.capabilities,
+            capabilities: self.effective_capabilities(),
             vault_status,
             lock_reason: self.last_lock_reason,
             protection_level: self

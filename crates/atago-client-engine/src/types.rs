@@ -359,6 +359,12 @@ pub struct EnabledCapabilities {
     pub wholesale_price_tiers: bool,
     pub split_and_credit_payments: bool,
     pub returnable_containers: bool,
+    /// Gate for the PPOB tab; off by default so non-PPOB presets show no dead button (`RFC 12B-5 P1`).
+    pub ppob_enabled: bool,
+    /// Prints a price-free picking slip next to the receipt (`RFC 12B-5 S1`).
+    pub fulfillment_picking_slip: bool,
+    /// Enables the guarded quick/provisional SKU button (`RFC 12B-5 P2`).
+    pub quick_sku_enabled: bool,
 }
 
 /// Input quantity rule per UoM (`WholeUnitOnly` for DUS/RCG/BKS vs `FractionalScaled` for KG/LTR).

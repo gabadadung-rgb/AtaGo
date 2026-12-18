@@ -3,23 +3,23 @@
 
 use atago_client_engine::{
     AppViewState, CartLineView, CartViewState, CatalogItemView, ClaimableTenderSagaView,
-    EnabledCapabilities, OperationalAlertKind, OperationalAlertView, OutboxSummaryView,
-    ParkedCartSummaryView, PaymentMethodKind, QtyInputRule, ReceiptContainerSummaryView,
-    ReceiptKind, ReceiptLineView, ReceiptPaymentLegView, ReceiptViewState, RecoveryActionKind,
-    SessionLockReason, StepUpReason, TenderCompensationKind, TenderLegStatus, TenderLegView,
-    TenderSagaStatus, TenderSagaView, UomOptionView, VaultUiStatus,
+    OperationalAlertKind, OperationalAlertView, OutboxSummaryView, ParkedCartSummaryView,
+    PaymentMethodKind, QtyInputRule, ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView,
+    ReceiptPaymentLegView, ReceiptViewState, RecoveryActionKind, SessionLockReason, StepUpReason,
+    TenderCompensationKind, TenderLegStatus, TenderLegView, TenderSagaStatus, TenderSagaView,
+    UomOptionView, VaultUiStatus,
 };
 use atago_core::vault_policy::ProtectionLevel;
 
 use crate::formatting::{format_idr_minor, format_qty_scaled, format_signed_qty_scaled};
 use crate::types::{
     FfiAppViewState, FfiCartLineView, FfiCartViewState, FfiCatalogItemView,
-    FfiClaimableTenderSagaView, FfiEnabledCapabilities, FfiOperationalAlertKind,
-    FfiOperationalAlertView, FfiOutboxSummaryView, FfiParkedCartSummaryView, FfiPaymentMethodKind,
-    FfiProtectionLevel, FfiQtyInputRule, FfiReceiptContainerSummaryView, FfiReceiptKind,
-    FfiReceiptLineView, FfiReceiptPaymentLegView, FfiReceiptViewState, FfiRecoveryActionKind,
-    FfiSessionLockReason, FfiStepUpReason, FfiTenderCompensationKind, FfiTenderLegStatus,
-    FfiTenderLegView, FfiTenderSagaStatus, FfiTenderSagaView, FfiUomOptionView, FfiVaultStatus,
+    FfiClaimableTenderSagaView, FfiOperationalAlertKind, FfiOperationalAlertView,
+    FfiOutboxSummaryView, FfiParkedCartSummaryView, FfiPaymentMethodKind, FfiProtectionLevel,
+    FfiQtyInputRule, FfiReceiptContainerSummaryView, FfiReceiptKind, FfiReceiptLineView,
+    FfiReceiptPaymentLegView, FfiReceiptViewState, FfiRecoveryActionKind, FfiSessionLockReason,
+    FfiStepUpReason, FfiTenderCompensationKind, FfiTenderLegStatus, FfiTenderLegView,
+    FfiTenderSagaStatus, FfiTenderSagaView, FfiUomOptionView, FfiVaultStatus,
 };
 
 pub const fn from_engine_payment_method(method: PaymentMethodKind) -> FfiPaymentMethodKind {
@@ -192,7 +192,7 @@ pub fn from_engine_receipt_view(receipt: &ReceiptViewState) -> FfiReceiptViewSta
 pub fn from_engine_app_view_state(state: &AppViewState) -> FfiAppViewState {
     FfiAppViewState {
         session_epoch: state.session_epoch,
-        capabilities: from_engine_capabilities(state.capabilities),
+        capabilities: crate::preset_convert::from_engine_capabilities(state.capabilities),
         vault_status: from_engine_vault_status(state.vault_status),
         lock_reason: state.lock_reason.map(from_engine_lock_reason),
         protection_level: state.protection_level.map(from_engine_protection_level),
@@ -228,16 +228,6 @@ pub fn from_engine_app_view_state(state: &AppViewState) -> FfiAppViewState {
             .map(from_engine_operational_alert)
             .collect(),
         last_sync_error: state.last_sync_error.clone(),
-    }
-}
-
-const fn from_engine_capabilities(cap: EnabledCapabilities) -> FfiEnabledCapabilities {
-    FfiEnabledCapabilities {
-        uom_packaging: cap.uom_packaging,
-        fractional_scale_qty: cap.fractional_scale_qty,
-        wholesale_price_tiers: cap.wholesale_price_tiers,
-        split_and_credit_payments: cap.split_and_credit_payments,
-        returnable_containers: cap.returnable_containers,
     }
 }
 

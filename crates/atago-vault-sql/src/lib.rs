@@ -15,12 +15,17 @@ pub(crate) mod catalog_read;
 pub mod guarded;
 pub mod lan_bucket_rows;
 pub(crate) mod legacy_catalog_migration;
+pub(crate) mod local_ids;
+pub mod onboarding_steps;
 pub mod parked_carts;
 pub mod peer_roster;
 pub mod peer_store;
+pub mod preset_state;
 pub mod projection;
+pub mod provisional_sku;
 pub mod record;
 pub mod recovery;
+pub mod review_resolutions;
 pub mod schema;
 pub mod snapshot;
 pub mod tender_sagas;
@@ -150,6 +155,18 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::INDEX_PARKED_CARTS_ACTOR_SLOT,
         schema::CREATE_TENDER_SAGAS,
         schema::INDEX_TENDER_SAGAS_TENANT_OWNER_STATUS,
+        schema::CREATE_TENANT_PRESET_STATE,
+        schema::CREATE_PROVISIONAL_SKUS,
+        schema::INDEX_PROVISIONAL_SKUS_QUOTA,
+        schema::INDEX_PROVISIONAL_SKUS_PENDING,
+        schema::TRIGGER_PROVISIONAL_SKUS_GUARD_UPDATE,
+        schema::TRIGGER_PROVISIONAL_SKUS_NO_DELETE,
+        schema::CREATE_ONBOARDING_STEPS,
+        schema::TRIGGER_ONBOARDING_STEPS_DONE_IS_FINAL,
+        schema::TRIGGER_ONBOARDING_STEPS_NO_DELETE,
+        schema::CREATE_OWNER_REVIEW_RESOLUTIONS,
+        schema::TRIGGER_REVIEW_RESOLUTIONS_NO_UPDATE,
+        schema::TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

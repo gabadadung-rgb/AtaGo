@@ -21,6 +21,8 @@ pub mod neuro_convert;
 pub mod neuro_types;
 pub mod ppob_convert;
 pub mod ppob_types;
+pub mod preset_convert;
+pub mod preset_types;
 pub mod types;
 
 uniffi::setup_scaffolding!();
@@ -34,9 +36,9 @@ use crate::ios::{
     validate_pin_bytes, MAX_FAILED_PIN_ATTEMPTS,
 };
 use crate::types::{
-    wrap_zeroizing_pin, FfiAppViewState, FfiCartViewState, FfiCheckoutRequest,
-    FfiEnabledCapabilities, FfiEngineEvent, FfiIosEngineConfig, FfiOutboxSummaryView,
-    FfiProtectionLevel, FfiSessionLockReason, FfiVaultStatus,
+    wrap_zeroizing_pin, FfiAppViewState, FfiCartViewState, FfiCheckoutRequest, FfiEngineEvent,
+    FfiIosEngineConfig, FfiOutboxSummaryView, FfiProtectionLevel, FfiSessionLockReason,
+    FfiVaultStatus,
 };
 
 #[derive(Debug, Clone, uniffi::Error)]
@@ -108,13 +110,7 @@ impl FfiEngineHandle {
     ) -> FfiAppViewState {
         FfiAppViewState {
             session_epoch: 1,
-            capabilities: FfiEnabledCapabilities {
-                uom_packaging: false,
-                fractional_scale_qty: false,
-                wholesale_price_tiers: false,
-                split_and_credit_payments: false,
-                returnable_containers: false,
-            },
+            capabilities: crate::preset_convert::default_ffi_capabilities(),
             vault_status: FfiVaultStatus::NotProvisioned,
             lock_reason: None,
             protection_level: Some(protection_level),

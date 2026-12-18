@@ -410,6 +410,7 @@ async fn spawn_client_handle(
         wholesale_price_tiers: true,
         split_and_credit_payments: true,
         returnable_containers: true,
+        ..EnabledCapabilities::default()
     })
     .with_jalur_a(JalurASyncConfig {
         endpoint_url: format!("https://127.0.0.1:{}", addr.port()),

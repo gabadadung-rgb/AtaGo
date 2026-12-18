@@ -53,6 +53,8 @@ use crate::recovery::{
 use crate::snapshot::{CatalogSnapshotBytes, OwnerSnapshot, OwnerSnapshotBytes};
 use crate::LocalDb;
 
+mod onboarding_impl;
+
 /// Local database, actor signer, and ML-DSA-65 signer gated by [`VaultSessionPort`].
 pub struct GuardedDb<A: ActorSignerPort, M: DeviceMldsaSignerPort> {
     path: PathBuf,

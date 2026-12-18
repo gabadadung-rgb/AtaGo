@@ -253,6 +253,7 @@ fn setup_engine(tag: &str) -> Result<BetaHarness, Box<dyn std::error::Error>> {
         wholesale_price_tiers: true,
         split_and_credit_payments: true,
         returnable_containers: true,
+        ..EnabledCapabilities::default()
     });
     let device_signer =
         SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0x31; ED25519_SEED_LEN]));

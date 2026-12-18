@@ -7,9 +7,8 @@ use atago_client_engine::{MAX_SPKI_PIN_COUNT, MIN_SPKI_PIN_COUNT};
 
 use crate::formatting;
 use crate::types::{
-    FfiAppViewState, FfiCartViewState, FfiDevicePasscodeStatus, FfiEnabledCapabilities,
-    FfiIosEngineConfig, FfiIosSecurityReport, FfiOutboxSummaryView, FfiProtectionLevel,
-    FfiVaultStatus,
+    FfiAppViewState, FfiCartViewState, FfiDevicePasscodeStatus, FfiIosEngineConfig,
+    FfiIosSecurityReport, FfiOutboxSummaryView, FfiProtectionLevel, FfiVaultStatus,
 };
 use crate::FfiClientError;
 
@@ -109,13 +108,7 @@ pub fn validate_pin_bytes(pin: &[u8]) -> Result<(), FfiClientError> {
 pub fn build_initial_ios_state(config: FfiIosEngineConfig) -> FfiAppViewState {
     FfiAppViewState {
         session_epoch: 1,
-        capabilities: FfiEnabledCapabilities {
-            uom_packaging: false,
-            fractional_scale_qty: false,
-            wholesale_price_tiers: false,
-            split_and_credit_payments: false,
-            returnable_containers: false,
-        },
+        capabilities: crate::preset_convert::default_ffi_capabilities(),
         vault_status: FfiVaultStatus::NotProvisioned,
         lock_reason: None,
         protection_level: Some(config.security_report.protection_level),

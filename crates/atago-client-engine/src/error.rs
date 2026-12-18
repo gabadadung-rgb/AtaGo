@@ -87,6 +87,18 @@ pub enum ClientEngineError {
     NeuroDraftClarificationPending,
     NeuroDraftEpochMismatch,
     NeuroCryptoFailed,
+    InvalidCashRoundingStep,
+    QuickSkuDisabled,
+    QuickSkuDuplicateCheckRequired,
+    QuickSkuQuotaExceeded {
+        used: u32,
+        quota: u32,
+    },
+    QuickSkuNotFound,
+    QuickSkuAlreadyResolved,
+    CanonicalSkuNotActive,
+    InvalidReviewKey,
+    InvalidOnboardingDraft,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -105,6 +117,36 @@ impl fmt::Display for ClientEngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Domain(err) => write!(f, "{err}"),
+            Self::InvalidCashRoundingStep => write!(
+                f,
+                "Langkah pembulatan tunai harus 100 atau 500 satuan minor."
+            ),
+            Self::QuickSkuDisabled => write!(
+                f,
+                "Pembuatan SKU cepat tidak diaktifkan untuk toko ini."
+            ),
+            Self::QuickSkuDuplicateCheckRequired => write!(
+                f,
+                "Konfirmasi pemeriksaan duplikat wajib dilakukan sebelum membuat SKU cepat."
+            ),
+            Self::QuickSkuQuotaExceeded { used, quota } => write!(
+                f,
+                "Kuota harian SKU cepat telah tercapai ({used}/{quota})."
+            ),
+            Self::QuickSkuNotFound => write!(f, "SKU sementara tidak ditemukan."),
+            Self::QuickSkuAlreadyResolved => {
+                write!(f, "SKU sementara sudah selesai ditinjau sebelumnya.")
+            }
+            Self::CanonicalSkuNotActive => write!(
+                f,
+                "SKU tujuan penggabungan harus merupakan barang aktif di katalog."
+            ),
+            Self::InvalidReviewKey => {
+                write!(f, "Kunci item antrean tinjauan pemilik tidak valid.")
+            }
+            Self::InvalidOnboardingDraft => {
+                write!(f, "Draf onboarding tidak ditemukan atau tidak valid.")
+            }
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
             }

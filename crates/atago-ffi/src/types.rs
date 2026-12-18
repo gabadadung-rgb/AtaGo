@@ -172,6 +172,9 @@ pub struct FfiEnabledCapabilities {
     pub wholesale_price_tiers: bool,
     pub split_and_credit_payments: bool,
     pub returnable_containers: bool,
+    pub ppob_enabled: bool,
+    pub fulfillment_picking_slip: bool,
+    pub quick_sku_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

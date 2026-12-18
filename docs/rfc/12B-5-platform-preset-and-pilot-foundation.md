@@ -101,7 +101,7 @@ RFC ini mengunci lapisan **platform lintas-industri** untuk Fase `12B-5` agar se
 1. **Alur Orkestrasi `< 90 Detik`:**
    - **Langkah 1 (Pencabutan Atomik & Pendaftaran Baru):** Owner menandatangani pembaruan `StoreRosterSnapshot` yang mencabut perangkat rusak secara atomik dan mendaftarkan kunci perangkat pengganti.
    - **Langkah 2 (Rehidrasi Snapshot `rkyv`):** Perangkat pengganti menarik & memverifikasi integritas `CatalogSnapshot` (`rkyv`, Zero-HPP untuk Kasir; ditambah `OwnerSnapshot` hanya ketika `Session<Owner>` dibuka) dari server atau *peer* LAN tepercaya.
-   - **Langkah 3 (Rekonstruksi Shift & Status):** Mengembalikan status shift terbuka terakhir dan menyinkronkan `fulfillment_tickets` serta `StoreRosterSnapshot` terbaru.
+   - **Langkah 3 (Rekonstruksi Shift, Preset, & Status):** Mengembalikan status shift terbuka terakhir, merehidrasi `tenant_preset_state` (preset aktif, 8 bendera kapabilitas, langkah pembulatan, status PPOB) secara terverifikasi/bertanda tangan Owner, dan menyinkronkan `fulfillment_tickets` serta `StoreRosterSnapshot` terbaru.
 2. **Batas Kejujuran Normatif:**
    - Status hasil pemulihan wajib melaporkan secara jujur apabila terdapat `parked_carts` lokal di perangkat lama yang belum sempat tersinkron ke *peer* LAN sebelum perangkat rusak—sistem tidak pernah mengklaim pemulihan data yang secara fisika sudah hilang.
 

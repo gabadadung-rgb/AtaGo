@@ -23,6 +23,11 @@ use crate::digital_payment_http::{
     handle_dp_intent_cancel, handle_dp_intent_create, handle_dp_intent_status,
     handle_dp_profile_upsert, handle_dp_settler_configure, handle_dp_webhook,
 };
+use crate::heavy_brain_http::{
+    handle_ai_extract_lines, handle_ai_policy_upsert, handle_ai_usage_status,
+};
+use crate::heavy_brain_port::HeavyBrainAdapterRegistry;
+use crate::heavy_brain_types::MAX_AI_REQUEST_BYTES;
 use crate::lane_b_http::{
     handle_lane_b_actor_enroll, handle_lane_b_actor_revoke, handle_lane_b_cert_issue,
     handle_lane_b_cert_revoke, handle_lane_b_device_enroll, handle_lane_b_device_revoke,
@@ -139,6 +144,12 @@ pub const ROUTE_PPOB_EXECUTE: &str = "/v1/ppob/execute";
 pub const ROUTE_PPOB_STATUS: &str = "/v1/ppob/status";
 /// HTTP route for verified PPOB biller webhooks (64 KiB cap, pre-tx crypto).
 pub const ROUTE_PPOB_WEBHOOK_PROVIDER: &str = "/v1/webhooks/ppob/{provider}";
+/// HTTP route for Owner AI opt-in policy & quota configuration (ADR-0173, 13B-gamma).
+pub const ROUTE_LANE_B_AI_POLICY_UPSERT: &str = "/v1/b/ai/policy/upsert";
+/// HTTP route for Owner AI raw receipt line extraction (ADR-0173, 13B-gamma).
+pub const ROUTE_LANE_B_AI_EXTRACT_LINES: &str = "/v1/b/ai/extract-lines";
+/// HTTP route for Owner AI daily usage & quota status (ADR-0173, 13B-gamma).
+pub const ROUTE_LANE_B_AI_USAGE_STATUS: &str = "/v1/b/ai/usage/status";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -176,6 +187,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
     pub gateway_registry: Arc<GatewayAdapterRegistry>,
     pub ppob_registry: Arc<PpobBillerRegistry>,
+    pub heavy_brain_registry: Arc<HeavyBrainAdapterRegistry>,
     pub settler_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub vt_webauthn_origin: Option<String>,
     pub step_up_types: Arc<BTreeSet<String>>,
@@ -184,6 +196,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub max_decompressed_bytes: usize,
     pub max_lane_b_body_bytes: usize,
     pub max_vt_event_body_bytes: usize,
+    pub max_ai_body_bytes: usize,
 }
 
 impl<C: ApiDbConnector> Clone for ServerAppState<C> {
@@ -197,6 +210,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             roster_signer: self.roster_signer.as_ref().map(Arc::clone),
             gateway_registry: Arc::clone(&self.gateway_registry),
             ppob_registry: Arc::clone(&self.ppob_registry),
+            heavy_brain_registry: Arc::clone(&self.heavy_brain_registry),
             settler_signer: self.settler_signer.as_ref().map(Arc::clone),
             vt_webauthn_origin: self.vt_webauthn_origin.clone(),
             step_up_types: Arc::clone(&self.step_up_types),
@@ -205,6 +219,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             max_decompressed_bytes: self.max_decompressed_bytes,
             max_lane_b_body_bytes: self.max_lane_b_body_bytes,
             max_vt_event_body_bytes: self.max_vt_event_body_bytes,
+            max_ai_body_bytes: self.max_ai_body_bytes,
         }
     }
 }
@@ -223,6 +238,9 @@ impl<C: ApiDbConnector> ServerAppState<C> {
                 ServerRuntimeProfile::Production,
             )),
             ppob_registry: Arc::new(PpobBillerRegistry::new(ServerRuntimeProfile::Production)),
+            heavy_brain_registry: Arc::new(HeavyBrainAdapterRegistry::new(
+                ServerRuntimeProfile::Production,
+            )),
             settler_signer: None,
             vt_webauthn_origin: None,
             step_up_types: Arc::new(default_step_up_types()),
@@ -231,6 +249,7 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             max_decompressed_bytes: MAX_ZSTD_DECOMPRESSED_BYTES,
             max_lane_b_body_bytes: MAX_LANE_B_BODY_BYTES,
             max_vt_event_body_bytes: MAX_VT_EVENT_BODY_BYTES,
+            max_ai_body_bytes: MAX_AI_REQUEST_BYTES,
         }
     }
 
@@ -288,6 +307,11 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     }
 
     /// Overrides the PPOB biller adapter registry (production CLI stays fail-closed `Production`).
+    pub fn with_heavy_brain_registry(mut self, registry: Arc<HeavyBrainAdapterRegistry>) -> Self {
+        self.heavy_brain_registry = registry;
+        self
+    }
+
     pub fn with_ppob_registry(mut self, registry: Arc<PpobBillerRegistry>) -> Self {
         self.ppob_registry = registry;
         self
@@ -411,7 +435,21 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(ROUTE_PPOB_EXECUTE, post(handle_ppob_execute::<C>))
         .route(ROUTE_PPOB_STATUS, post(handle_ppob_status::<C>))
         .route(ROUTE_PPOB_WEBHOOK_PROVIDER, post(handle_ppob_webhook::<C>))
-        .layer(DefaultBodyLimit::max(body_limit))
+        .route(
+            ROUTE_LANE_B_AI_POLICY_UPSERT,
+            post(handle_ai_policy_upsert::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_AI_EXTRACT_LINES,
+            post(handle_ai_extract_lines::<C>),
+        )
+        .route(
+            ROUTE_LANE_B_AI_USAGE_STATUS,
+            post(handle_ai_usage_status::<C>),
+        )
+        .layer(DefaultBodyLimit::max(
+            body_limit.max(state.max_ai_body_bytes.saturating_add(1024)),
+        ))
         .layer(from_fn_with_state(
             state.clone(),
             apply_hsts_middleware::<C>,

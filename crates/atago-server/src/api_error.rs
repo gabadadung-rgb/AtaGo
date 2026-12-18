@@ -5,6 +5,7 @@ use std::fmt;
 use atago_core::owner_report_common::OwnerReportError;
 use http::StatusCode;
 
+use crate::heavy_brain_error::HeavyBrainError;
 use crate::payment_gateway_error::PaymentGatewayError;
 use crate::ppob_biller_error::PpobBillerError;
 use crate::protocol::MAX_SYNC_BATCH_LEN;
@@ -56,6 +57,7 @@ pub enum ServerError {
     GatewaySettlerSignerUnavailable,
     PaymentGateway(PaymentGatewayError),
     PpobBiller(PpobBillerError),
+    HeavyBrain(HeavyBrainError),
     InternalServerError,
 }
 
@@ -107,6 +109,7 @@ impl ServerError {
             Self::GatewaySettlerSignerUnavailable => "GATEWAY_SETTLER_SIGNER_UNAVAILABLE",
             Self::PaymentGateway(err) => err.error_code(),
             Self::PpobBiller(err) => err.error_code(),
+            Self::HeavyBrain(err) => err.error_code(),
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -154,6 +157,7 @@ impl ServerError {
             Self::OwnerReportRejected(err) => owner_report_status_code(*err),
             Self::PaymentGateway(err) => err.status_code(),
             Self::PpobBiller(err) => err.status_code(),
+            Self::HeavyBrain(err) => err.status_code(),
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -280,6 +284,7 @@ impl fmt::Display for ServerError {
             ),
             Self::PaymentGateway(err) => write!(f, "{err}"),
             Self::PpobBiller(err) => write!(f, "{err}"),
+            Self::HeavyBrain(err) => write!(f, "{err}"),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."

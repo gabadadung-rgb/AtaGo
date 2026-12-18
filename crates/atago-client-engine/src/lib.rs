@@ -39,6 +39,7 @@ pub mod lan_registry;
 pub mod lan_runtime;
 pub mod lan_transport;
 pub mod neuro_types;
+pub mod neuro_wire;
 mod owner_snapshot;
 pub mod peer_envelope;
 pub mod peer_hlc;
@@ -107,6 +108,12 @@ pub use crate::neuro_types::{
     DeferredVlmSummaryView, DraftApplyOutcome, EnqueueDeferredVlmRequest, NeuroDraftKind,
     NeuroDraftLineView, NeuroDraftView, NeuroRedactionPreviewView, NeuroRuntimeStatusView,
     NeuroTypedHoleView,
+};
+pub use crate::neuro_wire::{
+    decode_client_ai_extract_reply, decode_client_ai_usage_status_reply,
+    encode_client_ai_extract_request, encode_client_ai_policy_upsert_request,
+    encode_client_ai_usage_status_request, ClientAiExtractReply, ClientAiExtractedLine,
+    ClientAiPolicyUpsertInput, ClientAiUsageStatusReply, MAX_CLIENT_AI_CBOR_BYTES,
 };
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{

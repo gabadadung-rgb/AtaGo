@@ -13,6 +13,7 @@ path = "src/main.rs"
 atago-core = { path = "../atago-core", version = "0.1.0" }
 atago-zstd-frame = { path = "../atago-zstd-frame", version = "0.1.0" }
 axum = { version = "0.8.8", default-features = false, features = ["http1", "http2", "tokio"] }
+blake3 = "1.8.7"
 bytes = "1.12.2"
 http = "1.4.0"
 http-body-util = "0.1.3"

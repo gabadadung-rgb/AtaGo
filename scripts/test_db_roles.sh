@@ -2493,4 +2493,112 @@ SQL
 dp_expect_eq "ppob_api_verify_intent_target_hash cocok=true dan tidak-cocok=false" "$D2P_HASH_MATCH" "true|false"
 # --- akhir blok 12B-4 delta 2 ---
 
-echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051, PPOB Non-Custodial 0052 & verifikasi target_hash 0053 lulus)"
+# --- Fase 13B-gamma (0054): HeavyBrain Cloud VLM Opt-In, Kuota, & Dedup Cache Komposit ---
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<'SQL' >/dev/null
+DO $$
+DECLARE
+    tbl text;
+    fn text;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'atago.tenant_ai_policies',
+        'atago.tenant_ai_usage_daily',
+        'atago.tenant_ai_dedup_cache'
+    ] LOOP
+        IF has_table_privilege('public', tbl, 'SELECT')
+           OR has_table_privilege('atago_cashier_reader', tbl, 'SELECT')
+           OR has_table_privilege('atago_api_user', tbl, 'SELECT') THEN
+            RAISE EXCEPTION 'unsafe SELECT privilege on %', tbl;
+        END IF;
+    END LOOP;
+
+    FOREACH fn IN ARRAY ARRAY[
+        'atago.ai_lane_b_upsert_policy(uuid, boolean, text, integer, integer, integer, bigint)',
+        'atago.ai_lane_b_get_usage_status(uuid, date)',
+        'atago.ai_lane_b_begin_extract(uuid, integer, bytea, date, bigint)',
+        'atago.ai_lane_b_commit_extract(uuid, text, integer, bytea, bytea, integer, date, bigint)'
+    ] LOOP
+        IF NOT has_function_privilege('atago_auth_user', fn, 'EXECUTE') THEN
+            RAISE EXCEPTION 'atago_auth_user missing EXECUTE on %', fn;
+        END IF;
+        IF has_function_privilege('public', fn, 'EXECUTE')
+           OR has_function_privilege('atago_cashier_reader', fn, 'EXECUTE')
+           OR has_function_privilege('atago_api_user', fn, 'EXECUTE') THEN
+            RAISE EXCEPTION 'unsafe EXECUTE privilege on %', fn;
+        END IF;
+    END LOOP;
+END
+$$;
+SQL
+
+run_expect_fail "atago_cashier_reader dilarang SELECT tenant_ai_policies" "42501" "permission denied" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SELECT * FROM atago.tenant_ai_policies; COMMIT;"
+run_expect_fail "atago_cashier_reader dilarang SELECT tenant_ai_dedup_cache" "42501" "permission denied" "BEGIN; SET LOCAL ROLE atago_cashier_reader; SELECT * FROM atago.tenant_ai_dedup_cache; COMMIT;"
+run_expect_fail "ai_lane_b_begin_extract ditolak ketika opt-in bawaan MATI" "P0001" "tenant AI opt-in is disabled" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT * FROM atago.ai_lane_b_begin_extract('${D1_T1}', 1, decode(repeat('ab', 32), 'hex'), '2026-12-18'::date, 1750000000000000); COMMIT;"
+
+# Owner mengaktifkan opt-in (quota=2, max_output_tokens=256, ttl=3600)
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT * FROM atago.ai_lane_b_upsert_policy('${D1_T1}', true, 'mock_sim_vlm', 2, 256, 3600, 1750000000000000);
+COMMIT;
+SQL
+
+# Miss pertama -> requests_used = 1, cache_hit = false
+AI_MISS1=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^(true|false)\|[0-9]+$'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT cache_hit::text || '|' || requests_used::text
+FROM atago.ai_lane_b_begin_extract('${D1_T1}', 1, decode(repeat('ab', 32), 'hex'), '2026-12-18'::date, 1750000000000100);
+COMMIT;
+SQL
+)
+dp_expect_eq "ai_lane_b_begin_extract miss pertama menaikkan requests_used=1" "$AI_MISS1" "false|1"
+
+# Commit ditolak jika output_tokens > max_output_tokens (257 > 256)
+run_expect_fail "ai_lane_b_commit_extract menolak output_tokens > max_output_tokens" "P0001" "max_output_tokens" "BEGIN; SET LOCAL ROLE atago_auth_user; SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}'; SELECT atago.ai_lane_b_commit_extract('${D1_T1}', 'mock_sim_vlm', 1, decode(repeat('ab', 32), 'hex'), decode('a1616101', 'hex'), 257, '2026-12-18'::date, 1750000000000200); COMMIT;"
+
+# Commit sah -> hit kedua mengembalikan cache_hit=true dan requests_used tetap 1
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT atago.ai_lane_b_commit_extract('${D1_T1}', 'mock_sim_vlm', 1, decode(repeat('ab', 32), 'hex'), decode('a1616101', 'hex'), 120, '2026-12-18'::date, 1750000000000200);
+COMMIT;
+SQL
+
+AI_HIT1=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^(true|false)\|[0-9]+$'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT cache_hit::text || '|' || requests_used::text
+FROM atago.ai_lane_b_begin_extract('${D1_T1}', 1, decode(repeat('ab', 32), 'hex'), '2026-12-18'::date, 1750000000000300);
+COMMIT;
+SQL
+)
+dp_expect_eq "ai_lane_b_begin_extract hit cache tidak memangkas kuota" "$AI_HIT1" "true|1"
+
+# Kedaluwarsa TTL -> miss lagi (requests_used=2) dan commit ulang sukses via ON CONFLICT DO UPDATE (anti-23505)
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null -c "UPDATE atago.tenant_ai_dedup_cache SET expires_at = now() - interval '10 seconds' WHERE tenant_id = '${D1_T1}'::uuid;"
+AI_MISS2=$(sudo -u postgres psql -tA -v ON_ERROR_STOP=1 -d "${TEST_DB}" <<SQL | grep -E '^(true|false)\|[0-9]+$'
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT cache_hit::text || '|' || requests_used::text
+FROM atago.ai_lane_b_begin_extract('${D1_T1}', 1, decode(repeat('ab', 32), 'hex'), '2026-12-18'::date, 1750000000000400);
+COMMIT;
+SQL
+)
+dp_expect_eq "ai_lane_b_begin_extract setelah TTL kedaluwarsa miss dan requests_used=2" "$AI_MISS2" "false|2"
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${TEST_DB}" >/dev/null <<SQL
+BEGIN;
+SET LOCAL ROLE atago_auth_user;
+SET LOCAL app.current_session_id = '${G1B_SESS_OWNER_T1}';
+SELECT atago.ai_lane_b_commit_extract('${D1_T1}', 'mock_sim_vlm', 1, decode(repeat('ab', 32), 'hex'), decode('a1616102', 'hex'), 140, '2026-12-18'::date, 1750000000000500);
+COMMIT;
+SQL
+# --- akhir blok 13B-gamma ---
+
+echo "OK test_db_roles (anti-fork, segel Ed25519, RLS, isolasi HPP, ADR-0083, ADR-0111 0014, ADR-0112 0015, ADR-0114 0016, ADR-0117 0017, ADR-0135 0028, errata E-040..E-054 0030, stock_balances 0031, stock_cost_balances 0032, checkpoint V3 0033, item_boms 0034, serial_numbers 0035, checkpoint V4 0036, shift & treasury 0037, checkpoint V5 0038, sale_stock_allocations 0040, sales_return_lines 0041, ar_credit_and_ap 0042, ar_open_invoices_and_allocations 0043, supplier_ap_cash_vault 0044, returnable_containers 0045, daily_account_rollups 0046, checkpoint V6 + MMR 0047, pembayaran digital 0048, batas sesi Owner 0049, proyeksi laporan Owner 0050, gateway pembayaran digital 0051, PPOB Non-Custodial 0052 & verifikasi target_hash 0053, & HeavyBrain Cloud VLM 0054 lulus)"

@@ -203,6 +203,7 @@ dependencies = [
  "atago-wasm",
  "atago-zstd-frame",
  "axum",
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "http",

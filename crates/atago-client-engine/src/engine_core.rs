@@ -2,6 +2,9 @@
 
 mod blackbox_hooks;
 pub(crate) mod lan_sync;
+mod neuro_deferred_flows;
+mod neuro_draft_flows;
+mod neuro_host;
 mod parked_carts_hooks;
 mod ppob_flows;
 mod ppob_online_flows;
@@ -279,6 +282,7 @@ where
     lan_registry: LanSessionRegistry,
     last_storage_maintenance_micros: Option<u64>,
     blackbox: BlackboxRuntime,
+    neuro_host: neuro_host::NeuroHostState,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -375,6 +379,7 @@ where
             lan_registry: LanSessionRegistry::new(),
             last_storage_maintenance_micros: None,
             blackbox,
+            neuro_host: neuro_host::NeuroHostState::default(),
         })
     }
 
@@ -1341,6 +1346,7 @@ where
         self.restore_active_saga_cart_for_active_actor();
         self.last_lock_reason = None;
         self.last_sync_error = None;
+        self.neuro_host.on_unlock_sync(self.session_epoch);
         self.blackbox_record(BlackboxCode::VaultUnlocked, 0);
         Ok(())
     }
@@ -1431,6 +1437,7 @@ where
         };
         let copy = cashier.to_cashier_copy();
         self.active_session = Some(ActiveSession::Cashier(cashier));
+        self.neuro_host.on_downgrade_to_cashier();
         Ok(copy)
     }
 
@@ -2241,6 +2248,9 @@ where
         self.last_ppob_receipt_intent_id = None;
         self.last_lock_reason = Some(reason);
         self.lan_registry.close_all();
+        let neuro_dir = self.resolve_neuro_dir();
+        self.neuro_host
+            .on_session_locked_or_wipe(reason, self.session_epoch, &neuro_dir);
         self.blackbox_note_lock(reason);
     }
 

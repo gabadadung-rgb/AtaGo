@@ -16,3 +16,7 @@ openssl = "0.10.82"
 tokio = { version = "1.54.1", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-openssl = "0.6.5"
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
+atago-neuro-runtime = { path = "../atago-neuro-runtime", version = "0.1.0" }

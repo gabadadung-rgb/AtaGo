@@ -148,6 +148,7 @@ pub struct EngineRuntimeConfig {
     pub pin_state_path: PathBuf,
     pub dek_blob_path: PathBuf,
     pub db_path: PathBuf,
+    pub neuro_dir: Option<PathBuf>,
     pub idle_timeout_secs: u64,
     pub worker_tick_millis: u64,
     pub allow_oversell: bool,
@@ -176,6 +177,7 @@ impl EngineRuntimeConfig {
             pin_state_path,
             dek_blob_path,
             db_path,
+            neuro_dir: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             worker_tick_millis: DEFAULT_WORKER_TICK_MILLIS,
             allow_oversell: true,
@@ -198,6 +200,11 @@ impl EngineRuntimeConfig {
 
     pub fn with_trusted_owner_pub(mut self, pk: [u8; ED25519_PUBKEY_LEN]) -> Self {
         self.trusted_owner_pub = Some(pk);
+        self
+    }
+
+    pub fn with_neuro_dir(mut self, neuro_dir: PathBuf) -> Self {
+        self.neuro_dir = Some(neuro_dir);
         self
     }
 

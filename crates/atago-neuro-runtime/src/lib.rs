@@ -1,4 +1,4 @@
-//! AtaGO isolated `:neuro` runtime contracts (`13B-alpha`, ADR-0173).
+//! AtaGO isolated `:neuro` runtime contracts (`13B`, ADR-0173).
 //!
 //! Strictly pure safe Rust, zero floating-point arithmetic, zero `atago-core`, zero `openssl`,
 //! and zero `tokio` dependencies.
@@ -21,6 +21,8 @@ pub mod constants;
 pub mod error;
 pub mod fsm;
 pub mod ipc_frame;
+pub mod pii_redactor;
+mod pii_wire;
 pub mod preprocess;
 pub mod sensor;
 
@@ -29,6 +31,11 @@ pub use cancel::RuntimeCancelToken;
 pub use error::NeuroRuntimeError;
 pub use fsm::{BoundedNeuroFsm, FsmJobMetadata, NeuroFsmState, NeuroOperatingMode};
 pub use ipc_frame::{decode_neuro_ipc_frame, encode_neuro_ipc_frame, NeuroIpcFrame, NeuroIpcOp};
+pub use pii_redactor::{
+    build_allowlist_redaction_preview, confirm_vlm_payload, BoundedRedactedCrop,
+    ConfirmedCloudVlmPayload, ReceiptZoneInput, ReceiptZoneRow, RedactedLinePayload,
+    RedactionPreview,
+};
 pub use preprocess::{preprocess_luma_bounded, GrayImageView, PreprocessedLuma, RowBand};
 pub use sensor::{
     MockSensorAdapter, NormalizedBox, OcrFrameInput, SensorAdapter, SensorOcrToken,

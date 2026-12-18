@@ -66,6 +66,8 @@ version = "0.1.0"
 dependencies = [
  "atago-client-engine",
  "atago-core",
+ "atago-neuro-core",
+ "atago-neuro-runtime",
  "atago-vault-platform",
  "atago-vault-sql",
  "atago-vault-store",
@@ -93,6 +95,9 @@ name = "atago-client-engine"
 version = "0.1.0"
 dependencies = [
  "atago-core",
+ "atago-neuro-core",
+ "atago-neuro-memory",
+ "atago-neuro-runtime",
  "atago-server",
  "atago-vault-platform",
  "atago-vault-sql",
@@ -132,6 +137,8 @@ version = "0.1.0"
 dependencies = [
  "atago-client-engine",
  "atago-core",
+ "atago-neuro-core",
+ "atago-neuro-runtime",
  "uniffi",
  "zeroize",
 ]

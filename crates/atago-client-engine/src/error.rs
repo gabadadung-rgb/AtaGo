@@ -79,6 +79,14 @@ pub enum ClientEngineError {
     EdcPort(EdcPortError),
     PpobInvalidRequest,
     PpobIntentMismatch,
+    NeuroCore(atago_neuro_core::NeuroError),
+    NeuroMemory(atago_neuro_memory::NeuroMemoryError),
+    NeuroRuntime(atago_neuro_runtime::NeuroRuntimeError),
+    NeuroDraftNotFound,
+    NeuroDraftConfirmationRequired,
+    NeuroDraftClarificationPending,
+    NeuroDraftEpochMismatch,
+    NeuroCryptoFailed,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -263,6 +271,26 @@ impl fmt::Display for ClientEngineError {
                 f,
                 "Respons server PPOB tidak cocok dengan transaksi yang sedang diproses."
             ),
+            Self::NeuroCore(err) => err.fmt(f),
+            Self::NeuroMemory(err) => err.fmt(f),
+            Self::NeuroRuntime(err) => err.fmt(f),
+            Self::NeuroDraftNotFound => write!(f, "Draf bantuan cerdas tidak ditemukan."),
+            Self::NeuroDraftConfirmationRequired => write!(
+                f,
+                "Draf wajib dikonfirmasi secara eksplisit oleh pengguna sebelum diterapkan."
+            ),
+            Self::NeuroDraftClarificationPending => write!(
+                f,
+                "Masih ada baris draf yang belum cocok dengan katalog; selesaikan koreksi terlebih dahulu."
+            ),
+            Self::NeuroDraftEpochMismatch => write!(
+                f,
+                "Draf berasal dari sesi sebelumnya yang sudah berakhir dan tidak dapat diterapkan."
+            ),
+            Self::NeuroCryptoFailed => write!(
+                f,
+                "Enkripsi atau dekripsi antrean nota terenkripsi gagal diverifikasi."
+            ),
         }
     }
 }
@@ -287,5 +315,23 @@ impl From<LanSyncError> for ClientEngineError {
             LanSyncError::Transport(error) => Self::LanTransport(error),
             other => Self::LanSync(other),
         }
+    }
+}
+
+impl From<atago_neuro_core::NeuroError> for ClientEngineError {
+    fn from(value: atago_neuro_core::NeuroError) -> Self {
+        Self::NeuroCore(value)
+    }
+}
+
+impl From<atago_neuro_memory::NeuroMemoryError> for ClientEngineError {
+    fn from(value: atago_neuro_memory::NeuroMemoryError) -> Self {
+        Self::NeuroMemory(value)
+    }
+}
+
+impl From<atago_neuro_runtime::NeuroRuntimeError> for ClientEngineError {
+    fn from(value: atago_neuro_runtime::NeuroRuntimeError) -> Self {
+        Self::NeuroRuntime(value)
     }
 }

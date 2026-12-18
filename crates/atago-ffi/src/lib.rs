@@ -17,6 +17,8 @@
 pub mod convert;
 pub mod formatting;
 pub mod ios;
+pub mod neuro_convert;
+pub mod neuro_types;
 pub mod ppob_convert;
 pub mod ppob_types;
 pub mod types;
@@ -71,11 +73,17 @@ pub trait FfiEngineObserver: Send + Sync {
     fn on_event(&self, event: FfiEngineEvent);
 }
 
+use crate::neuro_types::{
+    FfiNeuroDraftView, FfiNeuroFsmState, FfiNeuroOperatingMode, FfiNeuroRuntimeStatusView,
+};
+
 struct EngineInner {
     state: FfiAppViewState,
     failed_pin_attempts: u8,
     biometry_enrolled: bool,
     last_activity_seq: u64,
+    active_neuro_draft: Option<FfiNeuroDraftView>,
+    neuro_status: FfiNeuroRuntimeStatusView,
 }
 
 #[derive(uniffi::Object)]
@@ -180,6 +188,14 @@ impl FfiEngineHandle {
                 failed_pin_attempts: 0,
                 biometry_enrolled: false,
                 last_activity_seq: 0,
+                active_neuro_draft: None,
+                neuro_status: FfiNeuroRuntimeStatusView {
+                    fsm_state: FfiNeuroFsmState::Idle,
+                    operating_mode: FfiNeuroOperatingMode::Active,
+                    epoch_session_gen: 1,
+                    consecutive_crashes: 0,
+                    degraded_to_manual: false,
+                },
             }),
             observer,
         }))
@@ -201,6 +217,14 @@ impl FfiEngineHandle {
                 failed_pin_attempts: 0,
                 biometry_enrolled,
                 last_activity_seq: 0,
+                active_neuro_draft: None,
+                neuro_status: FfiNeuroRuntimeStatusView {
+                    fsm_state: FfiNeuroFsmState::Idle,
+                    operating_mode: FfiNeuroOperatingMode::Active,
+                    epoch_session_gen: 1,
+                    consecutive_crashes: 0,
+                    degraded_to_manual: false,
+                },
             }),
             observer,
         }))
@@ -303,6 +327,9 @@ impl FfiEngineHandle {
         guard.state.vault_status = FfiVaultStatus::WipedLocked;
         guard.state.lock_reason = Some(FfiSessionLockReason::PinWipe);
         Self::clear_locked_view_state(&mut guard.state);
+        guard.active_neuro_draft = None;
+        guard.neuro_status.fsm_state = FfiNeuroFsmState::Idle;
+        guard.neuro_status.epoch_session_gen = guard.state.session_epoch;
         let snapshot = guard.state.clone();
         drop(guard);
         self.observer.on_event(FfiEngineEvent::SessionLocked {
@@ -322,6 +349,9 @@ impl FfiEngineHandle {
         };
         guard.state.lock_reason = Some(reason);
         Self::clear_locked_view_state(&mut guard.state);
+        guard.active_neuro_draft = None;
+        guard.neuro_status.fsm_state = FfiNeuroFsmState::Idle;
+        guard.neuro_status.epoch_session_gen = guard.state.session_epoch;
         let snapshot = guard.state.clone();
         drop(guard);
         self.observer.on_event(FfiEngineEvent::SessionLocked {
@@ -339,6 +369,41 @@ impl FfiEngineHandle {
             });
         }
         guard.last_activity_seq = guard.last_activity_seq.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn neuro_runtime_status(&self) -> Result<FfiNeuroRuntimeStatusView, FfiClientError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.neuro_status)
+    }
+
+    pub fn active_neuro_draft(&self) -> Result<Option<FfiNeuroDraftView>, FfiClientError> {
+        let guard = self.lock_inner()?;
+        if guard.state.vault_status != FfiVaultStatus::Unlocked {
+            return Ok(None);
+        }
+        Ok(guard.active_neuro_draft.clone())
+    }
+
+    pub fn stage_neuro_draft_preview(
+        &self,
+        draft: FfiNeuroDraftView,
+    ) -> Result<(), FfiClientError> {
+        let mut guard = self.lock_inner()?;
+        if guard.state.vault_status != FfiVaultStatus::Unlocked
+            || guard.state.session_epoch != draft.epoch_session_gen
+        {
+            return Err(FfiClientError::SessionLocked {
+                message: "Sesi belum terbuka atau epoch draf tidak sesuai.".to_string(),
+            });
+        }
+        guard.active_neuro_draft = Some(draft);
+        Ok(())
+    }
+
+    pub fn clear_neuro_draft(&self) -> Result<(), FfiClientError> {
+        let mut guard = self.lock_inner()?;
+        guard.active_neuro_draft = None;
         Ok(())
     }
 

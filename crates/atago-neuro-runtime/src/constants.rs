@@ -50,3 +50,24 @@ pub const NEURO_IPC_HEADER_LEN: usize = 59;
 
 /// Maximum payload length in bytes carried by a single `:neuro` IPC frame (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 262_144;
+
+/// Maximum receipt rows submitted into the Structural Allowlist PII Redactor.
+pub const MAX_REDACT_ROWS: usize = 64;
+
+/// Maximum UTF-8 byte length per text field in a redacted receipt row.
+pub const MAX_REDACT_FIELD_BYTES: usize = 128;
+
+/// Maximum bounded crop images attached to a Cloud VLM escalation preview.
+pub const MAX_REDACT_CROPS: usize = 8;
+
+/// Maximum byte length of a single bounded crop payload (128 KiB).
+pub const MAX_SINGLE_CROP_BYTES: usize = 131_072;
+
+/// Maximum combined byte length across all bounded crops in one preview (512 KiB).
+pub const MAX_TOTAL_CROP_BYTES: usize = 524_288;
+
+/// Fixed 4-byte magic prefix for serialized `ConfirmedCloudVlmPayload` blobs.
+pub const CONFIRMED_VLM_WIRE_MAGIC: [u8; 4] = *b"AGVP";
+
+/// Wire version for serialized `ConfirmedCloudVlmPayload` blobs.
+pub const CONFIRMED_VLM_WIRE_VERSION: u8 = 1;

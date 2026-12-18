@@ -38,6 +38,7 @@ pub mod lan_hello;
 pub mod lan_registry;
 pub mod lan_runtime;
 pub mod lan_transport;
+pub mod neuro_types;
 mod owner_snapshot;
 pub mod peer_envelope;
 pub mod peer_hlc;
@@ -100,6 +101,12 @@ pub use crate::lan_transport::{
     LanPeerEndpoint, LanRuntimeConfig, LanRuntimeConfigError, LanSession, LanTlsMaterials,
     LanTransportConfig, LanTransportError, LanTransportPort, OpenSslLanTransport,
     SoftwareEd25519LanTlsKey,
+};
+pub use crate::neuro_types::{
+    CropAssistCorrectionRequest, CropAssistCrystallizeInput, CropAssistOutcome,
+    DeferredVlmSummaryView, DraftApplyOutcome, EnqueueDeferredVlmRequest, NeuroDraftKind,
+    NeuroDraftLineView, NeuroDraftView, NeuroRedactionPreviewView, NeuroRuntimeStatusView,
+    NeuroTypedHoleView,
 };
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{

@@ -7,6 +7,9 @@ description = "AtaGO Shared Rust Core client state engine, Jalur A TLS1.3+SPKI s
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
+atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
+atago-neuro-memory = { path = "../atago-neuro-memory", version = "0.1.0" }
+atago-neuro-runtime = { path = "../atago-neuro-runtime", version = "0.1.0" }
 atago-vault-platform = { path = "../atago-vault-platform", version = "0.1.0" }
 atago-vault-sql = { path = "../atago-vault-sql", version = "0.1.0" }
 atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }

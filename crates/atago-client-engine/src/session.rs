@@ -301,6 +301,10 @@ impl Session<Cashier> {
 }
 
 impl Session<Owner> {
+    pub(crate) fn iter_cost_items(&self) -> impl Iterator<Item = &OwnerCostItemView> {
+        self.private.items.values()
+    }
+
     pub(crate) fn new_owner(
         session_epoch: u64,
         actor_id: ActorId,

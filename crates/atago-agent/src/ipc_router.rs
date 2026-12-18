@@ -170,6 +170,8 @@ where
             ("POST", "/api/v1/recovery/abandon") => self.route_recovery_abandon(&req.body).await,
             ("POST", "/api/v1/peripheral/print-last") => self.route_peripheral_print_last().await,
             ("POST", "/api/v1/peripheral/open-drawer") => self.route_peripheral_open_drawer().await,
+            ("GET", "/api/v1/neuro/status") => self.route_neuro_status(),
+            ("POST", "/api/v1/neuro/evict") => self.route_neuro_evict(),
             ("POST", "/api/v1/ppob/inquiry") => self.route_ppob_inquiry(&req.body).await,
             ("POST", "/api/v1/ppob/execute") => self.route_ppob_execute(&req.body).await,
             ("POST", "/api/v1/ppob/status") => self.route_ppob_status(&req.body).await,

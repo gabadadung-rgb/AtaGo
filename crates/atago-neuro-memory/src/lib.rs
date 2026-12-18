@@ -1,4 +1,5 @@
-//! AtaGO role-separated episodic memory and bounded DAG crystallizer (`13A-gamma`, ADR-0172, ADR-0173).
+//! AtaGO role-separated episodic memory, bounded DAG crystallizer, and Owner deferred VLM inbox
+//! (`13A-gamma`, `13B-beta`, ADR-0172, ADR-0173).
 //!
 //! Enforces two physically separate SQLCipher files (`cashier` vs `owner`) and zero `usize`
 //! fields inside `rkyv` archived DAG structs for cross-ARM/x86_64 portability.
@@ -19,6 +20,7 @@ pub mod alias_store;
 pub mod crystallizer;
 pub mod dag;
 pub mod dag_codec;
+pub mod deferred_queue;
 pub mod error;
 pub mod path_guard;
 pub mod sqlcipher_store;
@@ -37,12 +39,18 @@ pub use dag_codec::{
     decode_and_verify_dag_blob, encode_dag_blob, ArchivedDagRuleWire, ValidatedDagBlob,
     DAG_BLOB_FORMAT_VERSION, DAG_BLOB_HEADER_LEN, DAG_BLOB_MAGIC,
 };
+pub use deferred_queue::{
+    DeferredVlmEntry, DeferredVlmStatus, DeferredVlmSummary, MAX_DEFERRED_VLM_ITEMS_PER_TENANT,
+    MAX_DEFERRED_VLM_PAYLOAD_BYTES, MAX_DEFERRED_VLM_RESULT_BYTES,
+};
 pub use error::NeuroMemoryError;
-pub use path_guard::{AppNeuroPaths, CASHIER_DB_FILENAME, OWNER_DB_FILENAME};
+pub use path_guard::{
+    purge_neuro_store_files_safely, AppNeuroPaths, CASHIER_DB_FILENAME, OWNER_DB_FILENAME,
+};
 pub use sqlcipher_store::{
     ensure_distinct_role_paths, validate_db_path, verify_distinct_stores, CashierMemoryStore,
     OwnerMemoryStore, AUTO_VACUUM_INCREMENTAL_MODE, NEURO_MASTER_KEY_LEN,
 };
 
-/// Schema version for the role-separated SQLCipher neuro memory stores (`13A-gamma`).
-pub const NEURO_MEMORY_SCHEMA_VERSION: i64 = 1;
+/// Schema version for the role-separated SQLCipher neuro memory stores (`13B-beta`, v2).
+pub const NEURO_MEMORY_SCHEMA_VERSION: i64 = 2;

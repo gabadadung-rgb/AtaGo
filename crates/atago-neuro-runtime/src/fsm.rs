@@ -46,6 +46,19 @@ pub struct BoundedNeuroFsm {
 }
 
 impl BoundedNeuroFsm {
+    /// Initializes an idle single-slot FSM at epoch generation `1` (infallible).
+    pub fn new_epoch_one() -> Self {
+        Self {
+            state: NeuroFsmState::Idle,
+            operating_mode: NeuroOperatingMode::Active,
+            epoch_session_gen: 1,
+            next_job_id: 1,
+            consecutive_crashes: 0,
+            active_job: None,
+            cancel_token: RuntimeCancelToken::new(),
+        }
+    }
+
     /// Initializes an idle single-slot FSM bound to a positive session epoch.
     pub fn new(epoch_session_gen: u64) -> Result<Self, NeuroRuntimeError> {
         if epoch_session_gen == 0 {

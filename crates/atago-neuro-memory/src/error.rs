@@ -25,6 +25,7 @@ pub enum NeuroMemoryError {
     UnsupportedBlobVersion,
     ReplayRegression,
     RuleNotFound,
+    InvalidDeferredEntry,
 }
 
 impl From<NeuroError> for NeuroMemoryError {
@@ -69,6 +70,9 @@ fn memory_error_message(err: &NeuroMemoryError) -> &'static str {
             "Aturan baru gagal uji ulang terhadap contoh acuan dan tidak diaktifkan."
         }
         NeuroMemoryError::RuleNotFound => "Aturan terkompilasi tidak ditemukan.",
+        NeuroMemoryError::InvalidDeferredEntry => {
+            "Data antrean pemeriksaan nota tidak sah atau melampaui batas."
+        }
     }
 }
 

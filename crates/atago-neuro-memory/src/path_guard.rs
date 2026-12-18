@@ -296,3 +296,32 @@ pub(crate) fn verify_post_open_identity(
         unix_id,
     })
 }
+
+fn remove_regular_file_fail_soft(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Physically removes cashier/owner SQLCipher files and `-wal`/`-shm`/`-journal` sidecars
+/// on `PinWipe` without ever following symlinks (fail-soft when absent).
+pub fn purge_neuro_store_files_safely(app_dir: &Path) {
+    if reject_empty_or_parent_dir(app_dir).is_err() || reject_symlink_segments(app_dir).is_err() {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(app_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    for db_name in [CASHIER_DB_FILENAME, OWNER_DB_FILENAME] {
+        let db_path = app_dir.join(db_name);
+        remove_regular_file_fail_soft(&db_path);
+        for suffix in SIDECAR_SUFFIXES {
+            remove_regular_file_fail_soft(&sidecar_path(&db_path, suffix));
+        }
+    }
+}

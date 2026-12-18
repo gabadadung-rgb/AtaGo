@@ -1,18 +1,19 @@
 //! Physically separated role-scoped SQLCipher stores (`cashier` vs `owner`, ADR-0172, ADR-0173).
 //!
 //! `CashierMemoryStore` only ever opens the cashier SQLCipher file and creates zero cost/prior
-//! tables; `OwnerMemoryStore` opens its own separate SQLCipher file with a domain-separated key.
+//! or deferred VLM tables; `OwnerMemoryStore` opens its own separate SQLCipher file (`schema v2`).
 
 use std::fmt;
 use std::path::Path;
 
 use atago_neuro_core::constants::UUID_BYTES;
 use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use zeroize::Zeroizing;
 
 use crate::error::NeuroMemoryError;
 use crate::path_guard::{verify_post_open_identity, AppNeuroPaths, OpenedFileIdentity};
+use crate::NEURO_MEMORY_SCHEMA_VERSION;
 
 pub use crate::path_guard::{ensure_distinct_role_paths, validate_db_path};
 
@@ -94,6 +95,18 @@ CREATE TABLE IF NOT EXISTS owner_dag_rules (
     created_epoch_gen INTEGER NOT NULL CHECK(created_epoch_gen >= 1),
     PRIMARY KEY (tenant_id, rule_id)
 );
+CREATE TABLE IF NOT EXISTS owner_deferred_vlm_inbox (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    queue_id BLOB NOT NULL CHECK(length(queue_id) = 16),
+    epoch_session_gen INTEGER NOT NULL CHECK(epoch_session_gen >= 1),
+    created_at_us INTEGER NOT NULL CHECK(created_at_us >= 0),
+    request_blake3 BLOB NOT NULL CHECK(length(request_blake3) = 32),
+    preview_digest BLOB NOT NULL CHECK(length(preview_digest) = 32),
+    status TEXT NOT NULL CHECK(status IN ('QUEUED', 'READY_FOR_REVIEW', 'FAILED')),
+    sealed_payload BLOB NOT NULL,
+    result_blob BLOB,
+    PRIMARY KEY (tenant_id, queue_id)
+);
 ";
 
 fn derive_role_key(
@@ -152,6 +165,12 @@ fn open_encrypted_role_connection(
         .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     conn.execute_batch(schema_sql)
         .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+    conn.execute(
+        "INSERT INTO neuro_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![NEURO_MEMORY_SCHEMA_VERSION.to_string()],
+    )
+    .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
     let opened_identity = verify_post_open_identity(path)?;
     Ok((conn, opened_identity))
 }
@@ -168,6 +187,29 @@ fn require_tenant_and_role(
         return Err(NeuroMemoryError::TenantMismatch);
     }
     Ok(())
+}
+
+fn read_schema_version(conn: &Connection) -> Result<i64, NeuroMemoryError> {
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM neuro_meta WHERE key = 'schema_version';",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+    raw.parse::<i64>()
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+}
+
+fn check_table_exists(conn: &Connection, table_name: &str) -> Result<bool, NeuroMemoryError> {
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+            params![table_name],
+            |row| row.get(0),
+        )
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+    Ok(cnt > 0)
 }
 
 /// Verifies post-open that an opened cashier store and owner store refer to distinct physical files.
@@ -229,6 +271,14 @@ impl CashierMemoryStore {
             .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
     }
 
+    pub fn schema_version(&self) -> Result<i64, NeuroMemoryError> {
+        read_schema_version(&self.conn)
+    }
+
+    pub fn has_table(&self, table_name: &str) -> Result<bool, NeuroMemoryError> {
+        check_table_exists(&self.conn, table_name)
+    }
+
     pub(crate) fn conn_for(
         &self,
         token: &SessionEpochToken,
@@ -246,7 +296,7 @@ impl fmt::Debug for CashierMemoryStore {
     }
 }
 
-/// Physically isolated SQLCipher memory store for `Owner` sessions (aliases, priors, and DAGs).
+/// Physically isolated SQLCipher memory store for `Owner` sessions (aliases, priors, DAGs, VLM inbox).
 pub struct OwnerMemoryStore {
     conn: Connection,
     tenant_id: [u8; UUID_BYTES],
@@ -289,6 +339,14 @@ impl OwnerMemoryStore {
         self.conn
             .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
             .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+    }
+
+    pub fn schema_version(&self) -> Result<i64, NeuroMemoryError> {
+        read_schema_version(&self.conn)
+    }
+
+    pub fn has_table(&self, table_name: &str) -> Result<bool, NeuroMemoryError> {
+        check_table_exists(&self.conn, table_name)
     }
 
     pub(crate) fn conn_for(

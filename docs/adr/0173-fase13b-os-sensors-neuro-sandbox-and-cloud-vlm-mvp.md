@@ -1,6 +1,6 @@
 # ADR-0173: Fase 13B — Sensor OS `(x, y)`, Sandbox `:neuro`, *Proof-Carrying `DraftTicket`*, & Cloud VLM MVP Opt-In
 
-- **Status:** Diterima — Berjalan (`13B-α`–`13B-β` selesai; `13B-γ`–`13B-δ` menyusul)
+- **Status:** Diterima — Berjalan (`13B-α`–`13B-γ` selesai; `13B-δ` menyusul)
 - **Tanggal:** 2026-12-18
 - **Acuan:** `docs/rfc/atago-neuro-v1.md`, `docs/SAD-v0.5.0.md` (`§2.1`, `§3.3`, `§6.1`, `§6.2`, `§8.2`, `§10`, `§12`, `§13`), `docs/adr/0172-fase13a-pure-rust-neuro-symbolic-core-and-vanishing-ai.md`, `ROADMAP.md`, `CLAUDE.md`
 
@@ -44,6 +44,9 @@ Setelah `Fase 13A` (`ADR-0172`) menyelesaikan inti neuro-simbolik Pure Rust (`0 
 - **`13B-α` (commit `6d3f0ab`):** Crate `atago-neuro-runtime` (`0` dep eksternal baru, bebas `atago-core`/`openssl`/`tokio`), `path_guard.rs` (anti-symlink segmen & `-wal`/`-shm`/`-journal` + pasca-buka `(dev, ino)` Unix), `cluster_priors.rs` (8 klaster *read-only*), `preprocess.rs` (`Luma8 < 2 MiB` + cancel kooperatif), `ambient_stt.rs`, `fsm.rs` (*single-slot* + *crash-loop guard* `2×`), & `ipc_frame.rs` (`AGNR` + `BLAKE3` + `Zeroize`); uji `fase13b_alpha_path_guard` 3/3, `fase13b_alpha_cluster_priors` 2/2, `fase13b_alpha_runtime` 4/4, `atago-neuro-eval` `220/220` + `beta_math_parity` 2/2, `atago-sim` `sim_all` 6/6, serta `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
 
 - **`13B-β` (commit `46fb999`):** *Structural Allowlist PII Redactor* + *bounded crops* + verifikasi `preview_digest` (`pii_redactor.rs`/`pii_wire.rs`), `OwnerMemoryStore` v2 `owner_deferred_vlm_inbox` terisolasi fisik (`deferred_queue.rs`, upgrade idempoten v1→v2, `CashierMemoryStore` bebas tabel antrean), penghapusan fisik non-symlink `PinWipe` (`purge_neuro_store_files_safely`), integrasi `atago-client-engine` (`neuro_{host,draft_flows,deferred_flows}.rs`, `XChaCha20-Poly1305` kunci turunan `key_page` + nonce CSPRNG 24B + AAD 72B, idempotensi `confirm_draft_ticket`, cek SKU aktif `apply_crop_assist_correction`, kompatibilitas `EngineRuntimeConfig::new`), cermin Zero-HPP `atago-ffi` + `atago-agent` (`/api/v1/neuro/{status,evict}`), `0` dep eksternal baru, seluruh 5 suite `fase13b_beta_*` (7/7) + penjaga `R2` Zero-HPP + `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
+
+
+- **`13B-γ` (commit `c747e6d`):** Migrasi PG18 `0054_fase13b_heavy_brain_ai.sql` (`FORCE RLS`, 3 tabel opt-in/kuota/cache dedup komposit `(tenant_id, provider_id, schema_version, request_blake3)` anti *cross-tenant probing*, 4 RPC `SECURITY DEFINER` dengan `SET search_path = pg_catalog, atago`, `ON CONFLICT DO UPDATE` anti-`23505`, cek `output_tokens <= max_output_tokens`, `REVOKE ALL` dari `PUBLIC`/`atago_cashier_reader`/`atago_api_user`), hexagonal `HeavyBrainServerPort` + `MockSimVlm` *fail-closed* `Production`, 3 rute TLS 1.3 CBOR Owner `/v1/b/ai/{policy/upsert,extract-lines,usage/status}` (`max_ai_body_bytes = 655_360`), kodek klien 1:1 `neuro_wire.rs` (paritas bit-identik `request_blake3` & 512 KiB *crops*, bersih `R2` Zero-HPP), `0` crate eksternal baru di `Cargo.lock`, `scripts/test_db_roles.sh` (`0001..0054`), `scripts/test_db_worker.sh` (25/25 suite termasuk `db_heavy_brain_ai`), dan `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
 
 ## 6. Batas Bukti
 

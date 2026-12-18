@@ -81,7 +81,7 @@ Dokumen ini mengunci kontrak domain vertikal pertama AtaGO: **`IndustryPreset::S
    - Setiap tiket mencetak baris checksum raksasa **`TOTAL KOLI: <N> (<rincian satuan>)`** (dan estimasi berat total hanya ditampilkan jika data berat tersedia, tidak memaksa input berat di Hari ke-1).
 3. **Ergonomi Gudang:**
    - Mendukung **jalur kertas dulu** (cetak *Picking Slip* + stempel `[SALINAN #N]`) untuk gudang yang belum memakai HP.
-   - Pada layar gudang: aksi default **1-ketuk Serahkan Semua**, plus opsi **Ambil Sebagian / Titip Sisa** yang tunduk pada invarian pengurangan stok 100% saat `sale` *commit* dan aturan *merge* monoton LAN (`ADR-0174` `P3`).
+   - Pada layar gudang: aksi default **1-ketuk Serahkan Semua**, plus opsi **Ambil Sebagian / Titip Sisa** yang tunduk pada invarian pengurangan stok 100% saat `sale` *commit* dan aturan *append-only* `fulfillment_handover_events` + *per-device G-Counter* `[SALINAN #N]` (`ADR-0174` `P3`).
 
 ### `S5` — *Zero-Downtime Rolling Audit* 30-Detik & *Dual-Mode* Satuan (Pilar #3)
 

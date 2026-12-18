@@ -48,7 +48,7 @@ Berjalan di semua perangkat termasuk HP RAM 3 GB (`#![forbid(unsafe_code)]`, beb
 Semua backend berikut memakai model *open-weights* berlisensi komersial bebas (`Apache-2.0`/`MIT`) tanpa mengubah UI maupun `12B-5`:
 1. **`13C-1` — *Epoch-Anchored Living State* (`RWKV-7`, Memori Konteks `O(1)`):**
    - Memelihara *hidden state* berukuran tetap (`~16–24 MB`, bukan KV-Cache yang membengkak) terpisah antara `CashierBrainState` dan `OwnerBrainState`, disimpan terenkripsi di SQLCipher.
-   - **Anti-*State Poisoning* & *Drift*:** *State* dijangkarkan pada **`Checkpoint Epoch V6`** (`SAD §3.2`). Setiap `Checkpoint V6` baru tersegel (atau saat upgrade versi model), *state* di-*re-seed* bersih dari ringkasan *snapshot* terverifikasi `V6` + delta epoch aktif — kebal terhadap efek `sale_reversal`, *late arrival*, dan akumulasi *drift* jangka panjang.
+   - **Anti-*State Poisoning* & *Drift*:** Selain jangkar penuh lintas-epoch pada **`Checkpoint Epoch V6`** (`SAD §3.2`), *state* menjalani ***rolling local re-seed* harian** (atau tiap `N` event) dari *snapshot* proyeksi lokal terverifikasi agar potensi *drift*/*poisoning* tidak bertahan selama jendela `>= 90 hari`.
 2. **`13C-2` — *Vocab Surgery* + *Mixed Quantization* + `T-MAC` + *Dynamic Catalog Grammar*:**
    - **Vocabulary Surgery Indonesia (~16k–24k token):** Memangkas tabel `embed_tokens`/`lm_head` hingga ~85% tanpa mengubah bobot inti.
    - **Sensitivity-Aware Mixed Precision + `T-MAC`:** FFN tengah ditekan ke `1.58–2.2 bit` (*immatrix* korpus nota Indonesia), Attention tetap `Q4/Q6`, dieksekusi dengan **T-MAC** (*Lookup-Table* di L1 Cache CPU tanpa perkalian float) dan `max_ctx = 1024`.
@@ -89,7 +89,7 @@ Pelanggaran terhadap salah satu batasan berikut adalah cacat arsitektur (dilaran
    - Proses `:neuro` **secara fisik tidak berbagi *virtual address space*** dengan `LockedKeyPage` (`mlock`), DEK SQLCipher, PIN, maupun kunci privat Ed25519/ML-DSA-65. Bug *memory corruption* atau OOM di runtime ML tidak dapat mencuri kunci dan tidak menjatuhkan proses utama kasir.
 2. **Zero-HPP 4-Lapis + Pertahanan *Activation Inversion* di *Swarm*:**
    - **Lapis 1–3 (Warisan `SAD §8.2`):** SQL `FORCE RLS`, kontrak `atago-ffi`, dan `RoleScopedNeuroBridge` (`CashierContextView` tanpa field HPP/margin vs `OwnerContextView` `ZeroizeOnDrop`) + pemisahan tabel `neuro_episodic_memory` per peran di SQLCipher.
-   - **Lapis 4 (*Role-Bound Swarm* + *Numeric Blindness Wrapper*):** Konteks `OwnerContextView` (HPP MAC, modal, margin, laba) **dilarang** mengirim vektor aktivasi mentah ke node ber-role `Cashier` di *LAN Tensor-Swarm* (mencegah serangan *activation inversion* pada HP kasir yang di-*root*). Query Owner hanya dieksekusi pada node berotorisasi `Owner`, **atau** bila memanfaatkan Swarm untuk narasi, seluruh angka sensitif wajib diganti token abstrak (`VAL_A`, `PCT_B`) oleh *Numeric Blindness Wrapper* di RAM HP Owner sebelum dikirim dan dikembalikan lokal seusai inferensi.
+   - **Lapis 4 (*Role-Bound Swarm* Mutlak):** Seluruh inferensi **`OwnerContextView`** (HPP MAC, modal, margin, laba, arus kas) **dilarang keras** melewati node ber-role `Cashier` di *LAN Tensor-Swarm* (karena aktivasi teks bisnis pada node kasir yang di-*root* tetap rentan inferensi statistik); kueri Owner hanya dieksekusi pada perangkat Owner atau node berotorisasi `Owner`. *Numeric Blindness Wrapper* diturunkan perannya menjadi lapis pengaman tambahan khusus untuk narasi non-HPP.
 3. **Anti-TOCTOU & Pembersihan Sesi (`epoch_session_gen`):**
    - Setiap tugas inferensi, *state* `RWKV-7`, paket *Swarm*, dan `DraftTicket` mengikat `epoch_session_gen: u64`.
    - Saat `SessionLocked` (*idle lock* 5 menit, ganti shift, atau `PinWipe`), proses segera membatalkan semua tugas in-flight (`< 50 ms`), memutus sesi *Swarm*, memanggil `zeroize` + `munmap`/`madvise(MADV_DONTNEED)` pada seluruh buffer/state di RAM, dan menolak semua hasil ber-generasi lama.
@@ -102,6 +102,7 @@ Pelanggaran terhadap salah satu batasan berikut adalah cacat arsitektur (dilaran
    - Unduhan paket model/adaptor diverifikasi `BLAKE3` per potongan `1 MiB` (`<= 2 MiB` RAM), disahkan manifes `Ed25519` dengan `manifest_seq` monoton anti-*downgrade*, dilindungi `kill_switch_mask`, dan dilengkapi *crash-loop guard* (2x crash/OOM pada `:neuro` otomatis turun mulus ke Mode Tier-0 Deterministik).
 7. **Privasi Cloud (`UU PDP`), *PII Redactor*, & Higiene Log:**
    - Cloud Escalation (`/v1/b/ai/...`) **mati secara bawaan (*opt-in*)**, wajib melewati *Structural Allowlist PII Redactor* (nama/telepon/alamat disamarkan ke `CUST_01`/`<REDACTED>`) + pratinjau layar sebelum kirim, hanya mengirim baris mentah (bukan katalog penuh/HPP), menegakkan kuota + `max_output_tokens` per tenant, dan melarang pencatatan foto, teks nota mentah, token, PIN, DEK, atau aktivasi ke `RejectLog`, *Blackbox Ring Buffer*, `VictoriaLogs`, `stdout`, atau `stderr`.
+   - **Batas Redaksi Piksel *Crop* (`<= 512 KiB`):** *Allowlist PII Redactor* menyaring bidang teks terstruktur, namun piksel gambar potongan nota tetap berisiko memuat nama, nomor HP, rekening, atau tanda tangan. Pengiriman *crop* gambar ke Cloud VLM mewajibkan *bounding-box masking* pra-kirim atas area header/identitas (atau persetujuan eksplisit `UU PDP` di pratinjau layar).
 
 ### 4.2 Threat Model Ringkas Khusus AI
 
@@ -109,7 +110,7 @@ Pelanggaran terhadap salah satu batasan berikut adalah cacat arsitektur (dilaran
 |---|---|
 | **Halusinasi SKU / salah hitung uang oleh AI** | Diblokir *Dynamic Catalog Grammar* + *Zero-Float `SymbolicCritic`* + persetujuan 1 ketuk manusia (tidak pernah menyentuh `admit()`). |
 | **Kebocoran HPP ke kasir via AI / memori episodik** | `RoleScopedNeuroBridge` (*typestate*), SQLCipher per peran, `epoch_session_gen` zeroize saat ganti shift. |
-| **HP kasir di-*root* mencoba *activation inversion* di *LAN Swarm*** | *Role-Bound Swarm* (Owner-only untuk konteks HPP) + *Numeric Blindness Wrapper* (tokenisasi angka sensitif di RAM Owner). |
+| **HP kasir di-*root* mencoba *activation inversion* di *LAN Swarm*** | *Role-Bound Swarm* Mutlak (inferensi `OwnerContextView` dilarang menyentuh node `Cashier`); *Numeric Blindness Wrapper* khusus tambahan narasi non-HPP. |
 | **Bug C++ / OOM di `llama.cpp` / `T-MAC` / codec gambar** | Proses OS terisolasi `:neuro` (`isolatedProcess`): nol akses ke `LockedKeyPage`/DEK, kasir tidak ikut crash, *crash-loop guard* turun ke Tier-0. |
 | ***Prompt injection* tersembunyi di cetakan nota palsu** | Pemisahan *data plane*, *Non-Turing Bounded DAG* dengan *gas limit*, validasi `SymbolicCritic`, dan manusia tetap mengonfirmasi `DraftTicket`. |
 | **Racun memori *Living State* akibat `sale_reversal` / *drift*** | *Epoch-Anchored Re-Seeding* pada `Checkpoint Epoch V6` + kunci `BLAKE3(model_sha256 \|\| role_tag \|\| schema_version \|\| last_server_seq)`. |

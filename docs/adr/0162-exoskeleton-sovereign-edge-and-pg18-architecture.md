@@ -3,6 +3,7 @@
 - **Status:** Diratifikasi (menurunkan `docs/SAD-v0.4.7.md` menjadi `docs/SAD-v0.5.0.md`)
 - **Tanggal:** 2026-12-10
 - **Acuan:** `docs/SAD-v0.5.0.md`, `CLAUDE.md`, `ROADMAP.md`
+- **Amandemen Aktif (2026-12-18):** Sebagian rincian implementasi telah diperbarui oleh `ADR-0165` (`mlock`/`VirtualLock` diisolasi di crate nol-dependensi `crates/atago-memlock-sys`) dan `ADR-0171` (mengganti subpartisi `RANGE × HASH` dengan *Cell Sharding* + partisi datar bulanan `RANGE (applied_at)` + tabel kunci global non-partisi `ledger_event_keys`/`ledger_entry_keys` + CAS `tenant_chain_heads`; anti-TOCTOU `DETACH PARTITION CONCURRENTLY` pada `sync_inbox`; `XDP` dibatasi L3/L4 dan validasi `AGZ\x01` dipindah pasca-TLS dengan *allowlist* *webhook* & batas `2 MiB` `/v1/sync/ingest`; serta Parquet terenkripsi per tenant untuk `Client-Side DuckDB`).
 
 ---
 

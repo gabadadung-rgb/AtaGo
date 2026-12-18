@@ -26,27 +26,31 @@ Every item in this RFC is **100% additive** and strictly preserves all AtaGO cor
 ### 2.2 `S1+` — `Merkle-Batch KMS Seal V2` (Additive) & SIMD Pre-Verification
 - **Problem:** Per-event KMS RPC round-trips (`1–5 ms` each) cap single-node throughput and inflate Cloud KMS costs even with `LMAX` + `rayon`.
 - **Additive `ATAGO_ADMIT_SEAL_V2`:** Within a `2–5 ms` micro-window (up to `250` non-`REJECT` events per lane), `atago-admit` builds a deterministic BLAKE3 Merkle Root over `ATAGO_ADMIT_SEAL_V1` leaf preimages and requests **one** HSM/KMS signature, wrapped in compile-time `AdmitResult<KmsSealed>`.
-  - `apply_admitted_batch_v2(...)` verifies the batch root signature + leaf membership atomically; `atago-auditor` verifies both `V1` (legacy/single) and `V2` (batch Merkle) seals with identical cryptographic soundness.
+  - `apply_admitted_batch_v2(...)` verifies the batch root signature + leaf membership atomically and persists `seal_version` (`1` | `2`), `seal_batch_root`, and `seal_merkle_proof` per row so `atago-auditor` can independently verify every `V1` and `V2` event.
+  - **Partial-failure isolation:** `UNNEST` group-commit transactions MUST be grouped per tenant or use per-tenant `SAVEPOINT`s so a single tenant's `ChainFork` or `ENTRY_ID_COLLISION` never rolls back unrelated tenants' events.
   - *Target:* `50×–250×` KMS throughput gain; `~99%` Cloud KMS cost reduction.
 - **Parallel `verify_strict` + SIMD ML-DSA-65:** Pre-verify Ed25519 (`verify_strict`, `SAD §4.9`) and FIPS 204 ML-DSA-65 across CPU cores before entering the single-writer lane.
 
 ### 2.3 `S2+` — Shared-Nothing Thread-per-Core (`LMAX` + `io_uring` + Group-Commit)
 - Pin one `LMAX` ring lane + L1/L2-hot `tenant_chain_heads` cache + dedicated PG18 connection + async `io_uring` loop per physical CPU core (zero mutex, zero `pg_advisory_xact_lock`).
-- **Coalesced Micro-Batch `UNNEST` Group-Commit:** Commit `2–5 ms` worth of admitted events per lane in **one** atomic PostgreSQL 18 `UNNEST` transaction (**1 WAL `fsync`** per hundreds of events, 100% ACID).
+- **Coalesced Micro-Batch `UNNEST` Group-Commit:** Commit `2–5 ms` worth of admitted events per lane in **one** atomic PostgreSQL 18 `UNNEST` transaction (**1 WAL `fsync`** per hundreds of events, ACID) with per-tenant `SAVEPOINT` isolation and bounded retry yielding to mitigate cross-tenant head-of-line blocking.
+- **Multi-Replica Lane Lease Fencing:** Running `>= 2` `atago-admit` replicas during rolling deploys or failover requires explicit shard/lane lease fencing epochs before writing to `tenant_chain_heads`.
 
 ### 2.4 `S3+` — Cell-First + Flat Monthly `RANGE` & PostgreSQL 18 Native Async I/O
-- **Supersede `RANGE × HASH` Subpartitioning:** Replace `SUBPARTITION BY HASH (tenant_id)` inside PG18 (which explodes to `~3.072` subpartitions/Cell and mixes whales with small warungs) with **Cell Sharding (`tenant_shard_map`, `5.000–10.000` active tenants/Cell or Dedicated Cell for whales)** plus **Flat Monthly `PARTITION BY RANGE (created_at)`** (`48` partitions total across 4 hot append-only tables, `FILLFACTOR = 100`, `FILLFACTOR = 70` on mutable tables).
-- Enable **PostgreSQL 18 Native AIO (`io_method = io_uring`)**, daily `sync_inbox` partitioning (`pg_partman` + `processed_at IS NULL` guard), chronological `UUIDv7`/`ULID`, `PgBouncer` transaction pooling, and `current_tenant() STABLE`.
+- **Supersede `RANGE × HASH` Subpartitioning:** Replace `SUBPARTITION BY HASH (tenant_id)` inside PG18 (which explodes to `~3.072` subpartitions/Cell and mixes whales with small warungs) with **Cell Sharding (`tenant_shard_map`, `5.000–10.000` active tenants/Cell or Dedicated Cell for whales)** plus **Flat Monthly `PARTITION BY RANGE (applied_at)`** (`48` partitions total across 4 hot append-only tables, `FILLFACTOR = 100`, `FILLFACTOR = 70` on mutable tables).
+- **Global Uniqueness & Anti-Fork Guard Tables:** Because PostgreSQL requires partitioned `UNIQUE`/`PK` indexes to include the partition key (`applied_at`), maintain thin non-partitioned per-Cell guard tables (`ledger_event_keys (tenant_id, event_id, reversal_of, applied_at)` for global PK and `single_reversal_per_parent`; `ledger_entry_keys (tenant_id, entry_id)` for global `ENTRY_ID_COLLISION`) while enforcing global chain anti-fork via explicit Compare-And-Swap on `tenant_chain_heads` (`UPDATE ... WHERE tenant_id = $t AND head_event_hash = $expected_prev` verifying `ROW_COUNT = 1`).
+- **Anti-TOCTOU Partition Lifecycle:** Daily `sync_inbox` drops (`pg_partman`) MUST wait until `received_day < CURRENT_DATE - 2`, run `ALTER TABLE ... DETACH PARTITION CONCURRENTLY`, verify `NOT EXISTS (... WHERE processed_at IS NULL)` on the detached table, and only then `DROP TABLE`. Monthly ledger `DETACH PARTITION` requires **both** `MAX(seq) <= checkpoint_v6.last_server_seq` **and** `atago-auditor` verification (never calendar age alone).
+- Enable **PostgreSQL 18 Native AIO (`io_method = io_uring`)**, chronological `UUIDv7`/`ULID`, `PgBouncer` transaction pooling, and `current_tenant() STABLE`.
 
 ### 2.5 `S4+` — In-Memory Deterministic Projector & Cold WORM Parquet
 - Run deterministic `atago-projector` state transitions (`PN-Counter`, HPP MAC, `daily_account_rollups`, `MMR Peaks`) in memory per lane with atomic periodic bulk-flushes (`200–500 ms`) to PostgreSQL 18 + `Checkpoint Epoch V6`.
   - Output tables and `Checkpoint V6` digests remain **100% bit-identical** to full ledger replay.
-  - *Target:* projection lag `< 50 ms` under peak load; $O(\log N)$ MMR proofs (`~500 B`) + single monthly `DETACH PARTITION` to **Tenant-Clustered Parquet (`ORDER BY (tenant_id, created_at)`, `ZSTD-9`)** on `Garage`/`MinIO` WORM (`< 20 ms` single-tenant HTTP Range reads via `DuckDB`).
+  - *Target:* projection lag `< 50 ms` under peak load; $O(\log N)$ MMR proofs (`~500 B`) + monthly `DETACH PARTITION` (gated by `MAX(seq) <= checkpoint_v6.last_server_seq` + auditor verification) to **per-tenant encrypted Parquet slices** (`s3://worm/<cell>/<yyyy-mm>/<tenant_id>.parquet`, per-tenant key / prefix ACL, `ZSTD-9`) on `Garage`/`MinIO` WORM for Owner `DuckDB` queries. Packed multi-tenant archives (if used internally for cold micro-tenants) MUST NEVER be read directly by clients; server-side extraction per tenant is mandatory.
 
 ### 2.6 `E1+` — Sovereign Edge Extreme (`QUIC/HTTP3`, Wire-Chain Framing, Protocol-Aware `XDP`)
-- **QUIC / HTTP/3 (`0-RTT` + Connection Migration):** Keep cashier sync sessions alive seamlessly across flaky Wi-Fi $\leftrightarrow$ 4G handoffs in `atago-edge` (`Pingora`).
-- **Transport-Only Wire-Chain Delta Framing:** Elide deterministic repeated `device_id` and chained `device_prev_hash` across consecutive same-device events inside a 250-event wire batch; reconstruct full canonical envelopes prior to `sync_inbox` / `admit()`.
-- **Protocol-Aware `eBPF/XDP` (`AF_XDP`):** Validate AtaGO frame magic (`AGZ\x01`) and hard byte limits directly in the NIC driver before kernel `sk_buff` allocation (`10M+ pps` drop capacity) ahead of `WireGuard + mTLS 1.3`, `OpenBao`/`step-ca` PKI, GCRA, and `BLAKE3 PoW`.
+- **QUIC / HTTP/3 (`0-RTT` Jalur A Only + Connection Migration):** Keep cashier sync sessions alive across Wi-Fi $\leftrightarrow$ 4G handoffs in `atago-edge` (`Pingora`, subject to early HTTP/3 server maturity verification). **`0-RTT` is allowed only on signed idempotent Jalur A routes (`/v1/sync/ingest`, `/v1/sync/status`) and MUST be rejected with `425 Too Early` on all mutating Jalur B routes (`/v1/b/*`, `/v1/digital-payments/*`, `/v1/ppob/*`).**
+- **Transport-Only Wire-Chain Delta Framing:** Elide deterministic repeated `device_id` and chained `device_prev_hash` across consecutive same-device events inside a batch; reconstruct full canonical envelopes prior to `sync_inbox` / `admit()`.
+- **L3/L4 `eBPF/XDP` (`AF_XDP`) + Post-TLS Edge Framing Inspection:** Because traffic is encrypted under TLS 1.3 / QUIC, `atago-xdp` operates strictly at **L3/L4** (SYN flood drop, UDP/443 initial packet bounds, IP/ASN rate limits) before `sk_buff` allocation. Frame magic (`AGZ\x01`/zstd) validation and body caps run **after TLS termination in `atago-edge` (`Pingora`)**: `/v1/sync/ingest` accepts up to **`2 MiB`** compressed (clients apply dynamic byte-budget `<= 250` events, `<= 12 MiB` uncompressed, target `<= 1.5 MiB` compressed); general API routes remain `<= 1 MiB`; AI routes remain `655_360 B`; external JSON+HMAC webhook routes (`/v1/webhooks/digital-payments/*`, `/v1/webhooks/ppob/*`, `<= 64 KiB`) sit on an explicit allowlist exempt from `AGZ\x01`/PoW/SPKI checks.
 
 ### 2.7 `atago-bench` — Mandatory SLO Benchmark Gate
 - Introduce `criterion` micro-benchmarks and an `atago-sim` load harness enforcing reproducible numbers:
@@ -65,7 +69,7 @@ Every item in this RFC is **100% additive** and strictly preserves all AtaGO cor
   - **Live Cell Move (Zero `DELETE`):** Promote growing whales to a Dedicated Cell (or rebalance Cells) by copying `Checkpoint V6 + MMR` + active epoch delta (`few MB`) and atomically flipping `tenant_shard_map` (`< 1 s`, invisible to offline-first cashiers); old Cell rows remain immutable until routine monthly `DETACH PARTITION` to WORM.
   - **Scale-to-Zero WORM Tiering:** Treat `Garage`/S3 WORM (`Checkpoint V6 + MMR` + Tenant-Clustered Parquet `ZSTD-9`) as durable truth and PG18/NVMe as hot working cache; evict idle tenants after sealing and rehydrate on demand in `< 100 ms`.
   - **Content-Addressed *Git-for-Money* Storage:** Address archived blocks by BLAKE3/`MMR` root hash for `0 ms` zero-copy time-travel branching (`What-If Simulator`, historical audits, training mode) and self-healing bit-rot immunity.
-  - **Zero-Server-CPU Analytics:** Run embedded `DuckDB` (WASM/native) directly on the Owner's device against tenant-clustered MMR-verified Parquet slices, offloading multi-year OLAP CPU from central servers to `0%`.
+  - **Zero-Server-CPU Analytics:** Run embedded `DuckDB` (WASM/native) directly on the Owner's device (`Session<Owner>`) strictly against **per-tenant encrypted, MMR-verified Parquet objects** fetched via short-lived `tenant_id`-scoped presigned URLs (never multi-tenant shared files), keeping server OLAP CPU near `0%` without weakening `FORCE RLS` or Zero-HPP.
 
 ---
 
@@ -77,28 +81,28 @@ Every item in this RFC is **100% additive** and strictly preserves all AtaGO cor
   - **Fast RF Bulk Transfer (`BLE 5` / `Wi-Fi Direct` / `Wi-Fi Aware`):** Immediately transfers signed `12A` / `IBLT 1-RTT` batches at megabit speeds.
 - **Blind / Opaque DTN Gossip & Owner Data-Mule:**
   - Envelopes are E2E-sealed to `atago-server` public keys (`X25519MLKEM768` + `XChaCha20-Poly1305`) so intermediate relay phones (*Trusted Branch Mesh* or opt-in *Community Blind Mule*) learn zero items, amounts, or tenant identities (`UU PDP` safe).
-  - **Spray-and-Wait (`L = 4`)** + `IBLT`/Bloom deduplication + mini `BLAKE3 PoW` anti-spam + strict `4 MiB` FIFO relay cache (only when battery `> 30%`) + signed server **tombstone ACK** purging delivered bundles.
+  - **Spray-and-Wait (`L = 4`)** + `IBLT`/Bloom deduplication + mini `BLAKE3 PoW` anti-spam + strict `4 MiB` FIFO relay cache (only when battery `> 30%`) + **server-signed `tombstone ACK`** (so malicious relays cannot purge undelivered financial bundles) purging delivered entries from the `4 MiB` cache.
 
 ### 3.2 `F2` — Verifiable Credit Passport (`MMR Proof`) & Zero-Knowledge Business Proof (`ZK-Proof`)
 - **Credit Passport (`~50 KiB`):** Export cryptographically verifiable monthly revenue/cashflow summaries anchored to `Checkpoint V6 + MMR Peaks` + KMS seal so banks/distributors verify authenticity in `< 1 s` without PII or granular HPP exposure.
-- **ZK Business Proof (Threshold Claims):** Prove statements such as *"net monthly revenue > X, gross margin > Y, unauthorized voids == 0 for 12 consecutive months"* over committed `Checkpoint V6 + MMR` roots with 100% mathematical soundness and **zero disclosure** of SKU list, supplier prices, or customer identities.
+- **ZK Business Proof (Threshold Claims):** Prove statements such as *"net monthly revenue > X, gross margin > Y, unauthorized voids == 0 for 12 consecutive months"* over committed `Checkpoint V6 + MMR` roots over committed ledger entries with **zero disclosure** of SKU list, supplier prices, or customer identities. *Scope note:* ZK proofs attest ledger/MMR integrity only (cannot detect off-ledger cash sales or wash trading) and require an independent `Checkpoint V6` anchor.
 
 ### 3.3 `F3` — Offline Multilateral Debt Clearing & Trustless B2B Supply-Chain Handshake
 - **Trustless B2B QR Invoice Handshake:** Scanning one distributor QR (*Signed CBOR Invoice*) atomically populates FEFO `stock_in`, HPP MAC, `AP_SUPPLIER` (`3F`), and returnable container exchange (`3H`) with 100% accuracy and zero manual typing.
-- **Offline Signed Credit Notes & Multilateral Debt Netting:** Two-party signed offline IOU/credit commitments with explicit per-counterparty limits (`3F` + `F1`), combined with deterministic graph-cycle **Multilateral Debt Netting** (*obligation clearing*) that settles circular B2B/warung debts (`A -> B -> C -> A`) using exact integer accounting without requiring physical cash movement.
+- **Offline Signed Credit Notes & Multilateral Debt Netting:** Two-party signed offline IOU/credit commitments with explicit per-counterparty limits (`3F` + `F1`), combined with deterministic graph-cycle **Multilateral Debt Netting** (*obligation clearing*) that settles circular B2B/warung debts (`A -> B -> C -> A`) using exact integer accounting without requiring physical cash movement (requiring online sync/settlement locking or reconciliation against concurrent cash payments before finalizing cycle clearing).
 
 ### 3.4 `F4` — Cryptographic Receipt Proof & What-If Time-Travel Simulator
 - **Anti-Fraud Thermal QR Receipt:** Compact signed commitment (`event_id`, total, device signature; zero PII) printed on thermal receipts so owners or customers can verify inclusion and detect silent post-sale voids (and validate `12B-1B` serial warranties).
 - **What-If Time-Travel Simulator:** Sandboxed deterministic replay of real historical ledgers (`atago-core` + `atago-projector`, integer-only, read-only) letting owners test exact counterfactual scenarios (supplier cost shifts, margin adjustments, promo changes) without touching production data.
 
 ### 3.5 `F5` — Zero-UI Ambient Warung & 90-Second Panic-Free Phone Rescue
-- **Zero-UI Ambient Warung (converges with `13A`–`13C`):** Hands-free spoken customer orders compiled by `atago-neuro v1` (*Tier-0* + *Vanishing AI* + `SymbolicCritic`) into ready-to-confirm carts (including `3H` container swaps) with voice readout and mandatory 1-confirm human gate.
+- **Zero-UI Ambient Warung (delivered in `13B` MVP, extended in `13C`):** Hands-free spoken customer orders compiled by `atago-neuro v1` (*Tier-0* + *Vanishing AI* + `SymbolicCritic`) into ready-to-confirm carts (including `3H` container swaps) with voice readout and mandatory 1-confirm human gate.
 - **90-Second Panic-Free Phone Rescue (embedded in `12B-5`):** Owner approves replacement device enrollment $\rightarrow$ downloads `rkyv` + `Zstd Dict` base snapshot (`~1–2 MB`) $\rightarrow$ offline 0 ms sales resume in `< 90 s`, while the lost/damaged device is atomically `REVOKED` (preserving any valid final offline events safely in `QUARANTINE`).
 
 ---
 
 ## 4. Phased Delivery Order (Anti-Overload Discipline)
 
-1. **Pilot MVP First:** `13A` $\rightarrow$ `13B` $\rightarrow$ `12B-5` (including *90-Second Phone Rescue*) $\rightarrow$ `13C` (Cloud VLM MVP).
+1. **Pilot MVP First:** `13A` (done) $\rightarrow$ `13B` (Cloud VLM MVP, done) $\rightarrow$ `12B-5` (including *90-Second Phone Rescue*) $\rightarrow$ `13C` (*Sovereign Alien Engine*).
 2. **Exoskeleton Extreme Wave:** `K4` + `S1+` (`Seal V2` + `rayon`) + `E3`/`atago-bench` $\rightarrow$ `S2+` + `S3+` + `S4+` $\rightarrow$ `E1+` + `E2`.
 3. **Frontier Sovereign Commerce (`Fase 14`):** `F4` (Receipt QR + What-If) $\rightarrow$ `F2` (MMR Credit Passport $\rightarrow$ ZK Proof) $\rightarrow$ `F3` (B2B QR Handshake $\rightarrow$ Multilateral Debt Clearing) $\rightarrow$ `F1` (`atago-mesh-dtn` Acoustic & RF Mesh).

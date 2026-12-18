@@ -15,6 +15,8 @@ pub const AUTO_VACUUM_NONE: i64 = 0;
 pub const AUTO_VACUUM_FULL: i64 = 1;
 /// `PRAGMA auto_vacuum` readback for `INCREMENTAL`.
 pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+/// `PRAGMA temp_store` readback for `MEMORY` (no unencrypted OS temp files during `VACUUM`).
+pub const TEMP_STORE_MEMORY: i64 = 2;
 /// Maximum freelist pages released by one maintenance step (about 512 KiB at 4 KiB pages).
 pub const INCREMENTAL_VACUUM_PAGES_PER_STEP: u32 = 128;
 /// Freelist size (about 1 MiB at 4 KiB pages) below which maintenance does nothing.
@@ -22,6 +24,8 @@ pub const INCREMENTAL_VACUUM_FREELIST_THRESHOLD_PAGES: u32 = 256;
 
 const SQL_READ_AUTO_VACUUM: &str = "PRAGMA auto_vacuum";
 const SQL_SET_INCREMENTAL: &str = "PRAGMA auto_vacuum = INCREMENTAL";
+const SQL_SET_TEMP_STORE_MEMORY: &str = "PRAGMA temp_store = MEMORY";
+const SQL_READ_TEMP_STORE: &str = "PRAGMA temp_store";
 const SQL_REBUILD: &str = "VACUUM";
 const SQL_PAGE_COUNT: &str = "PRAGMA page_count";
 const SQL_FREELIST_COUNT: &str = "PRAGMA freelist_count";
@@ -84,6 +88,22 @@ pub fn read_freelist_count(conn: &Connection) -> Result<u32, DomainError> {
     read_u32_pragma(conn, SQL_FREELIST_COUNT)
 }
 
+/// Reads the active `PRAGMA temp_store` mode of the connection.
+pub fn read_temp_store_mode(conn: &Connection) -> Result<i64, DomainError> {
+    read_i64_pragma(conn, SQL_READ_TEMP_STORE)
+}
+
+/// Enforces `PRAGMA temp_store = MEMORY` fail-closed so `VACUUM` and temporary B-trees
+/// never spill plaintext pages to OS temp files (`SAD §6.1`, `ADR-0165`).
+pub(crate) fn enforce_memory_temp_store(conn: &Connection) -> Result<(), DomainError> {
+    conn.execute_batch(SQL_SET_TEMP_STORE_MEMORY)
+        .map_err(map_statement_error)?;
+    if read_temp_store_mode(conn)? != TEMP_STORE_MEMORY {
+        return Err(DomainError::DatabaseFailed);
+    }
+    Ok(())
+}
+
 fn set_incremental(conn: &Connection) -> Result<(), DomainError> {
     conn.execute_batch(SQL_SET_INCREMENTAL)
         .map_err(map_statement_error)
@@ -103,6 +123,7 @@ fn rebuild_from_disabled(conn: &Connection) -> Result<(), DomainError> {
     if !conn.is_autocommit() {
         return Err(DomainError::DatabaseFailed);
     }
+    enforce_memory_temp_store(conn)?;
     set_incremental(conn)?;
     conn.execute_batch(SQL_REBUILD)
         .map_err(map_statement_error)?;

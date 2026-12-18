@@ -65,6 +65,7 @@ impl LocalDb {
         let conn = Connection::open(path).map_err(map_open_error)?;
         apply_raw_key(&conn, dek)?;
         verify_readable(&conn)?;
+        vacuum::enforce_memory_temp_store(&conn)?;
         let was_new = vacuum::prepare_new_file_auto_vacuum(&conn)?;
         apply_schema(&conn)?;
         let auto_vacuum = vacuum::settle_auto_vacuum(&conn, was_new)?;
@@ -272,11 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn open_with_correct_dek_succeeds() {
+    fn open_with_correct_dek_succeeds_and_enforces_memory_temp_store() -> Result<(), DomainError> {
         let path = temp_db("correct");
         let _guard = Cleanup(path.clone());
-        let db = LocalDb::open(&path, &TEST_DEK_A);
-        assert!(db.is_ok());
+        let db = LocalDb::open(&path, &TEST_DEK_A)?;
+        assert_eq!(
+            vacuum::read_temp_store_mode(&db.conn)?,
+            vacuum::TEMP_STORE_MEMORY
+        );
+        Ok(())
     }
 
     #[test]

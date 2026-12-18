@@ -8,7 +8,7 @@ use std::process::Command;
 
 use atago_client_engine::STRICT_TLS13_CIPHERSUITES;
 use atago_core::ports::EntropyPort;
-use openssl::asn1::Asn1Time;
+use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
 use openssl::bn::{BigNum, MsbOption};
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
@@ -19,7 +19,7 @@ use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier,
 };
-use openssl::x509::{X509Builder, X509NameBuilder, X509};
+use openssl::x509::{X509Builder, X509Extension, X509NameBuilder, X509};
 use zeroize::Zeroizing;
 
 use crate::config::{AgentError, LOCAL_SESSION_COOKIE_NAME, PAIRING_TOKEN_BYTES};
@@ -440,11 +440,46 @@ fn build_local_root_ca_cert(ca_key: &PKey<Private>) -> Result<X509, AgentError> 
     builder
         .append_extension(ski)
         .map_err(|_| AgentError::TlsProvisioningFailed)?;
+    append_loopback_name_constraints(&mut builder)?;
 
     builder
         .sign(ca_key, MessageDigest::sha256())
         .map_err(|_| AgentError::TlsProvisioningFailed)?;
     Ok(builder.build())
+}
+
+/// Encodes RFC 5280 `NameConstraints` DER permitting only `DNS:localhost`, `IP:127.0.0.1/32`,
+/// and `IP:::1/128` (`SAD §2.1`).
+fn build_loopback_name_constraints_der() -> Vec<u8> {
+    let mut permitted = Vec::with_capacity(61);
+    // GeneralSubtree { base: dNSName "localhost" }
+    permitted.extend_from_slice(&[0x30, 11, 0x82, 9]);
+    permitted.extend_from_slice(b"localhost");
+    // GeneralSubtree { base: iPAddress 127.0.0.1/255.255.255.255 }
+    permitted.extend_from_slice(&[0x30, 10, 0x87, 8, 127, 0, 0, 1, 255, 255, 255, 255]);
+    // GeneralSubtree { base: iPAddress ::1/128 }
+    permitted.extend_from_slice(&[0x30, 34, 0x87, 32]);
+    permitted.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    permitted.extend_from_slice(&[255; 16]);
+
+    let mut out = Vec::with_capacity(permitted.len().saturating_add(4));
+    let permitted_len = u8::try_from(permitted.len()).unwrap_or(0);
+    let seq_len = permitted_len.saturating_add(2);
+    out.extend_from_slice(&[0x30, seq_len, 0xA0, permitted_len]);
+    out.extend_from_slice(&permitted);
+    out
+}
+
+fn append_loopback_name_constraints(builder: &mut X509Builder) -> Result<(), AgentError> {
+    let oid = Asn1Object::from_str("2.5.29.30").map_err(|_| AgentError::TlsProvisioningFailed)?;
+    let der = build_loopback_name_constraints_der();
+    let octets =
+        Asn1OctetString::new_from_bytes(&der).map_err(|_| AgentError::TlsProvisioningFailed)?;
+    let nc = X509Extension::new_from_der(&oid, true, &octets)
+        .map_err(|_| AgentError::TlsProvisioningFailed)?;
+    builder
+        .append_extension(nc)
+        .map_err(|_| AgentError::TlsProvisioningFailed)
 }
 
 fn build_loopback_leaf_cert(

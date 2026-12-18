@@ -27,6 +27,7 @@ use crate::process::apply_with_duplicate_reversal_fallback;
 use crate::process_event::{
     completion_from_apply, is_batch_fatal, Completion, EventResult, PendingEventReport, StuckReason,
 };
+use crate::quarantine_ttl::{expire_pending_causal_beyond_ttl, expire_quarantined_beyond_ttl};
 use crate::session::{begin_worker_tx, WorkerSession};
 use crate::signer::SealSigner;
 use crate::stale_horizon::expire_stale_devices;
@@ -88,6 +89,10 @@ pub fn process_batch(
     // Sweep first so an old orphan does not wait behind new inbox rows (ADR-0087). A
     // batch-fatal error stops the pass; any other sweep error is carried in the report.
     let sweep = sweep_orphan_pendings(client, session, deps)?;
+    // Enforce 90-day absolute TTL on releasable quarantines and remaining orphan pendings
+    // so stale rows never permanently stall Checkpoint V6 compaction (ADR-0134).
+    let _ = expire_quarantined_beyond_ttl(client, session, now_start)?;
+    let _ = expire_pending_causal_beyond_ttl(client, session, now_start)?;
     let rows = claim_step(client, session, worker_id, deps.clock)?;
     let claimed = rows.len();
     let mut halted_devices: BTreeSet<[u8; 16]> = BTreeSet::new();

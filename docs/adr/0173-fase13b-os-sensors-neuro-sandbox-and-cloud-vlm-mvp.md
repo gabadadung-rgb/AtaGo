@@ -1,6 +1,6 @@
 # ADR-0173: Fase 13B — Sensor OS `(x, y)`, Sandbox `:neuro`, *Proof-Carrying `DraftTicket`*, & Cloud VLM MVP Opt-In
 
-- **Status:** Diterima — Berjalan (`13B-α`–`13B-γ` selesai; `13B-δ` menyusul)
+- **Status:** Diterima — Selesai (`13B-α`–`13B-δ` selesai; Fase 13B ditutup)
 - **Tanggal:** 2026-12-18
 - **Acuan:** `docs/rfc/atago-neuro-v1.md`, `docs/SAD-v0.5.0.md` (`§2.1`, `§3.3`, `§6.1`, `§6.2`, `§8.2`, `§10`, `§12`, `§13`), `docs/adr/0172-fase13a-pure-rust-neuro-symbolic-core-and-vanishing-ai.md`, `ROADMAP.md`, `CLAUDE.md`
 
@@ -47,6 +47,8 @@ Setelah `Fase 13A` (`ADR-0172`) menyelesaikan inti neuro-simbolik Pure Rust (`0 
 
 
 - **`13B-γ` (commit `c747e6d`):** Migrasi PG18 `0054_fase13b_heavy_brain_ai.sql` (`FORCE RLS`, 3 tabel opt-in/kuota/cache dedup komposit `(tenant_id, provider_id, schema_version, request_blake3)` anti *cross-tenant probing*, 4 RPC `SECURITY DEFINER` dengan `SET search_path = pg_catalog, atago`, `ON CONFLICT DO UPDATE` anti-`23505`, cek `output_tokens <= max_output_tokens`, `REVOKE ALL` dari `PUBLIC`/`atago_cashier_reader`/`atago_api_user`), hexagonal `HeavyBrainServerPort` + `MockSimVlm` *fail-closed* `Production`, 3 rute TLS 1.3 CBOR Owner `/v1/b/ai/{policy/upsert,extract-lines,usage/status}` (`max_ai_body_bytes = 655_360`), kodek klien 1:1 `neuro_wire.rs` (paritas bit-identik `request_blake3` & 512 KiB *crops*, bersih `R2` Zero-HPP), `0` crate eksternal baru di `Cargo.lock`, `scripts/test_db_roles.sh` (`0001..0054`), `scripts/test_db_worker.sh` (25/25 suite termasuk `db_heavy_brain_ai`), dan `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
+
+- **`13B-δ` (commit `c7d61e0`):** Kontrak sandbox proses terisolasi `:neuro` (`SandboxPrivilegeSpec` *fail-closed*, `NeuroSandboxWorker`/`InProcessSimSandboxWorker`, `NeuroSandboxSupervisor` di `atago-neuro-runtime/src/sandbox.rs`, uji `fase13b_delta_sandbox` 2/2), perluasan `atago-neuro-eval` (scanner *source hygiene* 4 crate neuro termasuk `atago-neuro-runtime` tetap `0` float/`unsafe`/`#[allow(`, `220/220` kasus emas 13A utuh, serta `runtime_eval.rs` 5 domain dengan `eval_digest` bit-identik pada `fase13b_delta_runtime_eval` 1/1), Skenario `32` deterministik 2-seed (`13_032` vs `13_033`, `TempDirGuard` RAII, `[dev-dependencies]` saja di `atago-sim`, `ATAGO_S32_NEURO_DIGEST_V1:` bebas nonce acak CSPRNG, `0` byte *plaintext* di disk `neuro_owner.db`, paritas wire 1:1 `MockSimVlm` + tolak `Production`, `DowngradeToCashier`, & `PinWipe`, `scenario_32` 1/1 + `sim_all` 6/6), `0` crate eksternal baru di `Cargo.lock`, `deny.toml` utuh, serta `./scripts/gates.sh` penuh **13/13 LULUS** (0 peringatan).
 
 ## 6. Batas Bukti
 

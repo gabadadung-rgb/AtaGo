@@ -11,4 +11,9 @@
 [VS10] KILLED        | crates/atago-vault-store/src/wipe.rs | reconcile_wipe menyinkronkan penimpaan nol sebelum remove_blob
 [VS11] KILLED        | crates/atago-vault-store/src/wipe.rs | reconcile_wipe menyinkronkan direktori induk setelah remove_blob
 [VS12] KILLED        | crates/atago-vault-store/src/provision.rs | provision_vault menolak vault yang sudah terprovisi dengan VaultAlreadyProvisioned
-TOTAL=12 KILLED=12 SURVIVED=0 COMPILE_ERROR=0
+[VS13] KILLED        | crates/atago-vault-store/src/atomic_io.rs | write_atomic_durable menyinkronkan berkas temp sebelum rename
+[VS14] KILLED        | crates/atago-vault-store/src/atomic_io.rs | write_atomic_durable menyinkronkan direktori induk sesudah rename
+[VS15] KILLED        | crates/atago-vault-store/src/vault_v2_store.rs | FileKeyringV2Store::zero_and_delete menimpa nol sebelum remove
+[VS16] KILLED        | crates/atago-vault-store/src/vault_v2_store.rs | FileKeyringV2Store::zero_and_delete menyinkronkan penimpaan nol sebelum remove
+[VS17] KILLED        | crates/atago-vault-store/src/vault_v2_store.rs | FilePinStateStoreV2::persist_bytes menolak menimpa berkas legacy ATAGOPIN
+TOTAL=17 KILLED=17 SURVIVED=0 COMPILE_ERROR=0

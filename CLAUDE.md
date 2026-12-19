@@ -39,7 +39,7 @@ Setiap *crate* Rust produksi di dalam workspace (`atago-core`, `atago-vault-stor
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unimplemented, clippy::float_arithmetic, clippy::indexing_slicing, clippy::fallible_impl_from)]
 
-- Pengecualian untuk `unwrap_used`, `expect_used`, dan `indexing_slicing` hanya diizinkan di dalam modul pengujian (`#[cfg(test)]`). Pengecualian `unsafe_code` hanya diizinkan di *crate* isolasi FFI/OS native dengan ADR tersendiri (saat ini `crates/atago-memlock-sys` `ADR-0165`, dan kelak `atago-xdp` saat `E1+` dibuka), tanpa pernah menyentuh `atago-core`, `atago-client-engine`, `atago-neuro-core`, atau `atago-neuro-memory`.
+- Pengecualian untuk `unwrap_used`, `expect_used`, dan `indexing_slicing` hanya diizinkan di dalam modul pengujian (`#[cfg(test)]`). Pengecualian `unsafe_code` hanya diizinkan di *crate* isolasi FFI/OS native dengan ADR tersendiri (saat ini `crates/atago-win-cng-sys` `ADR-0139`, `crates/atago-memlock-sys` `ADR-0165`, `crates/atago-clock-sys` `ADR-0177` commit `b9617fb`, dan kelak `atago-xdp` saat `E1+` dibuka), tanpa pernah menyentuh `atago-core`, `atago-client-engine`, `atago-neuro-core`, atau `atago-neuro-memory`.
 - Setiap *build* wajib lolos gerbang mesin penuh lewat `./scripts/gates.sh` (`13/13`, termasuk `fmt`, `secrets`, `produksi` via `scripts/check_no_foundation.sh`, `clippy --all-targets --features foundation-ed25519 -- -D warnings`, `test`, `test workspace`, `core no getrandom`, dan `cargo-deny`). Semua wajib **0 peringatan**. Mode `--fast` bukan gerbang kelulusan lengkap.
 
 ---

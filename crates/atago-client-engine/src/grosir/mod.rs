@@ -9,10 +9,13 @@ pub mod cost_floor;
 pub mod error;
 pub mod margin_policy;
 pub mod reprice_batch;
+pub mod rolling_audit;
 pub mod supplier_guard;
 
 pub use constants::{
-    BPS_SCALE, DEFAULT_MIN_MARGIN_BPS, MAX_BATCH_REPRICE_LINES, MAX_EXCLUSIVE_MIN_MARGIN_BPS,
+    BPS_SCALE, DEFAULT_MIN_MARGIN_BPS, LOW_WATER_MAX_WHOLE_UNITS, MAX_BATCH_REPRICE_LINES,
+    MAX_DAILY_ROLLING_AUDIT_ITEMS, MAX_EXCLUSIVE_MIN_MARGIN_BPS, MAX_ROLLING_AUDIT_CANDIDATES,
+    STALE_AUDIT_WINDOW_MICROS,
 };
 pub use cost_floor::{
     evaluate_cost_floor, meets_min_margin, min_selling_price_minor, round_up_to_step,
@@ -24,6 +27,11 @@ pub use reprice_batch::{
     build_batch_reprice_draft, build_stock_adjustment_draft, BatchRepriceDraft,
     PriceBookUpsertDraft, PriceTargetKind, RepriceCandidateInput, RepriceSuggestionLine,
     StockAdjustmentDraft,
+};
+pub use rolling_audit::{
+    build_daily_rolling_audit_queue, build_rolling_audit_variance_draft, classify_uom_mode,
+    AuditPriorityTier, DailyRollingAuditPlan, DualModeUnitGuidance, RollingAuditCandidate,
+    RollingAuditQueueItem,
 };
 pub use supplier_guard::{
     compute_price_delta, compute_receipt_blake3, evaluate_supplier_price_and_bonus,

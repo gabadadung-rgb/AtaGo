@@ -17,6 +17,7 @@ pub mod lan_bucket_rows;
 pub(crate) mod legacy_catalog_migration;
 pub(crate) mod local_ids;
 pub mod onboarding_steps;
+pub mod owner_audit_queue;
 pub mod owner_margin_policy;
 pub mod parked_carts;
 pub mod peer_roster;
@@ -170,6 +171,7 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::TRIGGER_REVIEW_RESOLUTIONS_NO_UPDATE,
         schema::TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE,
         schema::CREATE_OWNER_MARGIN_POLICIES,
+        schema::CREATE_OWNER_AUDIT_QUEUE,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

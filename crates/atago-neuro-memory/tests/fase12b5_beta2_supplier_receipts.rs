@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
 use atago_neuro_memory::{
     AppNeuroPaths, CashierMemoryStore, NeuroMemoryError, OwnerMemoryStore,
-    SupplierPriceObservation, SupplierReceiptBinding, NEURO_MEMORY_SCHEMA_VERSION,
-    THIRTY_DAYS_MICROS,
+    SupplierPriceObservation, SupplierReceiptBinding, MAX_SUPPLIER_PRICE_HISTORY_LIST,
+    NEURO_MEMORY_SCHEMA_VERSION, SUPPLIER_PRICE_HISTORY_RETENTION_MICROS, THIRTY_DAYS_MICROS,
 };
 use rusqlite::Connection;
 
@@ -314,5 +314,43 @@ fn owner_store_upgrades_v2_to_v3_and_enforces_s3_receipts_and_bonus_guard(
     let snap_reactivated =
         owner.query_supplier_comparison(&owner_tok, &supplier_a, &item_id, as_of + 25, None)?;
     assert_eq!(snap_reactivated.promo_dismissed_at_us, None);
+
+    // Bounded history listing (0 -> empty, huge limit -> capped cleanly).
+    assert!(owner
+        .list_supplier_price_history(&owner_tok, &item_id, 0)?
+        .is_empty());
+    let listed = owner.list_supplier_price_history(
+        &owner_tok,
+        &item_id,
+        MAX_SUPPLIER_PRICE_HISTORY_LIST + 50,
+    )?;
+    assert_eq!(listed.len(), 6);
+
+    // Prune removes only price history strictly older than 365 days; BLAKE3 receipt proof stays.
+    let prune_now = 1_000 + SUPPLIER_PRICE_HISTORY_RETENTION_MICROS + 1;
+    let pruned = owner.prune_expired_supplier_price_history(&owner_tok, prune_now)?;
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        owner.get_supplier_receipt(&owner_tok, &ev_1)?,
+        Some(binding)
+    );
+    let after_prune = owner.list_supplier_price_history(&owner_tok, &item_id, 20)?;
+    assert_eq!(after_prune.len(), 5);
+    assert!(after_prune
+        .iter()
+        .all(|o| o.stock_in_event_id != ev_too_old));
+
+    // Tenant purge removes all 3 S3 tables for this tenant while leaving other data isolated.
+    owner.purge_tenant(&owner_tok)?;
+    assert_eq!(owner.get_supplier_receipt(&owner_tok, &ev_1)?, None);
+    assert!(owner
+        .list_supplier_price_history(&owner_tok, &item_id, 20)?
+        .is_empty());
+    let snap_purged =
+        owner.query_supplier_comparison(&owner_tok, &supplier_a, &item_id, as_of + 25, None)?;
+    assert_eq!(snap_purged.last_same_supplier_cost_minor, None);
+    assert_eq!(snap_purged.cheapest_30d_any_supplier_minor, None);
+    assert!(!snap_purged.had_prior_bonus_from_supplier);
+    assert_eq!(snap_purged.promo_dismissed_at_us, None);
     Ok(())
 }

@@ -54,7 +54,7 @@ pub use sqlcipher_store::{
 };
 pub use supplier_receipts::{
     SupplierComparisonSnapshot, SupplierPriceObservation, SupplierReceiptBinding,
-    THIRTY_DAYS_MICROS,
+    MAX_SUPPLIER_PRICE_HISTORY_LIST, SUPPLIER_PRICE_HISTORY_RETENTION_MICROS, THIRTY_DAYS_MICROS,
 };
 
 /// Schema version for the role-separated SQLCipher neuro memory stores (`12B-5 beta-2`, v3).

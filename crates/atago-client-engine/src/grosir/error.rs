@@ -14,6 +14,7 @@ pub enum GrosirError {
     BatchTooLarge,
     InvalidSupplierId,
     EmptyReceiptArtifact,
+    InvalidAuditTimestamp,
 }
 
 impl fmt::Display for GrosirError {
@@ -47,6 +48,9 @@ impl fmt::Display for GrosirError {
                     f,
                     "Artefak nota untuk sidik jari BLAKE3 tidak boleh kosong."
                 )
+            }
+            Self::InvalidAuditTimestamp => {
+                write!(f, "Waktu audit stok tidak valid.")
             }
         }
     }

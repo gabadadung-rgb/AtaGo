@@ -408,6 +408,9 @@ impl OwnerMemoryStore {
             "owner_alias_edges",
             "owner_supplier_priors",
             "owner_dag_rules",
+            "owner_supplier_receipts",
+            "owner_supplier_price_history",
+            "owner_supplier_bonus_guards",
         ] {
             let sql = format!("DELETE FROM {table} WHERE tenant_id = ?1;");
             conn.execute(&sql, params![token.tenant_id().as_slice()])

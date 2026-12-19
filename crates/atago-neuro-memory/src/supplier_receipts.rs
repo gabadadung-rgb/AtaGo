@@ -15,6 +15,14 @@ use crate::sqlcipher_store::OwnerMemoryStore;
 /// Rolling comparison window length in microseconds (30 days).
 pub const THIRTY_DAYS_MICROS: i64 = 30_i64 * 24_i64 * 60_i64 * 60_i64 * 1_000_000_i64;
 
+/// Upper bound on rows returned by one supplier price history listing.
+pub const MAX_SUPPLIER_PRICE_HISTORY_LIST: usize = 500;
+
+/// Retention horizon for normalized supplier price history rows (365 days in microseconds).
+/// `owner_supplier_receipts` (`BLAKE3` AP dispute proofs) are never pruned by this method.
+pub const SUPPLIER_PRICE_HISTORY_RETENTION_MICROS: i64 =
+    365_i64 * 24_i64 * 60_i64 * 60_i64 * 1_000_000_i64;
+
 /// Write-once `BLAKE3` receipt hash bound to a `stock_in` `event_id` for AP dispute evidence.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SupplierReceiptBinding {
@@ -389,5 +397,83 @@ impl OwnerMemoryStore {
             had_prior_bonus_from_supplier: had_bonus_i64 != 0,
             promo_dismissed_at_us,
         })
+    }
+
+    /// Lists recent normalized supplier price observations for one item, capped at
+    /// `MAX_SUPPLIER_PRICE_HISTORY_LIST`.
+    pub fn list_supplier_price_history(
+        &self,
+        token: &SessionEpochToken,
+        item_id: &[u8; UUID_BYTES],
+        limit: usize,
+    ) -> Result<Vec<SupplierPriceObservation>, NeuroMemoryError> {
+        ensure_non_zero(item_id)?;
+        let capped = limit.min(MAX_SUPPLIER_PRICE_HISTORY_LIST);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 =
+            i64::try_from(capped).map_err(|_| NeuroMemoryError::InvalidSupplierRecord)?;
+        let conn = self.conn_for(token)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT stock_in_event_id, supplier_id, cost_per_base_minor,
+                        bonus_qty_scaled, observed_at_us
+                 FROM owner_supplier_price_history
+                 WHERE tenant_id = ?1 AND item_id = ?2
+                 ORDER BY observed_at_us DESC, stock_in_event_id DESC
+                 LIMIT ?3;",
+            )
+            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+        let rows = stmt
+            .query_map(
+                params![token.tenant_id().as_slice(), item_id.as_slice(), limit_i64],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ev_raw, sup_raw, cost, bonus, ts) =
+                row.map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+            out.push(SupplierPriceObservation {
+                stock_in_event_id: slice_to_fixed::<UUID_BYTES>(&ev_raw)?,
+                item_id: *item_id,
+                supplier_id: slice_to_fixed::<UUID_BYTES>(&sup_raw)?,
+                cost_per_base_minor: cost,
+                bonus_qty_scaled: bonus,
+                observed_at_us: ts,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Prunes price-history observations strictly older than 365 days relative to `now_us`.
+    /// Never removes `owner_supplier_receipts` AP dispute evidence or active bonus guards.
+    pub fn prune_expired_supplier_price_history(
+        &self,
+        token: &SessionEpochToken,
+        now_us: i64,
+    ) -> Result<usize, NeuroMemoryError> {
+        if now_us < 0 {
+            return Err(NeuroMemoryError::InvalidSupplierRecord);
+        }
+        let cutoff = now_us.saturating_sub(SUPPLIER_PRICE_HISTORY_RETENTION_MICROS);
+        let conn = self.conn_for(token)?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM owner_supplier_price_history
+                 WHERE tenant_id = ?1 AND observed_at_us < ?2;",
+                params![token.tenant_id().as_slice(), cutoff],
+            )
+            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+        Ok(deleted)
     }
 }

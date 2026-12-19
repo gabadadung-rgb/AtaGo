@@ -327,3 +327,26 @@ pub const CREATE_OWNER_MARGIN_POLICIES: &str = "
         PRIMARY KEY (tenant_id, item_id)
     );
 ";
+
+/// Encrypted local Owner-only daily rolling audit queue (`RFC 12B-5 S5`, `ADR-0175`).
+pub const CREATE_OWNER_AUDIT_QUEUE: &str = "
+    CREATE TABLE IF NOT EXISTS owner_audit_queue (
+        tenant_id          BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        utc_day_bucket     INTEGER NOT NULL CHECK (utc_day_bucket >= 0),
+        item_id            BLOB NOT NULL CHECK (length(item_id) = 16),
+        rank_order         INTEGER NOT NULL CHECK (rank_order >= 0 AND rank_order < 5),
+        priority_tier      TEXT NOT NULL CHECK (priority_tier IN (
+            'OVERSELL', 'LOW_WATER', 'STALE_HIGH_VALUE'
+        )),
+        uom_mode           TEXT NOT NULL CHECK (uom_mode IN (
+            'AUTO_UNPACK', 'STOCK_ASSEMBLY_WASTE'
+        )),
+        stock_qty_scaled   INTEGER NOT NULL,
+        stock_value_minor  INTEGER NOT NULL CHECK (stock_value_minor >= 0),
+        last_audited_at    INTEGER CHECK (last_audited_at IS NULL OR last_audited_at >= 0),
+        status             TEXT NOT NULL CHECK (status IN ('PENDING', 'DONE', 'SKIPPED')),
+        created_at         INTEGER NOT NULL CHECK (created_at >= 0),
+        updated_at         INTEGER NOT NULL CHECK (updated_at >= 0),
+        PRIMARY KEY (tenant_id, utc_day_bucket, item_id)
+    );
+";

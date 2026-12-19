@@ -12,6 +12,8 @@ pub enum GrosirError {
     InvalidQuantity,
     ArithmeticOverflow,
     BatchTooLarge,
+    InvalidSupplierId,
+    EmptyReceiptArtifact,
 }
 
 impl fmt::Display for GrosirError {
@@ -36,6 +38,15 @@ impl fmt::Display for GrosirError {
             }
             Self::BatchTooLarge => {
                 write!(f, "Jumlah baris paket penyesuaian harga melebihi batas.")
+            }
+            Self::InvalidSupplierId => {
+                write!(f, "Identitas distributor tidak valid.")
+            }
+            Self::EmptyReceiptArtifact => {
+                write!(
+                    f,
+                    "Artefak nota untuk sidik jari BLAKE3 tidak boleh kosong."
+                )
             }
         }
     }

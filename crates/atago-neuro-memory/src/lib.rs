@@ -24,6 +24,7 @@ pub mod deferred_queue;
 pub mod error;
 pub mod path_guard;
 pub mod sqlcipher_store;
+pub mod supplier_receipts;
 
 pub use alias_store::{SupplierPrior, MAX_ALIAS_EDGES_PER_TENANT, MAX_SUPPLIER_PRIORS_PER_TENANT};
 pub use crystallizer::{
@@ -51,6 +52,10 @@ pub use sqlcipher_store::{
     ensure_distinct_role_paths, validate_db_path, verify_distinct_stores, CashierMemoryStore,
     OwnerMemoryStore, AUTO_VACUUM_INCREMENTAL_MODE, NEURO_MASTER_KEY_LEN,
 };
+pub use supplier_receipts::{
+    SupplierComparisonSnapshot, SupplierPriceObservation, SupplierReceiptBinding,
+    THIRTY_DAYS_MICROS,
+};
 
-/// Schema version for the role-separated SQLCipher neuro memory stores (`13B-beta`, v2).
-pub const NEURO_MEMORY_SCHEMA_VERSION: i64 = 2;
+/// Schema version for the role-separated SQLCipher neuro memory stores (`12B-5 beta-2`, v3).
+pub const NEURO_MEMORY_SCHEMA_VERSION: i64 = 3;

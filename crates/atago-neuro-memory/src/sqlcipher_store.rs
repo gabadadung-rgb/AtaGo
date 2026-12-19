@@ -1,7 +1,7 @@
 //! Physically separated role-scoped SQLCipher stores (`cashier` vs `owner`, ADR-0172, ADR-0173).
 //!
 //! `CashierMemoryStore` only ever opens the cashier SQLCipher file and creates zero cost/prior
-//! or deferred VLM tables; `OwnerMemoryStore` opens its own separate SQLCipher file (`schema v2`).
+//! or deferred VLM tables; `OwnerMemoryStore` opens its own separate SQLCipher file (`schema v3`).
 
 use std::fmt;
 use std::path::Path;
@@ -106,6 +106,36 @@ CREATE TABLE IF NOT EXISTS owner_deferred_vlm_inbox (
     sealed_payload BLOB NOT NULL,
     result_blob BLOB,
     PRIMARY KEY (tenant_id, queue_id)
+);
+CREATE TABLE IF NOT EXISTS owner_supplier_receipts (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    stock_in_event_id BLOB NOT NULL CHECK(length(stock_in_event_id) = 16),
+    supplier_id BLOB NOT NULL CHECK(length(supplier_id) = 16),
+    receipt_blake3 BLOB NOT NULL CHECK(length(receipt_blake3) = 32),
+    recorded_at_us INTEGER NOT NULL CHECK(recorded_at_us >= 0),
+    PRIMARY KEY (tenant_id, stock_in_event_id)
+);
+CREATE TABLE IF NOT EXISTS owner_supplier_price_history (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    stock_in_event_id BLOB NOT NULL CHECK(length(stock_in_event_id) = 16),
+    item_id BLOB NOT NULL CHECK(length(item_id) = 16),
+    supplier_id BLOB NOT NULL CHECK(length(supplier_id) = 16),
+    cost_per_base_minor INTEGER NOT NULL CHECK(cost_per_base_minor >= 0),
+    bonus_qty_scaled INTEGER NOT NULL CHECK(bonus_qty_scaled >= 0),
+    observed_at_us INTEGER NOT NULL CHECK(observed_at_us >= 0),
+    PRIMARY KEY (tenant_id, stock_in_event_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_owner_supplier_price_item_time
+    ON owner_supplier_price_history (tenant_id, item_id, observed_at_us);
+CREATE INDEX IF NOT EXISTS idx_owner_supplier_price_sup_item_time
+    ON owner_supplier_price_history (tenant_id, supplier_id, item_id, observed_at_us);
+CREATE TABLE IF NOT EXISTS owner_supplier_bonus_guards (
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    supplier_id BLOB NOT NULL CHECK(length(supplier_id) = 16),
+    item_id BLOB NOT NULL CHECK(length(item_id) = 16),
+    promo_dismissed_at_us INTEGER CHECK(promo_dismissed_at_us IS NULL OR promo_dismissed_at_us >= 0),
+    updated_at_us INTEGER NOT NULL CHECK(updated_at_us >= 0),
+    PRIMARY KEY (tenant_id, supplier_id, item_id)
 );
 ";
 

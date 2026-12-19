@@ -9,6 +9,7 @@ pub mod cost_floor;
 pub mod error;
 pub mod margin_policy;
 pub mod reprice_batch;
+pub mod supplier_guard;
 
 pub use constants::{
     BPS_SCALE, DEFAULT_MIN_MARGIN_BPS, MAX_BATCH_REPRICE_LINES, MAX_EXCLUSIVE_MIN_MARGIN_BPS,
@@ -23,6 +24,10 @@ pub use reprice_batch::{
     build_batch_reprice_draft, build_stock_adjustment_draft, BatchRepriceDraft,
     PriceBookUpsertDraft, PriceTargetKind, RepriceCandidateInput, RepriceSuggestionLine,
     StockAdjustmentDraft,
+};
+pub use supplier_guard::{
+    compute_price_delta, compute_receipt_blake3, evaluate_supplier_price_and_bonus,
+    normalize_cost_per_base_unit, PriceDelta, SupplierGuardEvaluation, SupplierGuardInput,
 };
 
 #[cfg(test)]

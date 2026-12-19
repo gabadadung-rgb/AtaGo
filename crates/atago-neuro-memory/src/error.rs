@@ -26,6 +26,7 @@ pub enum NeuroMemoryError {
     ReplayRegression,
     RuleNotFound,
     InvalidDeferredEntry,
+    InvalidSupplierRecord,
 }
 
 impl From<NeuroError> for NeuroMemoryError {
@@ -72,6 +73,9 @@ fn memory_error_message(err: &NeuroMemoryError) -> &'static str {
         NeuroMemoryError::RuleNotFound => "Aturan terkompilasi tidak ditemukan.",
         NeuroMemoryError::InvalidDeferredEntry => {
             "Data antrean pemeriksaan nota tidak sah atau melampaui batas."
+        }
+        NeuroMemoryError::InvalidSupplierRecord => {
+            "Data bukti atau riwayat harga distributor tidak sah."
         }
     }
 }

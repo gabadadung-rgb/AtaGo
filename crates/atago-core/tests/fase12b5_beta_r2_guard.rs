@@ -9,9 +9,15 @@ use std::path::{Path, PathBuf};
 
 const TARGET_CRATE_SRC_DIRS: [&str; 3] = ["atago-ffi/src", "atago-agent/src", "atago-wasm/src"];
 
-const FORBIDDEN_BOUNDARY_TOKENS: [&str; 15] = [
+const FORBIDDEN_BOUNDARY_TOKENS: [&str; 21] = [
     "owner_margin_policies",
     "owner_supplier_receipts",
+    "owner_supplier_price_history",
+    "owner_supplier_bonus_guards",
+    "receipt_blake3",
+    "price_creep",
+    "PriceCreep",
+    "promo_dismissed",
     "owner_audit_queue",
     "cost_floor",
     "CostFloor",

@@ -1,6 +1,7 @@
 # ROADMAP: AtaGO Platform
 
-**Acuan Arsitektur Tunggal:** `docs/SAD-v0.5.0.md` (`ADR-0001` s.d. `ADR-0175`)
+**Acuan Arsitektur Tunggal:** `docs/SAD-v0.5.1.md` (`ADR-0001` s.d. `ADR-0176`)
+**Amandemen Desain Aktif:** `docs/adr/0176-design-hardening-and-field-evidence-gates.md` (`H0`–`H8`, `G-FIELD`; status Diusulkan sampai diratifikasi)
 **Kontrak Bisnis Multi-Industri:** `docs/rfc/multi-industry-kernel-and-sembako-contract.md` (`12B-0 v5` + errata `E-001`..`E-174`)
 **Kontrak Sidecar AI:** `docs/rfc/atago-neuro-v1.md` *(menggantikan `atago-neuro-v0.md`)*
 **Kontrak Eksoskeleton Ekstrem & Frontier:** `docs/rfc/exoskeleton-extreme-and-frontier-v1.md` (`ADR-0171`, addendum `ADR-0162`)
@@ -9,6 +10,15 @@
 ---
 
 ## 1. Status Capaian Selesai (Terkunci & Lulus Gerbang)
+
+**Legenda status (mulai v0.5.1, `ADR-0176` D2):** `[K]` = kontrak lulus (tipe/kontrak, proyektor, uji murni, `./scripts/gates.sh` hijau). `[T]` = terpakai end-to-end (dapat dipicu lewat *Intent* publik `atago-client-engine` dan tercermin di FFI/agent; ada uji E2E dengan SQLCipher nyata + `admit()` `Production` + PG18 tanpa *mock*; ada skenario `atago-sim` lewat jalur yang sama dengan UI). Tanda `[x]` di bawah yang belum diaudit dibaca sebagai `[K]`.
+
+| Butir | Status | Catatan |
+|---|---|---|
+| `12B-4` | `[K]` | adaptor vendor produksi `bi_snap`/`aggregator_hmac` (`E-257`) belum ada, jadi `[T]` tertunda |
+| `12B-5α` | belum diaudit | audit `[K]/[T]` dikerjakan di `H8` |
+| `12B-5β` | `[K]` | wiring ke `engine_core`/LAN/`atago-ffi`/`atago-agent` ada di `12B-5γ`; `[T]` tertunda |
+| butir lain | belum diaudit (dibaca `[K]`) | audit penuh di `H8` |
 
 - [x] **Langkah 1–7 — Pondasi Kriptografi, Buku Besar, & Worker (`ADR-0001`–`ADR-0118`):**
   - Kontrak byte Bagian 4, Vektor Emas `001`–`005`, fungsi murni `atago_core::admit()` (`#1`–`#15`), tanda tangan *approver* `"ATAGO_APPROVE_V1:"`, ML-DSA-65 murni FIPS 204 (`ADR-0093`), vault lokal SQLCipher + Argon2id + XChaCha20-Poly1305, ekstensi PostgreSQL 18 `atago_ed25519`, `FORCE ROW LEVEL SECURITY`, dan `atago-admit` + OpenBao Transit.
@@ -87,6 +97,20 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - [x] **3I-γ — Sinkronisasi kontrak UniFFI `atago-ffi` (Android/iOS, Zero-HPP) (`ADR-0169`, commit `e2f73d5`):** Penyelarasan aditif `types.rs` (5 `FfiPaymentMethodKind` + `CustomerAdvance`, 8 `FfiStepUpReason` + `OpenPriceBelowMin`, 8 `FfiReceiptKind`, `FfiParkedCartSummaryView`, `FfiOperationalAlertView`, `FfiReceiptViewState` lengkap), modul konversi murni 1:1 `convert.rs` integer-only *fail-closed*, pembersihan *slice* tampilan saat `lock_session`/*PIN wipe*, errata `E-225`–`E-226`, uji `fase12b3i_gamma_ffi_contract` (3/3) + `ios_ffi_contract` (4/4), serta `./scripts/gates.sh` penuh 13/13 lulus.
   - [x] **3I-δ — Skenario 29 deterministik menyeluruh di `atago-sim` & penutupan `ADR-0169` (commit `1abea3c`):** `scenarios_3i.rs` + `sim_all.rs` (6/6 lulus, digest BLAKE3 bit-identik per *seed*) menguji lintas `sale`/`sale_authorized` schema 2, `3F`, `sales_return`, `sale_reversal`, `3H`, pemulihan `ClockDrift`/`resign_after_reject`, *idle lock* 5 menit + isolasi aktor `parked_carts` SQLCipher, dan Zero-HPP; errata `E-227`; serta `./scripts/gates.sh` penuh 13/13 lulus.
 
+### 2.3 Jalur Perbaikan Desain (`ADR-0176`, hasil evaluasi 2026-12-19)
+
+Menunggu ratifikasi `ADR-0176`. Urutan wajib: **`H0` → `H1` → `H2` → `H3` → `H4` → `H5` → `12B-5γ` → `12B-5δ`**; `H6`/`H7` paralel (dokumen); `H8` sebelum `12B-5δ` ditutup. Setiap irisan mengikuti siklus 4 tahap `CLAUDE.md` dan `./scripts/gates.sh` `13/13`.
+
+- [x] **`H0` — Sinkron dokumen (D9):** `SAD` v0.5.1 (Vektor Emas `005`, kalimat jendela offline `§3`, status `12B-5β`, makna "terkunci") dan `ROADMAP` ini. Hanya dokumen.
+- [ ] **`H1` — Kebijakan PIN bertahap (D3a+D3b):** jeda bertahap + anti-*rollback* jam di `PinAttemptStore`; `PinFailurePolicy` (`BackoffOnly` baku; `WipeAfter(5)` untuk `HighValue`; `WipeAfter(10)` opt-in dengan Kunci Pemulihan). Bukti: uji jam palsu deterministik, jam mundur tidak memperpendek jeda, Vektor Emas `005` tetap.
+- [ ] **`H2` — Inventaris PII & teks bebas (D5.1/D5.4):** tabel semua field di seluruh `type_registry_*`; RFC `docs/rfc/party-pii-sidechannel-v1.md`; pemindai "tanpa PII/teks bebas di payload ledger" di salah satu skrip gerbang yang ada. Hasilnya menentukan apakah `H5` harus mendahului `12B-5γ`.
+- [ ] **`H3` — `owner_vault.db` terpisah (D4, `K2-δ`):** berkas SQLCipher kedua dengan `DEK_owner` terbungkus PIN pemilik; `Session<Owner>` + *capability* `OwnerVault`; *idle lock* Owner 2 menit (usulan); PIN pemilik wajib berbeda dari PIN kasir saat kasir kedua didaftarkan. Bukti: kasir tidak dapat membuka; *dump* vault utama bebas token `R2`; `compile_fail`; uji LAN HPP tak ke peer `Cashier`.
+- [ ] **`H4` — Kunci Pemulihan Pemilik & alarm `SYNC_OVERDUE` (D3c+D3d, `VE-006`):** pemulihan vault setelah hapus-PIN; tidak tersedia untuk `HighValue`; banner pada 50/80/100% jendela offline tanpa memblokir penjualan.
+- [ ] **`H5` — PII di luar buku besar (D5.2/D5.3, `VE-007`):** `tenant_party_pii`, `PII_UPSERT`/`PII_ERASE`, `party_ref`; uji PG18 E2E hapus data; payload ledger dan WORM bebas PII. Konfirmasi hukum retensi pembukuan vs UU PDP diminta paralel.
+- [ ] **`H6` — Addendum kelayakan arsip `ADR-0171` (D6):** dokumen saja sampai `S3+` dibuka.
+- [ ] **`H7` — Paket audit independen `A-1`, tabel *provenance* dependensi kripto, Profil Operasi Pilot + *runbook* (D8).**
+- [ ] **`H8` — Gerbang Bukti Lapangan & audit `[K]/[T]` (D1):** `G-FIELD-1` (3 HP Android RAM 2/3/4 GB, 1 iPhone lama, Windows TPM, Linux TPM bila dipakai, 3 perangkat LAN; anggaran ukur dan uji sengaja merusak) sebelum `12B-5δ` diratifikasi; `G-FIELD-2` (14 hari mode bayangan di satu warung) sebelum pilot *live*.
+
 ---
 
 ## 3. Fase Bisnis Hilir (`12B-4`, `12B-5`, & `12B-6`)
@@ -112,7 +136,7 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - Kontrak 2 lapis: **Platform Lintas Industri (`ADR-0174`)** + **Vertikal `IndustryPreset::SembakoGrosir` (`ADR-0175`)**; vertikal mendatang (`F&B`, `TokoBangunan`, dll.) berdiri di RFC/ADR vertikal terpisah tanpa membuka ulang `ADR-0175`.
   - [x] **12B-5α — `IndustryPresetSpec` Generik (Opsi B PPOB), Profil `SembakoGrosir` (`S1`), *Zero-Friction Onboarding*, *Quick SKU* Berpagar, & `OwnerReviewInbox` (Tutup `SPEC-12B1B-006`, commit `bf8c30a`, errata `E-270`):** perluasan aditif `EnabledCapabilities` 8 bendera (`ppob_enabled = false` bawaan non-PPOB, `show_ppob_tab = ppob_enabled && ppob_profile_configured`), 4 preset `cash_payout` (`Kuli Bongkar`, `Plastik/Rafia`, `Uang Jalan Sopir`, `Tukar Receh`), 18 UoM *dual-mode*, migrasi saldo awal bertahap via `OwnerBootstrapHandoff` (`onboarding_steps`), *Quick SKU* berpagar (`QSKU-<8hex>`, kuota `<= 20`/hari per aktor per `utc_day_bucket` (reset `00:00 UTC` / `07:00 WIB`, anti-rollback), *merge* *append-only* + *dual-store alias* Zero-HPP + `stock_review_needed`), *WA draft staging* (`0` event buku besar), `OwnerReviewInbox` 3 antrean (`compile_fail` typestate menolak `Session<Cashier>`), cermin `atago-ffi` + penjaga `R2` Zero-HPP, serta `./scripts/gates.sh` 13/13 lulus.
   - [x] **12B-5β — Modul Owner-Only `SembakoGrosir` (`S2`, `S3`, `S5`, commit `13a5047`, `88713f1`, `ddfbb35`, errata `E-271`–`E-273`):** *Live Margin Gravity* + *Dual-Basis Commodity Shield* (`max(MAC, last_supplier_cost)`, `allow_loss_leader`, `kulakan_darurat`, draf *Batch Reprice* Zero-HPP, `owner_margin_policies`), *Supplier Price-Creep & Missing-Bonus Guard* (`cost_per_base_unit` `u128` *half-up*, `BLAKE3` nota *write-once* di `OwnerMemoryStore` v3, `purge_tenant` + `prune` 365 hari menjaga `owner_supplier_receipts`), *Zero-Downtime Rolling Audit* 30-detik (`owner_audit_queue`, `DualModeUnitGuidance`, `compile_fail` menolak `Session<Cashier>`), penjaga Zero-HPP `R2` (23 token), & `./scripts/gates.sh` 13/13 lulus. *(Catatan jujur: wiring ke `engine_core` / LAN / `atago-ffi`/`atago-agent` serta `SPEC-12B5-003` dilanjutkan di `12B-5γ`; penjadwalan otomatis *prune* `S3` di luar `12B-5β`.)*
-  - [ ] **12B-5γ — *Closed-Loop Fulfillment* (`P3`/`S4`), Antrean Cek Mutasi Owner (`P4`), *Sandbox Training Mode* (`P5`), *90-Second Phone Rescue* (`P6`), & Cermin `atago-ffi`/`atago-agent`:** `fulfillment_tickets` + `fulfillment_handover_events` (*append-only* `SUM(qty_delta_scaled)` + flag `over_collected = true` ke `OwnerReviewInbox`, per-device G-Counter `[SALINAN #N]`), *Zone-Split Picking Slip* bebas harga + `TOTAL KOLI` + *Titip Sisa* + QR *commitment* `ATAGO_RECEIPT_QR_V1:`, transisi `AwaitingPaymentCheck -> PendingPickup` eksklusif `Session<Owner>` (*fail-closed* pada `Cashier` + bukti Ed25519 Owner `ATAGO_FULFILLMENT_RELEASE_V1:` di LAN P2P), *watermark* `[LATIHAN — BUKAN STRUK RESMI]` + blokir gateway/EDC/PPOB/RJ11 + *auto-cleanup* DB sandbox saat keluar / crash startup / `PinWipe`, & orkestrasi `rkyv` + `StoreRosterSnapshot` `< 90 detik`.
+  - [ ] **12B-5γ (prasyarat `H1`–`H3`, dan `H5` bila `H2` menyatakan perlu; `ADR-0176` §2.3) — *Closed-Loop Fulfillment* (`P3`/`S4`), Antrean Cek Mutasi Owner (`P4`), *Sandbox Training Mode* (`P5`), *90-Second Phone Rescue* (`P6`), & Cermin `atago-ffi`/`atago-agent`:** `fulfillment_tickets` + `fulfillment_handover_events` (*append-only* `SUM(qty_delta_scaled)` + flag `over_collected = true` ke `OwnerReviewInbox`, per-device G-Counter `[SALINAN #N]`), *Zone-Split Picking Slip* bebas harga + `TOTAL KOLI` + *Titip Sisa* + QR *commitment* `ATAGO_RECEIPT_QR_V1:`, transisi `AwaitingPaymentCheck -> PendingPickup` eksklusif `Session<Owner>` (*fail-closed* pada `Cashier` + bukti Ed25519 Owner `ATAGO_FULFILLMENT_RELEASE_V1:` di LAN P2P), *watermark* `[LATIHAN — BUKAN STRUK RESMI]` + blokir gateway/EDC/PPOB/RJ11 + *auto-cleanup* DB sandbox saat keluar / crash startup / `PinWipe`, & orkestrasi `rkyv` + `StoreRosterSnapshot` `< 90 detik`.
   - [ ] **12B-5δ — `Scenario 33` Deterministik 2-Seed (`atago-sim`), Penjaga `R2`, & Ratifikasi `ADR-0174` + `ADR-0175`:** simulasi siklus penuh 1 hari toko grosir sembako (termasuk blokir ambil dobel `[SALINAN #2]`, otorisasi mutasi Owner, *Sandbox*, & *Phone Rescue*), perluasan uji isolasi Zero-HPP `R2`, dan paket kesiapan pilot lapangan.
 - [ ] **`12B-6` — Gelombang 2 Kecerdasan Finansial, Forensik Anti-Kolusi, & Karantina BS (`ADR-0175` `S6`, Pasca-Pilot Awal setelah Data `>= 14–30 Hari`):**
   - *Deterministic Morning Action Brief* (#5, pemisahan fakta Hari ke-1 vs pagar *cold-start* `>= 14 hari` / `>= 3 siklus`), *Shrinkage & Anti-Collusion Radar* (#6, QR struk + *self-baseline* netral), *Profit-to-Cash Bridge* (#8, 6 baris cocok 100% sampai Rp 1), *Mix-and-Match Wholesale Tier Solver* (#9), *Cryptographic Running Tab* (#10, sinkron LAN / label `[Estimasi Lokal — Menunggu Sinkron]` + skor kredit advisori), *Bad-Stock Quarantine* pada bin non-jual & *Tukar-Guling Escrow* (#13), serta *Capital-Velocity & Distributor-Float Engine* (#14, `>= 30 hari`).
@@ -120,6 +144,8 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 ---
 
 ## 4. Eksoskeleton Ekstrem, PostgreSQL 18, S3 WORM Parquet, & Sovereign Edge (`ADR-0162` + `ADR-0171`)
+
+> ⛔ **DIBEKUKAN (`ADR-0176` D7).** Tidak ada irisan §4 yang boleh dimulai sebelum `G-FIELD-1` lulus **dan** pemicunya di §8 terpenuhi. Pengecualian: `E3-a` (injeksi kekacauan di `atago-sim`) tidak dibekukan karena menyangkut kebenaran, bukan skala. `CAS` kepala rantai dan `UUIDv7` yang sudah selesai tetap berlaku.
 
 ### 4.0 Addendum Klien Sub-Milidetik (`K4`, `ADR-0171`)
 - [ ] **`K4` — *2-Layer LSM Catalog* (`100k SKU < 50 µs`) & *Speculative ML-DSA-65 Pipeline*:**
@@ -169,7 +195,7 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
   - [x] **13B-β — Integrasi klien, `OwnerMemoryStore` v2 *Deferred Encrypted VLM Inbox*, *Allowlist PII Redactor*, & cermin FFI/Agent Zero-HPP (`ADR-0173`, commit `46fb999`):** `pii_{redactor,wire}.rs`, `deferred_queue.rs` (v1→v2 idempoten + hapus fisik `PinWipe`), `neuro_{host,draft_flows,deferred_flows}.rs` (`XChaCha20-Poly1305` + AAD 72B, idempotensi `confirm_draft_ticket`, cek SKU aktif *Crop-Assist*), `atago-ffi` + `atago-agent` Zero-HPP, `fase13b_beta_*` 7/7 + `R2`, serta `./scripts/gates.sh` penuh 13/13 lulus.
   - [x] **13B-γ — Migrasi `0054` (`FORCE RLS` + dedup komposit), `HeavyBrainServerPort`/`MockSimVlm` *fail-closed* `Production`, rute `/v1/b/ai/...`, & wire klien 1:1 (`ADR-0173`, commit `c747e6d`):** `0054_fase13b_heavy_brain_ai.sql` (opt-in default MATI, kuota atomik, anti-`23505`, anti *cross-tenant probing*), `heavy_brain_*.rs`, `neuro_wire.rs` (paritas `request_blake3` + 512 KiB *crops*), `test_db_roles.sh` (`0001..0054`), `test_db_worker.sh` (25/25 suite), & `./scripts/gates.sh` penuh 13/13 lulus.
   - [x] **13B-δ — Kontrak Sandbox `:neuro`, Skenario 32 deterministik (`atago-sim`), perluasan `atago-neuro-eval` 4 crate, & penutupan Fase 13B (`ADR-0173`, commit `c7d61e0`):** `sandbox.rs` (`SandboxPrivilegeSpec` *fail-closed* + `NeuroSandboxSupervisor`, `fase13b_delta_sandbox` 2/2), pemindai *source hygiene* 4 crate neuro + `runtime_eval.rs` (`golden_benchmark` 2/2, `fase13b_delta_runtime_eval` 1/1), `scenario_32` (`13_032` vs `13_033` bit-identik, `sim_all` 6/6), `0` dep eksternal baru, `ADR-0173` diratifikasi selesai dengan `§6 Batas Bukti` fisik utuh, serta `./scripts/gates.sh` penuh 13/13 lulus.
-- [ ] **`13C` — *Sovereign Alien Engine* di Balik `HeavyBrainPort` (Pasca-Pilot `12B-5`, `Apache-2.0`/`MIT`):**
+- [ ] ⛔ **`13C` (DIBEKUKAN, `ADR-0176` D7; pemicu di §8) — *Sovereign Alien Engine* di Balik `HeavyBrainPort` (Pasca-Pilot `12B-5`, `Apache-2.0`/`MIT`):**
   - **`13C-1`:** *Epoch-Anchored Living State* (`RWKV-7`, *state* `~16–24 MB` $O(1)$ terpisah per peran, *rolling local re-seed* harian + jangkar penuh di `Checkpoint Epoch V6`).
   - **`13C-2`:** *Vocab Surgery* Indonesia (~16k–24k) + *Sensitivity-Aware Mixed Quant* + `T-MAC` *Lookup-Table* + *Dynamic Catalog-Compiled Grammar* + *Zero-Trust Streaming OTA* (`BLAKE3`/`Ed25519`, `manifest_seq` monoton, `kill_switch_mask`, *crash-loop guard*).
   - **`13C-3`:** *LAN Tensor-Swarm* (Teks 14B & VLM 7B–11B) di atas `12A` `mTLS 1.3 + X25519MLKEM768` dengan *Role-Bound Swarm* Mutlak (`OwnerContextView` dilarang menyentuh node `Cashier`; *Numeric Blindness Wrapper* khusus tambahan narasi non-HPP).
@@ -177,6 +203,8 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 ---
 
 ## 6. Fase 14 — Ekstensi *Frontier Sovereign Commerce* (`ADR-0171`, Pasca-Pilot)
+
+> ⛔ **DIBEKUKAN (`ADR-0176` D7).** Dibuka hanya oleh surat minat tertulis pihak luar yang relevan (§8). Catatan: `F2` tidak dapat mendeteksi penjualan di luar buku, sehingga nilainya bagi bank rendah; `F1` ultrasonik dicoret kecuali ada kebutuhan terukur (BLE/Wi-Fi Direct/QR sudah cukup).
 
 *Seluruh modul Fase 14 bersifat 100% aditif di atas `atago-core`, `3F`/`3H`, `12A`, dan `Checkpoint V6 + MMR` tanpa mengubah satu byte pun kontrak `SAD §4` (`docs/rfc/exoskeleton-extreme-and-frontier-v1.md`).*
 
@@ -193,7 +221,7 @@ Urutan eksekusi menggabungkan penguatan tipe klien Kelas A dengan penuntasan sel
 
 ## 7. Utang Teknis Terbuka, Batas Bukti Fisik, & Kesiapan Rilis
 
-Butir-butir di bawah ini tidak menghalangi pengembangan kode saat ini, tetapi **wajib diselesaikan sebelum rilis produksi penuh**:
+Butir 1 (verifikasi perangkat keras fisik) kini menjadi **`G-FIELD-1`** (`ADR-0176` D1): wajib lulus sebelum `12B-5δ` diratifikasi, sebelum irisan yang dibekukan (§8) dibuka, dan sebelum pilot memakai uang sungguhan. Audit independen (butir 4) dipecah: audit kripto terbatas `A-1` wajib sebelum uang sungguhan (`H7`); sisanya wajib sebelum rilis produksi penuh. Butir lain tidak menghalangi pengembangan kode saat ini, tetapi **wajib diselesaikan sebelum rilis produksi penuh**:
 
 1. **Verifikasi Runtime pada Perangkat Keras Fisik (`SAD §14`):**
    - Pengujian langsung pada chip fisik **Linux TPM 2.0** (`/dev/tpmrm0`, `ADR-0136`), **Windows 11 TPM 2.0 CNG** (`ADR-0139`), **Android Keystore (`StrongBox`/`TEE`)** (`ADR-0138`), **iOS Secure Enclave** (`ADR-0140`), serta sinkronisasi LAN Wi-Fi multi-perangkat fisik (`12A`).
@@ -206,3 +234,26 @@ Butir-butir di bawah ini tidak menghalangi pengembangan kode saat ini, tetapi **
 5. **Riwayat Penutupan Patch Audit Desain (2026-12-18):**
    - **Irisan Patch A & `B1` (Selesai, commit `1383cb1`, `./scripts/gates.sh` 13/13):** `A1` migrasi `entry_id` jurnal ke UUIDv7 kronologis, `A2` atomisitas 1 transaksi `BEGIN IMMEDIATE` pada `create_quick_sku()` & `owner_merge_quick_sku()` + hapus `.unwrap_or_default()` di `compute_staged_cart_total()`, `A3` kunci `Oversell` per kejadian (`ATAGO_OVERSELL_REVIEW_KEY_V1:`) + *point lookup* `has_review_resolution()` + urutkan `serial_source.resolve_serial_review()` sebelum tulis lokal, `A4` kosongkan `state.catalog` & `last_sync_error` di `FfiEngineHandle::clear_locked_view_state()`, serta `B1` *Dynamic Byte-Budget batching* Jalur A (`<= 250` event, `<= 12 MiB` tak-terkompresi, target `<= 1,5 MiB` terkompresi).
    - **Irisan Patch `B2` & Hardening Audit (Selesai, commit `4831039`, `test_db_worker.sh` & `./scripts/gates.sh` 13/13):** menyambungkan `expire_quarantined_beyond_ttl` & `expire_pending_causal_beyond_ttl` (`0027`, `REJECTED_STALE_HORIZON`, tanpa butuh migrasi baru) ke `process_batch()`, menegakkan `PRAGMA temp_store = MEMORY` (*fail-closed*) pada `LocalDb::open` & `VACUUM` pra-K3, menambahkan ekstensi kritis X.509 `Name Constraints` (`localhost`/`127.0.0.1`/`::1`) pada *Local Root CA* `atago-agent`, serta memverifikasi `PPOB_BELOW_COST_BLOCKED` bebas *price oracle*.
+6. **Evaluasi Desain 2026-12-19 → `ADR-0176` (Diusulkan):** temuan `T1`–`T9` (bukti lapangan, status `[K]/[T]`, kebijakan PIN, pemisahan data pemilik, PII di luar buku besar, kelayakan arsip, pembekuan skala, audit independen + POP, sinkron dokumen) dikerjakan lewat `H0`–`H8` (§2.3). Pekerjaan `12B-5γ` ditunda sampai `H1`–`H3` (dan `H5` bila perlu) selesai.
+
+---
+
+## 8. Daftar Pembekuan & Pemicu Pembukaan (`ADR-0176` D7)
+
+Angka pemicu adalah usulan awal; pemilik proyek mengonfirmasi saat meratifikasi. Syarat umum untuk membuka butir mana pun: `G-FIELD-1` lulus **dan** pemicunya di bawah terpenuhi.
+
+| Irisan | Pemicu pembukaan |
+|---|---|
+| `K4` (*2-Layer LSM Catalog*, ML-DSA spekulatif) | `G-FIELD-1` menunjukkan pencarian katalog atau tanda tangan melewati anggaran di HP terendah, atau katalog pilot `> 20.000` SKU |
+| `S1+` (`ATAGO_ADMIT_SEAL_V2`, paralel `verify_strict`) | antrean admit p95 `> 5 dtk` selama 3 hari berturut-turut, atau `> 200` tenant aktif |
+| `S2+` (*thread-per-core*, `tenant_shard_map`) | `S1+` selesai dan lag masih melewati batas, atau `> 1.000` tenant aktif |
+| `S3+` (partisi PG18 bulanan, `io_uring`, `PgBouncer`) | tabel buku besar `> 100 GB` atau `> 200 juta` baris, atau waktu cadangan/`VACUUM` melewati jendela operasi; spesifikasi kelayakan arsip D6 tetap berlaku |
+| `S4+` (proyektor *in-memory*, arsip Parquet WORM) | `S3+` aktif dan ada partisi eligible, atau lag proyektor `> 1 dtk` |
+| `E1+` (`atago-edge` Pingora + `XDP`) | Web Kelas B dibuka publik, atau serangan nyata terjadi. Pilot memakai reverse proxy TLS 1.3 standar + *rate limit* + firewall (POP, D8) |
+| `E2` (LAN `IBLT 1-RTT`) | `G-FIELD-1` menunjukkan sinkron LAN sering `> 500` selisih event atau lebih dari 1 RTT terasa |
+| `E3-a` (injeksi kekacauan `atago-sim`) | **tidak dibekukan**; dijadwalkan setelah `H8` |
+| `E3-b` (`atago-bench` 30k–100k TPS, observabilitas besar) | setelah `S1+`/`S2+` dibuka |
+| `13C` (RWKV-7, *Vocab Surgery*, *Tensor-Swarm*) | data pilot menunjukkan Cloud VLM terhalang biaya/privasi pada `>= 3` tenant |
+| `F1`–`F4` (*Frontier*) | surat minat tertulis dari pihak luar yang relevan (bank, distributor, atau `>= 3` warung) |
+
+**Tingkat SLO (usulan, menggantikan angka tunggal):** `T0` pilot (`<= 50` tenant, p95 lag *ingest→applied* `<= 5 dtk`); `T1` (`<= 500` tenant); `T2` (angka `ADR-0171` saat ini, aspirasi).

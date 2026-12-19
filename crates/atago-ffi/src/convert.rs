@@ -103,6 +103,7 @@ pub const fn from_engine_alert_kind(kind: OperationalAlertKind) -> FfiOperationa
         OperationalAlertKind::TenderSagaTakeoverNeeded => {
             FfiOperationalAlertKind::TenderSagaTakeoverNeeded
         }
+        OperationalAlertKind::PinBackoffActive => FfiOperationalAlertKind::PinBackoffActive,
     }
 }
 
@@ -115,6 +116,7 @@ pub const fn from_engine_recovery_action(action: RecoveryActionKind) -> FfiRecov
         RecoveryActionKind::SyncNow => FfiRecoveryActionKind::SyncNow,
         RecoveryActionKind::ScheduleStockCheck => FfiRecoveryActionKind::ScheduleStockCheck,
         RecoveryActionKind::TakeoverTenderSaga => FfiRecoveryActionKind::TakeoverTenderSaga,
+        RecoveryActionKind::WaitForPinBackoff => FfiRecoveryActionKind::WaitForPinBackoff,
     }
 }
 

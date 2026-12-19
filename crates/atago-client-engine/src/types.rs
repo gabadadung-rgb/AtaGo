@@ -786,6 +786,12 @@ pub enum Intent {
     ProvisionVault(ProvisionVaultRequest),
     UnlockVault(UnlockVaultRequest),
     UnlockOwnerVault(UnlockOwnerVaultRequest),
+    EnrollOwnerV2(crate::vault_v2_types::EnrollOwnerV2Request),
+    EnrollCashierV2(crate::vault_v2_types::EnrollCashierV2Request),
+    RevokeCashierSlotV2(crate::vault_v2_types::RevokeCashierSlotV2Request),
+    ChangeOwnerPinV2(crate::vault_v2_types::ChangeOwnerPinV2Request),
+    UnlockVaultV2(crate::vault_v2_types::UnlockVaultV2Request),
+    UnlockOwnerVaultV2(crate::vault_v2_types::UnlockOwnerVaultV2Request),
     DowngradeToCashier,
     LoadOwnerCostItems {
         items: Vec<OwnerCostItemView>,
@@ -934,6 +940,12 @@ impl fmt::Debug for Intent {
             Self::ProvisionVault(r) => f.debug_tuple("ProvisionVault").field(r).finish(),
             Self::UnlockVault(r) => f.debug_tuple("UnlockVault").field(r).finish(),
             Self::UnlockOwnerVault(r) => f.debug_tuple("UnlockOwnerVault").field(r).finish(),
+            Self::EnrollOwnerV2(r) => f.debug_tuple("EnrollOwnerV2").field(r).finish(),
+            Self::EnrollCashierV2(r) => f.debug_tuple("EnrollCashierV2").field(r).finish(),
+            Self::RevokeCashierSlotV2(r) => f.debug_tuple("RevokeCashierSlotV2").field(r).finish(),
+            Self::ChangeOwnerPinV2(r) => f.debug_tuple("ChangeOwnerPinV2").field(r).finish(),
+            Self::UnlockVaultV2(r) => f.debug_tuple("UnlockVaultV2").field(r).finish(),
+            Self::UnlockOwnerVaultV2(r) => f.debug_tuple("UnlockOwnerVaultV2").field(r).finish(),
             Self::DowngradeToCashier => write!(f, "DowngradeToCashier"),
             Self::LoadOwnerCostItems { items } => f
                 .debug_struct("LoadOwnerCostItems")

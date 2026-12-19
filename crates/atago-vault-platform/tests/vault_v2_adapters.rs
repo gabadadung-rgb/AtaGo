@@ -3,12 +3,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use atago_core::constants::VAULT_DEK_LEN;
+use atago_core::error::DomainError;
 use atago_core::vault_v2::error::ClockError;
 use atago_core::vault_v2::ports::{DeviceSecretDestroyPort, MonotonicClockPort};
 use atago_core::vault_v2::types::DestroyOutcome;
 use atago_vault_platform::{
-    HostMonotonicClock, OsMonotonicClock, UnsupportedDeviceSecretDestroyer,
+    HostMonotonicClock, MemlockDegradedReason, OsMonotonicClock, SecretMemoryLocker,
+    SharedLockedKeyPage, UnsupportedDeviceSecretDestroyer, UNLOCK_SCRATCH_LEN,
 };
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -41,5 +45,47 @@ fn unsupported_destroyer_returns_unsupported() {
     assert_eq!(
         destroyer.destroy_device_secret(),
         Ok(DestroyOutcome::Unsupported)
+    );
+}
+
+#[derive(Clone, Copy)]
+struct NoopLocker;
+impl SecretMemoryLocker for NoopLocker {
+    fn lock_page(&self, _page: &[u8]) -> Result<(), MemlockDegradedReason> {
+        Ok(())
+    }
+    fn unlock_page(&self, _page: &[u8]) -> Result<(), MemlockDegradedReason> {
+        Ok(())
+    }
+}
+
+#[test]
+fn shared_page_unlock_scratch_and_separate_owner_dek_page() {
+    let main_page = SharedLockedKeyPage::new_locked(NoopLocker);
+    let owner_dek_page = SharedLockedKeyPage::new_locked(NoopLocker);
+    let len = main_page.with_unlock_scratch_mut(96, |buf| {
+        buf.fill(0x42);
+        buf.len()
+    });
+    assert_eq!(len, Ok(96));
+    assert_eq!(
+        main_page.with_unlock_scratch_mut(UNLOCK_SCRATCH_LEN + 1, |_| ()),
+        Err(DomainError::VaultSealFailed)
+    );
+
+    assert!(owner_dek_page
+        .store_dek(Zeroizing::new([0xE5u8; VAULT_DEK_LEN]))
+        .is_ok());
+    assert_eq!(owner_dek_page.with_dek(|d| *d), Ok([0xE5u8; VAULT_DEK_LEN]));
+    assert_eq!(main_page.with_dek(|d| *d), Err(DomainError::VaultLocked));
+
+    owner_dek_page.zeroize_and_unlock();
+    assert_eq!(
+        owner_dek_page.with_dek(|d| *d),
+        Err(DomainError::VaultLocked)
+    );
+    assert_eq!(
+        owner_dek_page.with_unlock_scratch_mut(32, |_| ()),
+        Err(DomainError::VaultLocked)
     );
 }

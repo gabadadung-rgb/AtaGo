@@ -3,6 +3,7 @@
 use std::fmt;
 
 use atago_core::error::DomainError;
+use atago_core::vault_v2::error::VaultV2Error;
 
 use crate::edc_port::EdcPortError;
 use crate::lan_bucket_sync::LanSyncError;
@@ -99,6 +100,13 @@ pub enum ClientEngineError {
     CanonicalSkuNotActive,
     InvalidReviewKey,
     InvalidOnboardingDraft,
+    VaultV2(VaultV2Error),
+    PinBackoffActive {
+        remaining_ms: u64,
+    },
+    OwnerPinChangeThrottled {
+        remaining_ms: u64,
+    },
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -147,6 +155,15 @@ impl fmt::Display for ClientEngineError {
             Self::InvalidOnboardingDraft => {
                 write!(f, "Draf onboarding tidak ditemukan atau tidak valid.")
             }
+            Self::VaultV2(err) => write!(f, "{err}"),
+            Self::PinBackoffActive { remaining_ms } => write!(
+                f,
+                "Pembukaan kunci dijeda sementara ({remaining_ms} ms tersisa)."
+            ),
+            Self::OwnerPinChangeThrottled { remaining_ms } => write!(
+                f,
+                "Perubahan PIN pemilik sedang dijeda ({remaining_ms} ms tersisa)."
+            ),
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
             }
@@ -375,5 +392,17 @@ impl From<atago_neuro_memory::NeuroMemoryError> for ClientEngineError {
 impl From<atago_neuro_runtime::NeuroRuntimeError> for ClientEngineError {
     fn from(value: atago_neuro_runtime::NeuroRuntimeError) -> Self {
         Self::NeuroRuntime(value)
+    }
+}
+
+impl From<VaultV2Error> for ClientEngineError {
+    fn from(value: VaultV2Error) -> Self {
+        match value {
+            VaultV2Error::Locked { remaining_ms } => Self::PinBackoffActive { remaining_ms },
+            VaultV2Error::OwnerPinChangeThrottled { remaining_ms } => {
+                Self::OwnerPinChangeThrottled { remaining_ms }
+            }
+            other => Self::VaultV2(other),
+        }
     }
 }

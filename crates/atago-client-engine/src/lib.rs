@@ -58,6 +58,7 @@ pub mod session;
 pub mod spki_tls;
 mod storage_maintenance;
 pub mod types;
+pub mod vault_v2_types;
 pub mod wire_client;
 pub mod worker;
 mod worker_ppob;
@@ -69,8 +70,8 @@ pub use crate::constants::{
     TARGET_SYNC_BATCH_COMPRESSED_BYTES,
 };
 pub use crate::diagnostics::{
-    append_claimable_saga_alert, build_operational_alerts, OperationalAlertCounts,
-    OperationalAlertKind, OperationalAlertView, RecoveryActionKind,
+    append_claimable_saga_alert, build_operational_alerts, build_pin_backoff_alert,
+    OperationalAlertCounts, OperationalAlertKind, OperationalAlertView, RecoveryActionKind,
 };
 pub use crate::digital_payment_wire::{
     ClientCreateDpIntentInput, ClientDpChannel, ClientDpIntentSnapshot, ClientDpIntentStatus,
@@ -182,11 +183,15 @@ pub use crate::types::{
     TenderLegView, TenderSagaView, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest,
     UomOptionView, VaultUiStatus, MAX_LOCAL_FORWARD_JUMP_US,
 };
+pub use crate::vault_v2_types::{
+    ChangeOwnerPinV2Request, EnrollCashierV2Request, EnrollOwnerV2Request,
+    RevokeCashierSlotV2Request, UnlockOwnerVaultV2Request, UnlockVaultV2Request,
+};
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;
 pub use atago_vault_platform::{
-    DynSecretMemoryLocker, MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker,
-    SecretMemoryLocker,
+    DynSecretMemoryLocker, HostMonotonicClock, MemlockDegradedReason, MemlockStatus,
+    OsMonotonicClock, OsSecretMemoryLocker, SecretMemoryLocker,
 };
 pub use atago_vault_sql::onboarding_steps::{OnboardingStepKind, OnboardingStepStatus};
 pub use atago_vault_sql::preset_state::{StoredCapabilityFlags, TenantPresetState};

@@ -14,6 +14,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod clock;
 pub mod convert;
 pub mod formatting;
 pub mod ios;
@@ -46,6 +47,7 @@ pub enum FfiClientError {
     InvalidInput { message: String },
     SessionLocked { message: String },
     HardwareSecurityRequired { message: String },
+    PinBackoff { remaining_ms: u64, message: String },
     EngineFailure { message: String },
 }
 
@@ -55,6 +57,7 @@ impl std::fmt::Display for FfiClientError {
             Self::InvalidInput { message }
             | Self::SessionLocked { message }
             | Self::HardwareSecurityRequired { message }
+            | Self::PinBackoff { message, .. }
             | Self::EngineFailure { message } => write!(f, "{message}"),
         }
     }
@@ -75,9 +78,7 @@ pub trait FfiEngineObserver: Send + Sync {
     fn on_event(&self, event: FfiEngineEvent);
 }
 
-use crate::neuro_types::{
-    FfiNeuroDraftView, FfiNeuroFsmState, FfiNeuroOperatingMode, FfiNeuroRuntimeStatusView,
-};
+use crate::neuro_types::{FfiNeuroDraftView, FfiNeuroFsmState, FfiNeuroRuntimeStatusView};
 
 struct EngineInner {
     state: FfiAppViewState,
@@ -86,6 +87,7 @@ struct EngineInner {
     last_activity_seq: u64,
     active_neuro_draft: Option<FfiNeuroDraftView>,
     neuro_status: FfiNeuroRuntimeStatusView,
+    mono_clock_bridge: Option<Arc<dyn crate::clock::FfiMonotonicClockBridge>>,
 }
 
 #[derive(uniffi::Object)]
@@ -187,13 +189,8 @@ impl FfiEngineHandle {
                 biometry_enrolled: false,
                 last_activity_seq: 0,
                 active_neuro_draft: None,
-                neuro_status: FfiNeuroRuntimeStatusView {
-                    fsm_state: FfiNeuroFsmState::Idle,
-                    operating_mode: FfiNeuroOperatingMode::Active,
-                    epoch_session_gen: 1,
-                    consecutive_crashes: 0,
-                    degraded_to_manual: false,
-                },
+                neuro_status: crate::clock::default_neuro_status(),
+                mono_clock_bridge: None,
             }),
             observer,
         }))
@@ -216,13 +213,8 @@ impl FfiEngineHandle {
                 biometry_enrolled,
                 last_activity_seq: 0,
                 active_neuro_draft: None,
-                neuro_status: FfiNeuroRuntimeStatusView {
-                    fsm_state: FfiNeuroFsmState::Idle,
-                    operating_mode: FfiNeuroOperatingMode::Active,
-                    epoch_session_gen: 1,
-                    consecutive_crashes: 0,
-                    degraded_to_manual: false,
-                },
+                neuro_status: crate::clock::default_neuro_status(),
+                mono_clock_bridge: None,
             }),
             observer,
         }))
@@ -357,6 +349,18 @@ impl FfiEngineHandle {
             state: snapshot,
         });
         Ok(())
+    }
+
+    pub fn set_monotonic_clock_bridge(
+        &self,
+        bridge: Arc<dyn crate::clock::FfiMonotonicClockBridge>,
+    ) -> Result<(), FfiClientError> {
+        self.lock_inner()?.mono_clock_bridge = Some(bridge);
+        Ok(())
+    }
+
+    pub fn sample_monotonic_clock_ms(&self) -> Result<u64, FfiClientError> {
+        crate::clock::sample_mono_ms_ffi(self.lock_inner()?.mono_clock_bridge.as_ref())
     }
 
     pub fn record_activity(&self) -> Result<(), FfiClientError> {

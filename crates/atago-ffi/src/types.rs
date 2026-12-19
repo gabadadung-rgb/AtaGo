@@ -75,6 +75,7 @@ pub enum FfiOperationalAlertKind {
     PendingCausalReversal,
     StockOversellDetected,
     TenderSagaTakeoverNeeded,
+    PinBackoffActive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -84,6 +85,7 @@ pub enum FfiRecoveryActionKind {
     SyncNow,
     ScheduleStockCheck,
     TakeoverTenderSaga,
+    WaitForPinBackoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

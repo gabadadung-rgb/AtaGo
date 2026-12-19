@@ -18,6 +18,9 @@ mod tender_saga_flows;
 mod tender_saga_seal;
 mod tender_saga_support;
 mod tender_saga_takeover_flows;
+mod vault_v2_flows;
+mod vault_v2_session;
+mod vault_v2_unlock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -62,7 +65,7 @@ use atago_core::vault_policy::{ProtectionAssessment, ProtectionLevel};
 use atago_core::vault_unlock::VaultSessionPort;
 use atago_vault_platform::{
     DynSecretMemoryLocker, LockedActorSigner, LockedMldsa65DeviceSigner, MemlockStatus,
-    OsSecretMemoryLocker, SharedLockedKeyPage,
+    OsMonotonicClock, OsSecretMemoryLocker, SharedLockedKeyPage, UnsupportedDeviceSecretDestroyer,
 };
 use atago_vault_sql::guarded::{GuardedDb, MldsaGuardOpen};
 use atago_vault_sql::projection::{
@@ -267,6 +270,13 @@ where
     vault: DiskVault<StdIo>,
     secret_locker: DynSecretMemoryLocker,
     key_page: Option<SharedLockedKeyPage<DynSecretMemoryLocker>>,
+    owner_dek_page: Option<SharedLockedKeyPage<DynSecretMemoryLocker>>,
+    mono_clock: Arc<dyn atago_core::vault_v2::ports::MonotonicClockPort>,
+    destroy_port: Box<dyn atago_core::vault_v2::ports::DeviceSecretDestroyPort>,
+    last_anchored_server_us: Option<i64>,
+    vault_v2_policy: Option<atago_core::vault_v2::pin_policy::PinFailurePolicy>,
+    vault_v2_expected_kdf: Option<atago_core::argon2id::KdfParams>,
+    v2_idle_tracker: Option<vault_v2_session::V2IdleTracker>,
     guard: Option<EngineGuard>,
     active_session: Option<ActiveSession>,
     last_lock_reason: Option<SessionLockReason>,
@@ -364,6 +374,13 @@ where
             vault,
             secret_locker: Arc::new(OsSecretMemoryLocker),
             key_page: None,
+            owner_dek_page: None,
+            mono_clock: Arc::new(OsMonotonicClock),
+            destroy_port: Box::new(UnsupportedDeviceSecretDestroyer),
+            last_anchored_server_us: None,
+            vault_v2_policy: None,
+            vault_v2_expected_kdf: None,
+            v2_idle_tracker: None,
             guard: None,
             active_session: None,
             last_lock_reason: initial_reason,
@@ -521,15 +538,22 @@ where
         let now = MonotonicMicros(now_u64);
         self.active_session.as_ref()?;
         let state = if let Some(guard) = self.guard.as_mut() {
-            match self.key_page.as_ref() {
-                Some(page) => {
+            match (self.v2_idle_tracker.as_mut(), self.key_page.as_ref()) {
+                (Some(tracker), Some(page)) => {
+                    let mut v2_session = vault_v2_session::V2VaultSession {
+                        tracker,
+                        key_page: page,
+                    };
+                    guard.sync_lock(&mut v2_session, now)
+                }
+                (None, Some(page)) => {
                     let mut page_session = PageBackedVaultSession {
                         vault: &mut self.vault,
                         key_page: page,
                     };
                     guard.sync_lock(&mut page_session, now)
                 }
-                None => guard.sync_lock(&mut self.vault, now),
+                _ => guard.sync_lock(&mut self.vault, now),
             }
         } else {
             self.vault.state(now)
@@ -620,6 +644,10 @@ where
                 Intent::UnlockVault(_)
                     | Intent::UnlockOwnerVault(_)
                     | Intent::ProvisionVault(_)
+                    | Intent::EnrollOwnerV2(_)
+                    | Intent::UnlockVaultV2(_)
+                    | Intent::UnlockOwnerVaultV2(_)
+                    | Intent::ChangeOwnerPinV2(_)
                     | Intent::CheckIdleTimer
                     | Intent::LockShiftChange
             ) {
@@ -653,6 +681,12 @@ where
             Intent::ProvisionVault(req) => self.handle_provision(req.pin),
             Intent::UnlockVault(req) => self.handle_unlock(req.pin, req.actor, events),
             Intent::UnlockOwnerVault(req) => self.handle_unlock_owner(req, events),
+            Intent::EnrollOwnerV2(req) => self.handle_enroll_owner_v2(req),
+            Intent::EnrollCashierV2(req) => self.handle_enroll_cashier_v2(req),
+            Intent::RevokeCashierSlotV2(req) => self.handle_revoke_cashier_slot_v2(req),
+            Intent::ChangeOwnerPinV2(req) => self.handle_change_owner_pin_v2(req),
+            Intent::UnlockVaultV2(req) => self.handle_unlock_v2(req, events),
+            Intent::UnlockOwnerVaultV2(req) => self.handle_unlock_owner_v2(req, events),
             Intent::DowngradeToCashier => self.handle_downgrade_to_cashier(),
             Intent::LoadOwnerCostItems { items } => self.handle_load_owner_cost_items(items),
             Intent::RecordActivity => self.handle_record_activity(),
@@ -1123,6 +1157,7 @@ where
             &outcome.accepted_ids,
             outcome.server_now_micros,
         )?;
+        self.note_anchored_server_time_micros(outcome.server_now_micros);
         Ok(())
     }
 
@@ -1379,6 +1414,9 @@ where
             if let Some(page) = self.key_page.take() {
                 page.zeroize_and_unlock();
             }
+            if let Some(owner_page) = self.owner_dek_page.take() {
+                owner_page.zeroize_and_unlock();
+            }
             self.active_session = None;
             self.cart.clear();
             self.intent_receipts.clear();
@@ -1454,6 +1492,9 @@ where
             ActiveSession::Owner(owner) => owner.downgrade_to_cashier(),
         };
         let copy = cashier.to_cashier_copy();
+        if let Some(owner_page) = self.owner_dek_page.take() {
+            owner_page.zeroize_and_unlock();
+        }
         self.active_session = Some(ActiveSession::Cashier(cashier));
         self.neuro_host.on_downgrade_to_cashier();
         Ok(copy)
@@ -2034,15 +2075,22 @@ where
         let Some(guard) = self.guard.as_mut() else {
             return Err(ClientEngineError::VaultLocked);
         };
-        let locked = match self.key_page.as_ref() {
-            Some(page) => {
+        let locked = match (self.v2_idle_tracker.as_mut(), self.key_page.as_ref()) {
+            (Some(tracker), Some(page)) => {
+                let mut v2_session = vault_v2_session::V2VaultSession {
+                    tracker,
+                    key_page: page,
+                };
+                guard.sync_lock(&mut v2_session, now) == LockState::Locked
+            }
+            (None, Some(page)) => {
                 let mut page_session = PageBackedVaultSession {
                     vault: &mut self.vault,
                     key_page: page,
                 };
                 guard.sync_lock(&mut page_session, now) == LockState::Locked
             }
-            None => guard.sync_lock(&mut self.vault, now) == LockState::Locked,
+            _ => guard.sync_lock(&mut self.vault, now) == LockState::Locked,
         };
         if locked {
             let reason = self.detect_lock_reason(now.0);
@@ -2269,6 +2317,11 @@ where
         self.guard = None;
         if let Some(page) = self.key_page.take() {
             page.zeroize_and_unlock();
+        }
+        self.v2_idle_tracker = None;
+        self.last_anchored_server_us = None;
+        if let Some(owner_page) = self.owner_dek_page.take() {
+            owner_page.zeroize_and_unlock();
         }
         self.active_session = None;
         self.cart.clear();

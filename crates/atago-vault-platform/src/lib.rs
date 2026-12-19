@@ -34,6 +34,7 @@ pub use memlock::{
     DynSecretMemoryLocker, LockedActorSigner, LockedKeyPage, LockedMldsa65DeviceSigner,
     MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker, SecretMemoryLocker,
     SharedLockedKeyPage, ACTIVE_KEY_PAGE_BYTES, MAX_KEY_PAGE_BYTES, MIN_KEY_PAGE_BYTES,
+    UNLOCK_SCRATCH_LEN,
 };
 pub use os_clock::OsMonotonicClock;
 pub use os_entropy::OsEntropy;

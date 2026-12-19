@@ -93,6 +93,16 @@ impl<L: SecretMemoryLocker> SharedLockedKeyPage<L> {
         guard.with_dek(f)
     }
 
+    /// Provides an exclusive zeroized-on-exit scratch slice inside the locked page.
+    pub fn with_unlock_scratch_mut<R>(
+        &self,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, DomainError> {
+        let mut guard = self.inner.lock().map_err(|_| DomainError::VaultLocked)?;
+        guard.with_unlock_scratch_mut(len, f)
+    }
+
     /// Zeroizes all secret bytes first and unlocks any OS memory lock (`idle lock` / `shift change`).
     pub fn zeroize_and_unlock(&self) {
         if let Ok(mut guard) = self.inner.lock() {

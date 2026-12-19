@@ -12,6 +12,7 @@ pub enum OperationalAlertKind {
     PendingCausalReversal,
     StockOversellDetected,
     TenderSagaTakeoverNeeded,
+    PinBackoffActive,
 }
 
 /// Single structured recovery action paired with an [`OperationalAlertView`].
@@ -22,6 +23,7 @@ pub enum RecoveryActionKind {
     SyncNow,
     ScheduleStockCheck,
     TakeoverTenderSaga,
+    WaitForPinBackoff,
 }
 
 /// Raw counts collected by the engine before mapping into cashier-safe alerts.
@@ -105,4 +107,19 @@ pub fn append_claimable_saga_alert(alerts: &mut Vec<OperationalAlertView>, claim
         action_label: "Ambil alih transaksi dengan persetujuan supervisor".to_owned(),
         affected_count: claimable_count,
     });
+}
+
+/// Builds a neutral Indonesian backoff alert (Zero-HPP, never exposes slot count or other actors).
+pub fn build_pin_backoff_alert(remaining_ms: u64) -> OperationalAlertView {
+    let remaining_secs = remaining_ms.saturating_add(999) / 1_000;
+    OperationalAlertView {
+        kind: OperationalAlertKind::PinBackoffActive,
+        title: "Percobaan PIN dijeda sementara".to_owned(),
+        message: format!(
+            "Silakan tunggu sekitar {remaining_secs} detik sebelum mencoba membuka kunci lagi."
+        ),
+        action: RecoveryActionKind::WaitForPinBackoff,
+        action_label: "Tunggu hingga jeda selesai".to_owned(),
+        affected_count: 1,
+    }
 }

@@ -770,7 +770,7 @@ async fn negative_security_tests_spki_tls_locks_and_redaction(
 
     let time = ControlledTime::new(1_000_000, 5_000_000);
     let cert_window = CertValidityWindow::new(1_000_000, 100_000_000)?;
-    let mismatch_cfg = base_config(
+    let mut mismatch_cfg = base_config(
         &dir,
         device_id,
         tenant_id,
@@ -782,6 +782,8 @@ async fn negative_security_tests_spki_tls_locks_and_redaction(
             ca_pem_bytes: Some(cert.cert_pem.clone()),
         }),
     );
+    // Keep background tick from preempting Intent::RecordActivity on ClockRollback assertion.
+    mismatch_cfg.worker_tick_millis = 60_000;
     let handle = ClientEngineHandle::spawn(
         mismatch_cfg,
         TestSecret([0x55u8; KDF_SECRET_LEN]),

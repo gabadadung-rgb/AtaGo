@@ -36,9 +36,23 @@ const SLOT_ACTOR_SEED_OFFSET: usize = SLOT_DEK_OFFSET + VAULT_DEK_LEN;
 const SLOT_MLDSA_SEED_OFFSET: usize = SLOT_ACTOR_SEED_OFFSET + ED25519_SEED_LEN;
 const SLOT_END_OFFSET: usize = SLOT_MLDSA_SEED_OFFSET + MLDSA65_SEED_LEN;
 
-const _: () = assert!(SLOT_END_OFFSET <= MIN_KEY_PAGE_BYTES);
+/// Dedicated unlock-bundle scratch region inside `AlignedKeyPage`, fully disjoint from V1 slots.
+pub const UNLOCK_SCRATCH_LEN: usize = 128;
+const SLOT_UNLOCK_SCRATCH_OFFSET: usize = 256;
+const SLOT_UNLOCK_SCRATCH_END: usize = SLOT_UNLOCK_SCRATCH_OFFSET + UNLOCK_SCRATCH_LEN;
+
+const _: () = assert!(SLOT_END_OFFSET <= SLOT_UNLOCK_SCRATCH_OFFSET);
+const _: () = assert!(SLOT_UNLOCK_SCRATCH_END <= MIN_KEY_PAGE_BYTES);
 const _: () = assert!(ACTIVE_KEY_PAGE_BYTES >= MIN_KEY_PAGE_BYTES);
 const _: () = assert!(ACTIVE_KEY_PAGE_BYTES <= MAX_KEY_PAGE_BYTES);
+
+struct ZeroizeSliceGuard<'a>(&'a mut [u8]);
+
+impl Drop for ZeroizeSliceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 #[cfg(any(target_arch = "aarch64", target_vendor = "apple"))]
 #[repr(C, align(16384))]
@@ -314,6 +328,34 @@ impl<L: SecretMemoryLocker> LockedKeyPage<L> {
             .ok_or(DomainError::DeviceMldsaKeyUnavailable)
     }
 
+    /// Provides an exclusive zeroized-on-exit scratch slice of `len` bytes (`<= UNLOCK_SCRATCH_LEN`)
+    /// inside the locked page for in-place `PinGate::unlock_into` decryption.
+    ///
+    /// Disjoint from all V1 key slots. Always zeroizes the scratch region on `Ok`, `Err`, or panic.
+    pub fn with_unlock_scratch_mut<R>(
+        &mut self,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, DomainError> {
+        if self.status == MemlockStatus::Unlocked {
+            return Err(DomainError::VaultLocked);
+        }
+        if len > UNLOCK_SCRATCH_LEN {
+            return Err(DomainError::VaultSealFailed);
+        }
+        let end = SLOT_UNLOCK_SCRATCH_OFFSET
+            .checked_add(len)
+            .ok_or(DomainError::VaultSealFailed)?;
+        let scratch = self
+            .page
+            .bytes
+            .get_mut(SLOT_UNLOCK_SCRATCH_OFFSET..end)
+            .ok_or(DomainError::VaultSealFailed)?;
+        scratch.zeroize();
+        let guard = ZeroizeSliceGuard(scratch);
+        Ok(f(guard.0))
+    }
+
     /// Zeroizes all secret bytes FIRST, then releases any OS `mlock`/`VirtualLock` region.
     pub fn zeroize_and_unlock(&mut self) {
         self.page.bytes.zeroize();
@@ -326,5 +368,82 @@ impl<L: SecretMemoryLocker> LockedKeyPage<L> {
             self.is_os_locked = false;
         }
         self.status = MemlockStatus::Unlocked;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[derive(Clone, Copy)]
+    struct NoopLocker;
+    impl SecretMemoryLocker for NoopLocker {
+        fn lock_page(&self, _page: &[u8]) -> Result<(), MemlockDegradedReason> {
+            Ok(())
+        }
+        fn unlock_page(&self, _page: &[u8]) -> Result<(), MemlockDegradedReason> {
+            Ok(())
+        }
+    }
+
+    fn scratch_bytes(page: &LockedKeyPage<NoopLocker>) -> &[u8] {
+        &page.page.bytes[SLOT_UNLOCK_SCRATCH_OFFSET..SLOT_UNLOCK_SCRATCH_END]
+    }
+
+    #[test]
+    fn unlock_scratch_is_disjoint_and_zeroizes_on_ok_err_and_panic() {
+        let mut page = LockedKeyPage::new_locked(NoopLocker);
+        let dek = Zeroizing::new([0xAAu8; VAULT_DEK_LEN]);
+        let actor_seed = Zeroizing::new([0xBBu8; ED25519_SEED_LEN]);
+        let mldsa_seed = Zeroizing::new([0xCCu8; MLDSA65_SEED_LEN]);
+        assert!(page.store_dek(dek).is_ok());
+        assert!(page
+            .store_actor_seed(ActorId::from_bytes([1u8; 16]), actor_seed)
+            .is_ok());
+        assert!(page
+            .store_mldsa_seed(
+                DeviceId::from_bytes([2u8; 16]),
+                mldsa_seed,
+                [3u8; MLDSA65_PUBKEY_LEN]
+            )
+            .is_ok());
+
+        let out = page.with_unlock_scratch_mut(96, |buf| {
+            buf.fill(0x5A);
+            buf.len()
+        });
+        assert_eq!(out, Ok(96));
+        assert!(scratch_bytes(&page).iter().all(|&b| b == 0));
+
+        let err: Result<Result<(), ()>, DomainError> = page.with_unlock_scratch_mut(64, |buf| {
+            buf.fill(0x77);
+            Err(())
+        });
+        assert_eq!(err, Ok(Err(())));
+        assert!(scratch_bytes(&page).iter().all(|&b| b == 0));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = page.with_unlock_scratch_mut(96, |buf| {
+                buf.fill(0x99);
+                std::panic::resume_unwind(Box::new("boom"));
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(scratch_bytes(&page).iter().all(|&b| b == 0));
+
+        assert_eq!(page.with_dek(|d| *d), Ok([0xAAu8; VAULT_DEK_LEN]));
+        assert_eq!(
+            page.with_actor_seed(|_, s| *s),
+            Ok([0xBBu8; ED25519_SEED_LEN])
+        );
+        assert_eq!(
+            page.with_mldsa_seed(|_, s, _| *s),
+            Ok([0xCCu8; MLDSA65_SEED_LEN])
+        );
+        assert_eq!(
+            page.with_unlock_scratch_mut(UNLOCK_SCRATCH_LEN + 1, |_| ()),
+            Err(DomainError::VaultSealFailed)
+        );
     }
 }

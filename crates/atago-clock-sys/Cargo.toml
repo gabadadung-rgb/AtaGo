@@ -1,0 +1,6 @@
+[package]
+name = "atago-clock-sys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Isolated CLOCK_BOOTTIME and GetTickCount64 monotonic clock FFI boundary (ADR-0176)"

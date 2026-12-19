@@ -7,6 +7,7 @@ description = "AtaGO platform adapters (ADR-0068, ADR-0136, ADR-0139)"
 
 [dependencies]
 atago-core = { path = "../atago-core", version = "0.1.0" }
+atago-clock-sys = { path = "../atago-clock-sys", version = "0.1.0" }
 atago-memlock-sys = { path = "../atago-memlock-sys", version = "0.1.0" }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 getrandom = "0.2.15"

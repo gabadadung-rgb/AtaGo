@@ -28,6 +28,7 @@
     clippy::fallible_impl_from
 )]
 
+pub mod atomic_io;
 pub mod constants;
 pub mod dek_file;
 pub mod io;
@@ -36,6 +37,7 @@ pub mod session;
 pub mod slot;
 pub mod state_store;
 pub mod vault_meta;
+pub mod vault_v2_store;
 pub mod wipe;
 
 pub use provision::{
@@ -44,4 +46,7 @@ pub use provision::{
 pub use session::DiskVault;
 pub use state_store::FilePinStateStore;
 pub use vault_meta::VaultProtectionMeta;
+pub use vault_v2_store::{
+    detect_dir_generation, FileKeyringV2Store, FilePinStateStoreV2, KEYRING_V2_FILE_NAME,
+};
 pub use wipe::reconcile_wipe;

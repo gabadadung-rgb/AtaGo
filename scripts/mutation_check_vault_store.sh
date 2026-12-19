@@ -32,6 +32,8 @@ TARGETS=(
   "crates/atago-vault-store/src/dek_file.rs"
   "crates/atago-vault-store/src/wipe.rs"
   "crates/atago-vault-store/src/provision.rs"
+  "crates/atago-vault-store/src/atomic_io.rs"
+  "crates/atago-vault-store/src/vault_v2_store.rs"
 )
 
 for i in "${!TARGETS[@]}"; do
@@ -131,6 +133,41 @@ mutants = [
         "StoredPinState::Provisioned { .. } => Err(DomainError::VaultAlreadyProvisioned),",
         "StoredPinState::Provisioned { .. } => Ok(ProvisionAction::RetryBlobWrite),",
         "provision_vault menolak vault yang sudah terprovisi dengan VaultAlreadyProvisioned",
+    ),
+    (
+        "VS13",
+        "crates/atago-vault-store/src/atomic_io.rs",
+        "if let Err(err) = io.sync_all(temp_path) {",
+        "if let Err(err) = Ok::<(), io::Error>(()) {",
+        "write_atomic_durable menyinkronkan berkas temp sebelum rename",
+    ),
+    (
+        "VS14",
+        "crates/atago-vault-store/src/atomic_io.rs",
+        "io.sync_parent_dir(target)",
+        "Ok(())",
+        "write_atomic_durable menyinkronkan direktori induk sesudah rename",
+    ),
+    (
+        "VS15",
+        "crates/atago-vault-store/src/vault_v2_store.rs",
+        "overwrite_zeros(io, &self.path, total_len)?;",
+        "let _ = total_len;",
+        "FileKeyringV2Store::zero_and_delete menimpa nol sebelum remove",
+    ),
+    (
+        "VS16",
+        "crates/atago-vault-store/src/vault_v2_store.rs",
+        "io.sync_all(&self.path).map_err(|_| StoreError::IoFailure)?;",
+        "let _ = &self.path;",
+        "FileKeyringV2Store::zero_and_delete menyinkronkan penimpaan nol sebelum remove",
+    ),
+    (
+        "VS17",
+        "crates/atago-vault-store/src/vault_v2_store.rs",
+        "if Self::has_legacy_magic_with_io(io, &self.path)? {\n            return Err(StoreError::Corrupt);\n        }",
+        "let _ = Self::has_legacy_magic_with_io(io, &self.path)?;",
+        "FilePinStateStoreV2::persist_bytes menolak menimpa berkas legacy ATAGOPIN",
     ),
 ]
 

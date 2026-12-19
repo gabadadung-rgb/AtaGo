@@ -118,6 +118,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "atago-clock-sys"
+version = "0.1.0"
+
+[[package]]
 name = "atago-core"
 version = "0.1.0"
 dependencies = [
@@ -242,6 +246,7 @@ dependencies = [
 name = "atago-vault-platform"
 version = "0.1.0"
 dependencies = [
+ "atago-clock-sys",
  "atago-core",
  "atago-memlock-sys",
  "atago-vault-store",

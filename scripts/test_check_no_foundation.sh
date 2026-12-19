@@ -462,5 +462,34 @@ refresh_lock "$dir"
 expect_gate "atago-memlock-sys di [dependencies] atago-core gagal" "$dir" 1 --fast
 expect_log "atago-memlock-sys di [dependencies] mencetak GAGAL" "$dir" "atago-memlock-sys"
 
+echo "== kasus atago-core bebas atago-clock-sys (ADR-0176 H1-beta1)"
+
+clock_matcher_case() { # clock_matcher_case <name> <want-code> <text>
+  local name=$1 want=$2 text=$3 got=0
+  if ! grep -q 'tree_has_forbidden_clock' "$GATE_SCRIPT"; then
+    record "$name (fungsi tree_has_forbidden_clock belum ada)" bad
+    return 0
+  fi
+  bash -c 'source "$1" && tree_has_forbidden_clock "$2"' _ "$GATE_SCRIPT" "$text" >/dev/null 2>&1 || got=$?
+  if [[ $got == "$want" ]]; then
+    record "$name" ok
+  else
+    record "$name (diharapkan $want, didapat $got)" bad
+  fi
+}
+
+clock_matcher_case "atago-clock-sys terdeteksi pada graf core" 0 $'atago-core v0.1.0 (/w/crates/atago-core)\natago-clock-sys v0.1.0'
+clock_matcher_case "graf core bersih tanpa clock-sys" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\nblake3 v1.8.7'
+clock_matcher_case "nama mirip atago-clock-extra bukan clock-sys" 1 $'atago-core v0.1.0 (/w/crates/atago-core)\natago-clock-extra v0.1.0'
+clock_matcher_case "keluaran kosong tidak dipercaya (clock)" 2 ""
+clock_matcher_case "tanpa baris atago-core tidak dipercaya (clock)" 2 "blake3 v1.8.7"
+
+dir=$(new_copy)
+replace_once "$dir/crates/atago-core/Cargo.toml" $'[dependencies]\n' \
+  $'[dependencies]\natago-clock-sys = { path = "../atago-clock-sys", version = "0.1.0" }\n'
+refresh_lock "$dir"
+expect_gate "atago-clock-sys di [dependencies] atago-core gagal" "$dir" 1 --fast
+expect_log "atago-clock-sys di [dependencies] mencetak GAGAL" "$dir" "atago-clock-sys"
+
 echo "== ringkasan: lolos $passed, gagal $failed"
 ((failed == 0))

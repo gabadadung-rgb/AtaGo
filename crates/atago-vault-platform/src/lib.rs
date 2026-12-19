@@ -11,16 +11,21 @@
     clippy::fallible_impl_from
 )]
 
+pub mod device_secret_destroy;
 pub mod file_secret;
+pub mod host_clock;
 pub mod linux_tpm;
 pub mod memlock;
+pub mod os_clock;
 pub mod os_entropy;
 pub mod provision;
 pub mod secret_io;
 pub mod security;
 pub mod windows_cng;
 
+pub use device_secret_destroy::UnsupportedDeviceSecretDestroyer;
 pub use file_secret::FileDeviceSecret;
+pub use host_clock::{HostClockFn, HostMonotonicClock};
 pub use linux_tpm::{
     provision_linux_tpm_secret, DevTpmRm0Transport, LinuxTpmDeviceSecret, Tpm2Transport,
     DEFAULT_TPM_RM_PATH,
@@ -30,6 +35,7 @@ pub use memlock::{
     MemlockDegradedReason, MemlockStatus, OsSecretMemoryLocker, SecretMemoryLocker,
     SharedLockedKeyPage, ACTIVE_KEY_PAGE_BYTES, MAX_KEY_PAGE_BYTES, MIN_KEY_PAGE_BYTES,
 };
+pub use os_clock::OsMonotonicClock;
 pub use os_entropy::OsEntropy;
 pub use provision::provision_secret;
 pub use security::{parse_proc_meminfo_mib, LinuxSecurityAdapter, StaticSecurityAdapter};

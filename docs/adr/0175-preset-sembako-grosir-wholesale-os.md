@@ -41,6 +41,6 @@ Meratifikasi **`docs/rfc/12B-5-preset-sembako-grosir-contract.md`** (`S1`–`S6`
 ## 4. Daftar Bukti Verifikasi (Diisi Saat Eksekusi `12B-5α`–`12B-5δ`)
 
 - [x] **`12B-5α`:** Profil `IndustryPreset::SembakoGrosir` (`S1`), 4 preset `cash_payout`, UoM *dual-mode*, & `./scripts/gates.sh` 13/13.
-- [ ] **`12B-5β`:** *Live Margin Gravity* + *Dual-Basis Commodity Shield* + *Batch Reprice* LAN (`S2`), *Supplier Price-Creep & Missing-Bonus Guard* (`S3`), *Rolling 30-Detik Audit* (`S5`), & penjaga Zero-HPP `R2`.
+- [x] **`12B-5β`:** *Live Margin Gravity* + *Dual-Basis Commodity Shield* + draf *Batch Reprice* Zero-HPP (`S2`, `13a5047`), *Supplier Price-Creep & Missing-Bonus Guard* + `BLAKE3` nota (`S3`, `88713f1`, `purge_tenant`/`prune` `ddfbb35`), *Rolling 30-Detik Audit* (`S5`, `ddfbb35`), penjaga Zero-HPP `R2` (23 token), errata `E-271`–`E-273`, & `./scripts/gates.sh` 13/13. *(Catatan: *wiring* `engine_core`, siaran LAN `Batch Reprice`, cermin FFI/agent, & `SPEC-12B5-003` tetap di `12B-5γ`.)*
 - [ ] **`12B-5γ`:** *Zone-Split Picking Slip* bebas harga + `TOTAL KOLI` + `[SALINAN #N]` + *Titip Sisa* (`S4`), & cermin `atago-ffi`/`atago-agent`.
 - [ ] **`12B-5δ`:** `Scenario 33` deterministik 2-seed (`atago-sim`) menyimulasikan siklus harian penuh toko grosir sembako, `./scripts/gates.sh` 13/13, & ratifikasi final `ADR-0175`.

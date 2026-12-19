@@ -47,6 +47,6 @@ Meratifikasi **`docs/rfc/12B-5-platform-preset-and-pilot-foundation.md`** (`P1`�
 ## 4. Daftar Bukti Verifikasi (Diisi Saat Eksekusi `12B-5α`–`12B-5δ`)
 
 - [x] **`12B-5α`:** Kontrak `IndustryPreset`, Opsi B PPOB, *onboarding* bertahap, *Quick SKU* berpagar, penutupan `SPEC-12B1B-006`, & `./scripts/gates.sh` 13/13.
-- [ ] **`12B-5β`:** Verifikasi integrasi platform dengan modul Owner-only `ADR-0175` & penjaga `R2`.
+- [x] **`12B-5β`:** Modul domain Owner-only `ADR-0175` (`S2`/`S3`/`S5`), persistensi `owner_margin_policies`/`owner_audit_queue`/`OwnerMemoryStore` v3 (+ `purge_tenant` & `prune` 365 hari), penjaga `R2` (23 token), errata `E-271`–`E-273`, & `./scripts/gates.sh` 13/13 (commit `13a5047`, `88713f1`, `ddfbb35`). *Wiring* `engine_core`/LAN/`atago-ffi`/`atago-agent` tetap di `12B-5γ`.
 - [ ] **`12B-5γ`:** `fulfillment_tickets` + `fulfillment_handover_events` (*append-only* + `over_collected`), per-device G-Counter `[SALINAN #N]`, QR `ATAGO_RECEIPT_QR_V1:`, uji negatif `Cashier` & LAN tanpa sig Owner, uji *sandbox* (blokir hardware/gateway + *watermark* + *auto-cleanup* keluar/crash/`PinWipe`), *90-Second Phone Rescue*, & cermin `atago-ffi`/`atago-agent` (`< 500` baris/berkas).
 - [ ] **`12B-5δ`:** `Scenario 33` deterministik 2-seed (`atago-sim`), `check_secrets.sh`, `./scripts/gates.sh` 13/13, dan ratifikasi final `ADR-0174`.

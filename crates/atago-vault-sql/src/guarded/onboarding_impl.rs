@@ -22,9 +22,10 @@ use crate::provisional_sku::{
     ResolveProvisionalOutcome, StoredProvisionalSku,
 };
 use crate::record::{prepare_signed_record_payload, record_signed_in_tx, SignedRecordInput};
-use crate::review_resolutions::{
-    append_review_resolution_in_conn, NewReviewResolution, ReviewQueueKind, StoredReviewResolution,
+use crate::review_inbox_triggers::{
+    delete_review_inbox_trigger_in_conn, upsert_review_inbox_trigger_in_conn, NewReviewInboxTrigger,
 };
+use crate::review_resolutions::ReviewQueueKind;
 
 /// Combined inputs for recording a Quick SKU event and its local quota row atomically.
 pub struct AtomicQuickSkuCreateInput<'a> {
@@ -32,11 +33,11 @@ pub struct AtomicQuickSkuCreateInput<'a> {
     pub provisional: &'a NewProvisionalSku<'a>,
 }
 
-/// Combined inputs for resolving a Quick SKU, signing its deactivation, and logging review.
+/// Combined inputs for Step 1 (`vault.db`) of a Quick SKU merge: resolve `provisional_skus`,
+/// sign deactivation `catalog_item_upsert`, and delete its `QUICK_SKU` trigger atomically.
 pub struct AtomicQuickSkuMergeInput<'a> {
     pub signed: &'a SignedRecordInput<'a>,
     pub resolve: &'a ResolveProvisionalInput<'a>,
-    pub review: &'a NewReviewResolution<'a>,
 }
 
 impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
@@ -92,6 +93,15 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         crate::provisional_sku::list_pending_provisional_skus(db, tenant_id)
     }
 
+    /// Lists resolved (non-pending) provisional SKUs, oldest first.
+    pub fn list_resolved_provisional_skus(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<Vec<StoredProvisionalSku>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::provisional_sku::list_resolved_provisional_skus(db, tenant_id)
+    }
+
     /// Loads one provisional SKU row, if present.
     pub fn load_provisional_sku(
         &self,
@@ -102,7 +112,8 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         crate::provisional_sku::load_provisional_sku(db, tenant_id, item_id)
     }
 
-    /// Resolves one pending provisional SKU forwards (merge or dismiss).
+    /// Resolves one pending provisional SKU forwards (merge or dismiss) and deletes its
+    /// `QUICK_SKU` row in `review_inbox_triggers` atomically.
     pub fn resolve_provisional_sku<V: VaultSessionPort>(
         &mut self,
         session: &mut V,
@@ -110,7 +121,19 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         input: &ResolveProvisionalInput<'_>,
     ) -> Result<ResolveProvisionalOutcome, DomainError> {
         let db = self.ensure_unlocked_db_mut(session, now)?;
-        crate::provisional_sku::resolve_provisional_sku(db, input)
+        let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)
+            .map_err(map_statement_error)?;
+        let outcome = resolve_provisional_sku_in_conn(&tx, input)?;
+        if outcome == ResolveProvisionalOutcome::Resolved {
+            delete_review_inbox_trigger_in_conn(
+                &tx,
+                input.tenant_id,
+                ReviewQueueKind::QuickSku,
+                &input.item_id,
+            )?;
+            tx.commit().map_err(map_statement_error)?;
+        }
+        Ok(outcome)
     }
 
     /// Records progress of one opening-balance stage (a `DONE` stage is final).
@@ -133,40 +156,8 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         crate::onboarding_steps::list_onboarding_steps(db, tenant_id)
     }
 
-    /// Appends one Owner review decision (append-only).
-    pub fn append_review_resolution<V: VaultSessionPort>(
-        &mut self,
-        session: &mut V,
-        now: MonotonicMicros,
-        input: &NewReviewResolution<'_>,
-    ) -> Result<(), DomainError> {
-        let db = self.ensure_unlocked_db_mut(session, now)?;
-        crate::review_resolutions::append_review_resolution(db, input)
-    }
-
-    /// Lists Owner review decisions of one queue, oldest first.
-    pub fn list_review_resolutions(
-        &self,
-        tenant_id: &[u8; UUID_LEN],
-        queue: ReviewQueueKind,
-    ) -> Result<Vec<StoredReviewResolution>, DomainError> {
-        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        crate::review_resolutions::list_review_resolutions(db, tenant_id, queue)
-    }
-
-    /// Indexed existence check for one `(tenant_id, queue, item_key)` decision (no 2000-row cap).
-    pub fn has_review_resolution(
-        &self,
-        tenant_id: &[u8; UUID_LEN],
-        queue: ReviewQueueKind,
-        item_key: &[u8],
-    ) -> Result<bool, DomainError> {
-        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        crate::review_resolutions::has_review_resolution(db, tenant_id, queue, item_key)
-    }
-
-    /// Atomically enforces quota, inserts `provisional_skus`, and signs `catalog_item_upsert`
-    /// in one `BEGIN IMMEDIATE` SQLCipher transaction (zero orphan events on failure).
+    /// Atomically enforces quota, inserts `provisional_skus`, signs `catalog_item_upsert`,
+    /// and inserts its `QUICK_SKU` row in `review_inbox_triggers` in one `BEGIN IMMEDIATE` tx.
     pub fn record_provisional_sku_atomic<V: VaultSessionPort, D: DeviceSignerPort>(
         &mut self,
         session: &mut V,
@@ -192,6 +183,16 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
                     input.signed,
                     &payload_cbor,
                 )?;
+                upsert_review_inbox_trigger_in_conn(
+                    &tx,
+                    &NewReviewInboxTrigger {
+                        tenant_id: input.provisional.tenant_id,
+                        queue: ReviewQueueKind::QuickSku,
+                        item_key: &input.provisional.item_id,
+                        source_event_id: input.signed.event_id.as_bytes(),
+                        trigger_at_micros: input.provisional.now_unix_micros,
+                    },
+                )?;
                 tx.commit().map_err(map_statement_error)?;
             }
             outcome
@@ -202,8 +203,8 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         Ok(outcome)
     }
 
-    /// Atomically resolves `provisional_skus`, signs deactivation `catalog_item_upsert`,
-    /// and appends `owner_review_resolutions` in one `BEGIN IMMEDIATE` transaction.
+    /// Step 1 (`vault.db`): atomically resolves `provisional_skus`, signs deactivation
+    /// `catalog_item_upsert`, and deletes the `QUICK_SKU` trigger in one `BEGIN IMMEDIATE` tx.
     pub fn record_merge_quick_sku_atomic<V: VaultSessionPort, D: DeviceSignerPort>(
         &mut self,
         session: &mut V,
@@ -229,7 +230,12 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
                     input.signed,
                     &payload_cbor,
                 )?;
-                append_review_resolution_in_conn(&tx, input.review)?;
+                delete_review_inbox_trigger_in_conn(
+                    &tx,
+                    input.resolve.tenant_id,
+                    ReviewQueueKind::QuickSku,
+                    &input.resolve.item_id,
+                )?;
                 tx.commit().map_err(map_statement_error)?;
             }
             outcome

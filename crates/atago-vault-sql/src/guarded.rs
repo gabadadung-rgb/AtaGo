@@ -50,11 +50,10 @@ use crate::recovery::{
     reconcile_sync_status, resign_after_reject, OutboxEntry, ReconcileReport, ResignInput,
     StoredOutboxEnvelope, SyncStatusReply,
 };
-use crate::snapshot::{CatalogSnapshotBytes, OwnerSnapshot, OwnerSnapshotBytes};
+use crate::snapshot::CatalogSnapshotBytes;
 use crate::LocalDb;
 
 mod onboarding_impl;
-mod owner_grosir_impl;
 pub use onboarding_impl::{AtomicQuickSkuCreateInput, AtomicQuickSkuMergeInput};
 
 /// Local database, actor signer, and ML-DSA-65 signer gated by [`VaultSessionPort`].
@@ -651,38 +650,6 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Replaces the owner cost snapshot. This crate cannot name `Session<Owner>`, so the
-    /// caller must enforce the owner role before calling (ADR-0164).
-    pub fn write_owner_snapshot<V: VaultSessionPort>(
-        &mut self,
-        session: &mut V,
-        now: MonotonicMicros,
-        snapshot: &OwnerSnapshot,
-    ) -> Result<(), DomainError> {
-        self.require_live_session(session, now)?;
-        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        crate::snapshot::write_owner_snapshot(&db.conn, snapshot)?;
-        if session.touch(now).is_err() {
-            self.purge_secrets();
-        }
-        Ok(())
-    }
-
-    /// Reads the owner cost snapshot. Same caller obligation as `write_owner_snapshot`.
-    pub fn read_owner_snapshot<V: VaultSessionPort>(
-        &mut self,
-        session: &mut V,
-        now: MonotonicMicros,
-    ) -> Result<Option<OwnerSnapshotBytes>, DomainError> {
-        self.require_live_session(session, now)?;
-        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
-        let snapshot = crate::snapshot::read_owner_snapshot(&db.conn)?;
-        if session.touch(now).is_err() {
-            self.purge_secrets();
-        }
-        Ok(snapshot)
     }
 
     /// Reads the persisted local HLC high-water mark from `local_meta`.

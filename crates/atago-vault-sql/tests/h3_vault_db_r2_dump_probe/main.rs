@@ -39,9 +39,10 @@ fn real_cashier_vault_db_passes_schema_ratchet_and_zero_hpp_dump_probe() -> Test
         "unexpected HPP/R2 findings in cashier vault.db: {:?}",
         report.findings
     );
-    assert!(
-        report.legacy_owner_tables.len() <= support::LEGACY_OWNER_TABLES_MAX,
-        "legacy owner table count exceeded ratchet"
+    assert_eq!(
+        report.legacy_owner_tables.len(),
+        support::LEGACY_OWNER_TABLES_MAX,
+        "legacy owner table count must equal ratchet 0"
     );
     Ok(())
 }

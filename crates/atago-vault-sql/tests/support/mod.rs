@@ -1,8 +1,8 @@
 //! Shared R2 token lists, legacy Owner table ratchet, and HPP sentinel constants
 //! for `atago-vault-sql` H3 tests.
 
-/// Maximum number of legacy Owner tables allowed inside `vault.db` before H3-epsilon2.
-pub const LEGACY_OWNER_TABLES_MAX: usize = 4;
+/// Maximum number of legacy Owner tables allowed inside `vault.db` (H3-epsilon2 ratchet = 0).
+pub const LEGACY_OWNER_TABLES_MAX: usize = 0;
 
 /// Exact allowlist of the 4 legacy Owner tables present in `vault.db` at H3-gamma baseline.
 pub const LEGACY_OWNER_TABLES: [&str; 4] = [

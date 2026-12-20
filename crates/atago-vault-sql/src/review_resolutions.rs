@@ -7,7 +7,7 @@ use atago_core::ids::ActorId;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local_ids::blob_to_id;
-use crate::{map_statement_error, LocalDb};
+use crate::map_statement_error;
 
 /// Maximum byte length of an inbox item key (serial number, item id, ...).
 pub const MAX_REVIEW_ITEM_KEY_BYTES: usize = 64;
@@ -101,14 +101,6 @@ pub(crate) fn append_review_resolution_in_conn(
     Ok(())
 }
 
-/// Appends one decision; an identical repeat (same key and timestamp) is ignored idempotently.
-pub(crate) fn append_review_resolution(
-    db: &mut LocalDb,
-    input: &NewReviewResolution<'_>,
-) -> Result<(), DomainError> {
-    append_review_resolution_in_conn(&db.conn, input)
-}
-
 /// Indexed point lookup checking whether `(tenant_id, queue, item_key)` has any resolution.
 pub(crate) fn has_review_resolution_in_conn(
     conn: &Connection,
@@ -130,15 +122,6 @@ pub(crate) fn has_review_resolution_in_conn(
         .optional()
         .map_err(map_statement_error)?;
     Ok(found.is_some())
-}
-
-pub(crate) fn has_review_resolution(
-    db: &LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    queue: ReviewQueueKind,
-    item_key: &[u8],
-) -> Result<bool, DomainError> {
-    has_review_resolution_in_conn(&db.conn, tenant_id, queue, item_key)
 }
 
 /// Lists decisions of one queue oldest first, bounded by [`MAX_REVIEW_RESOLUTIONS_LIST`].
@@ -168,14 +151,6 @@ pub(crate) fn list_review_resolutions_in_conn(
         out.push(decode_resolution_row(raw.map_err(map_statement_error)?)?);
     }
     Ok(out)
-}
-
-pub(crate) fn list_review_resolutions(
-    db: &LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    queue: ReviewQueueKind,
-) -> Result<Vec<StoredReviewResolution>, DomainError> {
-    list_review_resolutions_in_conn(&db.conn, tenant_id, queue)
 }
 
 type RawResolution = (Vec<u8>, String, Vec<u8>, i64);

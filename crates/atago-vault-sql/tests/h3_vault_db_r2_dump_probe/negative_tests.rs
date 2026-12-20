@@ -24,7 +24,7 @@ fn neg_01_owner_table_count_exceeds_ratchet() -> TestResult {
     let report = scan_schema_ratchet_in_memory(&conn, LEGACY_OWNER_TABLES_MAX)?;
     assert!(
         !report.findings.is_empty(),
-        "5th Owner table must fail LEGACY_OWNER_TABLES_MAX = 4 ratchet"
+        "any Owner table must fail LEGACY_OWNER_TABLES_MAX = 0 ratchet"
     );
     Ok(())
 }

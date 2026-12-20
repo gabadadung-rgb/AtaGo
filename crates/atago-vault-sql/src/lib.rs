@@ -52,6 +52,13 @@ const SQLITE_PRIMARY_CODE_MASK: i32 = 0xff;
 const SQLITE_CORRUPT: i32 = 11;
 const SQLITE_NOTADB: i32 = 26;
 
+const LEGACY_OWNER_TABLES: [&str; 4] = [
+    "owner_snapshot_blob",
+    "owner_review_resolutions",
+    "owner_margin_policies",
+    "owner_audit_queue",
+];
+
 /// Local SQLCipher handle. Restricted to `pub(crate)` so production callers can only open
 /// the database through `GuardedDb` with an active `VaultSession` and actor key.
 pub(crate) struct LocalDb {
@@ -70,6 +77,7 @@ impl LocalDb {
         let conn = Connection::open(path).map_err(map_open_error)?;
         apply_raw_key(&conn, dek)?;
         verify_readable(&conn)?;
+        reject_legacy_owner_tables(&conn)?;
         vacuum::enforce_memory_temp_store(&conn)?;
         let was_new = vacuum::prepare_new_file_auto_vacuum(&conn)?;
         apply_schema(&conn)?;
@@ -142,6 +150,23 @@ pub(crate) fn verify_readable(conn: &Connection) -> Result<(), DomainError> {
     count.map(|_| ()).map_err(map_open_error)
 }
 
+fn reject_legacy_owner_tables(conn: &Connection) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name IN (?1, ?2, ?3, ?4) LIMIT 1",
+        )
+        .map_err(map_statement_error)?;
+    let found: Option<i64> = stmt
+        .query_row(LEGACY_OWNER_TABLES, |row| row.get(0))
+        .optional()
+        .map_err(map_statement_error)?;
+    if found.is_some() {
+        return Err(DomainError::DatabaseCorrupt);
+    }
+    Ok(())
+}
+
 fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
     for statement in [
         schema::CREATE_META,
@@ -159,7 +184,6 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_PEER_DEVICE_HEADS,
         schema::CREATE_PEER_KNOWN_CHAIN_HEADS,
         schema::CREATE_CATALOG_SNAPSHOT_BLOB,
-        schema::CREATE_OWNER_SNAPSHOT_BLOB,
         schema::CREATE_PARKED_CARTS,
         schema::INDEX_PARKED_CARTS_ACTOR_SLOT,
         schema::CREATE_TENDER_SAGAS,
@@ -173,11 +197,6 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::CREATE_ONBOARDING_STEPS,
         schema::TRIGGER_ONBOARDING_STEPS_DONE_IS_FINAL,
         schema::TRIGGER_ONBOARDING_STEPS_NO_DELETE,
-        schema::CREATE_OWNER_REVIEW_RESOLUTIONS,
-        schema::TRIGGER_REVIEW_RESOLUTIONS_NO_UPDATE,
-        schema::TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE,
-        schema::CREATE_OWNER_MARGIN_POLICIES,
-        schema::CREATE_OWNER_AUDIT_QUEUE,
         schema::CREATE_REVIEW_INBOX_TRIGGERS,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;

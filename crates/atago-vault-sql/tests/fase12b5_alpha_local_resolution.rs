@@ -13,12 +13,14 @@
 
 mod support_12b5a;
 
-use atago_core::constants::UUID_LEN;
+use atago_core::constants::{UUID_LEN, VAULT_DEK_LEN};
 use atago_core::error::DomainError;
+use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_vault_sql::inspect_execute_sql;
 use atago_vault_sql::onboarding_steps::{
     OnboardingMarkOutcome, OnboardingStepInput, OnboardingStepKind, OnboardingStepStatus,
 };
+use atago_vault_sql::owner_vault::{OwnerGuardedDb, OwnerVaultSessionPort};
 use atago_vault_sql::provisional_sku::{
     ProvisionalResolution, ProvisionalSkuStatus, ResolveProvisionalInput, ResolveProvisionalOutcome,
 };
@@ -26,6 +28,61 @@ use atago_vault_sql::review_resolutions::{
     NewReviewResolution, ReviewQueueKind, ReviewResolutionKind, MAX_REVIEW_ITEM_KEY_BYTES,
 };
 use support_12b5a::*;
+
+struct TestOwnerSession {
+    dek: [u8; VAULT_DEK_LEN],
+    locked: bool,
+}
+
+impl TestOwnerSession {
+    fn unlocked(dek_byte: u8) -> Self {
+        Self {
+            dek: [dek_byte; VAULT_DEK_LEN],
+            locked: false,
+        }
+    }
+}
+
+impl OwnerVaultSessionPort for TestOwnerSession {
+    fn with_owner_dek<R>(
+        &mut self,
+        _now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        if self.locked {
+            return Err(DomainError::VaultLocked);
+        }
+        Ok(f(&self.dek))
+    }
+
+    fn state(&mut self, _now: MonotonicMicros) -> LockState {
+        if self.locked {
+            LockState::Locked
+        } else {
+            LockState::Unlocked
+        }
+    }
+
+    fn require_unlocked(&mut self, _now: MonotonicMicros) -> Result<(), DomainError> {
+        if self.locked {
+            Err(DomainError::VaultLocked)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        self.require_unlocked(now)
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        self.locked = true;
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        false
+    }
+}
 
 #[test]
 fn provisional_resolution_is_forward_only_idempotent_and_rejects_bad_targets() -> TestResult {
@@ -180,11 +237,12 @@ fn onboarding_steps_are_forward_only_and_idempotent() -> TestResult {
 #[test]
 fn owner_review_resolutions_are_append_only_tenant_scoped_and_bounded() -> TestResult {
     let dir = TempDirGuard::new("review")?;
-    let path = dir.0.join("vault.db");
-    let mut session = TestVaultSession::unlocked(DEK_BYTE);
-    let mut guard = open_guard(&path, &mut session)?;
+    let path = dir.0.join("owner_vault.db");
+    let device = [0x01u8; UUID_LEN];
+    let mut session = TestOwnerSession::unlocked(DEK_BYTE);
+    let mut guard = OwnerGuardedDb::open(&path, &mut session, TENANT_A, device, now())?;
     let owner = actor(0x0F);
-    let mut append = |guard: &mut TestGuard, tenant: &[u8; UUID_LEN], key: &[u8], at: i64| {
+    let mut append = |guard: &mut OwnerGuardedDb, tenant: &[u8; UUID_LEN], key: &[u8], at: i64| {
         guard.append_review_resolution(
             &mut session,
             now(),
@@ -220,9 +278,17 @@ fn owner_review_resolutions_are_append_only_tenant_scoped_and_bounded() -> TestR
     );
     drop(guard);
 
+    let conn = rusqlite::Connection::open(&path)?;
+    let mut hex = String::with_capacity(64);
+    for b in dek() {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))?;
     let edit = "UPDATE owner_review_resolutions SET resolution = 'DISMISSED';";
-    assert!(inspect_execute_sql(&path, &dek(), edit).is_err());
-    assert!(inspect_execute_sql(&path, &dek(), "DELETE FROM owner_review_resolutions;").is_err());
+    assert!(conn.execute_batch(edit).is_err());
+    assert!(conn
+        .execute_batch("DELETE FROM owner_review_resolutions;")
+        .is_err());
     Ok(())
 }
 
@@ -242,9 +308,10 @@ fn locked_session_blocks_every_write_fail_closed() -> TestResult {
 #[test]
 fn review_resolution_point_lookup_works_beyond_2000_rows() -> TestResult {
     let dir = TempDirGuard::new("review_2050")?;
-    let path = dir.0.join("vault.db");
-    let mut session = TestVaultSession::unlocked(DEK_BYTE);
-    let mut guard = open_guard(&path, &mut session)?;
+    let path = dir.0.join("owner_vault.db");
+    let device = [0x01u8; UUID_LEN];
+    let mut session = TestOwnerSession::unlocked(DEK_BYTE);
+    let mut guard = OwnerGuardedDb::open(&path, &mut session, TENANT_A, device, now())?;
     let owner = actor(0x0F);
     for idx in 0u32..2_050 {
         let key = idx.to_be_bytes();

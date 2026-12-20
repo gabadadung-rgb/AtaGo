@@ -45,14 +45,13 @@ fn new_tables_are_created_idempotently_on_legacy_vault_without_touching_old_data
             },
         )?;
     }
-    // Simulate a vault created before 12B-5 alpha (none of the four new tables exist).
+    // Simulate a vault created before 12B-5 alpha (none of the three Cashier tables exist).
     inspect_execute_sql(
         &path,
         &dek(),
         "DROP TABLE IF EXISTS tenant_preset_state;
          DROP TABLE IF EXISTS provisional_skus;
-         DROP TABLE IF EXISTS onboarding_steps;
-         DROP TABLE IF EXISTS owner_review_resolutions;",
+         DROP TABLE IF EXISTS onboarding_steps;",
     )?;
     for _ in 0..2 {
         let guard = open_guard(&path, &mut session)?;
@@ -63,9 +62,9 @@ fn new_tables_are_created_idempotently_on_legacy_vault_without_touching_old_data
         &path,
         &dek(),
         "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name IN
-         ('tenant_preset_state','provisional_skus','onboarding_steps','owner_review_resolutions');",
+         ('tenant_preset_state','provisional_skus','onboarding_steps');",
     )?;
-    assert_eq!(count.as_deref(), Some("4"));
+    assert_eq!(count.as_deref(), Some("3"));
     Ok(())
 }
 

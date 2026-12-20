@@ -10,7 +10,7 @@ use atago_core::error::DomainError;
 use rusqlite::{params, Connection};
 
 use crate::local_ids::blob_to_id;
-use crate::{map_statement_error, LocalDb};
+use crate::map_statement_error;
 
 /// Maximum number of items persisted in one daily rolling audit queue.
 pub const MAX_DAILY_OWNER_AUDIT_ITEMS: usize = 5;
@@ -295,15 +295,6 @@ pub(crate) fn replace_owner_audit_queue_in_conn(
     Ok(())
 }
 
-pub(crate) fn replace_owner_audit_queue(
-    db: &mut LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    utc_day_bucket: i64,
-    items: &[StoredOwnerAuditQueueItem],
-) -> Result<(), DomainError> {
-    replace_owner_audit_queue_in_conn(&mut db.conn, tenant_id, utc_day_bucket, items)
-}
-
 /// Lists the rolling audit queue for `(tenant_id, utc_day_bucket)` in rank order.
 pub(crate) fn list_owner_audit_queue_in_conn(
     conn: &Connection,
@@ -327,14 +318,6 @@ pub(crate) fn list_owner_audit_queue_in_conn(
         out.push(decode_row(raw.map_err(map_statement_error)?)?);
     }
     Ok(out)
-}
-
-pub(crate) fn list_owner_audit_queue(
-    db: &LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    utc_day_bucket: i64,
-) -> Result<Vec<StoredOwnerAuditQueueItem>, DomainError> {
-    list_owner_audit_queue_in_conn(&db.conn, tenant_id, utc_day_bucket)
 }
 
 /// Updates the workflow status of one rolling audit entry; returns `true` if a row existed.
@@ -361,17 +344,10 @@ pub(crate) fn update_owner_audit_item_status_in_conn(
     Ok(changed > 0)
 }
 
-pub(crate) fn update_owner_audit_item_status(
-    db: &mut LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    update: &OwnerAuditStatusUpdate,
-) -> Result<bool, DomainError> {
-    update_owner_audit_item_status_in_conn(&db.conn, tenant_id, update)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_vault::OwnerVaultDb;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -423,9 +399,10 @@ mod tests {
         let guard = temp_path("audit")?;
         let dek = [0x43u8; atago_core::constants::VAULT_DEK_LEN];
         let tenant = [0x11u8; UUID_LEN];
+        let device = [0x77u8; UUID_LEN];
         let other_tenant = [0x99u8; UUID_LEN];
         let day = 20_440i64;
-        let mut db = LocalDb::open(&guard.0, &dek)?;
+        let mut db = OwnerVaultDb::open(&guard.0, &dek, &tenant, &device)?;
 
         let item_a = sample_item(day, 0x21, 0, StoredAuditPriorityTier::Oversell, 987_654);
         let mut item_b = sample_item(day, 0x22, 1, StoredAuditPriorityTier::LowWater, 50_000);
@@ -439,32 +416,32 @@ mod tests {
         let mut bad_rank = item_a;
         bad_rank.rank_order = 5;
         assert_eq!(
-            replace_owner_audit_queue(&mut db, &tenant, day, &[bad_rank]),
+            replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day, &[bad_rank]),
             Err(DomainError::InvalidPosPayload)
         );
         let mut dup_rank = item_b;
         dup_rank.rank_order = 0;
         assert_eq!(
-            replace_owner_audit_queue(&mut db, &tenant, day, &[item_a, dup_rank]),
+            replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day, &[item_a, dup_rank]),
             Err(DomainError::InvalidPosPayload)
         );
         assert_eq!(
-            replace_owner_audit_queue(&mut db, &tenant, day + 1, &[item_a]),
+            replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day + 1, &[item_a]),
             Err(DomainError::InvalidPosPayload)
         );
         let six: Vec<StoredOwnerAuditQueueItem> = (0u8..6)
             .map(|i| sample_item(day, i + 1, i % 5, StoredAuditPriorityTier::LowWater, 10))
             .collect();
         assert_eq!(
-            replace_owner_audit_queue(&mut db, &tenant, day, &six),
+            replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day, &six),
             Err(DomainError::InvalidPosPayload)
         );
 
         // Insert out of rank order -> query returns sorted by rank_order ASC.
-        replace_owner_audit_queue(&mut db, &tenant, day, &[item_b, item_a])?;
-        let listed = list_owner_audit_queue(&db, &tenant, day)?;
+        replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day, &[item_b, item_a])?;
+        let listed = list_owner_audit_queue_in_conn(db.conn(), &tenant, day)?;
         assert_eq!(listed, vec![item_a, item_b]);
-        assert!(list_owner_audit_queue(&db, &other_tenant, day)?.is_empty());
+        assert!(list_owner_audit_queue_in_conn(db.conn(), &other_tenant, day)?.is_empty());
 
         // Status update keeps updated_at monotonic even on older timestamp.
         let upd_done = OwnerAuditStatusUpdate {
@@ -473,26 +450,32 @@ mod tests {
             status: StoredAuditStatus::Done,
             updated_at_micros: 250,
         };
-        assert!(update_owner_audit_item_status(&mut db, &tenant, &upd_done)?);
+        assert!(update_owner_audit_item_status_in_conn(
+            db.conn(),
+            &tenant,
+            &upd_done
+        )?);
         let upd_stale = OwnerAuditStatusUpdate {
             status: StoredAuditStatus::Skipped,
             updated_at_micros: 120,
             ..upd_done
         };
-        assert!(update_owner_audit_item_status(
-            &mut db, &tenant, &upd_stale
+        assert!(update_owner_audit_item_status_in_conn(
+            db.conn(),
+            &tenant,
+            &upd_stale
         )?);
         let upd_missing = OwnerAuditStatusUpdate {
             item_id: [0xEEu8; UUID_LEN],
             ..upd_done
         };
-        assert!(!update_owner_audit_item_status(
-            &mut db,
+        assert!(!update_owner_audit_item_status_in_conn(
+            db.conn(),
             &tenant,
             &upd_missing
         )?);
 
-        let after_upd = list_owner_audit_queue(&db, &tenant, day)?;
+        let after_upd = list_owner_audit_queue_in_conn(db.conn(), &tenant, day)?;
         assert_eq!(
             after_upd.first().map(|r| r.status),
             Some(StoredAuditStatus::Skipped)
@@ -507,9 +490,9 @@ mod tests {
             StoredAuditPriorityTier::StaleHighValue,
             700_000,
         );
-        replace_owner_audit_queue(&mut db, &tenant, day, &[replacement])?;
+        replace_owner_audit_queue_in_conn(db.conn_mut(), &tenant, day, &[replacement])?;
         assert_eq!(
-            list_owner_audit_queue(&db, &tenant, day)?,
+            list_owner_audit_queue_in_conn(db.conn(), &tenant, day)?,
             vec![replacement]
         );
         Ok(())

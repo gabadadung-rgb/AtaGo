@@ -11,17 +11,14 @@ use atago_client_engine::{
     ActorCredentials, ClientEngineError, Intent, SessionRoleKind, UnlockOwnerVaultRequest,
     UnlockOwnerVaultV2Request, OWNER_IDLE_LOCK_TIMEOUT_SECS,
 };
-use atago_core::error::DomainError;
-use atago_core::idle_lock::{LockState, MonotonicMicros};
-use atago_core::ids::{ActorId, DeviceId, ItemId};
+use atago_core::ids::{ActorId, ItemId};
 use atago_core::signer::SoftwareEd25519ActorSigner;
 use atago_core::vault_policy::VaultTierPolicy;
-use atago_core::vault_unlock::VaultSessionPort;
 use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
 use atago_neuro_core::{NeuroRoleKind, SessionEpochToken};
 use atago_neuro_memory::{AppNeuroPaths, OwnerMemoryStore};
 use atago_neuro_runtime::{NormalizedBox, ReceiptZoneInput, ReceiptZoneRow};
-use atago_vault_sql::guarded::GuardedDb;
+use atago_vault_sql::inspect_query_text;
 use atago_vault_sql::owner_vault::{OwnerVaultDb, OWNER_VAULT_DB_FILENAME};
 use zeroize::Zeroizing;
 
@@ -30,33 +27,6 @@ use harness::{
     read_owner_deks_from_keyring, unlock_cashier_v2, unlock_owner_v2, TempDir, BASE_MONO_US,
     DEVICE_ID_BYTES, OWNER_ACTOR, OWNER_SEED, TENANT_ID,
 };
-
-struct RawDekPort {
-    dek: [u8; 32],
-}
-
-impl VaultSessionPort for RawDekPort {
-    fn with_dek<R>(
-        &mut self,
-        _now: MonotonicMicros,
-        f: impl FnOnce(&[u8; 32]) -> R,
-    ) -> Result<R, DomainError> {
-        Ok(f(&self.dek))
-    }
-    fn state(&mut self, _now: MonotonicMicros) -> LockState {
-        LockState::Unlocked
-    }
-    fn require_unlocked(&mut self, _now: MonotonicMicros) -> Result<(), DomainError> {
-        Ok(())
-    }
-    fn touch(&mut self, _now: MonotonicMicros) -> Result<(), DomainError> {
-        Ok(())
-    }
-    fn lock_on_shift_change(&mut self) {}
-    fn take_key_wipe_request(&mut self) -> bool {
-        false
-    }
-}
 
 #[test]
 fn v1_unlock_owner_vault_is_rejected_fail_closed() {
@@ -155,27 +125,17 @@ fn owner_v2_unlock_binds_owner_vault_and_isolates_snapshot() {
     );
     drop(odb);
 
-    let mut main_port = RawDekPort { dek: dek_main };
-    let actor = SoftwareEd25519ActorSigner::new(
-        ActorId::from_bytes(OWNER_ACTOR.0),
-        Zeroizing::new(OWNER_SEED),
-    );
-    let mut entropy = harness::DetEntropy(9);
-    let mut main_guard = GuardedDb::open_with_dek_mldsa(
+    let owner_table_count = inspect_query_text(
         &dir.0.join("vault.db"),
-        &mut main_port,
-        DeviceId::from_bytes(DEVICE_ID_BYTES),
-        actor,
-        &mut entropy,
-        MonotonicMicros(1),
+        &dek_main,
+        "SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('owner_snapshot_blob','owner_review_resolutions','owner_margin_policies','owner_audit_queue');",
     )
     .unwrap();
-    let legacy = main_guard
-        .read_owner_snapshot(&mut main_port, MonotonicMicros(1))
-        .unwrap();
-    assert!(
-        legacy.is_none(),
-        "vault.db owner_snapshot_blob must stay empty"
+    assert_eq!(
+        owner_table_count.as_deref(),
+        Some("0"),
+        "vault.db must contain 0 Owner tables"
     );
 }
 

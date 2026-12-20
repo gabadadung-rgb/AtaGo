@@ -128,12 +128,17 @@ fn owner_meta_anti_swap_and_wrong_key() {
         Some(DomainError::DatabaseUnavailable | DomainError::DatabaseCorrupt)
     ));
 
-    inspect_execute_sql(
-        &db_path,
-        &DEK_OWNER,
-        "UPDATE owner_meta SET value = 'not-valid-hex' WHERE key = 'tenant_id';",
-    )
+    let conn = rusqlite::Connection::open(&db_path).expect("open owner_vault.db raw");
+    let mut hex = String::with_capacity(64);
+    for b in DEK_OWNER {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{hex}'\"; \
+         UPDATE owner_meta SET value = 'not-valid-hex' WHERE key = 'tenant_id';"
+    ))
     .expect("corrupt owner_meta");
+    drop(conn);
     assert_eq!(
         OwnerVaultDb::open(&db_path, &DEK_OWNER, &TENANT_A, &DEVICE_A).err(),
         Some(DomainError::DatabaseCorrupt)

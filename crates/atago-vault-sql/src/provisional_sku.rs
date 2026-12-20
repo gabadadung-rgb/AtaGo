@@ -395,20 +395,32 @@ pub(crate) fn resolve_provisional_sku_in_conn(
     Ok(ResolveProvisionalOutcome::Resolved)
 }
 
-/// Resolves one pending provisional SKU forwards (merge or dismiss); never reopens it.
-pub(crate) fn resolve_provisional_sku(
-    db: &mut LocalDb,
-    input: &ResolveProvisionalInput<'_>,
-) -> Result<ResolveProvisionalOutcome, DomainError> {
-    let tx = db
+/// Lists resolved (non-pending) provisional SKUs oldest first, bounded by
+/// [`MAX_PENDING_PROVISIONAL_LIST`].
+pub(crate) fn list_resolved_provisional_skus(
+    db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Vec<StoredProvisionalSku>, DomainError> {
+    let limit =
+        i64::try_from(MAX_PENDING_PROVISIONAL_LIST).map_err(|_| DomainError::DatabaseCorrupt)?;
+    let mut stmt = db
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .prepare(
+            "SELECT item_id, actor_id, utc_day_bucket, status, merged_into_item_id,
+                    created_at, resolved_at
+             FROM provisional_skus
+             WHERE tenant_id = ?1 AND status != 'PENDING_MERGE'
+             ORDER BY created_at ASC, item_id ASC LIMIT ?2",
+        )
         .map_err(map_statement_error)?;
-    let outcome = resolve_provisional_sku_in_conn(&tx, input)?;
-    if outcome == ResolveProvisionalOutcome::Resolved {
-        tx.commit().map_err(map_statement_error)?;
+    let rows = stmt
+        .query_map(params![tenant_id.as_slice(), limit], extract_raw_row)
+        .map_err(map_statement_error)?;
+    let mut out = Vec::new();
+    for raw in rows {
+        out.push(decode_row(raw.map_err(map_statement_error)?)?);
     }
-    Ok(outcome)
+    Ok(out)
 }
 
 #[cfg(test)]

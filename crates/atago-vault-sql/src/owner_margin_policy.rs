@@ -10,7 +10,7 @@ use atago_core::error::DomainError;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local_ids::blob_to_id;
-use crate::{map_statement_error, LocalDb};
+use crate::map_statement_error;
 
 /// Exclusive upper bound for `min_margin_bps` (100% margin on selling price is impossible).
 pub const MAX_EXCLUSIVE_MIN_MARGIN_BPS: u16 = 10_000;
@@ -141,14 +141,6 @@ pub(crate) fn save_owner_margin_policy_in_conn(
     Ok(())
 }
 
-pub(crate) fn save_owner_margin_policy(
-    db: &mut LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    policy: &StoredOwnerMarginPolicy,
-) -> Result<(), DomainError> {
-    save_owner_margin_policy_in_conn(&db.conn, tenant_id, policy)
-}
-
 /// Loads the margin policy of `(tenant_id, item_id)`, if present.
 pub(crate) fn load_owner_margin_policy_in_conn(
     conn: &Connection,
@@ -164,14 +156,6 @@ pub(crate) fn load_owner_margin_policy_in_conn(
         .optional()
         .map_err(map_statement_error)?;
     raw.map(decode_row).transpose()
-}
-
-pub(crate) fn load_owner_margin_policy(
-    db: &LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-    item_id: &[u8; UUID_LEN],
-) -> Result<Option<StoredOwnerMarginPolicy>, DomainError> {
-    load_owner_margin_policy_in_conn(&db.conn, tenant_id, item_id)
 }
 
 /// Lists all margin policies for `tenant_id`, bounded by [`MAX_OWNER_MARGIN_POLICIES_LIST`].
@@ -192,16 +176,10 @@ pub(crate) fn list_owner_margin_policies_in_conn(
     Ok(out)
 }
 
-pub(crate) fn list_owner_margin_policies(
-    db: &LocalDb,
-    tenant_id: &[u8; UUID_LEN],
-) -> Result<Vec<StoredOwnerMarginPolicy>, DomainError> {
-    list_owner_margin_policies_in_conn(&db.conn, tenant_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_vault::OwnerVaultDb;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -230,8 +208,9 @@ mod tests {
         let guard = temp_path("policy")?;
         let dek = [0x42u8; atago_core::constants::VAULT_DEK_LEN];
         let tenant = [0x11u8; UUID_LEN];
+        let device = [0x77u8; UUID_LEN];
         let item = [0x22u8; UUID_LEN];
-        let mut db = LocalDb::open(&guard.0, &dek)?;
+        let db = OwnerVaultDb::open(&guard.0, &dek, &tenant, &device)?;
 
         let bad_bps = StoredOwnerMarginPolicy {
             item_id: item,
@@ -242,7 +221,7 @@ mod tests {
             updated_at_micros: 1,
         };
         assert_eq!(
-            save_owner_margin_policy(&mut db, &tenant, &bad_bps),
+            save_owner_margin_policy_in_conn(db.conn(), &tenant, &bad_bps),
             Err(DomainError::InvalidPosPayload)
         );
 
@@ -254,12 +233,18 @@ mod tests {
             allow_loss_leader: false,
             updated_at_micros: 100,
         };
-        save_owner_margin_policy(&mut db, &tenant, &policy)?;
+        save_owner_margin_policy_in_conn(db.conn(), &tenant, &policy)?;
         let dbg = format!("{policy:?}");
         assert!(!dbg.contains("350"));
 
-        assert_eq!(load_owner_margin_policy(&db, &tenant, &item)?, Some(policy));
-        assert_eq!(list_owner_margin_policies(&db, &tenant)?.len(), 1);
+        assert_eq!(
+            load_owner_margin_policy_in_conn(db.conn(), &tenant, &item)?,
+            Some(policy)
+        );
+        assert_eq!(
+            list_owner_margin_policies_in_conn(db.conn(), &tenant)?.len(),
+            1
+        );
 
         let updated = StoredOwnerMarginPolicy {
             min_margin_bps: 450,
@@ -267,13 +252,13 @@ mod tests {
             updated_at_micros: 200,
             ..policy
         };
-        save_owner_margin_policy(&mut db, &tenant, &updated)?;
+        save_owner_margin_policy_in_conn(db.conn(), &tenant, &updated)?;
         assert_eq!(
-            load_owner_margin_policy(&db, &tenant, &item)?,
+            load_owner_margin_policy_in_conn(db.conn(), &tenant, &item)?,
             Some(updated)
         );
         assert_eq!(
-            load_owner_margin_policy(&db, &[0x99u8; UUID_LEN], &item)?,
+            load_owner_margin_policy_in_conn(db.conn(), &[0x99u8; UUID_LEN], &item)?,
             None
         );
         Ok(())

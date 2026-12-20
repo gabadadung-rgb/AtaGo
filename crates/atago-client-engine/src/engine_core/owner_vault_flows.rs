@@ -5,11 +5,13 @@
 
 use std::path::{Path, PathBuf};
 
+use atago_core::constants::UUID_LEN;
 use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::signer::DeviceSignerPort;
 use atago_vault_platform::{DynSecretMemoryLocker, SharedLockedKeyPage};
 use atago_vault_sql::owner_vault::{OwnerGuardedDb, OWNER_VAULT_DB_FILENAME};
+use atago_vault_sql::review_resolutions::{NewReviewResolution, ReviewQueueKind};
 use atago_vault_sql::snapshot::{OwnerSnapshot, OwnerSnapshotBytes};
 
 use super::vault_v2_session::{V2IdleTracker, V2OwnerVaultSession};
@@ -138,5 +140,45 @@ where
             owner_page,
         };
         Ok(owner_guard.write_owner_snapshot(&mut owner_session, now, snapshot)?)
+    }
+
+    pub(super) fn append_review_resolution_to_owner_vault(
+        &mut self,
+        now: MonotonicMicros,
+        input: &NewReviewResolution<'_>,
+    ) -> Result<(), ClientEngineError> {
+        let owner_guard = self
+            .owner_guard
+            .as_mut()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        let tracker = self
+            .v2_idle_tracker
+            .as_mut()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        let owner_page = self
+            .owner_dek_page
+            .as_ref()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        if tracker.state(now) == LockState::Locked {
+            return Err(ClientEngineError::VaultLocked);
+        }
+        let mut owner_session = V2OwnerVaultSession {
+            tracker,
+            owner_page,
+        };
+        Ok(owner_guard.append_review_resolution(&mut owner_session, now, input)?)
+    }
+
+    pub(super) fn has_review_resolution_in_owner_vault(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        queue: ReviewQueueKind,
+        item_key: &[u8],
+    ) -> Result<bool, ClientEngineError> {
+        let owner_guard = self
+            .owner_guard
+            .as_ref()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        Ok(owner_guard.has_review_resolution(tenant_id, queue, item_key)?)
     }
 }

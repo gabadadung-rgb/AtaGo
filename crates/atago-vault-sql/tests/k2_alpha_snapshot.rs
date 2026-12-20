@@ -5,15 +5,67 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;
-use atago_core::idle_lock::MonotonicMicros;
+use atago_core::idle_lock::{LockState, MonotonicMicros};
 use atago_core::ids::ItemId;
 use atago_core::signer::DeviceSignerPort;
 use atago_vault_sql::guarded::GuardedDb;
 use atago_vault_sql::inspect_execute_sql;
+use atago_vault_sql::owner_vault::{OwnerGuardedDb, OwnerVaultSessionPort};
 use atago_vault_sql::projection::CatalogCacheSnapshotItem;
 use atago_vault_sql::snapshot::{OwnerCostRecord, OwnerSnapshot};
 use common::{actor_signer, device_signer, fixture, mldsa_signer, t, TempDb, DEK};
+
+struct TestOwnerSession {
+    dek: [u8; VAULT_DEK_LEN],
+    locked: bool,
+}
+
+impl TestOwnerSession {
+    fn unlocked() -> Self {
+        Self {
+            dek: DEK,
+            locked: false,
+        }
+    }
+}
+
+impl OwnerVaultSessionPort for TestOwnerSession {
+    fn with_owner_dek<R>(
+        &mut self,
+        _now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        if self.locked {
+            return Err(DomainError::VaultLocked);
+        }
+        Ok(f(&self.dek))
+    }
+    fn state(&mut self, _now: MonotonicMicros) -> LockState {
+        if self.locked {
+            LockState::Locked
+        } else {
+            LockState::Unlocked
+        }
+    }
+    fn require_unlocked(&mut self, _now: MonotonicMicros) -> Result<(), DomainError> {
+        if self.locked {
+            Err(DomainError::VaultLocked)
+        } else {
+            Ok(())
+        }
+    }
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        self.require_unlocked(now)
+    }
+    fn lock_on_shift_change(&mut self) {
+        self.locked = true;
+    }
+    fn take_key_wipe_request(&mut self) -> bool {
+        false
+    }
+}
 
 /// Enough 80-ish byte records to exceed the 16 MiB blob limit.
 const OVERSIZE_RECORDS: usize = 300_000;
@@ -114,24 +166,28 @@ fn owner_blob_roundtrips_and_is_untouched_by_catalog_rebuild() {
     let fx = fixture().unwrap();
     let mut session = fx.unlocked_session().unwrap();
     let tmp = TempDb::new("k2a_owner");
+    let owner_tmp = TempDb::new("k2a_owner_vault");
     let mut gdb = open_db!(tmp, session);
-    assert!(gdb
-        .read_owner_snapshot(&mut session, t(1))
-        .unwrap()
-        .is_none());
+    let mut owner_session = TestOwnerSession::unlocked();
+    let mut odb = OwnerGuardedDb::open(
+        &owner_tmp.0,
+        &mut owner_session,
+        [0x11; 16],
+        [0x22; 16],
+        t(1),
+    )
+    .unwrap();
+    assert!(odb.read_owner_snapshot().unwrap().is_none());
 
     let snapshot = OwnerSnapshot {
         items: vec![owner_record(0x11)],
     };
-    gdb.write_owner_snapshot(&mut session, t(2), &snapshot)
+    odb.write_owner_snapshot(&mut owner_session, t(2), &snapshot)
         .unwrap();
     gdb.rebuild_projection_cache(&mut session, t(3), &[], &BTreeSet::new())
         .unwrap();
 
-    let blob = gdb
-        .read_owner_snapshot(&mut session, t(4))
-        .unwrap()
-        .unwrap();
+    let blob = odb.read_owner_snapshot().unwrap().unwrap();
     let row = &blob.view().unwrap().items[0];
     assert_eq!(
         row.cost_price_minor.as_ref().map(|v| v.to_native()),
@@ -144,46 +200,54 @@ fn owner_blob_roundtrips_and_is_untouched_by_catalog_rebuild() {
 
 #[test]
 fn oversize_owner_blob_is_refused_and_previous_blob_kept() {
-    let fx = fixture().unwrap();
-    let mut session = fx.unlocked_session().unwrap();
-    let tmp = TempDb::new("k2a_oversize");
-    let mut gdb = open_db!(tmp, session);
+    let owner_tmp = TempDb::new("k2a_oversize");
+    let mut owner_session = TestOwnerSession::unlocked();
+    let mut odb = OwnerGuardedDb::open(
+        &owner_tmp.0,
+        &mut owner_session,
+        [0x11; 16],
+        [0x22; 16],
+        t(0),
+    )
+    .unwrap();
     let small = OwnerSnapshot {
         items: vec![owner_record(0x11)],
     };
-    gdb.write_owner_snapshot(&mut session, t(1), &small)
+    odb.write_owner_snapshot(&mut owner_session, t(1), &small)
         .unwrap();
 
     let huge = OwnerSnapshot {
         items: vec![owner_record(0x22); OVERSIZE_RECORDS],
     };
     assert!(matches!(
-        gdb.write_owner_snapshot(&mut session, t(2), &huge),
+        odb.write_owner_snapshot(&mut owner_session, t(2), &huge),
         Err(DomainError::InvalidLength { .. })
     ));
-    let blob = gdb
-        .read_owner_snapshot(&mut session, t(3))
-        .unwrap()
-        .unwrap();
+    let blob = odb.read_owner_snapshot().unwrap().unwrap();
     assert_eq!(blob.view().unwrap().items.len(), 1);
 }
 
 #[test]
 fn locked_vault_refuses_owner_blob_access() {
-    let fx = fixture().unwrap();
-    let mut session = fx.unlocked_session().unwrap();
-    let tmp = TempDb::new("k2a_locked");
-    let mut gdb = open_db!(tmp, session);
-    let idle_expired = MonotonicMicros(u64::MAX);
-
-    assert_eq!(
-        gdb.read_owner_snapshot(&mut session, idle_expired).err(),
-        Some(DomainError::VaultLocked)
-    );
+    let owner_tmp = TempDb::new("k2a_locked");
+    let mut owner_session = TestOwnerSession::unlocked();
+    let mut odb = OwnerGuardedDb::open(
+        &owner_tmp.0,
+        &mut owner_session,
+        [0x11; 16],
+        [0x22; 16],
+        t(0),
+    )
+    .unwrap();
+    owner_session.locked = true;
     let snapshot = OwnerSnapshot { items: Vec::new() };
     assert_eq!(
-        gdb.write_owner_snapshot(&mut session, t(1), &snapshot)
+        odb.write_owner_snapshot(&mut owner_session, MonotonicMicros(u64::MAX), &snapshot)
             .err(),
+        Some(DomainError::VaultLocked)
+    );
+    assert_eq!(
+        odb.read_owner_snapshot().err(),
         Some(DomainError::VaultLocked)
     );
 }

@@ -12,6 +12,7 @@ use atago_core::catalog_lww::{
 use atago_core::epoch_checkpoint::{EpochCheckpointCatalogEntry, EpochCheckpointCostEntry};
 use atago_core::ids::{EventId, ItemId};
 use atago_core::payload_shape::decode_payload;
+use atago_core::quick_sku_create::{parse_quick_sku_create_payload, EVENT_TYPE_QUICK_SKU_CREATE};
 
 use crate::error::ProjectorError;
 
@@ -415,10 +416,48 @@ impl CatalogCostReducer {
                 self.applied_events.insert(event_id);
                 Ok(LwwDisposition::CatalogUpdated)
             }
+            EVENT_TYPE_QUICK_SKU_CREATE => {
+                self.apply_quick_sku_create(hlc_us, event_id, payload_bytes)
+            }
             _ => {
                 self.applied_events.insert(event_id);
                 Ok(LwwDisposition::IgnoredEventType)
             }
         }
+    }
+
+    fn apply_quick_sku_create(
+        &mut self,
+        hlc_us: i64,
+        event_id: EventId,
+        payload_bytes: &[u8],
+    ) -> Result<LwwDisposition, ProjectorError> {
+        let parsed = parse_quick_sku_create_payload(payload_bytes)
+            .map_err(|_| ProjectorError::MalformedEventPayload)?;
+        if self.catalog.contains_key(&parsed.item_id) {
+            self.applied_events.insert(event_id);
+            return Ok(LwwDisposition::CatalogUpdated);
+        }
+        let mut next_cat = CatalogLwwRow::default();
+        next_cat.apply_fields(
+            hlc_us,
+            event_id,
+            Some(parsed.sku.as_str()),
+            Some(parsed.item_name.as_str()),
+            Some(parsed.selling_price_minor),
+            Some(true),
+        );
+        let mut next_cost = CostLwwRow::default();
+        next_cost.apply_fields(
+            hlc_us,
+            event_id,
+            None,
+            Some(parsed.selling_price_minor),
+            None,
+        )?;
+        self.catalog.insert(parsed.item_id, next_cat);
+        self.costs.insert(parsed.item_id, next_cost);
+        self.applied_events.insert(event_id);
+        Ok(LwwDisposition::CatalogUpdated)
     }
 }

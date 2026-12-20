@@ -20,6 +20,7 @@ use atago_core::payload_shape::decode_payload;
 use atago_core::pos_m1::{
     parse_sale_payload, DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::quick_sku_create::EVENT_TYPE_QUICK_SKU_CREATE;
 use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
 
 use crate::error::ProjectorError;
@@ -472,7 +473,9 @@ impl FullTenantReducer {
                 self.applied_events.insert(event_id);
                 Ok(FullReductionDisposition::Applied)
             }
-            EVENT_TYPE_CATALOG_ITEM_UPSERT | EVENT_TYPE_CATALOG_PRICE_UPDATE => {
+            EVENT_TYPE_CATALOG_ITEM_UPSERT
+            | EVENT_TYPE_CATALOG_PRICE_UPDATE
+            | EVENT_TYPE_QUICK_SKU_CREATE => {
                 let reversal_of = extract_reversal_parent(&root)
                     .map_err(|_| ProjectorError::MalformedEventPayload)?;
                 if reversal_of.is_some() {

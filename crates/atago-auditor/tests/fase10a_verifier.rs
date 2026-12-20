@@ -580,3 +580,290 @@ fn verifier_rejects_unflipped_or_chained_non_pos_reversal() -> TestResult {
     let _ = ev3;
     Ok(())
 }
+
+fn quick_sku_test_payload(
+    actor_id: [u8; UUID_LEN],
+    item_id: [u8; UUID_LEN],
+    name: &str,
+    price: i64,
+) -> TestResult<Vec<u8>> {
+    use atago_core::quick_sku_create::{
+        encode_quick_sku_create_payload, format_quick_sku_code, QuickSkuCreateSpec,
+    };
+    let item = ItemId::from_bytes(item_id);
+    Ok(encode_quick_sku_create_payload(&QuickSkuCreateSpec {
+        actor_id: ActorId::from_bytes(actor_id),
+        item_id: item,
+        sku: format_quick_sku_code(&item),
+        item_name: name.to_owned(),
+        selling_price_minor: price,
+    })?)
+}
+
+fn build_quick_sku_v2_checkpoint(
+    tenant_id: [u8; UUID_LEN],
+    ev1: [u8; UUID_LEN],
+    item_id: [u8; UUID_LEN],
+    sku: &str,
+    last_seq: u64,
+) -> TestResult<AuditEpochCheckpointV2> {
+    let header = EpochSnapshotHeader {
+        tenant_id: &tenant_id,
+        projector_name: "pos_m1_catalog",
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: last_seq,
+    };
+    let cat = vec![EpochCheckpointCatalogEntry {
+        item_id: ItemId::from_bytes(item_id),
+        sku: Some(sku.to_owned()),
+        sku_hlc_us: 1_000,
+        sku_event_id: EventId::from_bytes(ev1),
+        item_name: Some("Es Teh".to_owned()),
+        item_name_hlc_us: 1_000,
+        item_name_event_id: EventId::from_bytes(ev1),
+        selling_price_minor: Some(4_000),
+        price_hlc_us: 1_000,
+        price_event_id: EventId::from_bytes(ev1),
+        is_active: false,
+        is_active_hlc_us: 3_000,
+        is_active_event_id: EventId::from_bytes(id_with(0xb3)),
+    }];
+    let costs = vec![EpochCheckpointCostEntry {
+        item_id: ItemId::from_bytes(item_id),
+        cost_price_minor: None,
+        selling_price_minor: Some(4_000),
+        margin_minor: None,
+        payout_minor: 0,
+        cost_hlc_us: 0,
+        cost_event_id: EventId::from_bytes([0u8; UUID_LEN]),
+        price_hlc_us: 1_000,
+        price_event_id: EventId::from_bytes(ev1),
+        payout_hlc_us: 0,
+        payout_event_id: EventId::from_bytes([0u8; UUID_LEN]),
+    }];
+    let snap_v2 =
+        *compute_checkpoint_snapshot_hash_v2(&header, &[], &[], &cat, &costs, &[])?.as_bytes();
+    Ok(AuditEpochCheckpointV2 {
+        projector_name: "pos_m1_catalog".to_owned(),
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: i64::try_from(last_seq)?,
+        snapshot_hash_v2: snap_v2,
+        catalog_entries: cat,
+        cost_entries: costs,
+        journal_events: Vec::new(),
+    })
+}
+
+#[test]
+fn verifier_accepts_quick_sku_create_noop_and_deactivation_in_v2_checkpoint() -> TestResult {
+    let mut fx = build_fase10a_fixture()?;
+    fx.input.ledger.clear();
+    fx.input.inbox_rows.clear();
+    fx.input.journal_entries.clear();
+    fx.input.epoch_checkpoints.clear();
+    fx.dev_head = GENESIS_DEVICE_HEAD;
+
+    let item_id = id_with(0x77);
+    let ev1 = id_with(0xb1);
+    let ev2 = id_with(0xb2);
+    let ev3 = id_with(0xb3);
+    let sku = atago_core::quick_sku_create::format_quick_sku_code(&ItemId::from_bytes(item_id));
+    let payloads = [
+        (
+            ev1,
+            1_000,
+            quick_sku_test_payload(id_with(0x41), item_id, "Es Teh", 4_000)?,
+        ),
+        (
+            ev2,
+            2_000,
+            quick_sku_test_payload(id_with(0x41), item_id, "Harus NoOp", 9_000)?,
+        ),
+        (
+            ev3,
+            3_000,
+            encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+                actor_id: ActorId::from_bytes(id_with(0x41)),
+                item_id: ItemId::from_bytes(item_id),
+                sku: None,
+                item_name: None,
+                selling_price_minor: None,
+                cost_price_minor: None,
+                payout_minor: None,
+                is_active: Some(false),
+            })?,
+        ),
+    ];
+    let mut prev_hash = [0u8; HASH_LEN];
+    for (idx, (ev, ts, payload)) in payloads.into_iter().enumerate() {
+        let (inbox, next_dev) = sign_inbox_event(SignedEventParams {
+            event_id: ev,
+            device_id: id_with(0x21),
+            dev_ed: &fx.dev_ed,
+            dev_mldsa: &fx.dev_mldsa,
+            dev_prev: fx.dev_head,
+            actor_ed: &fx.cashier_ed,
+            approver: None,
+            occurred_at_us: ts,
+            payload,
+        })?;
+        fx.dev_head = next_dev;
+        let seq = i64::try_from(idx + 1)?;
+        let row = admit_row(
+            fx.input.tenant_id,
+            seq,
+            prev_hash,
+            &inbox,
+            None,
+            JournalPolicyKind::Forbidden,
+            &fx.seal_key,
+        )?;
+        prev_hash = row.event_hash;
+        fx.input.chain_head = Some(AuditChainHead {
+            head_event_id: row.event_id,
+            head_event_hash: row.event_hash,
+        });
+        fx.input.inbox_rows.push(inbox);
+        fx.input.ledger.push(row);
+    }
+    if let Some(d) = fx.input.devices.get_mut(0) {
+        d.device_head_hash = fx.dev_head;
+    }
+    let cp = build_quick_sku_v2_checkpoint(fx.input.tenant_id, ev1, item_id, &sku, 3)?;
+    let hdr_v1 = EpochSnapshotHeader {
+        tenant_id: &fx.input.tenant_id,
+        projector_name: "pos_m1_catalog",
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 3,
+    };
+    let snap_v1 = *compute_checkpoint_snapshot_hash(&hdr_v1, &[], &[])?.as_bytes();
+    fx.input.epoch_checkpoints.push(AuditEpochCheckpoint {
+        projector_name: "pos_m1_catalog".to_owned(),
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 3,
+        snapshot_hash: snap_v1,
+        sealed_at_us: 8_000_000_000_000,
+        items: Vec::new(),
+        sales: Vec::new(),
+    });
+    verify_audit_snapshot_v2(&fx.input, &[cp], &AuditOptions::default())?;
+    Ok(())
+}
+
+fn setup_single_quick_sku_v2_case(
+    with_reversal_of: Option<[u8; UUID_LEN]>,
+    with_journal: bool,
+) -> TestResult<(AuditInput, AuditEpochCheckpointV2)> {
+    let mut fx = build_fase10a_fixture()?;
+    fx.input.ledger.clear();
+    fx.input.inbox_rows.clear();
+    fx.input.journal_entries.clear();
+    fx.input.epoch_checkpoints.clear();
+    fx.dev_head = GENESIS_DEVICE_HEAD;
+
+    let item_id = id_with(0x78);
+    let ev1 = id_with(0xc1);
+    let sku = atago_core::quick_sku_create::format_quick_sku_code(&ItemId::from_bytes(item_id));
+    let payload = quick_sku_test_payload(id_with(0x41), item_id, "Teh Manis", 4_000)?;
+    let (inbox, next_dev) = sign_inbox_event(SignedEventParams {
+        event_id: ev1,
+        device_id: id_with(0x21),
+        dev_ed: &fx.dev_ed,
+        dev_mldsa: &fx.dev_mldsa,
+        dev_prev: fx.dev_head,
+        actor_ed: &fx.cashier_ed,
+        approver: None,
+        occurred_at_us: 1_000,
+        payload,
+    })?;
+    let policy = if with_journal {
+        JournalPolicyKind::Required
+    } else {
+        JournalPolicyKind::Forbidden
+    };
+    let row = admit_row(
+        fx.input.tenant_id,
+        1,
+        [0u8; HASH_LEN],
+        &inbox,
+        with_reversal_of,
+        policy,
+        &fx.seal_key,
+    )?;
+    if with_journal {
+        fx.input.journal_entries.push(AuditJournalEntry {
+            event_id: ev1,
+            entry_id: id_with(0xd1),
+            line_no: 0,
+            account_code: "CASH".to_owned(),
+            side: DIRECTION_DEBIT.to_owned(),
+            amount_minor: 4_000,
+        });
+        fx.input.journal_entries.push(AuditJournalEntry {
+            event_id: ev1,
+            entry_id: id_with(0xd2),
+            line_no: 1,
+            account_code: "SALES".to_owned(),
+            side: DIRECTION_CREDIT.to_owned(),
+            amount_minor: 4_000,
+        });
+    }
+    fx.input.chain_head = Some(AuditChainHead {
+        head_event_id: row.event_id,
+        head_event_hash: row.event_hash,
+    });
+    fx.input.inbox_rows.push(inbox);
+    fx.input.ledger.push(row);
+    if let Some(d) = fx.input.devices.get_mut(0) {
+        d.device_head_hash = next_dev;
+    }
+    let hdr_v1 = EpochSnapshotHeader {
+        tenant_id: &fx.input.tenant_id,
+        projector_name: "pos_m1_catalog",
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 1,
+    };
+    let snap_v1 = *compute_checkpoint_snapshot_hash(&hdr_v1, &[], &[])?.as_bytes();
+    fx.input.epoch_checkpoints.push(AuditEpochCheckpoint {
+        projector_name: "pos_m1_catalog".to_owned(),
+        epoch_seq: 1,
+        frontier_us: 3_500,
+        offline_window_us: QUARANTINE_TTL_MICROS,
+        last_server_seq: 1,
+        snapshot_hash: snap_v1,
+        sealed_at_us: 8_000_000_000_000,
+        items: Vec::new(),
+        sales: Vec::new(),
+    });
+    let cp = build_quick_sku_v2_checkpoint(fx.input.tenant_id, ev1, item_id, &sku, 1)?;
+    Ok((fx.input, cp))
+}
+
+#[test]
+fn verifier_rejects_quick_sku_create_with_journal_or_reversal_of() -> TestResult {
+    let (inp_journal, cp_journal) = setup_single_quick_sku_v2_case(None, true)?;
+    let err_journal =
+        verify_audit_snapshot_v2(&inp_journal, &[cp_journal], &AuditOptions::default());
+    assert!(
+        err_journal.is_err(),
+        "quick_sku_create dengan entri jurnal harus ditolak"
+    );
+
+    let (inp_rev, cp_rev) = setup_single_quick_sku_v2_case(Some(id_with(0xc9)), false)?;
+    let err_rev = verify_audit_snapshot_v2(&inp_rev, &[cp_rev], &AuditOptions::default());
+    assert!(
+        err_rev.is_err(),
+        "quick_sku_create dengan reversal_of harus ditolak"
+    );
+    Ok(())
+}

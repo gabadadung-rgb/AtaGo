@@ -28,6 +28,9 @@ use atago_core::pos_m1::{
     parse_sale_payload, parse_sale_reversal_payload, verify_reversal_matches_parent_sale,
     EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::quick_sku_create::{
+    parse_quick_sku_create_payload, QuickSkuCreateSpec, EVENT_TYPE_QUICK_SKU_CREATE,
+};
 use atago_core::reversal_check::{extract_reversal_parent, verify_general_reversal_journal};
 use atago_core::sales_return::EVENT_TYPE_SALES_RETURN;
 use atago_core::tender_saga_takeover::{
@@ -1877,6 +1880,63 @@ fn apply_catalog_lww_to_db(
     Ok(())
 }
 
+fn record_quick_sku_noop_projected_event(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    event_id: &EventId,
+) -> Result<(), ProjectorError> {
+    let event_bytes: &[u8] = event_id.as_bytes();
+    tx.execute(
+        "INSERT INTO atago.projected_events ( \
+             tenant_id, event_id, event_type, status, reversed_by_event_id \
+         ) VALUES ( \
+             encode($1::bytea, 'hex')::uuid, encode($2::bytea, 'hex')::uuid, $3, 'ACTIVE', NULL \
+         )",
+        &[&tenant_bytes, &event_bytes, &EVENT_TYPE_QUICK_SKU_CREATE],
+    )
+    .map_err(|e| map_pg_error(&e))?;
+    Ok(())
+}
+
+fn apply_quick_sku_create_to_db(
+    tx: &mut Transaction<'_>,
+    tenant_bytes: &[u8],
+    occurred_at_us: i64,
+    event_id: &EventId,
+    spec: &QuickSkuCreateSpec,
+) -> Result<(), ProjectorError> {
+    if occurred_at_us < 0 {
+        return Err(ProjectorError::MalformedEventPayload);
+    }
+    let item_bytes: &[u8] = spec.item_id.as_bytes();
+    let exists = tx
+        .query_opt(
+            "SELECT 1 FROM atago.cashier_catalog_projections \
+             WHERE tenant_id = encode($1::bytea, 'hex')::uuid \
+               AND item_id = encode($2::bytea, 'hex')::uuid \
+             FOR UPDATE",
+            &[&tenant_bytes, &item_bytes],
+        )
+        .map_err(|e| map_pg_error(&e))?;
+    if exists.is_some() {
+        return record_quick_sku_noop_projected_event(tx, tenant_bytes, event_id);
+    }
+    apply_catalog_lww_to_db(
+        tx,
+        tenant_bytes,
+        occurred_at_us,
+        event_id,
+        EVENT_TYPE_QUICK_SKU_CREATE,
+        spec.item_id,
+        Some(&spec.sku),
+        Some(&spec.item_name),
+        Some(spec.selling_price_minor),
+        None,
+        None,
+        Some(true),
+    )
+}
+
 fn project_general_journal_event(
     tx: &mut Transaction<'_>,
     tenant_bytes: &[u8],
@@ -1927,6 +1987,7 @@ fn project_general_journal_event(
         || parent_type == EVENT_TYPE_SALE_REVERSAL
         || parent_type == EVENT_TYPE_CATALOG_ITEM_UPSERT
         || parent_type == EVENT_TYPE_CATALOG_PRICE_UPDATE
+        || parent_type == EVENT_TYPE_QUICK_SKU_CREATE
         || crate::stock_writer::is_stock_event_type(&parent_type)
         || crate::shift_treasury_writer::is_shift_treasury_event_type(&parent_type)
         || crate::ar_credit_writer::is_ar_credit_event_type(&parent_type)
@@ -2192,6 +2253,29 @@ pub fn run_projection_batch(
                     parsed.cost_price_minor,
                     parsed.payout_minor,
                     parsed.is_active,
+                )?;
+                report.catalog_events_projected = report.catalog_events_projected.saturating_add(1);
+            }
+            EVENT_TYPE_QUICK_SKU_CREATE => {
+                let rev_of = extract_reversal_parent(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if rev_of.is_some() {
+                    return Err(ProjectorError::MalformedEventPayload);
+                }
+                let payload_rows = extract_journal_rows(&root)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                if journal_policy != "FORBIDDEN" || !payload_rows.is_empty() || !entries.is_empty()
+                {
+                    return Err(ProjectorError::JournalEntriesMismatch);
+                }
+                let parsed = parse_quick_sku_create_payload(&payload)
+                    .map_err(|_| ProjectorError::MalformedEventPayload)?;
+                apply_quick_sku_create_to_db(
+                    &mut tx,
+                    tenant_bytes,
+                    occurred_at_us,
+                    &event_id,
+                    &parsed,
                 )?;
                 report.catalog_events_projected = report.catalog_events_projected.saturating_add(1);
             }

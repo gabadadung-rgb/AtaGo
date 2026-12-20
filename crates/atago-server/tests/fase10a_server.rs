@@ -1412,3 +1412,44 @@ fn live_postgres_lane_b_quarantine_dismiss_http_to_admit_e2e() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn quick_sku_create_step_up_gating_accepts_plain_and_rejects_approver() -> TestResult {
+    use atago_core::quick_sku_create::{
+        encode_quick_sku_create_payload, format_quick_sku_code, QuickSkuCreateSpec,
+    };
+
+    let item = ItemId::from_bytes([0x5a; UUID_LEN]);
+    let payload = encode_quick_sku_create_payload(&QuickSkuCreateSpec {
+        actor_id: ActorId::from_bytes([0x41; UUID_LEN]),
+        item_id: item,
+        sku: format_quick_sku_code(&item),
+        item_name: "Kopi Hitam".to_owned(),
+        selling_price_minor: 5_000,
+    })?;
+    let types = default_step_up_types();
+    let plain = InboxEventSubmission {
+        event_id: [0x11; UUID_LEN],
+        device_id: [0x22; UUID_LEN],
+        device_prev_hash: [0x33; HASH_LEN],
+        occurred_at_us: T0_US,
+        payload: payload.clone(),
+        sig_ed25519: [0x44; ED25519_SIG_LEN],
+        sig_mldsa65: vec![0x55; MLDSA65_SIG_LEN],
+        sig_actor_ed25519: [0x66; ED25519_SIG_LEN],
+        approver_actor_id: None,
+        sig_approver_ed25519: None,
+    };
+    assert_eq!(validate_submission_step_up(&plain, &types), Ok(()));
+
+    let with_approver = InboxEventSubmission {
+        approver_actor_id: Some([0x77; UUID_LEN]),
+        sig_approver_ed25519: Some([0x88; ED25519_SIG_LEN]),
+        ..plain
+    };
+    assert_eq!(
+        validate_submission_step_up(&with_approver, &types),
+        Err(ServerError::UnexpectedApproverFields)
+    );
+    Ok(())
+}

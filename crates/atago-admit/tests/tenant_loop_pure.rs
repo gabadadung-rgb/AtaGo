@@ -609,3 +609,44 @@ fn build_type_registry_registers_all_four_ppob_types_with_exact_policies(
     }
     Ok(())
 }
+
+#[test]
+fn build_type_registry_registers_quick_sku_create_with_offline_zero_hpp_policies(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use atago_core::quick_sku_create::EVENT_TYPE_QUICK_SKU_CREATE;
+
+    let mut config = sample_config().map_err(|e| format!("{e:?}"))?;
+    config.event_types.push(EventTypeEntry {
+        name: "catalog_item_upsert".to_owned(),
+        schemas: vec![1],
+        step_up: false,
+    });
+    config
+        .event_time_policies
+        .insert("catalog_item_upsert".to_owned(), TimePolicy::StrictLww);
+    let registry = build_type_registry(&config).map_err(|e| format!("{e:?}"))?;
+    let view = |schema| PayloadView {
+        schema,
+        event_type: EVENT_TYPE_QUICK_SKU_CREATE,
+        actor_id: ActorId::from_bytes([0xaa; 16]),
+    };
+    assert_eq!(check_known_type(&view(1), &registry), Ok(()));
+    assert_eq!(
+        check_known_type(&view(2), &registry),
+        Err(RejectCode::UnknownType)
+    );
+    assert!(!registry.requires_step_up(EVENT_TYPE_QUICK_SKU_CREATE));
+    assert_eq!(
+        registry.time_policy(EVENT_TYPE_QUICK_SKU_CREATE),
+        TimePolicy::OfflinePos
+    );
+    assert_eq!(
+        registry.journal_policy(EVENT_TYPE_QUICK_SKU_CREATE),
+        JournalPolicy::Forbidden
+    );
+    assert_eq!(
+        registry.time_policy("catalog_item_upsert"),
+        TimePolicy::StrictLww
+    );
+    Ok(())
+}

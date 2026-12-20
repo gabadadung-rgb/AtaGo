@@ -48,6 +48,9 @@ use atago_core::quarantine_release::{
     verify_quarantine_dismiss_signature, verify_quarantine_release_signature,
     QuarantineDismissCommand, QuarantineReleaseCommand,
 };
+use atago_core::quick_sku_create::{
+    parse_quick_sku_create_payload, register_quick_sku_create_type, EVENT_TYPE_QUICK_SKU_CREATE,
+};
 use atago_core::reversal_check::{verify_general_reversal_journal, ParentLookup};
 use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
 use atago_core::sales_return::register_sales_return_type;
@@ -171,6 +174,7 @@ impl SimWorld {
         register_3f_types(&mut registry)?;
         register_3h_types(&mut registry)?;
         register_12b4_types(&mut registry)?;
+        register_quick_sku_create_type(&mut registry)?;
         registry.register_with_all_policies(
             EVENT_TYPE_EXPENSE,
             &[1],
@@ -802,6 +806,9 @@ impl SimWorld {
         event_type: &str,
         env: &EnvelopeData,
     ) -> Result<(), SimError> {
+        if event_type == EVENT_TYPE_QUICK_SKU_CREATE {
+            return self.apply_quick_sku_create(env);
+        }
         if event_type != EVENT_TYPE_CATALOG_ITEM_UPSERT
             && event_type != EVENT_TYPE_CATALOG_PRICE_UPDATE
         {
@@ -871,6 +878,71 @@ impl SimWorld {
             patch.selling_price_minor,
             patch.payout_minor,
         )
+    }
+
+    fn build_quick_sku_catalog_state(
+        item_id: ItemId,
+        sku: String,
+        item_name: String,
+        selling_price_minor: i64,
+        wm: LwwWatermark,
+    ) -> SimLwwCatalogState {
+        SimLwwCatalogState {
+            row: LwwCashierCatalogItem {
+                item_id,
+                sku: Some(sku),
+                item_name: Some(item_name),
+                selling_price_minor: Some(selling_price_minor),
+                is_active: true,
+            },
+            sku_wm: wm,
+            name_wm: wm,
+            price_wm: wm,
+            active_wm: wm,
+        }
+    }
+
+    fn build_quick_sku_cost_state(
+        item_id: ItemId,
+        selling_price_minor: i64,
+        wm: LwwWatermark,
+    ) -> SimLwwCostState {
+        let default_wm = LwwWatermark::default();
+        SimLwwCostState {
+            row: LwwOwnerCostItem {
+                item_id,
+                cost_price_minor: None,
+                selling_price_minor: Some(selling_price_minor),
+                margin_minor: None,
+                payout_minor: 0,
+            },
+            cost_wm: default_wm,
+            price_wm: wm,
+            payout_wm: default_wm,
+        }
+    }
+
+    fn apply_quick_sku_create(&mut self, env: &EnvelopeData) -> Result<(), SimError> {
+        let parsed = parse_quick_sku_create_payload(&env.payload)?;
+        let item_key = *parsed.item_id.as_bytes();
+        if self.lww_catalog.contains_key(&item_key) {
+            return Ok(());
+        }
+        let wm = LwwWatermark {
+            hlc_us: env.occurred_at_us,
+            event_id: env.event_id,
+        };
+        let cat = Self::build_quick_sku_catalog_state(
+            parsed.item_id,
+            parsed.sku,
+            parsed.item_name,
+            parsed.selling_price_minor,
+            wm,
+        );
+        let cost = Self::build_quick_sku_cost_state(parsed.item_id, parsed.selling_price_minor, wm);
+        self.lww_catalog.insert(item_key, cat);
+        self.lww_costs.insert(item_key, cost);
+        Ok(())
     }
 
     fn apply_lww_cost_patch(

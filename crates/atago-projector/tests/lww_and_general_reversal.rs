@@ -364,3 +364,109 @@ fn property_v2_checkpoint_plus_tail_matches_full_fold_across_lww_and_general_rev
     ));
     Ok(())
 }
+
+fn quick_sku_payload(
+    actor: ActorId,
+    item: ItemId,
+    name: &str,
+    price: i64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use atago_core::quick_sku_create::{
+        encode_quick_sku_create_payload, format_quick_sku_code, QuickSkuCreateSpec,
+    };
+    Ok(encode_quick_sku_create_payload(&QuickSkuCreateSpec {
+        actor_id: actor,
+        item_id: item,
+        sku: format_quick_sku_code(&item),
+        item_name: name.to_owned(),
+        selling_price_minor: price,
+    })?)
+}
+
+#[test]
+fn quick_sku_create_is_create_only_and_v2_checkpoint_matches_full_fold() -> TestResult {
+    let tenant = id_with(0x01, 7);
+    let actor = ActorId::from_bytes(id_with(0x11, 7));
+    let item = ItemId::from_bytes(id_with(0x22, 7));
+    let ev1 = EventId::from_bytes(id_with(0xa1, 1));
+    let ev2 = EventId::from_bytes(id_with(0xa1, 2));
+    let ev3 = EventId::from_bytes(id_with(0xa1, 3));
+
+    let p1 = quick_sku_payload(actor, item, "Teh Botol", 5_000)?;
+    let p2_dup = quick_sku_payload(actor, item, "Nama Baru Harus Diabaikan", 9_999)?;
+    let p3_merge = encode_catalog_item_upsert_payload(&CatalogItemUpsertSpec {
+        actor_id: actor,
+        item_id: item,
+        sku: None,
+        item_name: None,
+        selling_price_minor: None,
+        cost_price_minor: None,
+        payout_minor: None,
+        is_active: Some(false),
+    })?;
+
+    let mut lww = CatalogCostReducer::default();
+    lww.apply_event(1_000, ev1, &p1)?;
+    lww.apply_event(2_000, ev2, &p2_dup)?;
+    let cat = lww.catalog().get(&item).ok_or("missing catalog row")?;
+    assert_eq!(cat.item_name.as_deref(), Some("Teh Botol"));
+    assert_eq!(cat.selling_price_minor, Some(5_000));
+    assert!(cat.is_active);
+    let cost = lww.costs().get(&item).ok_or("missing cost row")?;
+    assert_eq!(cost.cost_price_minor, None);
+    assert_eq!(cost.selling_price_minor, Some(5_000));
+    assert_eq!(cost.margin_minor, None);
+    assert_eq!(cost.payout_minor, 0);
+
+    let events = vec![
+        FullEpochFoldEvent {
+            seq: 1,
+            occurred_at_us: 1_000,
+            event_id: ev1,
+            payload: p1,
+            ledger_entries: Vec::new(),
+        },
+        FullEpochFoldEvent {
+            seq: 2,
+            occurred_at_us: 2_000,
+            event_id: ev2,
+            payload: p2_dup,
+            ledger_entries: Vec::new(),
+        },
+        FullEpochFoldEvent {
+            seq: 3,
+            occurred_at_us: 3_000,
+            event_id: ev3,
+            payload: p3_merge,
+            ledger_entries: Vec::new(),
+        },
+    ];
+    let now_us = 20_000_000_000_000_i64;
+    let delta = events.get(0..2).ok_or("missing delta")?;
+    let tail = events.get(2..).ok_or("missing tail")?;
+    let cp_v2 = build_sealed_checkpoint_v2_incremental(
+        &SealCheckpointParams {
+            tenant_id: tenant,
+            epoch_seq: 1,
+            frontier_us: 2_500,
+            offline_window_us: QUARANTINE_TTL_MICROS,
+            target_last_server_seq: 2,
+            sealed_at_us: now_us,
+        },
+        None,
+        delta,
+    )?;
+    verify_checkpoint_v2_snapshot(&cp_v2)?;
+    let full = fold_v2_from_epoch_and_tail(None, &events)?;
+    let from_cp = fold_v2_from_epoch_and_tail(Some(&cp_v2), tail)?;
+    assert!(full_reducers_match_bit_identical(&full, &from_cp));
+    assert!(
+        !full
+            .lww
+            .catalog()
+            .get(&item)
+            .ok_or("missing merged item")?
+            .is_active
+    );
+    Ok(())
+}

@@ -31,6 +31,7 @@ use atago_core::pos_m1::{
     verify_reversal_matches_parent_sale, DecodedSale, EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
 use atago_core::preimage::{approve_preimage, chain_preimage, device_preimage};
+use atago_core::quick_sku_create::{parse_quick_sku_create_payload, EVENT_TYPE_QUICK_SKU_CREATE};
 use atago_core::reversal_check::verify_general_reversal_journal;
 use atago_core::seal::seal_preimage;
 use atago_core::signature::verify_ed25519;
@@ -1897,6 +1898,7 @@ impl<'a> V2ReplayState<'a> {
             EVENT_TYPE_CATALOG_PRICE_UPDATE => {
                 self.apply_catalog_fields_dispatch(row, ev_entries, false)
             }
+            EVENT_TYPE_QUICK_SKU_CREATE => self.apply_quick_sku_create(row, ev_entries),
             _ => match row.reversal_of {
                 None => {
                     if !ev_entries.is_empty() {
@@ -1931,6 +1933,74 @@ impl<'a> V2ReplayState<'a> {
         is_upsert: bool,
     ) -> Result<(), AuditorError> {
         self.apply_catalog_patch(row, event_entries, is_upsert)
+    }
+
+    fn apply_quick_sku_create(
+        &mut self,
+        row: &'a AuditLedgerRow,
+        event_entries: &[&'a AuditJournalEntry],
+    ) -> Result<(), AuditorError> {
+        if row.reversal_of.is_some() || !event_entries.is_empty() {
+            return Err(AuditorError::EpochCheckpointViolation {
+                detail: format!(
+                    "quick_sku_create {} tidak boleh membawa reversal_of atau entri jurnal",
+                    hex_lower(&row.event_id)
+                ),
+            });
+        }
+        let p = parse_quick_sku_create_payload(&row.payload).map_err(|_| {
+            AuditorError::MalformedPayload {
+                event_id_hex: hex_lower(&row.event_id),
+            }
+        })?;
+        if self.catalog.contains_key(&p.item_id) {
+            return Ok(());
+        }
+        let ev_id = EventId::from_bytes(row.event_id);
+        self.insert_quick_sku_v2_rows(
+            row.occurred_at_us,
+            ev_id,
+            p.item_id,
+            p.sku.as_str(),
+            p.item_name.as_str(),
+            p.selling_price_minor,
+        )
+    }
+
+    fn insert_quick_sku_v2_rows(
+        &mut self,
+        occurred_at_us: i64,
+        ev_id: EventId,
+        item_id: ItemId,
+        sku: &str,
+        item_name: &str,
+        selling_price_minor: i64,
+    ) -> Result<(), AuditorError> {
+        let mut cat = V2CatalogRow {
+            is_active: true,
+            ..V2CatalogRow::default()
+        };
+        apply_v2_catalog_fields(
+            &mut cat,
+            occurred_at_us,
+            ev_id,
+            Some(sku),
+            Some(item_name),
+            Some(selling_price_minor),
+            Some(true),
+        );
+        self.catalog.insert(item_id, cat);
+        let mut crow = V2CostRow::default();
+        apply_v2_cost_fields(
+            &mut crow,
+            occurred_at_us,
+            ev_id,
+            None,
+            Some(selling_price_minor),
+            None,
+        )?;
+        self.costs.insert(item_id, crow);
+        Ok(())
     }
 }
 

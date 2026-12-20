@@ -17,7 +17,7 @@ pub trait FfiMonotonicClockBridge: Send + Sync {
     fn now_mono_ms(&self) -> Result<u64, FfiClientError>;
 }
 
-/// Zero-HPP PIN backoff status exposed to thin mobile UIs (never leaks `DEK_owner` or slot counts).
+/// Zero-HPP PIN backoff status exposed to thin mobile UIs (never leaks owner encryption keys or slot counts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiPinBackoffStatus {
     Unlocked,

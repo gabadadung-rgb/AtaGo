@@ -84,11 +84,14 @@ fn wrong_key_control_rejects_cashier_dek_on_owner_encrypted_db() -> TestResult {
 }
 
 #[test]
-fn r2_tokens_match_core_alpha_and_beta_guards_without_drift() -> TestResult {
+fn r2_tokens_match_core_alpha_beta_and_h3_guards_without_drift() -> TestResult {
     drift::verify_r2_tokens_against_core_guards(
         &support::ALPHA_R2_TOKENS,
         &support::BETA_R2_TOKENS,
+        &support::H3_OWNER_VAULT_R2_TOKENS,
     )?;
+    assert_eq!(support::ALPHA_R2_TOKENS.len(), 7);
+    assert_eq!(support::BETA_R2_TOKENS.len(), 23);
     assert_eq!(support::H3_OWNER_VAULT_R2_TOKENS.len(), 8);
     Ok(())
 }

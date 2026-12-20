@@ -1,5 +1,5 @@
 //! Anti-drift verification between `support/mod.rs` R2 token lists and the canonical
-//! `atago-core/tests/fase12b5_{alpha,beta}_r2_guard.rs` files.
+//! `atago-core/tests/{fase12b5_alpha_r2_guard,fase12b5_beta_r2_guard,h3_owner_vault_r2_guard}.rs` files.
 
 use std::fs;
 use std::path::Path;
@@ -65,22 +65,28 @@ fn compare_token_lists(label: &str, expected: &[String], actual: &[&str]) -> Res
 pub fn verify_r2_tokens_against_core_guards(
     alpha_tokens: &[&str],
     beta_tokens: &[&str],
+    h3_tokens: &[&str],
 ) -> Result<(), String> {
     let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| "missing crates root directory".to_owned())?;
     let alpha_path = crates_root.join("atago-core/tests/fase12b5_alpha_r2_guard.rs");
     let beta_path = crates_root.join("atago-core/tests/fase12b5_beta_r2_guard.rs");
+    let h3_path = crates_root.join("atago-core/tests/h3_owner_vault_r2_guard.rs");
 
     let alpha_src = fs::read_to_string(&alpha_path)
         .map_err(|e| format!("failed reading {}: {e}", alpha_path.display()))?;
     let beta_src = fs::read_to_string(&beta_path)
         .map_err(|e| format!("failed reading {}: {e}", beta_path.display()))?;
+    let h3_src = fs::read_to_string(&h3_path)
+        .map_err(|e| format!("failed reading {}: {e}", h3_path.display()))?;
 
     let alpha_ref = extract_const_str_array(&alpha_src, "FORBIDDEN_TOKENS")?;
     let beta_ref = extract_const_str_array(&beta_src, "FORBIDDEN_BOUNDARY_TOKENS")?;
+    let h3_ref = extract_const_str_array(&h3_src, "H3_OWNER_VAULT_R2_TOKENS")?;
 
     compare_token_lists("alpha", &alpha_ref, alpha_tokens)?;
     compare_token_lists("beta", &beta_ref, beta_tokens)?;
+    compare_token_lists("h3", &h3_ref, h3_tokens)?;
     Ok(())
 }

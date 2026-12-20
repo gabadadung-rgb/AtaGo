@@ -6,7 +6,8 @@ use crate::drift;
 use crate::fixtures::open_in_memory_sqlite;
 use crate::scanner::{scan_database_in_memory, scan_schema_ratchet_in_memory, ProbeMode};
 use crate::support::{
-    ALPHA_R2_TOKENS, BETA_R2_TOKENS, COST_SENTINEL_MINOR, LEGACY_OWNER_TABLES_MAX,
+    ALPHA_R2_TOKENS, BETA_R2_TOKENS, COST_SENTINEL_MINOR, H3_OWNER_VAULT_R2_TOKENS,
+    LEGACY_OWNER_TABLES_MAX,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -156,15 +157,35 @@ fn neg_06_nested_cbor_cost_sentinel_and_forbidden_key_in_blob() -> TestResult {
 fn neg_07_r2_token_drift_missing_or_extra_detected() -> TestResult {
     let mut missing_alpha: Vec<&str> = ALPHA_R2_TOKENS.to_vec();
     missing_alpha.pop();
-    assert!(
-        drift::verify_r2_tokens_against_core_guards(&missing_alpha, &BETA_R2_TOKENS).is_err(),
-        "missing alpha token must fail anti-drift check"
-    );
+    assert!(drift::verify_r2_tokens_against_core_guards(
+        &missing_alpha,
+        &BETA_R2_TOKENS,
+        &H3_OWNER_VAULT_R2_TOKENS,
+    )
+    .is_err());
     let mut extra_beta: Vec<&str> = BETA_R2_TOKENS.to_vec();
     extra_beta.push("unexpected_drift_token");
-    assert!(
-        drift::verify_r2_tokens_against_core_guards(&ALPHA_R2_TOKENS, &extra_beta).is_err(),
-        "extra beta token must fail anti-drift check"
-    );
+    assert!(drift::verify_r2_tokens_against_core_guards(
+        &ALPHA_R2_TOKENS,
+        &extra_beta,
+        &H3_OWNER_VAULT_R2_TOKENS,
+    )
+    .is_err());
+    let mut missing_h3: Vec<&str> = H3_OWNER_VAULT_R2_TOKENS.to_vec();
+    missing_h3.pop();
+    assert!(drift::verify_r2_tokens_against_core_guards(
+        &ALPHA_R2_TOKENS,
+        &BETA_R2_TOKENS,
+        &missing_h3,
+    )
+    .is_err());
+    let mut extra_h3: Vec<&str> = H3_OWNER_VAULT_R2_TOKENS.to_vec();
+    extra_h3.push("unexpected_h3_token");
+    assert!(drift::verify_r2_tokens_against_core_guards(
+        &ALPHA_R2_TOKENS,
+        &BETA_R2_TOKENS,
+        &extra_h3,
+    )
+    .is_err());
     Ok(())
 }

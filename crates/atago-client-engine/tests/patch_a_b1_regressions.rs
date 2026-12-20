@@ -490,7 +490,7 @@ fn a2_quick_sku_atomic_rolls_back_provisional_row_when_event_signing_fails(
     unlock_cashier_with_window(&mut engine, expired)?;
     let before_outbox = engine.view_state().outbox.pending_count;
     let res = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("Q-FAIL".to_owned()),
+        sku: None,
         item_name: "Item Gagal Cert".to_owned(),
         selling_price_minor: 10_000,
         duplicate_check_acknowledged: true,

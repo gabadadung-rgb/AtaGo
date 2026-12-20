@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use atago_core::catalog_lww::EVENT_TYPE_CATALOG_ITEM_UPSERT;
 use atago_core::constants::{MAX_AMOUNT_MINOR, UUID_LEN};
 use atago_core::error::DomainError;
 use atago_core::idle_lock::MonotonicMicros;
 use atago_core::ids::{ActorId, ItemId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::pos_m1::SaleItemLine;
+use atago_core::quick_sku_create::{
+    encode_quick_sku_create_body, format_quick_sku_code, QuickSkuCreateSpec,
+    EVENT_TYPE_QUICK_SKU_CREATE, QUICK_SKU_CREATE_SCHEMA_VERSION,
+};
 use atago_core::signer::DeviceSignerPort;
 use atago_neuro_core::{
     AliasHint, CashierCatalogEntry, CatalogMatcher, DraftLine, DraftTicket, MatchedSku,
@@ -118,25 +121,24 @@ where
         if !req.duplicate_check_acknowledged {
             return Err(ClientEngineError::QuickSkuDuplicateCheckRequired);
         }
-        let (clean_sku, clean_name) =
+        let clean_name =
             validate_quick_sku_fields(req.sku, req.item_name, req.selling_price_minor)?;
         let now_unix = self.require_non_negative_unix_micros()?;
         let daily_quota = self.effective_quick_sku_daily_quota();
         let item_id = ItemId::from_bytes(self.fresh_uuid_bytes()?);
-        let sku_code = resolve_quick_sku_code(item_id, clean_sku);
-        let body_cbor = super::encode_catalog_upsert_body(
+        let sku_code = format_quick_sku_code(&item_id);
+        let body_cbor = encode_quick_sku_create_body(&QuickSkuCreateSpec {
             actor_id,
             item_id,
-            sku_code.as_deref(),
-            Some(clean_name.as_str()),
-            Some(req.selling_price_minor),
-            Some(true),
-        )?;
+            sku: sku_code,
+            item_name: clean_name,
+            selling_price_minor: req.selling_price_minor,
+        })?;
         let event_id = self.fresh_event_id(occurred_at)?;
         let signed = SignedRecordInput {
             event_id,
-            schema: 1,
-            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
+            schema: QUICK_SKU_CREATE_SCHEMA_VERSION,
+            event_type: EVENT_TYPE_QUICK_SKU_CREATE,
             body_cbor: &body_cbor,
             occurred_at_micros: occurred_at,
             cert_validity,
@@ -389,18 +391,17 @@ fn validate_quick_sku_fields(
     sku: Option<String>,
     item_name: String,
     selling_price_minor: i64,
-) -> Result<(Option<String>, String), ClientEngineError> {
+) -> Result<String, ClientEngineError> {
     let trimmed_name = item_name.trim();
     let price_ok = u64::try_from(selling_price_minor)
         .is_ok_and(|minor| minor > 0 && minor <= MAX_AMOUNT_MINOR);
     if trimmed_name.is_empty() || !price_ok {
         return Err(ClientEngineError::Domain(DomainError::InvalidPosPayload));
     }
-    let clean_sku = sku.and_then(|raw| {
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    });
-    Ok((clean_sku, trimmed_name.to_owned()))
+    if sku.is_some_and(|raw| !raw.trim().is_empty()) {
+        return Err(ClientEngineError::Domain(DomainError::InvalidPosPayload));
+    }
+    Ok(trimmed_name.to_owned())
 }
 
 fn validate_staged_label(raw: &str) -> Result<String, ClientEngineError> {
@@ -409,16 +410,4 @@ fn validate_staged_label(raw: &str) -> Result<String, ClientEngineError> {
         return Err(ClientEngineError::InvalidParkedCartLabel);
     }
     Ok(trimmed.to_owned())
-}
-
-fn resolve_quick_sku_code(item_id: ItemId, explicit: Option<String>) -> Option<String> {
-    if let Some(sku) = explicit {
-        return Some(sku);
-    }
-    let mut out = String::from("QSKU-");
-    for byte in item_id.as_bytes().iter().take(4) {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02X}");
-    }
-    Some(out)
 }

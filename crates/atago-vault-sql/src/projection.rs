@@ -22,6 +22,7 @@ use atago_core::pos_m1::{
     parse_sale_payload, parse_sale_reversal_payload, verify_reversal_journal_entries,
     EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL,
 };
+use atago_core::quick_sku_create::{parse_quick_sku_create_payload, EVENT_TYPE_QUICK_SKU_CREATE};
 use atago_core::sale_journal_match::parse_and_validate_sale_v2_with_journal;
 use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
 use atago_core::sales_return::EVENT_TYPE_SALES_RETURN;
@@ -406,6 +407,46 @@ fn apply_catalog_lww_to_state(
     Ok(())
 }
 
+fn has_catalog_definition(entry: &LwwCacheItemState) -> bool {
+    let default_wm = LwwWatermark::default();
+    entry.row.sku.is_some()
+        || entry.row.item_name.is_some()
+        || entry.row.selling_price_minor.is_some()
+        || entry.sku_wm != default_wm
+        || entry.item_name_wm != default_wm
+        || entry.price_wm != default_wm
+        || entry.is_active_wm != default_wm
+}
+
+fn apply_quick_sku_create_to_state(
+    state: &mut FoldState,
+    event_id: EventId,
+    occurred_at_us: i64,
+    payload: &[u8],
+) -> Result<(), DomainError> {
+    let spec = parse_quick_sku_create_payload(payload)?;
+    let entry = state
+        .items
+        .entry(spec.item_id)
+        .or_insert_with(|| LwwCacheItemState::empty(spec.item_id));
+    if has_catalog_definition(entry) {
+        return Ok(());
+    }
+    let wm = LwwWatermark {
+        hlc_us: occurred_at_us,
+        event_id,
+    };
+    entry.row.sku = Some(spec.sku);
+    entry.row.item_name = Some(spec.item_name);
+    entry.row.selling_price_minor = Some(spec.selling_price_minor);
+    entry.row.is_active = true;
+    entry.sku_wm = wm;
+    entry.item_name_wm = wm;
+    entry.price_wm = wm;
+    entry.is_active_wm = wm;
+    Ok(())
+}
+
 fn apply_event_payload_to_state(
     state: &mut FoldState,
     event_id: EventId,
@@ -433,6 +474,12 @@ fn apply_event_payload_to_state(
         EVENT_TYPE_CATALOG_ITEM_UPSERT | EVENT_TYPE_CATALOG_PRICE_UPDATE => {
             if let Some(occurred_at_us) = occurred_at_opt {
                 apply_catalog_lww_to_state(state, event_id, occurred_at_us, payload)?;
+            }
+            Ok(EventApplyOutcome::Applied)
+        }
+        EVENT_TYPE_QUICK_SKU_CREATE => {
+            if let Some(occurred_at_us) = occurred_at_opt {
+                apply_quick_sku_create_to_state(state, event_id, occurred_at_us, payload)?;
             }
             Ok(EventApplyOutcome::Applied)
         }

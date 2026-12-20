@@ -156,7 +156,7 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         crate::onboarding_steps::list_onboarding_steps(db, tenant_id)
     }
 
-    /// Atomically enforces quota, inserts `provisional_skus`, signs `catalog_item_upsert`,
+    /// Atomically enforces quota, inserts `provisional_skus`, signs `quick_sku_create`,
     /// and inserts its `QUICK_SKU` row in `review_inbox_triggers` in one `BEGIN IMMEDIATE` tx.
     pub fn record_provisional_sku_atomic<V: VaultSessionPort, D: DeviceSignerPort>(
         &mut self,

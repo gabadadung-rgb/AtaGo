@@ -357,7 +357,7 @@ fn owner_merge_quick_sku_deactivates_append_only_writes_dual_alias_and_is_idempo
     unlock_cashier(&mut engine)?;
     let quick = engine.create_quick_sku(QuickSkuRequest {
         item_name: "Minyak Bimoli Refill Promo".to_owned(),
-        sku: Some("Q-BM-PR".to_owned()),
+        sku: None,
         selling_price_minor: 18_500,
         duplicate_check_acknowledged: true,
     })?;
@@ -530,7 +530,7 @@ fn owner_review_inbox_aggregates_three_queues_and_persists_resolutions_across_re
     unlock_cashier(&mut engine)?;
     let quick = engine.create_quick_sku(QuickSkuRequest {
         item_name: "Kopi Sachet Baru".to_owned(),
-        sku: Some("KOPI-Q".to_owned()),
+        sku: None,
         selling_price_minor: 2_500,
         duplicate_check_acknowledged: true,
     })?;

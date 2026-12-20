@@ -145,7 +145,7 @@ fn create_quick_sku_guards_capability_ack_and_persists_across_reopen(
 
     unlock_cashier(&mut engine)?;
     let disabled_err = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("QSKU-001".to_owned()),
+        sku: None,
         item_name: "Gula Pasir Curah".to_owned(),
         selling_price_minor: 17_500,
         duplicate_check_acknowledged: true,
@@ -159,7 +159,7 @@ fn create_quick_sku_guards_capability_ack_and_persists_across_reopen(
 
     unlock_cashier(&mut engine)?;
     let unacked_err = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("QSKU-001".to_owned()),
+        sku: None,
         item_name: "Gula Pasir Curah".to_owned(),
         selling_price_minor: 17_500,
         duplicate_check_acknowledged: false,
@@ -170,7 +170,7 @@ fn create_quick_sku_guards_capability_ack_and_persists_across_reopen(
     );
 
     let created = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("QSKU-001".to_owned()),
+        sku: None,
         item_name: "Gula Pasir Curah".to_owned(),
         selling_price_minor: 17_500,
         duplicate_check_acknowledged: true,
@@ -206,7 +206,7 @@ fn create_quick_sku_enforces_quota_20_anti_clock_rewind_and_zero_extra_events(
     unlock_cashier(&mut engine)?;
     for idx in 1..=QUICK_SKU_DAILY_QUOTA_PER_ACTOR {
         let out = engine.create_quick_sku(QuickSkuRequest {
-            sku: Some(format!("Q-{idx:02}")),
+            sku: None,
             item_name: format!("Barang Cepat {idx}"),
             selling_price_minor: 5_000 + i64::from(idx) * 100,
             duplicate_check_acknowledged: true,
@@ -216,7 +216,7 @@ fn create_quick_sku_enforces_quota_20_anti_clock_rewind_and_zero_extra_events(
 
     let outbox_before = engine.view_state().outbox.pending_count;
     let err_21 = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("Q-21".to_owned()),
+        sku: None,
         item_name: "Barang Ke 21".to_owned(),
         selling_price_minor: 9_000,
         duplicate_check_acknowledged: true,
@@ -235,7 +235,7 @@ fn create_quick_sku_enforces_quota_20_anti_clock_rewind_and_zero_extra_events(
         .unix
         .store(BASE_UNIX_US - 2 * DAY_US, Ordering::Relaxed);
     let err_rewind = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("Q-REWIND".to_owned()),
+        sku: None,
         item_name: "Barang Mundur Jam".to_owned(),
         selling_price_minor: 9_000,
         duplicate_check_acknowledged: true,
@@ -252,7 +252,7 @@ fn create_quick_sku_enforces_quota_20_anti_clock_rewind_and_zero_extra_events(
     // Next UTC day unlocks fresh quota.
     clock.unix.store(BASE_UNIX_US + DAY_US, Ordering::Relaxed);
     let next_day = engine.create_quick_sku(QuickSkuRequest {
-        sku: Some("Q-NEXT".to_owned()),
+        sku: None,
         item_name: "Barang Hari Berikutnya".to_owned(),
         selling_price_minor: 11_000,
         duplicate_check_acknowledged: true,

@@ -32,6 +32,7 @@ use atago_core::journal_check::check_journal;
 use atago_core::payload_shape::{decode_payload, PayloadView};
 use atago_core::pos_m1::{EVENT_TYPE_SALE, EVENT_TYPE_SALE_REVERSAL, POS_M1_SCHEMA_VERSION};
 use atago_core::preimage::device_preimage;
+use atago_core::quick_sku_create::register_quick_sku_create_type;
 use atago_core::sale_v2::EVENT_TYPE_SALE_AUTHORIZED;
 use atago_core::sales_return::register_sales_return_type;
 use atago_core::signature::verify_ed25519;
@@ -85,6 +86,7 @@ pub fn pos_type_registry() -> Result<TypeRegistry, DomainError> {
         JournalPolicy::Required,
     )?;
     register_catalog_lww_types(&mut registry)?;
+    register_quick_sku_create_type(&mut registry)?;
     register_12b1a_types(&mut registry)?;
     register_12b2_types(&mut registry)?;
     register_sales_return_type(&mut registry)?;

@@ -125,7 +125,7 @@ fn create_canonical_and_quick(engine: &mut TestEngine, canon_id: ItemId, tag: &s
         .expect("canonical upsert");
     engine
         .create_quick_sku(QuickSkuRequest {
-            sku: Some(format!("QK-{tag}")),
+            sku: None,
             item_name: format!("Gula Cepat {tag}"),
             selling_price_minor: 15_000,
             duplicate_check_acknowledged: true,

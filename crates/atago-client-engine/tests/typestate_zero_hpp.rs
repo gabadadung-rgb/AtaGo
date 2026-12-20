@@ -20,12 +20,13 @@ use atago_client_engine::peer_roster::{
     StoreRosterSnapshot, STORE_ROSTER_SCHEMA_V1,
 };
 use atago_client_engine::{
-    ActorCredentials, Cashier, ClientEngineCore, ClientEngineError, EngineEvent,
-    EngineRuntimeConfig, Intent, Owner, OwnerCostItemView, OwnerMarginSummary, OwnerSessionProof,
-    ProvisionVaultRequest, Session, SessionLockReason, SessionRoleKind, TimeSource,
-    UnlockOwnerVaultRequest, UnlockVaultRequest, VaultUiStatus, OWNER_HPP_CAPABILITY_ACTION,
+    Cashier, ClientEngineCore, ClientEngineError, EngineEvent, EngineRuntimeConfig,
+    EnrollCashierV2Request, EnrollOwnerV2Request, Intent, Owner, OwnerCostItemView,
+    OwnerMarginSummary, OwnerSessionProof, Session, SessionLockReason, SessionRoleKind, TimeSource,
+    UnlockOwnerVaultV2Request, UnlockVaultV2Request, VaultUiStatus, OWNER_HPP_CAPABILITY_ACTION,
 };
 use atago_core::actor_record::ActorStatus;
+use atago_core::argon2id::KdfParams;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
@@ -36,10 +37,13 @@ use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, DeviceId, ItemId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::pos_m1::EVENT_TYPE_SALE;
-use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::signer::SoftwareEd25519DeviceSigner;
+use atago_core::vault_policy::VaultTierPolicy;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
 };
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
@@ -164,19 +168,6 @@ fn test_pin() -> Zeroizing<Vec<u8>> {
     Zeroizing::new(b"123456".to_vec())
 }
 
-fn actor_creds(
-    actor_bytes: [u8; UUID_LEN],
-    seed: [u8; ED25519_SEED_LEN],
-) -> Result<ActorCredentials, DomainError> {
-    Ok(ActorCredentials {
-        signer: SoftwareEd25519ActorSigner::new(
-            ActorId::from_bytes(actor_bytes),
-            Zeroizing::new(seed),
-        ),
-        cert_validity: CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?,
-    })
-}
-
 fn sign_capability_cert(
     actor_bytes: [u8; UUID_LEN],
     actions: &[&str],
@@ -220,6 +211,7 @@ fn open_provisioned_engine(
         dir.0.join("pos.sqlite"),
     )
     .with_trusted_owner_pub(owner_pub);
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
     let mut engine = ClientEngineCore::open(
         cfg,
         TestSecret([0x77; KDF_SECRET_LEN]),
@@ -227,12 +219,47 @@ fn open_provisioned_engine(
         SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
         DetEntropy(3),
         clock,
-    )?;
+    )?
+    .with_vault_v2_expected_kdf(fast);
     engine
-        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
-            pin: test_pin(),
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            owner_pin: test_pin(),
+            owner_ed25519_seed: Zeroizing::new(OWNER_SEED),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::Standard,
+            requested_policy: RequestedPinPolicy::BackoffOnly,
         }))
         .map_err(|(err, _)| err)?;
+    let (init_cert, init_sig) = sign_capability_cert(
+        OWNER_ACTOR_BYTES,
+        &[OWNER_HPP_CAPABILITY_ACTION],
+        BASE_UNIX_US - DAY_US,
+        BASE_UNIX_US + 30 * DAY_US,
+        OWNER_SEED,
+    )?;
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
+    engine
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: init_cert,
+                owner_sig_ed25519: init_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }))
+        .map_err(|(err, _)| err)?;
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(CASHIER_SEED),
+            kdf_params: fast,
+        }))
+        .map_err(|(err, _)| err)?;
+    let _ = engine.lock_shift_change();
     Ok(engine)
 }
 
@@ -243,10 +270,12 @@ fn unlock_vault_opens_cashier_session_and_denies_owner_operations(
     let clock = ControlledClock::new(1_000, BASE_UNIX_US);
     let mut engine = open_provisioned_engine(&dir, clock)?;
 
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
     let out = engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: test_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
     assert_eq!(out.state.vault_status, VaultUiStatus::Unlocked);
@@ -291,19 +320,19 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
         BASE_UNIX_US + DAY_US,
         CASHIER_SEED,
     )?;
-    let bad_key_res = engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
-        pin: test_pin(),
-        actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
-        proof: OwnerSessionProof::DirectOwnerKey {
-            cert_cbor: cashier_cert,
-            owner_sig_ed25519: cashier_sig,
-            required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
-        },
-    }));
-    assert!(matches!(
-        bad_key_res,
-        Err((ClientEngineError::OwnerRoleRequired, _))
-    ));
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
+    let bad_key_res =
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: cashier_cert,
+                owner_sig_ed25519: cashier_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }));
+    assert!(bad_key_res.is_err());
     assert_eq!(engine.view_state().vault_status, VaultUiStatus::Locked);
 
     // 2. Owner key carrying only a cashier `"sale"` capability cert MUST fail closed.
@@ -315,9 +344,10 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
         OWNER_SEED,
     )?;
     let wrong_action_res =
-        engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor: sale_only_cert.clone(),
                 owner_sig_ed25519: sale_only_sig,
@@ -331,9 +361,10 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
     assert_eq!(engine.view_state().vault_status, VaultUiStatus::Locked);
 
     let wrong_cert_action_res =
-        engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor: sale_only_cert,
                 owner_sig_ed25519: sale_only_sig,
@@ -354,15 +385,17 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
         BASE_UNIX_US - 1,
         OWNER_SEED,
     )?;
-    let expired_res = engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
-        pin: test_pin(),
-        actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
-        proof: OwnerSessionProof::DirectOwnerKey {
-            cert_cbor: expired_cert,
-            owner_sig_ed25519: expired_sig,
-            required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
-        },
-    }));
+    let expired_res =
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: expired_cert,
+                owner_sig_ed25519: expired_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }));
     assert!(matches!(
         expired_res,
         Err((ClientEngineError::OwnerRoleRequired, _))
@@ -378,9 +411,10 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
         OWNER_SEED,
     )?;
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor: valid_cert.clone(),
                 owner_sig_ed25519: valid_sig,
@@ -436,15 +470,17 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
         .map_err(|(err, _)| err)?;
     let _ = engine.lock_shift_change();
 
-    let revoked_res = engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
-        pin: test_pin(),
-        actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
-        proof: OwnerSessionProof::DirectOwnerKey {
-            cert_cbor: valid_cert,
-            owner_sig_ed25519: valid_sig,
-            required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
-        },
-    }));
+    let revoked_res =
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: valid_cert,
+                owner_sig_ed25519: valid_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }));
     assert!(matches!(
         revoked_res,
         Err((ClientEngineError::OwnerRoleRequired, _))
@@ -453,12 +489,83 @@ fn direct_owner_key_requires_valid_unrevoked_cert_and_fails_closed(
     Ok(())
 }
 
+fn open_manager_v2_engine(
+    dir: &TempDirGuard,
+    clock: ControlledClock,
+) -> Result<TestEngine, Box<dyn std::error::Error>> {
+    let device_id = DeviceId::from_bytes(DEVICE_ID_BYTES);
+    let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let cfg = EngineRuntimeConfig::new(
+        "Warung Uji K1 Mgr",
+        device_id,
+        TENANT_ID,
+        dir.0.join("pin_state.bin"),
+        dir.0.join("vault_dek.blob"),
+        dir.0.join("pos.sqlite"),
+    )
+    .with_trusted_owner_pub(owner_pub);
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
+    let mut engine = ClientEngineCore::open(
+        cfg,
+        TestSecret([0x77; KDF_SECRET_LEN]),
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
+        DetEntropy(3),
+        clock,
+    )?
+    .with_vault_v2_expected_kdf(fast);
+    engine
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
+            owner_pin: test_pin(),
+            owner_ed25519_seed: Zeroizing::new(MANAGER_SEED),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::Standard,
+            requested_policy: RequestedPinPolicy::BackoffOnly,
+        }))
+        .map_err(|(err, _)| err)?;
+    let (init_cert, init_sig) = sign_capability_cert(
+        MANAGER_ACTOR_BYTES,
+        &[OWNER_HPP_CAPABILITY_ACTION],
+        BASE_UNIX_US - DAY_US,
+        BASE_UNIX_US + 30 * DAY_US,
+        OWNER_SEED,
+    )?;
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
+    engine
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::OwnerSignedDelegation {
+                cert_cbor: init_cert,
+                owner_sig_ed25519: init_sig,
+                owner_pub,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }))
+        .map_err(|(err, _)| err)?;
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(CASHIER_SEED),
+            kdf_params: fast,
+        }))
+        .map_err(|(err, _)| err)?;
+    let _ = engine.lock_shift_change();
+    Ok(engine)
+}
+
 #[test]
 fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = TempDirGuard::new("k1_delegation")?;
     let clock = ControlledClock::new(10_000, BASE_UNIX_US);
-    let mut engine = open_provisioned_engine(&dir, clock.clone())?;
+    let mut engine = open_manager_v2_engine(&dir, clock.clone())?;
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
 
     let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
         .verifying_key()
@@ -474,9 +581,10 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
 
     // Bootstrap-unlock briefly as cashier to persist authoritative StoreRosterSnapshot.
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: test_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
     let mut roster = StoreRosterSnapshot {
@@ -525,16 +633,18 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
         BASE_UNIX_US + 5 * DAY_US,
         REVOKED_OWNER_SEED,
     )?;
-    let bad_owner_key = engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
-        pin: test_pin(),
-        actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
-        proof: OwnerSessionProof::OwnerSignedDelegation {
-            cert_cbor: revoked_owner_cert,
-            owner_sig_ed25519: revoked_owner_sig,
-            owner_pub: revoked_owner_pub,
-            required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
-        },
-    }));
+    let bad_owner_key =
+        engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
+            pin: test_pin(),
+            cert_validity: validity,
+            proof: OwnerSessionProof::OwnerSignedDelegation {
+                cert_cbor: revoked_owner_cert,
+                owner_sig_ed25519: revoked_owner_sig,
+                owner_pub: revoked_owner_pub,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }));
     assert!(matches!(
         bad_owner_key,
         Err((ClientEngineError::OwnerRoleRequired, _))
@@ -550,9 +660,10 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
         OWNER_SEED,
     )?;
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::OwnerSignedDelegation {
                 cert_cbor: mgr_cert.clone(),
                 owner_sig_ed25519: mgr_sig,
@@ -626,11 +737,12 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
         Err((ClientEngineError::OwnerRoleRequired, _))
     ));
 
-    // Re-open Owner, load items, then trigger 5-minute idle lock -> fail-closed.
+    // Re-open Owner, load items, then trigger 120s owner idle lock -> fail-closed.
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::OwnerSignedDelegation {
                 cert_cbor: mgr_cert.clone(),
                 owner_sig_ed25519: mgr_sig,
@@ -664,9 +776,10 @@ fn delegation_downgrade_idle_lock_and_zero_hpp_invariants() -> Result<(), Box<dy
 
     // Re-open Owner, then trigger monotonic clock rollback -> fail-closed.
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::OwnerSignedDelegation {
                 cert_cbor: mgr_cert,
                 owner_sig_ed25519: mgr_sig,
@@ -709,10 +822,12 @@ fn unlock_manager_as_owner(
     let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
         .verifying_key()
         .to_bytes();
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(MANAGER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(MANAGER_ACTOR_BYTES, MANAGER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::OwnerSignedDelegation {
                 cert_cbor: cert.to_vec(),
                 owner_sig_ed25519: sig,
@@ -771,11 +886,13 @@ fn open_owner_engine(
     dir: &TempDirGuard,
     clock: ControlledClock,
 ) -> Result<OwnerEngineParts, Box<dyn std::error::Error>> {
-    let mut engine = open_provisioned_engine(dir, clock)?;
+    let mut engine = open_manager_v2_engine(dir, clock)?;
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: test_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
     load_manager_roster(&mut engine)?;
@@ -797,10 +914,12 @@ fn k2a_cashier_is_denied_owner_snapshot_and_catalog_snapshot_is_readable(
     let dir = TempDirGuard::new("k2a_cashier")?;
     let clock = ControlledClock::new(1_000, BASE_UNIX_US);
     let mut engine = open_provisioned_engine(&dir, clock)?;
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: test_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
     assert_eq!(

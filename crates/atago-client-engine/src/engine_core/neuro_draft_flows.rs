@@ -278,7 +278,6 @@ where
         let snapshot_hash = self.current_neuro_catalog_snapshot_hash()?;
         let token = self.active_neuro_epoch_token(snapshot_hash)?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
         let catalog = self.build_cashier_catalog_entries()?;
         let is_owner = matches!(self.active_session, Some(ActiveSession::Owner(_)));
 
@@ -286,6 +285,7 @@ where
         let mut dag_crystallized = false;
 
         if is_owner {
+            let master_key = self.derive_owner_neuro_store_master_key()?;
             let cost_entries = self.collect_owner_cost_entries()?;
             let store =
                 self.neuro_host
@@ -309,6 +309,7 @@ where
                 dag_crystallized = true;
             }
         } else {
+            let master_key = self.derive_cashier_neuro_store_master_key()?;
             let store = self.neuro_host.cashier_store_or_open(
                 &paths,
                 &master_key,

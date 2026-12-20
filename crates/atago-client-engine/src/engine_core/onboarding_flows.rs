@@ -67,8 +67,13 @@ where
             return Err(ClientEngineError::InvalidOnboardingDraft);
         }
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.upsert_onboarding_step(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let _ = guard.upsert_onboarding_step(
+            &mut session,
             now,
             &OnboardingStepInput {
                 tenant_id: &self.config.tenant_id,

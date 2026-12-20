@@ -94,7 +94,7 @@ where
             req.confirmed_by_human,
             req.confirmed_preview_digest,
         )?;
-        let aead_key = self.derive_deferred_vlm_aead_key()?;
+        let aead_key = self.derive_owner_deferred_vlm_aead_key()?;
         let aad = build_deferred_vlm_aad(
             &self.config.tenant_id,
             &req.queue_id,
@@ -116,7 +116,7 @@ where
         let snapshot_hash = self.current_neuro_catalog_snapshot_hash()?;
         let token = self.active_neuro_epoch_token(snapshot_hash)?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
+        let master_key = self.derive_owner_neuro_store_master_key()?;
         let store =
             self.neuro_host
                 .owner_store_or_open(&paths, &master_key, self.config.tenant_id)?;
@@ -144,7 +144,7 @@ where
         let snapshot_hash = self.current_neuro_catalog_snapshot_hash()?;
         let token = self.active_neuro_epoch_token(snapshot_hash)?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
+        let master_key = self.derive_owner_neuro_store_master_key()?;
         let store =
             self.neuro_host
                 .owner_store_or_open(&paths, &master_key, self.config.tenant_id)?;
@@ -175,8 +175,8 @@ where
         let snapshot_hash = self.current_neuro_catalog_snapshot_hash()?;
         let token = self.active_neuro_epoch_token(snapshot_hash)?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
-        let aead_key = self.derive_deferred_vlm_aead_key()?;
+        let master_key = self.derive_owner_neuro_store_master_key()?;
+        let aead_key = self.derive_owner_deferred_vlm_aead_key()?;
         let store =
             self.neuro_host
                 .owner_store_or_open(&paths, &master_key, self.config.tenant_id)?;
@@ -206,7 +206,7 @@ where
         let snapshot_hash = self.current_neuro_catalog_snapshot_hash()?;
         let token = self.active_neuro_epoch_token(snapshot_hash)?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
+        let master_key = self.derive_owner_neuro_store_master_key()?;
         let store =
             self.neuro_host
                 .owner_store_or_open(&paths, &master_key, self.config.tenant_id)?;

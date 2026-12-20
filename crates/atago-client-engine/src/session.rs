@@ -38,6 +38,22 @@
 //! }
 //! ```
 //!
+//! ```compile_fail
+//! use atago_client_engine::OwnerVault;
+//!
+//! fn external_cannot_forge_owner_vault() -> OwnerVault {
+//!     OwnerVault { _private: () }
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use atago_client_engine::OwnerVault;
+//!
+//! fn external_cannot_call_new_verified() -> OwnerVault {
+//!     OwnerVault::new_verified()
+//! }
+//! ```
+//!
 //! Downgrading an active `Session<Owner>` to `Session<Cashier>` drops and zeroizes
 //! owner HPP buffers in RAM while keeping cashier session metadata:
 //!
@@ -188,10 +204,31 @@ pub struct OwnerMarginSummary {
     pub unit_margin_sum_minor: i128,
 }
 
+/// Unforgeable crate-internal capability witnessing that `owner_vault.db` was opened
+/// with `DEK_owner` for the active Owner session.
+pub struct OwnerVault {
+    _private: (),
+}
+
+impl OwnerVault {
+    pub(crate) fn new_verified() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// Zeroizable in-memory container holding HPP data exclusively for `Session<Owner>`.
-#[derive(Default)]
 pub struct OwnerCostState {
+    _owner_vault: OwnerVault,
     items: BTreeMap<ItemId, OwnerCostItemView>,
+}
+
+impl OwnerCostState {
+    pub(crate) fn new(owner_vault: OwnerVault) -> Self {
+        Self {
+            _owner_vault: owner_vault,
+            items: BTreeMap::new(),
+        }
+    }
 }
 
 impl Zeroize for OwnerCostState {
@@ -312,6 +349,7 @@ impl Session<Owner> {
         protection_level: ProtectionLevel,
         protection_label: Option<String>,
         last_seen_monotonic: u64,
+        owner_vault: OwnerVault,
     ) -> Self {
         Self {
             session_epoch,
@@ -320,7 +358,7 @@ impl Session<Owner> {
             protection_level,
             protection_label,
             last_seen_monotonic,
-            private: OwnerCostState::default(),
+            private: OwnerCostState::new(owner_vault),
             _role: PhantomData,
         }
     }
@@ -416,6 +454,7 @@ mod tests {
             ProtectionLevel::Hardware,
             None,
             100,
+            OwnerVault::new_verified(),
         );
         let row_a = OwnerCostItemView::with_computed_margin(
             ItemId::from_bytes([0x01; 16]),

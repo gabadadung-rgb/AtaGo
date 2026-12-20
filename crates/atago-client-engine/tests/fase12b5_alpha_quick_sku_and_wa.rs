@@ -16,10 +16,15 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use atago_client_engine::{
-    ClientEngineCore, ClientEngineError, EngineRuntimeConfig, IndustryPresetId, Intent,
-    ProvisionVaultRequest, QuickSkuRequest, QUICK_SKU_DAILY_QUOTA_PER_ACTOR,
+    ClientEngineCore, ClientEngineError, EngineRuntimeConfig, EnrollCashierV2Request,
+    EnrollOwnerV2Request, IndustryPresetId, Intent, QuickSkuRequest,
+    QUICK_SKU_DAILY_QUOTA_PER_ACTOR,
 };
+use atago_core::argon2id::KdfParams;
 use atago_core::constants::{KDF_SECRET_LEN, UUID_LEN};
+use atago_core::vault_policy::VaultTierPolicy;
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 
 const QTY_SCALE_U64: u64 = 10_000;
 use atago_core::ids::{DeviceId, ItemId};
@@ -76,6 +81,7 @@ fn suggest_duplicate_skus_matches_catalog_and_fail_opens_with_bad_neuro_dir(
     .with_location_id([0x99; UUID_LEN])
     .with_neuro_dir(PathBuf::from("/nonexistent_atago_neuro_dir_12b5a/sub"));
 
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
     let mut engine = ClientEngineCore::open(
         cfg,
         TestSecret([0xAA; KDF_SECRET_LEN]),
@@ -83,12 +89,28 @@ fn suggest_duplicate_skus_matches_catalog_and_fail_opens_with_bad_neuro_dir(
         SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
         DetEntropy(9),
         clock,
-    )?;
+    )?
+    .with_vault_v2_expected_kdf(fast);
     engine
-        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
-            pin: Zeroizing::new(b"123456".to_vec()),
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(support_12b5a::OWNER_ACTOR_BYTES),
+            owner_pin: Zeroizing::new(b"123456".to_vec()),
+            owner_ed25519_seed: Zeroizing::new(OWNER_SEED),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::Standard,
+            requested_policy: RequestedPinPolicy::BackoffOnly,
         }))
         .map_err(|(err, _)| err)?;
+    unlock_owner(&mut engine)?;
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(support_12b5a::CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(support_12b5a::CASHIER_SEED),
+            kdf_params: fast,
+        }))
+        .map_err(|(err, _)| err)?;
+    let _ = engine.lock_shift_change();
 
     unlock_cashier(&mut engine)?;
     let bimoli_id = ItemId::from_bytes([0xB1; UUID_LEN]);

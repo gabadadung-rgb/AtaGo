@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use atago_client_engine::{
-    ActorCredentials, ClientEngineCore, ClientEngineError, EngineRuntimeConfig, Intent,
-    ProvisionVaultRequest, TimeSource, UnlockVaultRequest, OWNER_HPP_CAPABILITY_ACTION,
+    ClientEngineCore, ClientEngineError, EngineRuntimeConfig, EnrollCashierV2Request,
+    EnrollOwnerV2Request, Intent, OwnerSessionProof, TimeSource, UnlockOwnerVaultV2Request,
+    UnlockVaultV2Request, OWNER_HPP_CAPABILITY_ACTION,
 };
+use atago_core::argon2id::KdfParams;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
@@ -19,10 +21,15 @@ use atago_core::error::DomainError;
 use atago_core::ids::{ActorId, DeviceId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort};
 use atago_core::pos_m1::EVENT_TYPE_SALE;
-use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::signer::SoftwareEd25519DeviceSigner;
+use atago_core::vault_policy::VaultTierPolicy;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
 };
+use atago_core::vault_v2::error::ClockError;
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::ports::MonotonicClockPort;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use atago_sim::error::SimError;
 use atago_sim::rng::{DeterministicEntropy, SimRng, SimSeed};
 use atago_sim::world::SimWorld;
@@ -135,13 +142,6 @@ pub struct ActorSpec {
 }
 
 impl ActorSpec {
-    pub fn credentials(&self, cert_validity: CertValidityWindow) -> ActorCredentials {
-        ActorCredentials {
-            signer: SoftwareEd25519ActorSigner::new(self.actor_id, self.seed.clone()),
-            cert_validity,
-        }
-    }
-
     pub fn pub_key(&self) -> [u8; 32] {
         SigningKey::from_bytes(&self.seed)
             .verifying_key()
@@ -159,6 +159,7 @@ pub struct S32Harness {
     pub cashier: ActorSpec,
     pub owner: ActorSpec,
     pub engine: S32Engine,
+    pub mono_ms: Arc<AtomicU64>,
 }
 
 pub fn map_engine_err(err: ClientEngineError) -> SimError {
@@ -231,17 +232,60 @@ pub fn setup_s32_harness(seed: u64) -> Result<S32Harness, SimError> {
     .with_location_id(location_id);
 
     let signer = SoftwareEd25519DeviceSigner::new(device_id, device_seed);
+    struct SimMonoMs(Arc<AtomicU64>);
+    impl MonotonicClockPort for SimMonoMs {
+        fn now_mono_ms(&self) -> Result<u64, ClockError> {
+            Ok(self.0.load(Ordering::Relaxed))
+        }
+    }
+    let mono_ms = Arc::new(AtomicU64::new(1_000));
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
     let mut engine = ClientEngineCore::open(cfg, secret, HwSecurity, signer, entropy, time.clone())
-        .map_err(map_engine_err)?;
+        .map_err(map_engine_err)?
+        .with_monotonic_clock(Arc::new(SimMonoMs(Arc::clone(&mono_ms))))
+        .with_vault_v2_expected_kdf(fast);
     engine
-        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(*owner.actor_id.as_bytes()),
+            owner_pin: Zeroizing::new(S32_PIN.to_vec()),
+            owner_ed25519_seed: owner_seed.clone(),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::HighValue,
+            requested_policy: RequestedPinPolicy::WipeAfter(5),
+        }))
+        .map_err(|(e, _)| map_engine_err(e))?;
+    let (init_cert, init_sig) = sign_owner_cert(
+        &owner_seed,
+        world.tenant_id(),
+        *owner.actor_id.as_bytes(),
+        vec![EVENT_TYPE_SALE, OWNER_HPP_CAPABILITY_ACTION],
+    )?;
+    engine
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(*owner.actor_id.as_bytes()),
             pin: Zeroizing::new(S32_PIN.to_vec()),
+            cert_validity: cert_window,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: init_cert,
+                owner_sig_ed25519: init_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
         }))
         .map_err(|(e, _)| map_engine_err(e))?;
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: Zeroizing::new(S32_PIN.to_vec()),
-            actor: cashier.credentials(cert_window),
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(*cashier.actor_id.as_bytes()),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: cashier.seed.clone(),
+            kdf_params: fast,
+        }))
+        .map_err(|(e, _)| map_engine_err(e))?;
+    let _ = engine.lock_shift_change();
+    engine
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(*cashier.actor_id.as_bytes()),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: cert_window,
         }))
         .map_err(|(e, _)| map_engine_err(e))?;
 
@@ -270,5 +314,6 @@ pub fn setup_s32_harness(seed: u64) -> Result<S32Harness, SimError> {
         cashier,
         owner,
         engine,
+        mono_ms,
     })
 }

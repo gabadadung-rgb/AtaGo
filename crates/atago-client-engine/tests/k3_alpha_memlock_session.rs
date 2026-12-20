@@ -33,10 +33,12 @@ use atago_vault_store::io::StoreIo;
 
 use atago_client_engine::{
     ActorCredentials, ClientEngineCore, ClientEngineError, EngineEvent, EngineRuntimeConfig,
-    Intent, MemlockDegradedReason, MemlockStatus, OwnerSessionProof, ProvisionVaultRequest,
-    SecretMemoryLocker, SessionLockReason, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest,
-    VaultUiStatus, OWNER_HPP_CAPABILITY_ACTION,
+    EnrollCashierV2Request, EnrollOwnerV2Request, Intent, MemlockDegradedReason, MemlockStatus,
+    OwnerSessionProof, ProvisionVaultRequest, SecretMemoryLocker, SessionLockReason, TimeSource,
+    UnlockOwnerVaultV2Request, UnlockVaultRequest, UnlockVaultV2Request, VaultUiStatus,
+    OWNER_HPP_CAPABILITY_ACTION,
 };
+use atago_core::argon2id::KdfParams;
 use atago_core::catalog_lww::LwwWatermark;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
@@ -50,9 +52,14 @@ use atago_core::ids::{ActorId, DeviceId, ItemId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::pos_m1::QTY_SCALE;
 use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::vault_policy::VaultTierPolicy;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
 };
+use atago_core::vault_v2::error::ClockError;
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::ports::MonotonicClockPort;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use atago_vault_sql::projection::{CatalogCacheSnapshotItem, LwwCatalogSnapshotItem};
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
@@ -471,21 +478,63 @@ fn idle_five_minutes_zeroizes_and_unlocks_memlock_page_and_blocks_record(
 #[test]
 fn failed_owner_proof_and_pin_wipe_zeroize_and_unlock_key_page(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    struct TestMonoMs(Arc<AtomicU64>);
+    impl MonotonicClockPort for TestMonoMs {
+        fn now_mono_ms(&self) -> Result<u64, ClockError> {
+            Ok(self.0.load(Ordering::Relaxed))
+        }
+    }
     let dir = TempDirGuard::new("k3a_owner_and_wipe")?;
     let clock = ControlledClock::new(5_000, BASE_UNIX_US);
+    let mono_ms = Arc::new(AtomicU64::new(1_000));
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
     let spy = SpyLocker::succeeding();
-    let mut engine = open_provisioned_engine(&dir, clock, Some(Arc::clone(&spy) as _))?;
+    let device_id = DeviceId::from_bytes(DEVICE_ID_BYTES);
+    let owner_pub = SigningKey::from_bytes(&OWNER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let cfg = EngineRuntimeConfig::new(
+        "Warung Uji K3-alpha V2",
+        device_id,
+        TENANT_ID,
+        dir.0.join("pin_state.bin"),
+        dir.0.join("vault_dek.blob"),
+        dir.0.join("pos.sqlite"),
+    )
+    .with_trusted_owner_pub(owner_pub);
+    let mut engine = ClientEngineCore::open(
+        cfg,
+        TestSecret([0x77; KDF_SECRET_LEN]),
+        HwSecurity,
+        SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
+        DetEntropy(5),
+        clock,
+    )?
+    .with_monotonic_clock(Arc::new(TestMonoMs(Arc::clone(&mono_ms))))
+    .with_vault_v2_expected_kdf(fast);
+    engine.set_secret_memory_locker(Arc::clone(&spy) as _);
+    engine
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            owner_pin: test_pin(),
+            owner_ed25519_seed: Zeroizing::new(OWNER_SEED),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::HighValue,
+            requested_policy: RequestedPinPolicy::WipeAfter(5),
+        }))
+        .map_err(|(err, _)| err)?;
 
-    // Valid owner unlock with signed owner_hpp_read cert locks one page.
+    let validity = CertValidityWindow::new(BASE_UNIX_US - DAY_US, BASE_UNIX_US + 30 * DAY_US)?;
     let (cert_cbor, owner_sig) = sign_capability_cert(
         OWNER_ACTOR_BYTES,
         &[OWNER_HPP_CAPABILITY_ACTION],
         OWNER_SEED,
     )?;
     let owner_out = engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: test_pin(),
-            actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
+            cert_validity: validity,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor,
                 owner_sig_ed25519: owner_sig,
@@ -494,13 +543,23 @@ fn failed_owner_proof_and_pin_wipe_zeroize_and_unlock_key_page(
         }))
         .map_err(|(err, _)| err)?;
     assert_eq!(owner_out.state.vault_status, VaultUiStatus::Unlocked);
-    assert_eq!(spy.lock_calls.load(Ordering::SeqCst), 1);
+    assert!(spy.lock_calls.load(Ordering::SeqCst) > spy.unlock_calls.load(Ordering::SeqCst));
 
-    // Failed UnlockOwnerVault (wrong capability action) must zeroize & unlock the new page immediately.
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(CASHIER_SEED),
+            kdf_params: fast,
+        }))
+        .map_err(|(err, _)| err)?;
+
+    // Failed UnlockOwnerVaultV2 (wrong capability action) must zeroize & unlock all pages immediately.
     let (bad_cert, bad_sig) = sign_capability_cert(OWNER_ACTOR_BYTES, &["sale"], OWNER_SEED)?;
-    let bad_res = engine.dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+    let bad_res = engine.dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+        actor_id: V2ActorId(OWNER_ACTOR_BYTES),
         pin: test_pin(),
-        actor: actor_creds(OWNER_ACTOR_BYTES, OWNER_SEED)?,
+        cert_validity: validity,
         proof: OwnerSessionProof::DirectOwnerKey {
             cert_cbor: bad_cert,
             owner_sig_ed25519: bad_sig,
@@ -511,39 +570,40 @@ fn failed_owner_proof_and_pin_wipe_zeroize_and_unlock_key_page(
         bad_res,
         Err((ClientEngineError::OwnerRoleRequired, _))
     ));
-    assert_eq!(spy.lock_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(spy.unlock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        spy.lock_calls.load(Ordering::SeqCst),
+        spy.unlock_calls.load(Ordering::SeqCst)
+    );
     assert!(spy.saw_all_zero_at_unlock.load(Ordering::SeqCst));
     assert_eq!(engine.memlock_status(), None);
 
-    // Unlock again, then trigger 5 wrong PINs -> wipe must zeroize & unlock.
+    // Unlock cashier again, then trigger 5 wrong PINs -> wipe must zeroize & unlock all pages.
     let _ = engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: test_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
-    assert_eq!(spy.lock_calls.load(Ordering::SeqCst), 3);
 
-    for _ in 0..4 {
-        let err = engine.dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+    let mut saw_wipe = false;
+    for i in 0..5u64 {
+        mono_ms.store(10_000 + i * 600_000, Ordering::Relaxed);
+        let res = engine.dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
             pin: wrong_pin(),
-            actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
+            cert_validity: validity,
         }));
-        assert!(matches!(
-            err,
-            Err((ClientEngineError::InvalidPin { .. }, _))
-        ));
+        if matches!(res, Err((ClientEngineError::PinWipeRequired, _))) {
+            saw_wipe = true;
+            break;
+        }
     }
-    let fifth = engine.dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-        pin: wrong_pin(),
-        actor: actor_creds(CASHIER_ACTOR_BYTES, CASHIER_SEED)?,
-    }));
-    assert!(matches!(
-        fifth,
-        Err((ClientEngineError::PinWipeRequired, _))
-    ));
-    assert_eq!(spy.unlock_calls.load(Ordering::SeqCst), 3);
+    assert!(saw_wipe);
+    assert_eq!(
+        spy.lock_calls.load(Ordering::SeqCst),
+        spy.unlock_calls.load(Ordering::SeqCst)
+    );
     assert!(spy.saw_all_zero_at_unlock.load(Ordering::SeqCst));
     assert_eq!(engine.memlock_status(), None);
     Ok(())

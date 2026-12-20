@@ -121,7 +121,12 @@ where
             updated_at_micros,
         };
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.upsert_tender_saga(&mut self.vault, now, &record)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        guard.upsert_tender_saga(&mut session, now, &record)?;
         self.touch_unlocked(now)
     }
 
@@ -154,7 +159,12 @@ where
         recompute_saga_status(&mut saga);
         saga.updated_at_micros = self.time_source.now_unix_micros().max(0);
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.upsert_tender_saga(&mut self.vault, now, &saga)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        guard.upsert_tender_saga(&mut session, now, &saga)?;
         self.touch_unlocked(now)
     }
 

@@ -24,11 +24,13 @@ use atago_core::vault_v2::ports::{
 };
 use atago_core::vault_v2::types::DestroyOutcome;
 use atago_vault_platform::{DynSecretMemoryLocker, SharedLockedKeyPage};
+use atago_vault_sql::owner_vault::OwnerVaultSessionPort;
 use atago_vault_store::atomic_io::write_atomic_durable_with_retry;
 use atago_vault_store::constants::VAULT_META_FILE_NAME;
 use atago_vault_store::io::StdIo;
 use atago_vault_store::vault_meta::VaultProtectionMeta;
 use atago_vault_store::vault_v2_store::{detect_dir_generation, KEYRING_V2_FILE_NAME};
+use atago_vault_store::DiskVault;
 use zeroize::Zeroizing;
 
 use crate::error::ClientEngineError;
@@ -148,6 +150,143 @@ impl VaultSessionPort for V2VaultSession<'_> {
             self.key_page.zeroize_and_unlock();
         }
         signal
+    }
+}
+
+/// Session adapter providing exclusively `DEK_owner` for `owner_vault.db`.
+/// Never touches `key_page` / `DEK_main`.
+pub(super) struct V2OwnerVaultSession<'a> {
+    pub(super) tracker: &'a mut V2IdleTracker,
+    pub(super) owner_page: &'a SharedLockedKeyPage<DynSecretMemoryLocker>,
+}
+
+impl OwnerVaultSessionPort for V2OwnerVaultSession<'_> {
+    fn with_owner_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        self.require_unlocked(now)?;
+        self.owner_page.with_dek(f)
+    }
+
+    fn state(&mut self, now: MonotonicMicros) -> LockState {
+        self.tracker.state(now)
+    }
+
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        if self.tracker.state(now) == LockState::Locked {
+            self.owner_page.zeroize_and_unlock();
+            return Err(DomainError::VaultLocked);
+        }
+        Ok(())
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        self.tracker.touch(now)
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        self.tracker.force_lock();
+        self.owner_page.zeroize_and_unlock();
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        let signal = self.tracker.take_key_wipe_request();
+        if signal {
+            self.owner_page.zeroize_and_unlock();
+        }
+        signal
+    }
+}
+
+/// Unified `VaultSessionPort` dispatching to the active V2 session when unlocked via
+/// `vault_v2`, or falling back to the legacy V1 `DiskVault` for V1 Cashier sessions.
+pub(super) enum ActiveVaultSession<'a> {
+    V2 {
+        tracker: &'a mut V2IdleTracker,
+        key_page: &'a SharedLockedKeyPage<DynSecretMemoryLocker>,
+    },
+    V1(&'a mut DiskVault<StdIo>),
+}
+
+pub(super) fn make_active_vault_session<'a>(
+    v2_idle_tracker: &'a mut Option<V2IdleTracker>,
+    key_page: &'a Option<SharedLockedKeyPage<DynSecretMemoryLocker>>,
+    vault: &'a mut DiskVault<StdIo>,
+) -> ActiveVaultSession<'a> {
+    match (v2_idle_tracker.as_mut(), key_page.as_ref()) {
+        (Some(tracker), Some(page)) => ActiveVaultSession::V2 {
+            tracker,
+            key_page: page,
+        },
+        _ => ActiveVaultSession::V1(vault),
+    }
+}
+
+impl VaultSessionPort for ActiveVaultSession<'_> {
+    fn with_dek<R>(
+        &mut self,
+        now: MonotonicMicros,
+        f: impl FnOnce(&[u8; VAULT_DEK_LEN]) -> R,
+    ) -> Result<R, DomainError> {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.with_dek(now, f)
+            }
+            Self::V1(vault) => vault.with_dek(now, f),
+        }
+    }
+
+    fn state(&mut self, now: MonotonicMicros) -> LockState {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.state(now)
+            }
+            Self::V1(vault) => vault.state(now),
+        }
+    }
+
+    fn require_unlocked(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.require_unlocked(now)
+            }
+            Self::V1(vault) => vault.require_unlocked(now),
+        }
+    }
+
+    fn touch(&mut self, now: MonotonicMicros) -> Result<(), DomainError> {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.touch(now)
+            }
+            Self::V1(vault) => vault.touch(now),
+        }
+    }
+
+    fn lock_on_shift_change(&mut self) {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.lock_on_shift_change();
+            }
+            Self::V1(vault) => vault.lock_on_shift_change(),
+        }
+    }
+
+    fn take_key_wipe_request(&mut self) -> bool {
+        match self {
+            Self::V2 { tracker, key_page } => {
+                let mut v2 = V2VaultSession { tracker, key_page };
+                v2.take_key_wipe_request()
+            }
+            Self::V1(vault) => vault.take_key_wipe_request(),
+        }
     }
 }
 

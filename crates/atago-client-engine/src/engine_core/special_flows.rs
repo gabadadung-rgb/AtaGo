@@ -523,8 +523,13 @@ where
             approver_signer: signer,
         });
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let committed_at = guard.record(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let committed_at = guard.record(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,

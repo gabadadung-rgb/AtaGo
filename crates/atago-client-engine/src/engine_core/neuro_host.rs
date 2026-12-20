@@ -23,8 +23,9 @@ use crate::error::ClientEngineError;
 use crate::neuro_types::{DraftApplyOutcome, NeuroRuntimeStatusView};
 use crate::types::{SessionLockReason, TimeSource};
 
-const NEURO_STORE_KEY_DOMAIN: &str = "ATAGO_NEURO_STORE_MASTER_V1";
-const DEFERRED_VLM_KEY_DOMAIN: &str = "ATAGO_NEURO_DEFERRED_VLM_V1";
+const OWNER_NEURO_DB_KEY_DOMAIN: &str = "ATAGO_NEURO_OWNER_DB_V1:";
+const OWNER_DEFERRED_VLM_KEY_DOMAIN: &str = "ATAGO_DEFERRED_VLM_OWNER_V1:";
+const CASHIER_NEURO_DB_KEY_DOMAIN: &str = "ATAGO_NEURO_CASHIER_DB_V1:";
 const DEFERRED_SEAL_MAGIC: [u8; 4] = *b"AGDV";
 const DEFERRED_SEAL_VERSION: u8 = 1;
 const DEFERRED_NONCE_LEN: usize = 24;
@@ -350,25 +351,65 @@ where
         Ok(AppNeuroPaths::from_canonical_app_dir(&dir)?)
     }
 
-    pub(crate) fn derive_neuro_store_master_key(
+    fn derive_domain_key_48(
+        dek: &[u8; 32],
+        device_id: &[u8; 16],
+        domain: &str,
+    ) -> Zeroizing<[u8; 32]> {
+        let mut input = Zeroizing::new([0u8; 48]);
+        let (dek_slot, dev_slot) = input.split_at_mut(32);
+        dek_slot.copy_from_slice(dek);
+        dev_slot.copy_from_slice(device_id);
+        Zeroizing::new(blake3::derive_key(domain, &*input))
+    }
+
+    pub(crate) fn derive_cashier_neuro_store_master_key(
         &self,
     ) -> Result<Zeroizing<[u8; NEURO_MASTER_KEY_LEN]>, ClientEngineError> {
         let page = self
             .key_page
             .as_ref()
             .ok_or(ClientEngineError::VaultLocked)?;
-        page.with_dek(|dek| Zeroizing::new(blake3::derive_key(NEURO_STORE_KEY_DOMAIN, dek)))
+        let device_id = self.config.device_id.as_bytes();
+        page.with_dek(|dek| Self::derive_domain_key_48(dek, device_id, CASHIER_NEURO_DB_KEY_DOMAIN))
             .map_err(ClientEngineError::Domain)
     }
 
-    pub(crate) fn derive_deferred_vlm_aead_key(
+    pub(crate) fn derive_owner_neuro_store_master_key(
         &self,
-    ) -> Result<Zeroizing<[u8; 32]>, ClientEngineError> {
-        let page = self
-            .key_page
+    ) -> Result<Zeroizing<[u8; NEURO_MASTER_KEY_LEN]>, ClientEngineError> {
+        match self.active_session.as_ref() {
+            Some(ActiveSession::Owner(_)) => {}
+            Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
+            None => return Err(ClientEngineError::VaultLocked),
+        }
+        let owner_page = self
+            .owner_dek_page
             .as_ref()
             .ok_or(ClientEngineError::VaultLocked)?;
-        page.with_dek(|dek| Zeroizing::new(blake3::derive_key(DEFERRED_VLM_KEY_DOMAIN, dek)))
+        let device_id = self.config.device_id.as_bytes();
+        owner_page
+            .with_dek(|dek| Self::derive_domain_key_48(dek, device_id, OWNER_NEURO_DB_KEY_DOMAIN))
+            .map_err(ClientEngineError::Domain)
+    }
+
+    pub(crate) fn derive_owner_deferred_vlm_aead_key(
+        &self,
+    ) -> Result<Zeroizing<[u8; 32]>, ClientEngineError> {
+        match self.active_session.as_ref() {
+            Some(ActiveSession::Owner(_)) => {}
+            Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
+            None => return Err(ClientEngineError::VaultLocked),
+        }
+        let owner_page = self
+            .owner_dek_page
+            .as_ref()
+            .ok_or(ClientEngineError::VaultLocked)?;
+        let device_id = self.config.device_id.as_bytes();
+        owner_page
+            .with_dek(|dek| {
+                Self::derive_domain_key_48(dek, device_id, OWNER_DEFERRED_VLM_KEY_DOMAIN)
+            })
             .map_err(ClientEngineError::Domain)
     }
 

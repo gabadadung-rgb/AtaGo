@@ -6,6 +6,7 @@ mod neuro_deferred_flows;
 mod neuro_draft_flows;
 mod neuro_host;
 mod onboarding_flows;
+mod owner_vault_flows;
 mod parked_carts_hooks;
 mod ppob_flows;
 mod ppob_online_flows;
@@ -231,7 +232,6 @@ struct UnlockedGuardOutcome {
     guard: EngineGuard,
     key_page: SharedLockedKeyPage<DynSecretMemoryLocker>,
     actor_id: ActorId,
-    actor_pub: [u8; ED25519_PUBKEY_LEN],
     protection_level: ProtectionLevel,
     protection_label: Option<String>,
 }
@@ -278,6 +278,7 @@ where
     vault_v2_expected_kdf: Option<atago_core::argon2id::KdfParams>,
     v2_idle_tracker: Option<vault_v2_session::V2IdleTracker>,
     guard: Option<EngineGuard>,
+    owner_guard: Option<atago_vault_sql::owner_vault::OwnerGuardedDb>,
     active_session: Option<ActiveSession>,
     last_lock_reason: Option<SessionLockReason>,
     session_epoch: u64,
@@ -382,6 +383,7 @@ where
             vault_v2_expected_kdf: None,
             v2_idle_tracker: None,
             guard: None,
+            owner_guard: None,
             active_session: None,
             last_lock_reason: initial_reason,
             session_epoch: 0,
@@ -485,8 +487,8 @@ where
         }
     }
 
-    /// Reads the owner cost snapshot persisted on disk (ADR-0164). Owner sessions only.
-    /// It does not load anything into the RAM session.
+    /// Reads the owner cost snapshot persisted in `owner_vault.db` (`RFC owner-vault-split-v1`).
+    /// Owner sessions only. It does not load anything into the RAM session.
     pub fn read_owner_cost_snapshot(
         &mut self,
     ) -> Result<Option<atago_vault_sql::snapshot::OwnerSnapshotBytes>, ClientEngineError> {
@@ -497,8 +499,7 @@ where
             Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
             None => return Err(ClientEngineError::VaultLocked),
         }
-        let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let snapshot = guard.read_owner_snapshot(&mut self.vault, now)?;
+        let snapshot = self.read_owner_snapshot_from_owner_vault()?;
         self.touch_unlocked(now)?;
         Ok(snapshot)
     }
@@ -558,7 +559,8 @@ where
         } else {
             self.vault.state(now)
         };
-        if state == LockState::Locked {
+        let owner_locked = self.sync_owner_guard_lock(now);
+        if state == LockState::Locked || owner_locked {
             let reason = self.detect_lock_reason(now_u64);
             self.clear_ram_session(reason);
             return Some(EngineEvent::SessionLocked {
@@ -601,6 +603,7 @@ where
     pub fn lock_shift_change(&mut self) -> DispatchOutput {
         self.clear_auto_idle_cart_before_shift_change();
         self.discard_uncommitted_sagas_before_shift_change();
+        self.lock_owner_guard_on_shift_change();
         if let Some(guard) = self.guard.as_mut() {
             match self.key_page.as_ref() {
                 Some(page) => {
@@ -1151,8 +1154,13 @@ where
         self.ensure_same_unlocked_epoch(expected_epoch)?;
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.mark_outbox_sent_and_advance_hwm(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let _ = guard.mark_outbox_sent_and_advance_hwm(
+            &mut session,
             now,
             &outcome.accepted_ids,
             outcome.server_now_micros,
@@ -1203,7 +1211,12 @@ where
         self.ensure_same_unlocked_epoch(expected_epoch)?;
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let reconcile = guard.reconcile_sync_status(&mut self.vault, now, &reply)?;
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        let reconcile = guard.reconcile_sync_status(&mut session, now, &reply)?;
         self.rebuild_active_projection(now)?;
         self.last_sync_error = None;
         self.blackbox_note_reconcile(&reconcile);
@@ -1305,7 +1318,6 @@ where
         now: MonotonicMicros,
     ) -> Result<UnlockedGuardOutcome, ClientEngineError> {
         let actor_id = actor_signer.actor_id();
-        let actor_pub = actor_signer.public_key_bytes();
         let (_, actor_seed) = actor_signer.into_parts();
         let dek = match self.vault.take_dek_for_locked_page(now) {
             Ok(d) => d,
@@ -1333,7 +1345,6 @@ where
             guard,
             key_page,
             actor_id,
-            actor_pub,
             protection_level: assessment.level,
             protection_label,
         })
@@ -1410,6 +1421,7 @@ where
         if had_active {
             self.clear_ram_session(SessionLockReason::ShiftChange);
         } else {
+            self.owner_guard = None;
             self.guard = None;
             if let Some(page) = self.key_page.take() {
                 page.zeroize_and_unlock();
@@ -1449,37 +1461,10 @@ where
 
     fn handle_unlock_owner(
         &mut self,
-        req: UnlockOwnerVaultRequest,
-        events: &mut Vec<EngineEvent>,
+        _req: UnlockOwnerVaultRequest,
+        _events: &mut Vec<EngineEvent>,
     ) -> Result<(), ClientEngineError> {
-        let now_u64 = self.time_source.now_monotonic_micros();
-        let now = MonotonicMicros(now_u64);
-        let mut unlocked = self.unlock_and_open_guard(&req.pin, req.actor.signer, now, events)?;
-        if let Err(err) = verify_owner_session_proof(
-            &unlocked.guard,
-            &self.config,
-            self.time_source.now_unix_micros(),
-            unlocked.actor_id,
-            unlocked.actor_pub,
-            &req.proof,
-        ) {
-            unlocked.guard.lock_on_shift_change(&mut self.vault);
-            drop(unlocked.guard);
-            unlocked.key_page.zeroize_and_unlock();
-            self.fail_closed_vault_reset();
-            return Err(err);
-        }
-        let next_epoch = self.session_epoch.saturating_add(1);
-        let session = ActiveSession::Owner(Session::new_owner(
-            next_epoch,
-            unlocked.actor_id,
-            req.actor.cert_validity,
-            unlocked.protection_level,
-            unlocked.protection_label,
-            now_u64,
-        ));
-        self.session_epoch = next_epoch;
-        self.finish_unlock_session(unlocked.guard, unlocked.key_page, now, session)
+        Err(ClientEngineError::OwnerVaultUnavailableV1)
     }
 
     fn apply_downgrade_to_cashier(&mut self) -> Result<Session<Cashier>, ClientEngineError> {
@@ -1487,16 +1472,18 @@ where
             .active_session
             .take()
             .ok_or(ClientEngineError::VaultLocked)?;
+        // Required close order: (1) owner_guard, (2) owner neuro store, (3) owner_dek_page, (4) session.
+        self.owner_guard = None;
+        self.neuro_host.on_downgrade_to_cashier();
+        if let Some(owner_page) = self.owner_dek_page.take() {
+            owner_page.zeroize_and_unlock();
+        }
         let cashier = match current {
             ActiveSession::Cashier(c) => c,
             ActiveSession::Owner(owner) => owner.downgrade_to_cashier(),
         };
         let copy = cashier.to_cashier_copy();
-        if let Some(owner_page) = self.owner_dek_page.take() {
-            owner_page.zeroize_and_unlock();
-        }
         self.active_session = Some(ActiveSession::Cashier(cashier));
-        self.neuro_host.on_downgrade_to_cashier();
         Ok(copy)
     }
 
@@ -1513,21 +1500,22 @@ where
     ) -> Result<(), ClientEngineError> {
         let now = MonotonicMicros(self.time_source.now_monotonic_micros());
         self.require_unlocked_guard(now)?;
-        match self.active_session.as_mut() {
+        let snapshot = match self.active_session.as_ref() {
             Some(ActiveSession::Owner(owner)) => {
-                let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-                let snapshot = crate::owner_snapshot::owner_snapshot_from(owner, &items);
-                // Disk first: a failed write leaves the RAM session untouched (ADR-0164).
-                if let Err(error) = guard.write_owner_snapshot(&mut self.vault, now, &snapshot) {
-                    for item in &mut items {
-                        zeroize::Zeroize::zeroize(item);
-                    }
-                    return Err(error.into());
-                }
-                owner.replace_cost_items(items);
+                crate::owner_snapshot::owner_snapshot_from(owner, &items)
             }
             Some(ActiveSession::Cashier(_)) => return Err(ClientEngineError::OwnerRoleRequired),
             None => return Err(ClientEngineError::VaultLocked),
+        };
+        // Disk first: a failed write leaves the RAM session untouched (ADR-0164).
+        if let Err(error) = self.write_owner_snapshot_to_owner_vault(now, &snapshot) {
+            for item in &mut items {
+                zeroize::Zeroize::zeroize(item);
+            }
+            return Err(error);
+        }
+        if let Some(ActiveSession::Owner(owner)) = self.active_session.as_mut() {
+            owner.replace_cost_items(items);
         }
         self.touch_unlocked(now)
     }
@@ -1590,8 +1578,13 @@ where
         )?;
         let event_id = self.fresh_event_id(occurred_at)?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.record(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let _ = guard.record(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -1621,8 +1614,13 @@ where
             encode_catalog_price_body(actor_id, item_id, selling_price_minor, is_active)?;
         let event_id = self.fresh_event_id(occurred_at)?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.record(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let _ = guard.record(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -1734,8 +1732,13 @@ where
             journal_ids,
         })?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let committed_at = guard.record(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let committed_at = guard.record(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -1822,8 +1825,13 @@ where
         })?;
         let reversal_event_id = self.fresh_event_id(occurred_at)?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let committed_at = guard.record(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let committed_at = guard.record(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -1900,8 +1908,13 @@ where
             approver_signer: &a.signer,
         });
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let _ = guard.resign_after_reject(
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let _ = guard.resign_after_reject(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -1927,7 +1940,12 @@ where
         if guard.outbox_entry(&original_event_id)?.is_none() {
             return Err(ClientEngineError::RecoveryEventNotFound);
         }
-        guard.abandon_recovery_event(&mut self.vault, now, original_event_id)?;
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        guard.abandon_recovery_event(&mut session, now, original_event_id)?;
         self.rebuild_active_projection(now)?;
         self.touch_unlocked(now)
     }
@@ -2092,7 +2110,8 @@ where
             }
             _ => guard.sync_lock(&mut self.vault, now) == LockState::Locked,
         };
-        if locked {
+        let owner_locked = self.sync_owner_guard_lock(now);
+        if locked || owner_locked {
             let reason = self.detect_lock_reason(now.0);
             self.clear_ram_session(reason);
             return Err(ClientEngineError::SessionLocked(reason));
@@ -2115,7 +2134,11 @@ where
     }
 
     fn touch_unlocked(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
-        self.vault.touch(now)?;
+        if let Some(tracker) = self.v2_idle_tracker.as_mut() {
+            tracker.touch(now)?;
+        } else {
+            self.vault.touch(now)?;
+        }
         if let Some(session) = self.active_session.as_mut() {
             session.touch_monotonic(now.0);
         }
@@ -2175,10 +2198,15 @@ where
         guard: &mut EngineGuard,
         now: MonotonicMicros,
     ) -> Result<(), ClientEngineError> {
+        let mut session = vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
         match &self.catalog_base {
             CatalogBase::SnapshotLww(snap) => {
                 let _ = guard.rebuild_projection_cache_with_lww(
-                    &mut self.vault,
+                    &mut session,
                     now,
                     snap,
                     &self.quarantined_ids,
@@ -2189,7 +2217,7 @@ where
                 server_tail,
             } => {
                 let _ = guard.rebuild_projection_cache_from_epoch_lww(
-                    &mut self.vault,
+                    &mut session,
                     now,
                     checkpoint.as_deref(),
                     server_tail,
@@ -2314,14 +2342,23 @@ where
 
     fn clear_ram_session(&mut self, reason: SessionLockReason) {
         self.session_epoch = self.session_epoch.saturating_add(1);
+        // Required close order: (1) owner_guard & guard, (2) neuro stores, (3) zeroize pages, (4) purge on PinWipe.
+        self.owner_guard = None;
         self.guard = None;
+        let neuro_dir = self.resolve_neuro_dir();
+        self.neuro_host
+            .on_session_locked_or_wipe(reason, self.session_epoch, &neuro_dir);
+        if let Some(owner_page) = self.owner_dek_page.take() {
+            owner_page.zeroize_and_unlock();
+        }
         if let Some(page) = self.key_page.take() {
             page.zeroize_and_unlock();
         }
         self.v2_idle_tracker = None;
         self.last_anchored_server_us = None;
-        if let Some(owner_page) = self.owner_dek_page.take() {
-            owner_page.zeroize_and_unlock();
+        if reason == SessionLockReason::PinWipe {
+            let owner_path = self.owner_vault_path();
+            owner_vault_flows::best_effort_remove_owner_vault_files(&owner_path);
         }
         self.active_session = None;
         self.cart.clear();
@@ -2331,9 +2368,6 @@ where
         self.last_ppob_receipt_intent_id = None;
         self.last_lock_reason = Some(reason);
         self.lan_registry.close_all();
-        let neuro_dir = self.resolve_neuro_dir();
-        self.neuro_host
-            .on_session_locked_or_wipe(reason, self.session_epoch, &neuro_dir);
         self.blackbox_note_lock(reason);
     }
 

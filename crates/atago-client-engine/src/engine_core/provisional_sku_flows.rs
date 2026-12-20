@@ -50,23 +50,28 @@ where
         let Ok(paths) = self.canonical_neuro_paths() else {
             return Vec::new();
         };
-        let Ok(master_key) = self.derive_neuro_store_master_key() else {
-            return Vec::new();
-        };
         let tenant_id = self.config.tenant_id;
         match self.active_session.as_ref() {
-            Some(ActiveSession::Owner(_)) => self
-                .neuro_host
-                .owner_store_or_open(&paths, &master_key, tenant_id)
-                .ok()
-                .and_then(|store| store.list_aliases(&token).ok())
-                .unwrap_or_default(),
-            Some(ActiveSession::Cashier(_)) => self
-                .neuro_host
-                .cashier_store_or_open(&paths, &master_key, tenant_id)
-                .ok()
-                .and_then(|store| store.list_aliases(&token).ok())
-                .unwrap_or_default(),
+            Some(ActiveSession::Owner(_)) => {
+                let Ok(master_key) = self.derive_owner_neuro_store_master_key() else {
+                    return Vec::new();
+                };
+                self.neuro_host
+                    .owner_store_or_open(&paths, &master_key, tenant_id)
+                    .ok()
+                    .and_then(|store| store.list_aliases(&token).ok())
+                    .unwrap_or_default()
+            }
+            Some(ActiveSession::Cashier(_)) => {
+                let Ok(master_key) = self.derive_cashier_neuro_store_master_key() else {
+                    return Vec::new();
+                };
+                self.neuro_host
+                    .cashier_store_or_open(&paths, &master_key, tenant_id)
+                    .ok()
+                    .and_then(|store| store.list_aliases(&token).ok())
+                    .unwrap_or_default()
+            }
             None => Vec::new(),
         }
     }
@@ -145,8 +150,13 @@ where
             daily_quota,
         };
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let outcome = guard.record_provisional_sku_atomic(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let outcome = guard.record_provisional_sku_atomic(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -291,8 +301,13 @@ where
         let parked_cart_id = self.allocate_parked_cart_id()?;
         let updated_at_micros = self.require_non_negative_unix_micros()?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.save_manual_parked_cart(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.save_manual_parked_cart(
+            &mut session,
             now,
             &ManualParkedCartInput {
                 tenant_id: &self.config.tenant_id,

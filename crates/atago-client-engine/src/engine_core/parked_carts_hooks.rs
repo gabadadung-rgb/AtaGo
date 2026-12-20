@@ -47,8 +47,13 @@ where
         let lines = self.cart_as_parked_lines();
         let updated_at_micros = self.time_source.now_unix_micros().max(0);
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.save_auto_idle_cart(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.save_auto_idle_cart(
+            &mut session,
             now,
             &AutoIdleCartInput {
                 tenant_id: &self.config.tenant_id,
@@ -82,8 +87,13 @@ where
             return;
         };
         if let Some(guard) = self.guard.as_mut() {
+            let mut session = super::vault_v2_session::make_active_vault_session(
+                &mut self.v2_idle_tracker,
+                &self.key_page,
+                &mut self.vault,
+            );
             let _ =
-                guard.clear_auto_idle_cart(&mut self.vault, now, &self.config.tenant_id, &actor_id);
+                guard.clear_auto_idle_cart(&mut session, now, &self.config.tenant_id, &actor_id);
         }
     }
 
@@ -119,8 +129,13 @@ where
         let lines = self.cart_as_parked_lines();
         let updated_at_micros = self.time_source.now_unix_micros().max(0);
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.save_manual_parked_cart(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.save_manual_parked_cart(
+            &mut session,
             now,
             &ManualParkedCartInput {
                 tenant_id: &self.config.tenant_id,
@@ -132,7 +147,12 @@ where
             },
         )?;
         self.cart.clear();
-        guard.clear_auto_idle_cart(&mut self.vault, now, &self.config.tenant_id, &actor_id)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        guard.clear_auto_idle_cart(&mut session, now, &self.config.tenant_id, &actor_id)?;
         self.touch_unlocked(now)
     }
 
@@ -151,12 +171,17 @@ where
             .as_ref()
             .map(ActiveSession::actor_id)
             .ok_or(ClientEngineError::VaultLocked)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
         let stored = self
             .guard
             .as_mut()
             .ok_or(ClientEngineError::VaultLocked)?
             .take_manual_parked_cart(
-                &mut self.vault,
+                &mut session,
                 now,
                 &self.config.tenant_id,
                 &actor_id,
@@ -182,12 +207,17 @@ where
             .as_ref()
             .map(ActiveSession::actor_id)
             .ok_or(ClientEngineError::VaultLocked)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
         let deleted = self
             .guard
             .as_mut()
             .ok_or(ClientEngineError::VaultLocked)?
             .delete_manual_parked_cart(
-                &mut self.vault,
+                &mut session,
                 now,
                 &self.config.tenant_id,
                 &actor_id,

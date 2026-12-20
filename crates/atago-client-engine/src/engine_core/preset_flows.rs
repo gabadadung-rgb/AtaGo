@@ -105,7 +105,12 @@ where
         state: &TenantPresetState,
     ) -> Result<(), ClientEngineError> {
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.save_tenant_preset_state(&mut self.vault, now, &self.config.tenant_id, state)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
+        guard.save_tenant_preset_state(&mut session, now, &self.config.tenant_id, state)?;
         self.touch_unlocked(now)
     }
 

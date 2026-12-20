@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use atago_client_engine::{
-    ActorCredentials, ClientEngineCore, EngineRuntimeConfig, Intent, OwnerSessionProof,
-    ProvisionVaultRequest, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest,
+    ClientEngineCore, EngineRuntimeConfig, EnrollCashierV2Request, EnrollOwnerV2Request, Intent,
+    OwnerSessionProof, TimeSource, UnlockOwnerVaultV2Request, UnlockVaultV2Request,
     OWNER_HPP_CAPABILITY_ACTION,
 };
+use atago_core::argon2id::KdfParams;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
@@ -27,12 +28,14 @@ use atago_core::constants::{
     KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_SCHEMA, KEY_TENANT_ID, UUID_LEN,
 };
 use atago_core::error::DomainError;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::DeviceId;
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
-use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultTierPolicy,
 };
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
@@ -169,6 +172,10 @@ pub fn sign_cert(
     Ok((cert_cbor, sig))
 }
 
+fn fast_kdf() -> KdfParams {
+    KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier())
+}
+
 pub fn open_provisioned_engine(
     tmp: &TempDirGuard,
     clock: ControlledClock,
@@ -195,25 +202,38 @@ pub fn open_provisioned_engine(
         SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
         DetEntropy(7),
         clock,
-    )?;
+    )?
+    .with_vault_v2_expected_kdf(fast_kdf());
     engine
-        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
-            pin: Zeroizing::new(b"123456".to_vec()),
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            owner_pin: Zeroizing::new(b"123456".to_vec()),
+            owner_ed25519_seed: Zeroizing::new(OWNER_SEED),
+            kdf_params: fast_kdf(),
+            tier_policy: VaultTierPolicy::Standard,
+            requested_policy: RequestedPinPolicy::BackoffOnly,
         }))
         .map_err(|(err, _)| err)?;
+    unlock_owner(&mut engine)?;
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(CASHIER_SEED),
+            kdf_params: fast_kdf(),
+        }))
+        .map_err(|(err, _)| err)?;
+    let _ = engine.lock_shift_change();
     Ok(engine)
 }
 
 pub fn unlock_cashier(engine: &mut TestEngine) -> Result<(), Box<dyn std::error::Error>> {
     let validity = CertValidityWindow::new(0, BASE_UNIX_US + 30 * DAY_US)?;
-    let cashier_id = ActorId::from_bytes(CASHIER_ACTOR_BYTES);
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: Zeroizing::new(b"123456".to_vec()),
-            actor: ActorCredentials {
-                signer: SoftwareEd25519ActorSigner::new(cashier_id, Zeroizing::new(CASHIER_SEED)),
-                cert_validity: validity,
-            },
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(err, _)| err)?;
     Ok(())
@@ -222,7 +242,6 @@ pub fn unlock_cashier(engine: &mut TestEngine) -> Result<(), Box<dyn std::error:
 pub fn unlock_owner(engine: &mut TestEngine) -> Result<(), Box<dyn std::error::Error>> {
     let owner_sk = SigningKey::from_bytes(&OWNER_SEED);
     let owner_pub = owner_sk.verifying_key().to_bytes();
-    let owner_id = ActorId::from_bytes(OWNER_ACTOR_BYTES);
     let validity = CertValidityWindow::new(0, BASE_UNIX_US + 30 * DAY_US)?;
     let (cert_cbor, owner_sig_ed25519) = sign_cert(
         &owner_sk,
@@ -230,12 +249,10 @@ pub fn unlock_owner(engine: &mut TestEngine) -> Result<(), Box<dyn std::error::E
         vec![OWNER_HPP_CAPABILITY_ACTION],
     )?;
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: Zeroizing::new(b"123456".to_vec()),
-            actor: ActorCredentials {
-                signer: SoftwareEd25519ActorSigner::new(owner_id, Zeroizing::new(OWNER_SEED)),
-                cert_validity: validity,
-            },
+            cert_validity: validity,
             proof: OwnerSessionProof::OwnerSignedDelegation {
                 cert_cbor,
                 owner_sig_ed25519,

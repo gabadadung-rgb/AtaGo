@@ -107,6 +107,7 @@ pub enum ClientEngineError {
     OwnerPinChangeThrottled {
         remaining_ms: u64,
     },
+    OwnerVaultUnavailableV1,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -163,6 +164,10 @@ impl fmt::Display for ClientEngineError {
             Self::OwnerPinChangeThrottled { remaining_ms } => write!(
                 f,
                 "Perubahan PIN pemilik sedang dijeda ({remaining_ms} ms tersisa)."
+            ),
+            Self::OwnerVaultUnavailableV1 => write!(
+                f,
+                "Brankas pemilik tidak tersedia pada mode vault V1. Gunakan provisi vault V2."
             ),
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")

@@ -66,8 +66,8 @@ mod worker_ppob;
 pub use crate::constants::{
     DEFAULT_ZSTD_LEVEL, MAX_HTTP_RESPONSE_BYTES, MAX_SPKI_PIN_COUNT, MAX_SYNC_BATCH_EVENTS,
     MAX_SYNC_BATCH_UNCOMPRESSED_BYTES, MAX_ZSTD_COMPRESSED_BYTES, MIN_SPKI_PIN_COUNT,
-    OWNER_HPP_CAPABILITY_ACTION, RECEIPT_WIDTH_CHARS, STRICT_TLS13_CIPHERSUITES,
-    TARGET_SYNC_BATCH_COMPRESSED_BYTES,
+    OWNER_HPP_CAPABILITY_ACTION, OWNER_IDLE_LOCK_TIMEOUT_SECS, RECEIPT_WIDTH_CHARS,
+    STRICT_TLS13_CIPHERSUITES, TARGET_SYNC_BATCH_COMPRESSED_BYTES,
 };
 pub use crate::diagnostics::{
     append_claimable_saga_alert, build_operational_alerts, build_pin_backoff_alert,
@@ -166,7 +166,8 @@ pub use crate::review_inbox::{
     DEFAULT_MERGE_ALIAS_WEIGHT_BPS,
 };
 pub use crate::session::{
-    Cashier, Owner, OwnerCostItemView, OwnerMarginSummary, Session, SessionRole, SessionRoleKind,
+    Cashier, Owner, OwnerCostItemView, OwnerMarginSummary, OwnerVault, Session, SessionRole,
+    SessionRoleKind,
 };
 pub use crate::spki_tls::{compute_leaf_spki_sha256_from_cert_pem, SpkiPinSet};
 pub use crate::types::{

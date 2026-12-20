@@ -25,8 +25,9 @@ use super::vault_v2_session::{
 };
 use super::{ActiveSession, CatalogBase, ClientEngineCore, EngineGuard};
 use crate::blackbox::BlackboxCode;
+use crate::constants::OWNER_IDLE_LOCK_TIMEOUT_SECS;
 use crate::error::ClientEngineError;
-use crate::session::Session;
+use crate::session::{OwnerVault, Session};
 use crate::types::{EngineEvent, SessionLockReason, TimeSource};
 use crate::vault_v2_types::{UnlockOwnerVaultV2Request, UnlockVaultV2Request};
 
@@ -205,9 +206,10 @@ where
         key_page: &SharedLockedKeyPage<DynSecretMemoryLocker>,
         locked_actor: LockedActorSigner<DynSecretMemoryLocker>,
         assessment: &ProtectionAssessment,
+        timeout_secs: u64,
         now: MonotonicMicros,
     ) -> Result<(EngineGuard, V2IdleTracker), ClientEngineError> {
-        let mut tracker = V2IdleTracker::unlocked(self.config.idle_timeout_secs, now);
+        let mut tracker = V2IdleTracker::unlocked(timeout_secs, now);
         let mut v2_session = V2VaultSession {
             tracker: &mut tracker,
             key_page,
@@ -273,6 +275,10 @@ where
         tracker: V2IdleTracker,
         session: ActiveSession,
     ) {
+        self.owner_guard = None;
+        if let Some(prev_owner_page) = self.owner_dek_page.take() {
+            prev_owner_page.zeroize_and_unlock();
+        }
         if let Some(prev_page) = self.key_page.take() {
             prev_page.zeroize_and_unlock();
         }
@@ -331,8 +337,13 @@ where
             split.dek_main,
             split.actor_seed,
         )?;
-        let (guard, tracker) =
-            self.open_guard_on_v2_locked_page(&key_page, locked_actor, &assessment, now)?;
+        let (guard, tracker) = self.open_guard_on_v2_locked_page(
+            &key_page,
+            locked_actor,
+            &assessment,
+            self.config.idle_timeout_secs,
+            now,
+        )?;
         let next_epoch = self.session_epoch.saturating_add(1);
         let session = ActiveSession::Cashier(Session::new_cashier(
             next_epoch,
@@ -349,16 +360,32 @@ where
     #[allow(clippy::too_many_arguments)]
     fn finalize_owner_v2_session(
         &mut self,
-        guard: EngineGuard,
+        mut guard: EngineGuard,
         key_page: SharedLockedKeyPage<DynSecretMemoryLocker>,
-        tracker: V2IdleTracker,
+        mut tracker: V2IdleTracker,
         dek_owner: Zeroizing<[u8; VAULT_DEK_LEN]>,
         actor_id: ActorId,
         cert_validity: atago_core::clock_drift_check::CertValidityWindow,
         level: ProtectionLevel,
         now_u64: u64,
     ) -> Result<(), ClientEngineError> {
+        let now = MonotonicMicros(now_u64);
         let owner_page = populate_owner_dek_page(Arc::clone(&self.secret_locker), dek_owner)?;
+        let owner_guard = match self.open_owner_guarded_db(&owner_page, &mut tracker, now) {
+            Ok(og) => og,
+            Err(err) => {
+                let mut s = V2VaultSession {
+                    tracker: &mut tracker,
+                    key_page: &key_page,
+                };
+                guard.lock_on_shift_change(&mut s);
+                drop(guard);
+                key_page.zeroize_and_unlock();
+                owner_page.zeroize_and_unlock();
+                self.fail_closed_vault_reset();
+                return Err(err);
+            }
+        };
         let next_epoch = self.session_epoch.saturating_add(1);
         let session = ActiveSession::Owner(Session::new_owner(
             next_epoch,
@@ -367,18 +394,15 @@ where
             level,
             protection_label_for(level),
             now_u64,
+            OwnerVault::new_verified(),
         ));
         self.session_epoch = next_epoch;
-        if let Err(err) = self.finish_unlock_v2_session(
-            guard,
-            key_page,
-            tracker,
-            MonotonicMicros(now_u64),
-            session,
-        ) {
+        if let Err(err) = self.finish_unlock_v2_session(guard, key_page, tracker, now, session) {
+            drop(owner_guard);
             owner_page.zeroize_and_unlock();
             return Err(err);
         }
+        self.owner_guard = Some(owner_guard);
         self.owner_dek_page = Some(owner_page);
         Ok(())
     }
@@ -405,8 +429,17 @@ where
             split.actor_seed,
         )?;
         let assessment = current_assessment(&self.security_port, VaultTierPolicy::Standard);
-        let (mut guard, mut tracker) =
-            self.open_guard_on_v2_locked_page(&key_page, locked_actor, &assessment, now)?;
+        let owner_timeout_secs = self
+            .config
+            .idle_timeout_secs
+            .min(OWNER_IDLE_LOCK_TIMEOUT_SECS);
+        let (mut guard, mut tracker) = self.open_guard_on_v2_locked_page(
+            &key_page,
+            locked_actor,
+            &assessment,
+            owner_timeout_secs,
+            now,
+        )?;
         self.verify_owner_proof_or_reset(
             &mut guard,
             &mut tracker,

@@ -236,15 +236,20 @@ where
             snapshot_hash,
         )?;
         let paths = self.canonical_neuro_paths()?;
-        let master_key = self.derive_neuro_store_master_key()?;
+        let owner_master_key = self.derive_owner_neuro_store_master_key()?;
+        let cashier_master_key = self.derive_cashier_neuro_store_master_key()?;
         let target = *canonical_item_id.as_bytes();
-        let owner_store =
-            self.neuro_host
-                .owner_store_or_open(&paths, &master_key, self.config.tenant_id)?;
+        let owner_store = self.neuro_host.owner_store_or_open(
+            &paths,
+            &owner_master_key,
+            self.config.tenant_id,
+        )?;
         owner_store.upsert_alias(&owner_token, alias, target, weight_bps)?;
-        let cashier_store =
-            self.neuro_host
-                .cashier_store_or_open(&paths, &master_key, self.config.tenant_id)?;
+        let cashier_store = self.neuro_host.cashier_store_or_open(
+            &paths,
+            &cashier_master_key,
+            self.config.tenant_id,
+        )?;
         cashier_store.upsert_alias(&cashier_token, alias, target, weight_bps)?;
         Ok(())
     }
@@ -290,8 +295,13 @@ where
             resolved_at_micros: unix_micros,
         };
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        let outcome = guard.record_merge_quick_sku_atomic(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        let outcome = guard.record_merge_quick_sku_atomic(
+            &mut session,
             &self.device_signer,
             &mut self.entropy,
             now,
@@ -392,8 +402,13 @@ where
             resolved_at_micros: unix_micros,
         };
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
+            &mut self.vault,
+        );
         let outcome = guard
-            .resolve_provisional_sku(&mut self.vault, now, &input)
+            .resolve_provisional_sku(&mut session, now, &input)
             .map_err(map_dismiss_provisional_error)?;
         if outcome == ResolveProvisionalOutcome::NotFound {
             return Err(ClientEngineError::QuickSkuNotFound);
@@ -418,8 +433,13 @@ where
         resolution: ReviewResolutionKind,
     ) -> Result<(), ClientEngineError> {
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.append_review_resolution(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.append_review_resolution(
+            &mut session,
             now,
             &NewReviewResolution {
                 tenant_id: &self.config.tenant_id,
@@ -449,8 +469,13 @@ where
             .catalog_cache_item(&item_id)?
             .map_or(0, |row| row.stock_qty_scaled);
         let storage_key = oversell_review_storage_key(&item_id, stock_qty);
-        guard.append_review_resolution(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.append_review_resolution(
+            &mut session,
             now,
             &NewReviewResolution {
                 tenant_id: &self.config.tenant_id,
@@ -479,8 +504,13 @@ where
         }
         serial_source.resolve_serial_review(&self.config.tenant_id, key, resolution)?;
         let guard = self.guard.as_mut().ok_or(ClientEngineError::VaultLocked)?;
-        guard.append_review_resolution(
+        let mut session = super::vault_v2_session::make_active_vault_session(
+            &mut self.v2_idle_tracker,
+            &self.key_page,
             &mut self.vault,
+        );
+        guard.append_review_resolution(
+            &mut session,
             now,
             &NewReviewResolution {
                 tenant_id: &self.config.tenant_id,

@@ -250,6 +250,7 @@ mod tests {
             ProtectionLevel::Hardware,
             None,
             100,
+            crate::session::OwnerVault::new_verified(),
         ))
     }
 

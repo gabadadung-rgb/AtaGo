@@ -7,10 +7,12 @@ use std::sync::Arc;
 use atago_client_engine::{
     decode_client_ai_extract_reply, encode_client_ai_extract_request, ClientEngineError,
     CropAssistCorrectionRequest, DraftApplyOutcome, EnqueueDeferredVlmRequest, Intent,
-    OwnerSessionProof, UnlockOwnerVaultRequest, UnlockVaultRequest, OWNER_HPP_CAPABILITY_ACTION,
+    OwnerSessionProof, UnlockOwnerVaultV2Request, UnlockVaultV2Request,
+    OWNER_HPP_CAPABILITY_ACTION,
 };
 use atago_core::ids::ItemId;
 use atago_core::pos_m1::EVENT_TYPE_SALE;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use atago_neuro_core::{
     BootstrapItemDraft, CropBbox, DraftLine, DraftTicket, DraftTotals, FieldProof, LinePricing,
     MatchedSku, SourceTier, TypedHole, TypedHoleKind,
@@ -280,9 +282,10 @@ pub fn run_cashier_owner_cloud_and_pin_wipe(
         vec![EVENT_TYPE_SALE, OWNER_HPP_CAPABILITY_ACTION],
     )?;
     h.engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(*h.owner.actor_id.as_bytes()),
             pin: Zeroizing::new(S32_PIN.to_vec()),
-            actor: h.owner.credentials(h.cert_window),
+            cert_validity: h.cert_window,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor: owner_cert,
                 owner_sig_ed25519: owner_sig,
@@ -470,12 +473,15 @@ pub fn run_cashier_owner_cloud_and_pin_wipe(
         "client engine 2x crash guard must degrade to DegradedManualTier0",
     )?;
 
-    for _ in 0..5 {
+    for i in 0..5u64 {
+        h.mono_ms
+            .store(10_000 + i * 600_000, std::sync::atomic::Ordering::Relaxed);
         let _ = h
             .engine
-            .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+            .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+                actor_id: V2ActorId(*h.cashier.actor_id.as_bytes()),
                 pin: Zeroizing::new(b"000000".to_vec()),
-                actor: h.cashier.credentials(h.cert_window),
+                cert_validity: h.cert_window,
             }));
     }
     let pin_wipe_purged_both_dbs = !h.dir.path().join(CASHIER_DB_FILENAME).exists()

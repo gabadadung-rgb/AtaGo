@@ -16,11 +16,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use atago_client_engine::{
-    ActorCredentials, ClientEngineCore, ClientEngineError, CropAssistCorrectionRequest,
-    DraftApplyOutcome, EngineRuntimeConfig, EnqueueDeferredVlmRequest, Intent, OwnerSessionProof,
-    ProvisionVaultRequest, TimeSource, UnlockOwnerVaultRequest, UnlockVaultRequest,
+    ClientEngineCore, ClientEngineError, CropAssistCorrectionRequest, DraftApplyOutcome,
+    EngineRuntimeConfig, EnqueueDeferredVlmRequest, EnrollCashierV2Request, EnrollOwnerV2Request,
+    Intent, OwnerSessionProof, TimeSource, UnlockOwnerVaultV2Request, UnlockVaultV2Request,
     OWNER_HPP_CAPABILITY_ACTION,
 };
+use atago_core::argon2id::KdfParams;
 use atago_core::cbor::{encode, CborValue};
 use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
@@ -28,13 +29,15 @@ use atago_core::constants::{
     KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_SCHEMA, KEY_TENANT_ID, UUID_LEN,
 };
 use atago_core::error::DomainError;
-use atago_core::ids::{ActorId, DeviceId, ItemId};
+use atago_core::ids::{DeviceId, ItemId};
 use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::pos_m1::EVENT_TYPE_SALE;
-use atago_core::signer::{SoftwareEd25519ActorSigner, SoftwareEd25519DeviceSigner};
+use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
-    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
+    DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform, VaultTierPolicy,
 };
+use atago_core::vault_v2::pin_policy::RequestedPinPolicy;
+use atago_core::vault_v2::types::ActorId as V2ActorId;
 use atago_neuro_core::{
     BootstrapItemDraft, CropBbox, DraftLine, DraftTicket, DraftTotals, FieldProof, LinePricing,
     MatchedSku, SourceTier, TypedHole, TypedHoleKind,
@@ -180,9 +183,14 @@ fn cashier_and_owner_neuro_isolation_idempotency_crop_assist_deferred_vlm_and_pi
     let owner_sk = SigningKey::from_bytes(&OWNER_SEED);
     let owner_pub = owner_sk.verifying_key().to_bytes();
     let device_id = DeviceId::from_bytes(DEVICE_ID_BYTES);
-    let cashier_id = ActorId::from_bytes(CASHIER_ACTOR_BYTES);
-    let owner_id = ActorId::from_bytes(OWNER_ACTOR_BYTES);
     let validity = CertValidityWindow::new(0, BASE_UNIX_US + 30 * DAY_US)?;
+    let mono_ms = Arc::new(AtomicU64::new(1_000));
+    struct TestMonoMs(Arc<AtomicU64>);
+    impl atago_core::vault_v2::ports::MonotonicClockPort for TestMonoMs {
+        fn now_mono_ms(&self) -> Result<u64, atago_core::vault_v2::error::ClockError> {
+            Ok(self.0.load(Ordering::Relaxed))
+        }
+    }
 
     let cfg = EngineRuntimeConfig::new(
         "Warung Neuro",
@@ -195,6 +203,7 @@ fn cashier_and_owner_neuro_isolation_idempotency_crop_assist_deferred_vlm_and_pi
     .with_trusted_owner_pub(owner_pub)
     .with_location_id([0x99; 16]);
 
+    let fast = KdfParams::new(8, 1, 1).unwrap_or_else(|_| KdfParams::hardware_tier());
     let mut engine = ClientEngineCore::open(
         cfg,
         TestSecret([0xAA; KDF_SECRET_LEN]),
@@ -202,22 +211,54 @@ fn cashier_and_owner_neuro_isolation_idempotency_crop_assist_deferred_vlm_and_pi
         SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED)),
         DetEntropy(3),
         clock.clone(),
-    )?;
+    )?
+    .with_monotonic_clock(Arc::new(TestMonoMs(Arc::clone(&mono_ms))))
+    .with_vault_v2_expected_kdf(fast);
 
     engine
-        .dispatch_local(Intent::ProvisionVault(ProvisionVaultRequest {
-            pin: Zeroizing::new(b"123456".to_vec()),
+        .dispatch_local(Intent::EnrollOwnerV2(EnrollOwnerV2Request {
+            owner_actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            owner_pin: Zeroizing::new(b"123456".to_vec()),
+            owner_ed25519_seed: Zeroizing::new(OWNER_SEED),
+            kdf_params: fast,
+            tier_policy: VaultTierPolicy::HighValue,
+            requested_policy: RequestedPinPolicy::WipeAfter(5),
         }))
         .map_err(|(e, _)| e)?;
 
+    let (init_cert, init_sig) = sign_cert(
+        &owner_sk,
+        OWNER_ACTOR_BYTES,
+        vec![EVENT_TYPE_SALE, OWNER_HPP_CAPABILITY_ACTION],
+    )?;
+    engine
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"123456".to_vec()),
+            cert_validity: validity,
+            proof: OwnerSessionProof::DirectOwnerKey {
+                cert_cbor: init_cert,
+                owner_sig_ed25519: init_sig,
+                required_action: OWNER_HPP_CAPABILITY_ACTION.to_owned(),
+            },
+        }))
+        .map_err(|(e, _)| e)?;
+    engine
+        .dispatch_local(Intent::EnrollCashierV2(EnrollCashierV2Request {
+            cashier_actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            cashier_pin: Zeroizing::new(b"112233".to_vec()),
+            cashier_ed25519_seed: Zeroizing::new(CASHIER_SEED),
+            kdf_params: fast,
+        }))
+        .map_err(|(e, _)| e)?;
+    let _ = engine.lock_shift_change();
+
     // 1. Unlock Cashier & create 1 active + 1 inactive catalog item via Intent::UpsertCatalogItem.
     engine
-        .dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
-            pin: Zeroizing::new(b"123456".to_vec()),
-            actor: ActorCredentials {
-                signer: SoftwareEd25519ActorSigner::new(cashier_id, Zeroizing::new(CASHIER_SEED)),
-                cert_validity: validity,
-            },
+        .dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
+            pin: Zeroizing::new(b"112233".to_vec()),
+            cert_validity: validity,
         }))
         .map_err(|(e, _)| e)?;
 
@@ -395,12 +436,10 @@ fn cashier_and_owner_neuro_isolation_idempotency_crop_assist_deferred_vlm_and_pi
         vec![EVENT_TYPE_SALE, OWNER_HPP_CAPABILITY_ACTION],
     )?;
     engine
-        .dispatch_local(Intent::UnlockOwnerVault(UnlockOwnerVaultRequest {
+        .dispatch_local(Intent::UnlockOwnerVaultV2(UnlockOwnerVaultV2Request {
+            actor_id: V2ActorId(OWNER_ACTOR_BYTES),
             pin: Zeroizing::new(b"123456".to_vec()),
-            actor: ActorCredentials {
-                signer: SoftwareEd25519ActorSigner::new(owner_id, Zeroizing::new(OWNER_SEED)),
-                cert_validity: validity,
-            },
+            cert_validity: validity,
             proof: OwnerSessionProof::DirectOwnerKey {
                 cert_cbor: owner_cert,
                 owner_sig_ed25519: owner_sig,
@@ -491,13 +530,12 @@ fn cashier_and_owner_neuro_isolation_idempotency_crop_assist_deferred_vlm_and_pi
         NeuroOperatingMode::DegradedManualTier0
     );
 
-    for _ in 0..5 {
-        let _ = engine.dispatch_local(Intent::UnlockVault(UnlockVaultRequest {
+    for i in 0..5u64 {
+        mono_ms.store(10_000 + i * 600_000, Ordering::Relaxed);
+        let _ = engine.dispatch_local(Intent::UnlockVaultV2(UnlockVaultV2Request {
+            actor_id: V2ActorId(CASHIER_ACTOR_BYTES),
             pin: Zeroizing::new(b"000000".to_vec()),
-            actor: ActorCredentials {
-                signer: SoftwareEd25519ActorSigner::new(cashier_id, Zeroizing::new(CASHIER_SEED)),
-                cert_validity: validity,
-            },
+            cert_validity: validity,
         }));
     }
     // Physical PinWipe removes BOTH neuro_cashier.db AND neuro_owner.db even after downgrade.

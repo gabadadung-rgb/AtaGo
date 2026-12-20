@@ -15,6 +15,9 @@ pub const OPPORTUNISTIC_TLS13_GROUPS: &str = "X25519MLKEM768:X25519";
 /// Default vault idle timeout in seconds (300s = 5 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = IDLE_LOCK_TIMEOUT_SECS;
 
+/// Hard ceiling for Owner vault idle timeout in seconds (`RFC §6`: 120s).
+pub const OWNER_IDLE_LOCK_TIMEOUT_SECS: u64 = 120;
+
 /// Minimum monotonic interval between SQLCipher storage-maintenance steps (60 seconds,
 /// `SAD §6.1` item 4, `ADR-0165` K3-beta).
 pub const STORAGE_MAINTENANCE_MIN_INTERVAL_MICROS: u64 = 60_000_000;

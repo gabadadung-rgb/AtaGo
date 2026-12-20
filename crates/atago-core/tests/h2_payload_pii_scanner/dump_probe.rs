@@ -19,6 +19,9 @@ use atago_core::debt_settlement::{
 use atago_core::ids::{ActorId, ItemId};
 use atago_core::ppob_common::{compute_ppob_target_hash, PpobPaymentMethod, PpobProductKind};
 use atago_core::ppob_sale::{encode_ppob_sale, PpobSale};
+use atago_core::quick_sku_create::{
+    encode_quick_sku_create_payload, format_quick_sku_code, QuickSkuCreateSpec,
+};
 
 use crate::parser::parse_a1_table;
 use crate::scanner::denylist_match;
@@ -148,6 +151,18 @@ fn encode_probe_catalog() -> Result<Vec<u8>, String> {
     .map_err(|e| format!("encode catalog_item_upsert failed: {e:?}"))
 }
 
+fn encode_probe_quick_sku() -> Result<Vec<u8>, String> {
+    let item_id = ItemId::from_bytes(id(0x51));
+    encode_quick_sku_create_payload(&QuickSkuCreateSpec {
+        actor_id: ActorId::from_bytes(id(0x01)),
+        item_id,
+        sku: format_quick_sku_code(&item_id),
+        item_name: "Gula Contoh 1 kg".to_string(),
+        selling_price_minor: 18_000,
+    })
+    .map_err(|e| format!("encode quick_sku_create failed: {e:?}"))
+}
+
 #[test]
 fn dump_probe_real_cbor_payloads_match_annex_a_and_denylist() -> Result<(), String> {
     let a1_keys = load_a1_wire_keys()?;
@@ -157,6 +172,7 @@ fn dump_probe_real_cbor_payloads_match_annex_a_and_denylist() -> Result<(), Stri
         ("debt_settlement", encode_probe_settlement()?),
         ("ppob_sale", encode_probe_ppob()?),
         ("catalog_item_upsert", encode_probe_catalog()?),
+        ("quick_sku_create", encode_probe_quick_sku()?),
     ];
     let mut violations = Vec::new();
     for (event_name, bytes) in payloads {

@@ -104,6 +104,7 @@ pub mod price_book_upsert;
 pub mod promo_upsert;
 pub mod purchase_return;
 pub mod quarantine_release;
+pub mod quick_sku_create;
 pub mod reversal_check;
 pub mod sale_common;
 pub mod sale_container;

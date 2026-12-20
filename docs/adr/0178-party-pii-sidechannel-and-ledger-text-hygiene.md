@@ -83,8 +83,29 @@ Seluruh keputusan normatif dari RFC `party-pii-sidechannel-v1.md` (`b2609ca`) di
   - `c00e9e0` (`H2-γ`): `crates/atago-core/tests/h2_payload_pii_scanner/` (`BASELINE_MAX_ENTRIES = 19`, 13/13 uji lulus, `./scripts/gates.sh` penuh **13/13 lulus** di WSL asli).
 - **Batas jujur pemindai statis (`H2-γ`):** pemindai memverifikasi konstanta `KEY_*`/`EXT_NS_*` langsung di `crates/atago-core/src`, tetapi belum dapat mendeteksi konstruksi kunci dinamis lewat makro, helper perantara di luar pola yang dipindai, maupun nilai teks bebas *runtime* yang dimasukkan kasir ke `note`/`order_label`.
 - **Utang remediasi aditif & tindak lanjut paralel (non-pemblokir penutupan `H2`):**
-  - `H2-R1`: `quick_sku_create` (`OfflinePos`, *create-only*, `Forbidden`, Zero-HPP) sebelum `H4`.
+  - `H2-R1`: **selesai** (`quick_sku_create` `OfflinePos`, *create-only*, `Forbidden`, Zero-HPP; lihat `§6`).
   - `H2-R2`: `ppob_sale` schema v2 tanpa `target_hash`, aturan scrub `ppob_intents`, audit `sn_hash`, dan redaksi `Debug` `raw_customer_target` sebelum pilot uang sungguhan.
   - `H2-R3`: kode tertutup pengganti `note` bebas pada 4 tipe terikat `customer_id`/`party_id` + kompatibilitas checkpoint `""`.
   - `H5`: implementasi `atago_core::pii_envelope` (`VE-007`), `tenant_party_pii`, `local_party_pii`, `/v1/pii/sync`, `LanPiiSyncBatch`, `PRAGMA secure_delete = ON` + kebijakan WAL, dan klasifikasi staf `P4`.
   - Kajian hukum paralel `LQ-01`–`LQ-07` sebelum `H5` dan pilot uang sungguhan; lintas-referensi `NL-13` (`stdout` `ATAGO_AGENT_PAIRING_TOKEN` di `atago-agent`).
+
+---
+
+## 6. Penutupan Remediasi `H2-R1` (`quick_sku_create`)
+
+Remediasi `H2-R1` (`D-2 = (a)`, prasyarat sebelum `H4`) ditutup penuh tanpa perubahan pada `docs/SAD-v0.5.1.md` (`SAD §3` sudah memuat `quick_sku_create` = `OfflinePos`), `docs/rfc/party-pii-sidechannel-v1-annex-a-inventory.md`, `db/migrations/**`, maupun `scripts/**`:
+
+- **Rantai commit:**
+  - `7622dd8` (`H2-R1-α`): kontrak murni `atago-core`.
+  - `3823df5` (`H2-R1-β`): wiring `atago-vault-sql` & `atago-client-engine` + LAN P2P.
+  - `aa030bd` (`H2-R1-γ`): wiring `atago-admit`, `atago-projector`, `atago-auditor`, `atago-server`, & `atago-sim`.
+- **Kontrak terkunci:**
+  - `EVENT_TYPE_QUICK_SKU_CREATE = "quick_sku_create"` (schema `1`, `TimePolicy::OfflinePos`, `JournalPolicy::Forbidden`, `StepUpPolicy::NotRequired`).
+  - Zero-HPP allowlist tertutup tepat 5 kunci (`actor_id`, `item_id`, `sku`, `item_name`, `selling_price_minor` `1..=MAX_AMOUNT_MINOR`) dengan *reuse* konstanta `KEY_*` eksisting (Tabel A.1 tetap `292` baris, `BASELINE_MAX_ENTRIES = 19`).
+  - Format kanonik ketat `QSKU-<8HEX>` huruf besar dari 4 byte CSPRNG terakhir `item_id[12..16]` (menolak `sku` bebas).
+  - Semantik *create-only* no-op bila `item_id` sudah ada lintas proyeksi lokal, PG18 `atago-projector`, `atago-auditor`, dan `atago-sim` (`0` migrasi SQL baru), sementara `catalog_item_upsert` dan `owner_merge_quick_sku` tetap `TimePolicy::StrictLww`.
+- **Bukti verifikasi nyata:**
+  - `./scripts/gates.sh` lulus penuh `13/13` di WSL asli pada setiap irisan (`7622dd8`, `3823df5`, `aa030bd`).
+  - `scripts/test_db_projector.sh` & `scripts/test_db_auditor.sh` lulus pada PG18.
+  - `db_quick_sku_create` (`3/3`, termasuk Opsi A `ADR-0176 D3d` `needs_review = true`) lulus pada PG18 sementara.
+- **Batas jujur:** `db_quick_sku_create` (`#[ignore]`) belum masuk daftar eksekusi otomatis `scripts/test_db_projector.sh` demi menjaga aturan `0 diff` pada `scripts/**`, dan diverifikasi secara terarah di klaster PG18 sementara.

@@ -203,7 +203,7 @@ Fungsi pembantu murni *(target H3)* di `atago-vault-sql` (0 diff `atago-core`) *
 ### 7.3 Aturan Pemeriksaan CBOR Sadar-Nilai
 Pada setiap titik pagar di atas, helper pemeriksaan **WAJIB**:
 1. Melakukan dekode deterministik atas *envelope*/payload CBOR. Bila CBOR rusak atau tidak valid, tolak *fail-closed* (`DomainError::MalformedCbor` / `DomainError::InvalidPosPayload`).
-2. Menolak *fail-closed* (`DomainError::InvalidPosPayload`) bila `event_type == "ppob_settled"`.
+2. Membaca kunci tipe event root (`KEY_TYPE = "type"` pada CBOR kanonik, sebelum memindai `"body"`) dan menolak *fail-closed* (`DomainError::InvalidPosPayload`) bila bernilai `"ppob_settled"`.
 3. Menolak *fail-closed* bila peta CBOR mana pun di dalam payload (termasuk `catalog_item_upsert` dan `catalog_price_update` yang membawa biaya) mengandung **kunci terlarang absolut**:
    - `cost_price_minor`
    - `payout_minor`
@@ -212,8 +212,8 @@ Pada setiap titik pagar di atas, helper pemeriksaan **WAJIB**:
    - `avg_unit_cost_minor`
    - `cost_per_base_minor`
 4. Untuk kunci **`unit_cost_minor`** dan **`line_cost_minor`**:
-   - **TERIMA** hanya bila nilainya persis `Uint(0)` — menjaga kompatibilitas event gratis sah (`stock_in_bonus` dan `consignment_stock_in`) sesuai bukti produksi `validate_line_cost` di `crates/atago-core/src/stock_movement_common.rs:290`.
-   - **TOLAK** *fail-closed* (`DomainError::InvalidPosPayload`) untuk setiap nilai non-nol maupun tipe bukan `Uint` (misalnya `Int` negatif, string, *bytes*, atau `Null`).
+   - **`unit_cost_minor`:** **TERIMA** hanya bila nilainya persis `Uint(0)` pada semua jenis event (termasuk event gratis sah `stock_in_bonus` dan `consignment_stock_in` sesuai bukti produksi `validate_line_cost` di `crates/atago-core/src/stock_movement_common.rs:290`); **TOLAK** *fail-closed* (`DomainError::InvalidPosPayload`) untuk setiap nilai non-nol atau tipe bukan `Uint`.
+   - **`line_cost_minor`:** **TERIMA** hanya bila nilainya persis `Uint(0)` untuk seluruh event stok dan katalog. **Errata Opsi A (pengecualian sempit anti-bypass, `H3-delta` `1bb3143`):** `line_cost_minor` bernilai `CborValue::Uint(_)` non-nol diizinkan **khusus** pada payload root dengan `type == "supplier_container_exchange"` (wire beku `12B-3H`/`12B-3I`, kasir menukar tabung LPG/galon langsung dengan sopir agen dari laci kas). Pada pengecualian ini, 6 kunci HPP absolut dan aturan `unit_cost_minor == Uint(0)` **tetap** ditolak *fail-closed*, dan pada pemindaian peta amplop luar pengecualian selalu nonaktif. Utang terstruktur **`H3-R1`**: bila kelak toko memisahkan operasional penerimaan agen ke rantai Owner (`D-1`/`S-B`), pengecualian ini ditarik kembali.
 
 ---
 

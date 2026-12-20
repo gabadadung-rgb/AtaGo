@@ -1,6 +1,6 @@
 # RFC: Pemisahan Fisik owner_vault.db dan Penegakan Zero-HPP Klien (owner-vault-split-v1)
 
-- **Status:** Draf Normatif (`H3-beta`, dokumen saja, 0 kode Rust)
+- **Status:** Diimplementasikan & Diratifikasi (`ADR-0179`, `H3-alpha`..`H3-eta`: `1eae49f`, `0222be7`, `95045c1`, `1bb3143`, `dcfcd6e`, `1431040`, `f9222c5`, `2178c63`)
 - **Tanggal:** 2026-12-20
 - **Basis commit:** `1eae49f` (`main`, di atas `edaafbb`)
 - **Acuan:** ADR-0176 Rev.3 (D4, R2), ADR-0178 (Q5-3, D-1, D-2), SAD v0.5.1 (§4, §6.1, §8.2), Annex A ([owner-vault-split-v1-annex-a-inventory.md](owner-vault-split-v1-annex-a-inventory.md))

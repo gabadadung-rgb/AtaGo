@@ -350,3 +350,16 @@ pub const CREATE_OWNER_AUDIT_QUEUE: &str = "
         PRIMARY KEY (tenant_id, utc_day_bucket, item_id)
     );
 ";
+
+/// Cashier-safe generic review inbox trigger queue (`RFC owner-vault-split-v1 §8`).
+/// Carries no HPP columns and no event type names.
+pub const CREATE_REVIEW_INBOX_TRIGGERS: &str = "
+    CREATE TABLE IF NOT EXISTS review_inbox_triggers (
+        tenant_id       BLOB NOT NULL CHECK (length(tenant_id) = 16),
+        queue           TEXT NOT NULL CHECK (queue IN ('QUICK_SKU', 'OVERSELL', 'SERIAL_ANOMALY')),
+        item_key        BLOB NOT NULL CHECK (length(item_key) BETWEEN 1 AND 64),
+        source_event_id BLOB NOT NULL CHECK (length(source_event_id) = 16),
+        trigger_at      INTEGER NOT NULL CHECK (trigger_at >= 0),
+        PRIMARY KEY (tenant_id, queue, item_key)
+    );
+";

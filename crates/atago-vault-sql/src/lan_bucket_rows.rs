@@ -105,11 +105,13 @@ fn decode_row<'r>(row: &'r Row<'_>) -> Result<Option<LanBucketRow<'r>>, DomainEr
     };
     let event_id = EventId::try_from_slice(blob_at(row, COL_EVENT_ID)?)
         .map_err(|_| DomainError::DatabaseCorrupt)?;
+    let envelope_cbor = blob_at(row, COL_ENVELOPE)?;
+    crate::hpp_guard::validate_zero_hpp_envelope_bytes(envelope_cbor)?;
     Ok(Some(LanBucketRow {
         origin,
         event_id,
         occurred_at_us: row.get(COL_AT).map_err(map_statement_error)?,
-        envelope_cbor: blob_at(row, COL_ENVELOPE)?,
+        envelope_cbor,
     }))
 }
 

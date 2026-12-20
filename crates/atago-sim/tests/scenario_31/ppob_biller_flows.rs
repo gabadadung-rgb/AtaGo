@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use atago_core::constants::UUID_LEN;
-use atago_core::ppob_common::{
-    compute_ppob_sn_hash, PpobProductKind, EVENT_TYPE_PPOB_SETTLED, PPOB_SCHEMA_VERSION,
-};
+use atago_core::ppob_common::{compute_ppob_sn_hash, PpobProductKind, EVENT_TYPE_PPOB_SETTLED};
 use atago_core::ppob_settled::{encode_ppob_settled, PpobSettled};
 use atago_server::payment_gateway_types::{
     GatewayWebhookRequest, ProfileLifecycleStatus, ProviderRoutingMode, ServerRuntimeProfile,
@@ -209,13 +207,26 @@ fn admit_ppob_settled(
         credit_id,
     )?;
     let body = extract_body_cbor(&full)?;
-    let (env, outcome) = h.record_and_admit_sim(
-        true,
-        PPOB_SCHEMA_VERSION,
+    // Sign server-only `ppob_settled` directly without passing through client `vault.db`.
+    h.time.advance_seconds(1);
+    let occurred_at = h.time.unix();
+    let event_id = atago_core::ids::EventId::from_bytes(h.rng.derive_uuid(b"s31_sim_event"));
+    let prev_hash = h
+        .world
+        .device_head(&h.settler_client.device_id())
+        .unwrap_or_else(|| {
+            atago_core::ids::Hash32::from_bytes(atago_core::constants::GENESIS_DEVICE_HEAD)
+        });
+    let env = h.settler_client.sign_bypassing_local_hlc(
+        event_id,
         EVENT_TYPE_PPOB_SETTLED,
         &body,
-        false,
+        occurred_at,
+        prev_hash,
     )?;
+    h.world.set_clock_now(env.occurred_at_us);
+    let idx = h.world.submit_to_inbox(env.clone())?;
+    let outcome = h.world.process_inbox_item(idx)?;
     if outcome != SimOutcome::Admitted {
         return Err(SimError::Invariant(format!(
             "ppob_settled must admit, got {outcome:?}"

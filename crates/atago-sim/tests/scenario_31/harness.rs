@@ -273,20 +273,4 @@ impl S31Harness {
         let (_, env) = client.record_event(&input, mono)?;
         Ok(env)
     }
-
-    pub fn record_and_admit_sim(
-        &mut self,
-        use_settler: bool,
-        schema: u64,
-        event_type: &str,
-        body_cbor: &[u8],
-        with_supervisor: bool,
-    ) -> Result<(EnvelopeData, SimOutcome), SimError> {
-        let env =
-            self.record_sim_envelope(use_settler, schema, event_type, body_cbor, with_supervisor)?;
-        self.world.set_clock_now(env.occurred_at_us);
-        let idx = self.world.submit_to_inbox(env.clone())?;
-        let outcome = self.world.process_inbox_item(idx)?;
-        Ok((env, outcome))
-    }
 }

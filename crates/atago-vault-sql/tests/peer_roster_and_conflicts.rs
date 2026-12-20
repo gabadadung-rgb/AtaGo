@@ -255,6 +255,14 @@ fn roster_round_trip_and_anti_rollback_protection() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+fn valid_peer_envelope(tag: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use atago_core::cbor::{encode, CborValue};
+    Ok(encode(&CborValue::Map(vec![(
+        "tag",
+        CborValue::Uint(tag),
+    )]))?)
+}
+
 #[test]
 fn server_ahead_updates_peer_head_without_rewinding_newer_lan_head(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -277,13 +285,14 @@ fn server_ahead_updates_peer_head_without_rewinding_newer_lan_head(
         &[0xa0],
     );
     let h1 = next_device_head(&pre1)?;
+    let env1 = valid_peer_envelope(1)?;
     assert_eq!(
         guard.store_verified_peer_event(&VerifiedPeerStoreInput {
             event: PeerEventInput {
                 device_id: peer_id,
                 event_id: EventId::from_bytes([0x61; 16]),
                 occurred_at_micros: NOW_US,
-                envelope_cbor: &[0xa1],
+                envelope_cbor: &env1,
                 received_at_micros: NOW_US + 10,
                 clock_warning: false,
             },
@@ -302,13 +311,14 @@ fn server_ahead_updates_peer_head_without_rewinding_newer_lan_head(
         &[0xa0],
     );
     let h2 = next_device_head(&pre2)?;
+    let env2 = valid_peer_envelope(2)?;
     assert_eq!(
         guard.store_verified_peer_event(&VerifiedPeerStoreInput {
             event: PeerEventInput {
                 device_id: peer_id,
                 event_id: EventId::from_bytes([0x62; 16]),
                 occurred_at_micros: NOW_US + 100,
-                envelope_cbor: &[0xa2],
+                envelope_cbor: &env2,
                 received_at_micros: NOW_US + 110,
                 clock_warning: false,
             },
@@ -344,12 +354,13 @@ fn equivocating_peer_event_and_local_insert_colliding_with_peer_are_rejected(
 
     let shared_event_id = EventId::from_bytes([0x99u8; 16]);
     let h1 = Hash32::from_bytes([0x12u8; 32]);
+    let env_first = valid_peer_envelope(11)?;
     let first_outcome = guard.store_verified_peer_event(&VerifiedPeerStoreInput {
         event: PeerEventInput {
             device_id: peer_id,
             event_id: shared_event_id,
             occurred_at_micros: NOW_US,
-            envelope_cbor: &[0xa1, 0x01],
+            envelope_cbor: &env_first,
             received_at_micros: NOW_US + 10,
             clock_warning: false,
         },
@@ -360,12 +371,13 @@ fn equivocating_peer_event_and_local_insert_colliding_with_peer_are_rejected(
     assert_eq!(first_outcome, PeerEventStoreOutcome::Inserted);
 
     // Same (device_id, event_id) with modified envelope bytes must be rejected as equivocation.
+    let env_equiv = valid_peer_envelope(12)?;
     let equiv_outcome = guard.store_verified_peer_event(&VerifiedPeerStoreInput {
         event: PeerEventInput {
             device_id: peer_id,
             event_id: shared_event_id,
             occurred_at_micros: NOW_US,
-            envelope_cbor: &[0xa1, 0x02],
+            envelope_cbor: &env_equiv,
             received_at_micros: NOW_US + 20,
             clock_warning: false,
         },

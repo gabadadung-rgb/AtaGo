@@ -1094,4 +1094,40 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         let db = self.ensure_unlocked_db_mut(session, now)?;
         crate::tender_sagas::delete_uncommitted_saga(db, tenant_id, owner_actor_id, saga_id)
     }
+
+    /// Upserts one generic Cashier-safe trigger into `review_inbox_triggers`.
+    pub fn upsert_review_inbox_trigger<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        input: &crate::review_inbox_triggers::NewReviewInboxTrigger<'_>,
+    ) -> Result<(), DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::review_inbox_triggers::upsert_review_inbox_trigger_in_conn(&db.conn, input)
+    }
+
+    /// Lists generic Cashier-safe triggers from `review_inbox_triggers`.
+    pub fn list_review_inbox_triggers(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        queue: crate::review_resolutions::ReviewQueueKind,
+    ) -> Result<Vec<crate::review_inbox_triggers::StoredReviewInboxTrigger>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        crate::review_inbox_triggers::list_review_inbox_triggers_in_conn(&db.conn, tenant_id, queue)
+    }
+
+    /// Deletes one generic Cashier-safe trigger from `review_inbox_triggers`.
+    pub fn delete_review_inbox_trigger<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        tenant_id: &[u8; UUID_LEN],
+        queue: crate::review_resolutions::ReviewQueueKind,
+        item_key: &[u8],
+    ) -> Result<bool, DomainError> {
+        let db = self.ensure_unlocked_db_mut(session, now)?;
+        crate::review_inbox_triggers::delete_review_inbox_trigger_in_conn(
+            &db.conn, tenant_id, queue, item_key,
+        )
+    }
 }

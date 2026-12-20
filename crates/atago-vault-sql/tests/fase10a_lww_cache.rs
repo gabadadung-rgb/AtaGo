@@ -112,8 +112,8 @@ fn lww_out_of_order_tie_break_and_strict_zero_hpp_in_sqlcipher() {
         sku: Some("KOPI-ARABIKA".to_owned()),
         item_name: Some("Kopi Arabika 250g".to_owned()),
         selling_price_minor: Some(45_000),
-        cost_price_minor: Some(28_000),
-        payout_minor: Some(5_000),
+        cost_price_minor: None,
+        payout_minor: None,
         is_active: Some(true),
     })
     .unwrap();
@@ -139,8 +139,8 @@ fn lww_out_of_order_tie_break_and_strict_zero_hpp_in_sqlcipher() {
         actor_id: test_actor_id(),
         item_id: item_a,
         selling_price_minor: Some(42_000),
-        cost_price_minor: Some(48_000),
-        payout_minor: Some(1_000),
+        cost_price_minor: None,
+        payout_minor: None,
         is_active: Some(true),
     })
     .unwrap();
@@ -170,8 +170,8 @@ fn lww_out_of_order_tie_break_and_strict_zero_hpp_in_sqlcipher() {
         sku: Some("TEH-LAMA".to_owned()),
         item_name: Some("Teh Hijau".to_owned()),
         selling_price_minor: Some(12_000),
-        cost_price_minor: Some(7_000),
-        payout_minor: Some(0),
+        cost_price_minor: None,
+        payout_minor: None,
         is_active: Some(true),
     })
     .unwrap();
@@ -492,8 +492,8 @@ fn lww_epoch_checkpoint_plus_tail_and_local_outbox_matches_full_fold() {
         sku: Some("MIE-01".to_owned()),
         item_name: Some("Mie Goreng".to_owned()),
         selling_price_minor: Some(3_500),
-        cost_price_minor: Some(2_500),
-        payout_minor: Some(0),
+        cost_price_minor: None,
+        payout_minor: None,
         is_active: Some(true),
     })
     .unwrap();
@@ -515,7 +515,7 @@ fn lww_epoch_checkpoint_plus_tail_and_local_outbox_matches_full_fold() {
         actor_id: test_actor_id(),
         item_id: item,
         selling_price_minor: Some(4_000),
-        cost_price_minor: Some(2_700),
+        cost_price_minor: None,
         payout_minor: None,
         is_active: Some(true),
     })

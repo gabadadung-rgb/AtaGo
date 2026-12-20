@@ -479,7 +479,7 @@ fn merged_fold_applies_strict_lww_across_local_and_peer() {
         sku: Some("SKU-L".to_owned()),
         item_name: Some("Nama Lokal".to_owned()),
         selling_price_minor: Some(50_000),
-        cost_price_minor: Some(30_000),
+        cost_price_minor: None,
         payout_minor: None,
         is_active: Some(true),
     })

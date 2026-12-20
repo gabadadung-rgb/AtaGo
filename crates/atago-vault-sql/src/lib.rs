@@ -13,12 +13,14 @@
 
 pub(crate) mod catalog_read;
 pub mod guarded;
+pub mod hpp_guard;
 pub mod lan_bucket_rows;
 pub(crate) mod legacy_catalog_migration;
 pub(crate) mod local_ids;
 pub mod onboarding_steps;
 pub mod owner_audit_queue;
 pub mod owner_margin_policy;
+pub mod owner_vault;
 pub mod parked_carts;
 pub mod peer_roster;
 pub mod peer_store;
@@ -27,6 +29,7 @@ pub mod projection;
 pub mod provisional_sku;
 pub mod record;
 pub mod recovery;
+pub mod review_inbox_triggers;
 pub mod review_resolutions;
 pub mod schema;
 pub mod snapshot;
@@ -122,14 +125,17 @@ pub fn inspect_execute_sql(
     db.conn.execute_batch(sql).map_err(map_statement_error)
 }
 
-fn apply_raw_key(conn: &Connection, dek: &[u8; VAULT_DEK_LEN]) -> Result<(), DomainError> {
+pub(crate) fn apply_raw_key(
+    conn: &Connection,
+    dek: &[u8; VAULT_DEK_LEN],
+) -> Result<(), DomainError> {
     let pragma = build_pragma_key(dek);
     conn.execute_batch(pragma.as_str())
         .map_err(map_open_error)?;
     Ok(())
 }
 
-fn verify_readable(conn: &Connection) -> Result<(), DomainError> {
+pub(crate) fn verify_readable(conn: &Connection) -> Result<(), DomainError> {
     let count = conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     });
@@ -172,6 +178,7 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::TRIGGER_REVIEW_RESOLUTIONS_NO_DELETE,
         schema::CREATE_OWNER_MARGIN_POLICIES,
         schema::CREATE_OWNER_AUDIT_QUEUE,
+        schema::CREATE_REVIEW_INBOX_TRIGGERS,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }
@@ -238,7 +245,7 @@ fn primary_sqlite_code(err: &rusqlite::Error) -> Option<i32> {
     }
 }
 
-fn map_open_error(err: rusqlite::Error) -> DomainError {
+pub(crate) fn map_open_error(err: rusqlite::Error) -> DomainError {
     if primary_sqlite_code(&err) == Some(SQLITE_CORRUPT) {
         DomainError::DatabaseCorrupt
     } else {

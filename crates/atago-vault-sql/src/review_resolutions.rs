@@ -110,8 +110,8 @@ pub(crate) fn append_review_resolution(
 }
 
 /// Indexed point lookup checking whether `(tenant_id, queue, item_key)` has any resolution.
-pub(crate) fn has_review_resolution(
-    db: &LocalDb,
+pub(crate) fn has_review_resolution_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
     queue: ReviewQueueKind,
     item_key: &[u8],
@@ -119,8 +119,7 @@ pub(crate) fn has_review_resolution(
     if item_key.is_empty() || item_key.len() > MAX_REVIEW_ITEM_KEY_BYTES {
         return Err(DomainError::InvalidPosPayload);
     }
-    let found: Option<i64> = db
-        .conn
+    let found: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM owner_review_resolutions
              WHERE tenant_id = ?1 AND queue = ?2 AND item_key = ?3
@@ -133,16 +132,24 @@ pub(crate) fn has_review_resolution(
     Ok(found.is_some())
 }
 
-/// Lists decisions of one queue oldest first, bounded by [`MAX_REVIEW_RESOLUTIONS_LIST`].
-pub(crate) fn list_review_resolutions(
+pub(crate) fn has_review_resolution(
     db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    queue: ReviewQueueKind,
+    item_key: &[u8],
+) -> Result<bool, DomainError> {
+    has_review_resolution_in_conn(&db.conn, tenant_id, queue, item_key)
+}
+
+/// Lists decisions of one queue oldest first, bounded by [`MAX_REVIEW_RESOLUTIONS_LIST`].
+pub(crate) fn list_review_resolutions_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
     queue: ReviewQueueKind,
 ) -> Result<Vec<StoredReviewResolution>, DomainError> {
     let limit =
         i64::try_from(MAX_REVIEW_RESOLUTIONS_LIST).map_err(|_| DomainError::DatabaseCorrupt)?;
-    let mut stmt = db
-        .conn
+    let mut stmt = conn
         .prepare(
             "SELECT item_key, resolution, resolved_by, resolved_at
              FROM owner_review_resolutions
@@ -161,6 +168,14 @@ pub(crate) fn list_review_resolutions(
         out.push(decode_resolution_row(raw.map_err(map_statement_error)?)?);
     }
     Ok(out)
+}
+
+pub(crate) fn list_review_resolutions(
+    db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    queue: ReviewQueueKind,
+) -> Result<Vec<StoredReviewResolution>, DomainError> {
+    list_review_resolutions_in_conn(&db.conn, tenant_id, queue)
 }
 
 type RawResolution = (Vec<u8>, String, Vec<u8>, i64);

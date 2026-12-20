@@ -62,7 +62,7 @@ fn validate(input: &PeerEventInput<'_>) -> Result<(), DomainError> {
     if input.envelope_cbor.is_empty() {
         return Err(DomainError::MalformedCbor);
     }
-    Ok(())
+    crate::hpp_guard::validate_zero_hpp_envelope_bytes(input.envelope_cbor)
 }
 
 fn event_id_conflicts(

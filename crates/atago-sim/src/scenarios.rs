@@ -1451,8 +1451,8 @@ pub fn run_seeded_workload(seed: u64) -> Result<SimSummary, SimError> {
                     sku: Some(format!("WL-{step}")),
                     item_name: Some("Item Seeded".into()),
                     selling_price_minor: Some(15_000),
-                    cost_price_minor: Some(9_000),
-                    payout_minor: Some(15_000),
+                    cost_price_minor: None,
+                    payout_minor: None,
                     is_active: Some(true),
                 })?;
                 let cat_body = extract_body_bytes(&cat_payload)?;
@@ -1822,6 +1822,45 @@ pub fn run_all_with_seed(seed: u64) -> Result<SimSummary, SimError> {
     run_seeded_workload(seed)
 }
 
+fn s22_submit_server_cost_event(
+    env: &mut SetupEnv,
+    client: &mut SimClient,
+    event_id: EventId,
+    event_type: &str,
+    body_cbor: &[u8],
+    occurred_at_us: i64,
+    with_step_up: bool,
+) -> Result<SimOutcome, SimError> {
+    let prev_hash = env
+        .world
+        .device_head(&client.device_id())
+        .unwrap_or_else(|| Hash32::from_bytes(atago_core::constants::GENESIS_DEVICE_HEAD));
+    let mut pkt = client.sign_bypassing_local_hlc(
+        event_id,
+        event_type,
+        body_cbor,
+        occurred_at_us,
+        prev_hash,
+    )?;
+    if with_step_up {
+        use atago_core::signer::ActorSignerPort;
+        let preimage = atago_core::preimage::device_preimage(
+            &pkt.device_id,
+            &pkt.event_id,
+            &pkt.prev_hash,
+            pkt.occurred_at_us,
+            &pkt.payload,
+        );
+        let approver_id = env.approver_signer.actor_id();
+        let approve_bytes = atago_core::preimage::approve_preimage(&preimage);
+        let approve_sig = env.approver_signer.sign_approver_preimage(&approve_bytes)?;
+        pkt.approver_actor_id = Some(approver_id);
+        pkt.sig_approver_ed25519 = Some(approve_sig);
+    }
+    let idx = env.world.submit_to_inbox(pkt)?;
+    env.world.process_inbox_item(idx)
+}
+
 fn s22_submit_catalog_and_check_lww(
     env: &mut SetupEnv,
     c2: &mut SimClient,
@@ -1840,17 +1879,16 @@ fn s22_submit_catalog_and_check_lww(
     })?;
     let b_new = extract_body_bytes(&p_new)?;
     let ev1 = next_event_id(&mut env.rng);
-    let pkt1 = record_client(
-        &mut env.client,
-        RecordSpec {
-            event_id: ev1,
-            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
-            body_cbor: &b_new,
-            occurred_at_micros: BASE_WALL_MICROS + 10_000,
-            cert_validity: env.cert_window,
-            step_up: None,
-        },
-        env.mono,
+    let prev1 = env
+        .world
+        .device_head(&env.client.device_id())
+        .unwrap_or_else(|| Hash32::from_bytes(atago_core::constants::GENESIS_DEVICE_HEAD));
+    let pkt1 = env.client.sign_bypassing_local_hlc(
+        ev1,
+        EVENT_TYPE_CATALOG_ITEM_UPSERT,
+        &b_new,
+        BASE_WALL_MICROS + 10_000,
+        prev1,
     )?;
     let i1 = env.world.submit_to_inbox(pkt1)?;
     if env.world.process_inbox_item(i1)? != SimOutcome::Admitted {
@@ -1863,7 +1901,7 @@ fn s22_submit_catalog_and_check_lww(
         sku: Some("OLD-SKU".into()),
         item_name: Some("Old Kopi".into()),
         selling_price_minor: Some(12_000),
-        cost_price_minor: Some(6_000),
+        cost_price_minor: None,
         payout_minor: None,
         is_active: Some(true),
     })?;
@@ -1939,6 +1977,8 @@ fn s22_submit_catalog_and_check_lww(
     )?;
 
     // Equal-timestamp tie-break between c2 and c3 -> higher EventId bytes wins.
+    // Signed server-side directly (bypassing client vault.db Zero-HPP guard) so server-side
+    // owner cost/margin isolation assertions remain 100% intact.
     let ev_low = EventId::from_bytes([0x10; UUID_LEN]);
     let ev_high = EventId::from_bytes([0xF0; UUID_LEN]);
     let p_high = encode_catalog_price_update_payload(&CatalogPriceUpdateSpec {
@@ -1950,22 +1990,16 @@ fn s22_submit_catalog_and_check_lww(
         is_active: None,
     })?;
     let b_high = extract_body_bytes(&p_high)?;
-    let pkt_high = record_client(
+    if s22_submit_server_cost_event(
+        env,
         c3,
-        RecordSpec {
-            event_id: ev_high,
-            event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
-            body_cbor: &b_high,
-            occurred_at_micros: BASE_WALL_MICROS + 20_000,
-            cert_validity: env.cert_window,
-            step_up: Some(StepUpApproval {
-                approver_signer: &env.approver_signer,
-            }),
-        },
-        env.mono,
-    )?;
-    let ih = env.world.submit_to_inbox(pkt_high)?;
-    if env.world.process_inbox_item(ih)? != SimOutcome::Admitted {
+        ev_high,
+        EVENT_TYPE_CATALOG_PRICE_UPDATE,
+        &b_high,
+        BASE_WALL_MICROS + 20_000,
+        true,
+    )? != SimOutcome::Admitted
+    {
         return Err(SimError::Invariant("s22 tie high failed".into()));
     }
 
@@ -1978,22 +2012,16 @@ fn s22_submit_catalog_and_check_lww(
         is_active: None,
     })?;
     let b_low = extract_body_bytes(&p_low)?;
-    let pkt_low = record_client(
+    if s22_submit_server_cost_event(
+        env,
         c2,
-        RecordSpec {
-            event_id: ev_low,
-            event_type: EVENT_TYPE_CATALOG_PRICE_UPDATE,
-            body_cbor: &b_low,
-            occurred_at_micros: BASE_WALL_MICROS + 20_000,
-            cert_validity: env.cert_window,
-            step_up: Some(StepUpApproval {
-                approver_signer: &env.approver_signer,
-            }),
-        },
-        env.mono,
-    )?;
-    let il = env.world.submit_to_inbox(pkt_low)?;
-    if env.world.process_inbox_item(il)? != SimOutcome::Admitted {
+        ev_low,
+        EVENT_TYPE_CATALOG_PRICE_UPDATE,
+        &b_low,
+        BASE_WALL_MICROS + 20_000,
+        true,
+    )? != SimOutcome::Admitted
+    {
         return Err(SimError::Invariant("s22 tie low failed".into()));
     }
     Ok(())
@@ -2038,17 +2066,16 @@ pub fn scenario_22_adr0135_catalog_lww_and_cost_isolation() -> Result<(), SimErr
         ),
     ]))?;
     let ev_bad = next_event_id(&mut env.rng);
-    let pkt_bad = record_client(
-        &mut env.client,
-        RecordSpec {
-            event_id: ev_bad,
-            event_type: EVENT_TYPE_CATALOG_ITEM_UPSERT,
-            body_cbor: &bad_body,
-            occurred_at_micros: BASE_WALL_MICROS + 30_000,
-            cert_validity: env.cert_window,
-            step_up: None,
-        },
-        env.mono,
+    let prev_bad = env
+        .world
+        .device_head(&env.client.device_id())
+        .unwrap_or_else(|| Hash32::from_bytes(atago_core::constants::GENESIS_DEVICE_HEAD));
+    let pkt_bad = env.client.sign_bypassing_local_hlc(
+        ev_bad,
+        EVENT_TYPE_CATALOG_ITEM_UPSERT,
+        &bad_body,
+        BASE_WALL_MICROS + 30_000,
+        prev_bad,
     )?;
     let ib = env.world.submit_to_inbox(pkt_bad)?;
     if env.world.process_inbox_item(ib)?

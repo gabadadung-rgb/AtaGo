@@ -308,7 +308,7 @@ fn open_stored_mldsa_signer(
     SoftwareMldsa65DeviceSigner::new(*device_id, seed)
 }
 
-/// Pre-validates timestamps, step-up actor separation, and payload CBOR before opening a tx.
+/// Pre-validates timestamps, step-up actor separation, payload CBOR, and Zero-HPP before opening a tx.
 pub(crate) fn prepare_signed_record_payload<A: ActorSignerPort>(
     actor_signer: &A,
     input: &SignedRecordInput<'_>,
@@ -318,7 +318,10 @@ pub(crate) fn prepare_signed_record_payload<A: ActorSignerPort>(
     }
     let actor_id = actor_signer.actor_id();
     validate_step_up_actor(&actor_id, input.step_up.as_ref())?;
-    encode_validated_payload(input.schema, input.event_type, input.body_cbor, &actor_id)
+    let payload_cbor =
+        encode_validated_payload(input.schema, input.event_type, input.body_cbor, &actor_id)?;
+    crate::hpp_guard::validate_zero_hpp_payload_bytes(&payload_cbor)?;
+    Ok(payload_cbor)
 }
 
 /// Signs and writes one event inside an already-open `BEGIN IMMEDIATE` transaction.

@@ -7,7 +7,7 @@ use std::fmt;
 
 use atago_core::constants::UUID_LEN;
 use atago_core::error::DomainError;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
 use crate::local_ids::blob_to_id;
 use crate::{map_statement_error, LocalDb};
@@ -258,14 +258,14 @@ fn decode_row(raw: RawAuditRow) -> Result<StoredOwnerAuditQueueItem, DomainError
 }
 
 /// Atomically replaces the rolling audit queue for `(tenant_id, utc_day_bucket)`.
-pub(crate) fn replace_owner_audit_queue(
-    db: &mut LocalDb,
+pub(crate) fn replace_owner_audit_queue_in_conn(
+    conn: &mut Connection,
     tenant_id: &[u8; UUID_LEN],
     utc_day_bucket: i64,
     items: &[StoredOwnerAuditQueueItem],
 ) -> Result<(), DomainError> {
     validate_batch(utc_day_bucket, items)?;
-    let tx = db.conn.transaction().map_err(map_statement_error)?;
+    let tx = conn.transaction().map_err(map_statement_error)?;
     tx.execute(
         SQL_DELETE_DAY,
         params![tenant_id.as_slice(), utc_day_bucket],
@@ -295,9 +295,18 @@ pub(crate) fn replace_owner_audit_queue(
     Ok(())
 }
 
+pub(crate) fn replace_owner_audit_queue(
+    db: &mut LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    utc_day_bucket: i64,
+    items: &[StoredOwnerAuditQueueItem],
+) -> Result<(), DomainError> {
+    replace_owner_audit_queue_in_conn(&mut db.conn, tenant_id, utc_day_bucket, items)
+}
+
 /// Lists the rolling audit queue for `(tenant_id, utc_day_bucket)` in rank order.
-pub(crate) fn list_owner_audit_queue(
-    db: &LocalDb,
+pub(crate) fn list_owner_audit_queue_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
     utc_day_bucket: i64,
 ) -> Result<Vec<StoredOwnerAuditQueueItem>, DomainError> {
@@ -306,10 +315,7 @@ pub(crate) fn list_owner_audit_queue(
     }
     let limit =
         i64::try_from(MAX_DAILY_OWNER_AUDIT_ITEMS).map_err(|_| DomainError::DatabaseCorrupt)?;
-    let mut stmt = db
-        .conn
-        .prepare(SQL_SELECT_DAY)
-        .map_err(map_statement_error)?;
+    let mut stmt = conn.prepare(SQL_SELECT_DAY).map_err(map_statement_error)?;
     let rows = stmt
         .query_map(
             params![tenant_id.as_slice(), utc_day_bucket, limit],
@@ -323,17 +329,24 @@ pub(crate) fn list_owner_audit_queue(
     Ok(out)
 }
 
+pub(crate) fn list_owner_audit_queue(
+    db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    utc_day_bucket: i64,
+) -> Result<Vec<StoredOwnerAuditQueueItem>, DomainError> {
+    list_owner_audit_queue_in_conn(&db.conn, tenant_id, utc_day_bucket)
+}
+
 /// Updates the workflow status of one rolling audit entry; returns `true` if a row existed.
-pub(crate) fn update_owner_audit_item_status(
-    db: &mut LocalDb,
+pub(crate) fn update_owner_audit_item_status_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
     update: &OwnerAuditStatusUpdate,
 ) -> Result<bool, DomainError> {
     if update.utc_day_bucket < 0 || update.item_id == NIL_ID || update.updated_at_micros < 0 {
         return Err(DomainError::InvalidPosPayload);
     }
-    let changed = db
-        .conn
+    let changed = conn
         .execute(
             SQL_UPDATE_STATUS,
             params![
@@ -346,6 +359,14 @@ pub(crate) fn update_owner_audit_item_status(
         )
         .map_err(map_statement_error)?;
     Ok(changed > 0)
+}
+
+pub(crate) fn update_owner_audit_item_status(
+    db: &mut LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    update: &OwnerAuditStatusUpdate,
+) -> Result<bool, DomainError> {
+    update_owner_audit_item_status_in_conn(&db.conn, tenant_id, update)
 }
 
 #[cfg(test)]

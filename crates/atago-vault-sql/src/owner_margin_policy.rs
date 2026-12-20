@@ -7,7 +7,7 @@ use std::fmt;
 
 use atago_core::constants::UUID_LEN;
 use atago_core::error::DomainError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::local_ids::blob_to_id;
 use crate::{map_statement_error, LocalDb};
@@ -119,37 +119,43 @@ fn decode_row(raw: RawPolicyRow) -> Result<StoredOwnerMarginPolicy, DomainError>
 }
 
 /// Inserts or updates the margin policy of `(tenant_id, policy.item_id)`.
+pub(crate) fn save_owner_margin_policy_in_conn(
+    conn: &Connection,
+    tenant_id: &[u8; UUID_LEN],
+    policy: &StoredOwnerMarginPolicy,
+) -> Result<(), DomainError> {
+    validate_policy(policy)?;
+    conn.execute(
+        SQL_UPSERT,
+        params![
+            tenant_id.as_slice(),
+            policy.item_id.as_slice(),
+            i64::from(policy.min_margin_bps),
+            policy.rounding_step_minor,
+            i64::from(policy.volatile_commodity),
+            i64::from(policy.allow_loss_leader),
+            policy.updated_at_micros,
+        ],
+    )
+    .map_err(map_statement_error)?;
+    Ok(())
+}
+
 pub(crate) fn save_owner_margin_policy(
     db: &mut LocalDb,
     tenant_id: &[u8; UUID_LEN],
     policy: &StoredOwnerMarginPolicy,
 ) -> Result<(), DomainError> {
-    validate_policy(policy)?;
-    db.conn
-        .execute(
-            SQL_UPSERT,
-            params![
-                tenant_id.as_slice(),
-                policy.item_id.as_slice(),
-                i64::from(policy.min_margin_bps),
-                policy.rounding_step_minor,
-                i64::from(policy.volatile_commodity),
-                i64::from(policy.allow_loss_leader),
-                policy.updated_at_micros,
-            ],
-        )
-        .map_err(map_statement_error)?;
-    Ok(())
+    save_owner_margin_policy_in_conn(&db.conn, tenant_id, policy)
 }
 
 /// Loads the margin policy of `(tenant_id, item_id)`, if present.
-pub(crate) fn load_owner_margin_policy(
-    db: &LocalDb,
+pub(crate) fn load_owner_margin_policy_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
     item_id: &[u8; UUID_LEN],
 ) -> Result<Option<StoredOwnerMarginPolicy>, DomainError> {
-    let raw = db
-        .conn
+    let raw = conn
         .query_row(
             SQL_SELECT_ONE,
             params![tenant_id.as_slice(), item_id.as_slice()],
@@ -160,17 +166,22 @@ pub(crate) fn load_owner_margin_policy(
     raw.map(decode_row).transpose()
 }
 
-/// Lists all margin policies for `tenant_id`, bounded by [`MAX_OWNER_MARGIN_POLICIES_LIST`].
-pub(crate) fn list_owner_margin_policies(
+pub(crate) fn load_owner_margin_policy(
     db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+    item_id: &[u8; UUID_LEN],
+) -> Result<Option<StoredOwnerMarginPolicy>, DomainError> {
+    load_owner_margin_policy_in_conn(&db.conn, tenant_id, item_id)
+}
+
+/// Lists all margin policies for `tenant_id`, bounded by [`MAX_OWNER_MARGIN_POLICIES_LIST`].
+pub(crate) fn list_owner_margin_policies_in_conn(
+    conn: &Connection,
     tenant_id: &[u8; UUID_LEN],
 ) -> Result<Vec<StoredOwnerMarginPolicy>, DomainError> {
     let limit =
         i64::try_from(MAX_OWNER_MARGIN_POLICIES_LIST).map_err(|_| DomainError::DatabaseCorrupt)?;
-    let mut stmt = db
-        .conn
-        .prepare(SQL_SELECT_ALL)
-        .map_err(map_statement_error)?;
+    let mut stmt = conn.prepare(SQL_SELECT_ALL).map_err(map_statement_error)?;
     let rows = stmt
         .query_map(params![tenant_id.as_slice(), limit], extract_row)
         .map_err(map_statement_error)?;
@@ -179,6 +190,13 @@ pub(crate) fn list_owner_margin_policies(
         out.push(decode_row(raw.map_err(map_statement_error)?)?);
     }
     Ok(out)
+}
+
+pub(crate) fn list_owner_margin_policies(
+    db: &LocalDb,
+    tenant_id: &[u8; UUID_LEN],
+) -> Result<Vec<StoredOwnerMarginPolicy>, DomainError> {
+    list_owner_margin_policies_in_conn(&db.conn, tenant_id)
 }
 
 #[cfg(test)]

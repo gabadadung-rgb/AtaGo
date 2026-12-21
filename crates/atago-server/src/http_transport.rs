@@ -48,6 +48,8 @@ use crate::owner_report_http::{
 use crate::owner_report_session::OwnerReportConnector;
 use crate::payment_gateway_port::GatewayAdapterRegistry;
 use crate::payment_gateway_types::ServerRuntimeProfile;
+use crate::pii_http::{handle_pii_erase, handle_pii_sync};
+use crate::pii_tombstone_signer::PiiTombstoneSigner;
 use crate::ppob_biller_port::PpobBillerRegistry;
 use crate::ppob_http::{
     handle_ppob_execute, handle_ppob_inquiry, handle_ppob_profile_upsert,
@@ -76,6 +78,10 @@ pub const ROUTE_SYNC_INGEST: &str = "/v1/sync/ingest";
 pub const ROUTE_SYNC_STATUS: &str = "/v1/sync/status";
 /// HTTP route for the signed store roster (Fase 12A B3-Server).
 pub const ROUTE_SYNC_ROSTER: &str = "/v1/sync/roster";
+/// HTTP route for Jalur A PII side-channel sync (`H5-zeta`).
+pub const ROUTE_PII_SYNC: &str = "/v1/pii/sync";
+/// HTTP route for Jalur B OWNER-only PII erasure (`H5-zeta`).
+pub const ROUTE_LANE_B_PII_ERASE: &str = "/v1/b/pii/erase";
 /// HTTP route for Jalur B device enrollment.
 pub const ROUTE_LANE_B_DEVICE_ENROLL: &str = "/v1/b/devices/enroll";
 /// HTTP route for Jalur B device revocation.
@@ -185,6 +191,7 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub owner_keys: Arc<dyn OwnerPubResolver>,
     pub vt_signer: Option<Arc<dyn VirtualTerminalSigner>>,
     pub roster_signer: Option<Arc<dyn StoreRosterSigner>>,
+    pub pii_tombstone_signer: Option<Arc<dyn PiiTombstoneSigner>>,
     pub gateway_registry: Arc<GatewayAdapterRegistry>,
     pub ppob_registry: Arc<PpobBillerRegistry>,
     pub heavy_brain_registry: Arc<HeavyBrainAdapterRegistry>,
@@ -208,6 +215,7 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             owner_keys: Arc::clone(&self.owner_keys),
             vt_signer: self.vt_signer.as_ref().map(Arc::clone),
             roster_signer: self.roster_signer.as_ref().map(Arc::clone),
+            pii_tombstone_signer: self.pii_tombstone_signer.as_ref().map(Arc::clone),
             gateway_registry: Arc::clone(&self.gateway_registry),
             ppob_registry: Arc::clone(&self.ppob_registry),
             heavy_brain_registry: Arc::clone(&self.heavy_brain_registry),
@@ -234,6 +242,7 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             owner_keys: Arc::new(EmptyOwnerPubResolver),
             vt_signer: None,
             roster_signer: None,
+            pii_tombstone_signer: None,
             gateway_registry: Arc::new(GatewayAdapterRegistry::new(
                 ServerRuntimeProfile::Production,
             )),
@@ -289,6 +298,12 @@ impl<C: ApiDbConnector> ServerAppState<C> {
         self
     }
 
+    /// Attaches the KMS-backed PII tombstone signer (`H5-zeta`).
+    pub fn with_pii_tombstone_signer(mut self, signer: Arc<dyn PiiTombstoneSigner>) -> Self {
+        self.pii_tombstone_signer = Some(signer);
+        self
+    }
+
     /// Attaches the KMS-backed `WEB_VIRTUAL_TERMINAL` signer and strict WebAuthn origin.
     pub fn with_vt_signer(
         mut self,
@@ -332,6 +347,8 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(ROUTE_SYNC_INGEST, post(handle_sync_ingest::<C>))
         .route(ROUTE_SYNC_STATUS, post(handle_sync_status::<C>))
         .route(ROUTE_SYNC_ROSTER, post(handle_sync_roster::<C>))
+        .route(ROUTE_PII_SYNC, post(handle_pii_sync::<C>))
+        .route(ROUTE_LANE_B_PII_ERASE, post(handle_pii_erase::<C>))
         .route(
             ROUTE_LANE_B_DEVICE_ENROLL,
             post(handle_lane_b_device_enroll::<C>),

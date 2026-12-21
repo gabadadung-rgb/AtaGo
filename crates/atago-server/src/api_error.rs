@@ -3,6 +3,7 @@
 use std::fmt;
 
 use atago_core::owner_report_common::OwnerReportError;
+use atago_core::pii_envelope::PiiRejectCode;
 use http::StatusCode;
 
 use crate::heavy_brain_error::HeavyBrainError;
@@ -55,6 +56,9 @@ pub enum ServerError {
     VtKmsSignerUnavailable,
     RosterSignerUnavailable,
     GatewaySettlerSignerUnavailable,
+    PiiSignerUnavailable,
+    PiiKeyConfigInvalid,
+    PiiRejected(PiiRejectCode),
     PaymentGateway(PaymentGatewayError),
     PpobBiller(PpobBillerError),
     HeavyBrain(HeavyBrainError),
@@ -107,6 +111,9 @@ impl ServerError {
             Self::VtKmsSignerUnavailable => "VT_KMS_SIGNER_UNAVAILABLE",
             Self::RosterSignerUnavailable => "ROSTER_SIGNER_UNAVAILABLE",
             Self::GatewaySettlerSignerUnavailable => "GATEWAY_SETTLER_SIGNER_UNAVAILABLE",
+            Self::PiiSignerUnavailable => "PII_SIGNER_UNAVAILABLE",
+            Self::PiiKeyConfigInvalid => "PII_KEY_CONFIG_INVALID",
+            Self::PiiRejected(code) => code.as_str(),
             Self::PaymentGateway(err) => err.error_code(),
             Self::PpobBiller(err) => err.error_code(),
             Self::HeavyBrain(err) => err.error_code(),
@@ -147,12 +154,15 @@ impl ServerError {
             | Self::InvalidQuarantineRelease
             | Self::InvalidQuarantineDismiss
             | Self::InvalidWebAuthnCredential
-            | Self::InvalidFido2Assertion => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::InvalidFido2Assertion
+            | Self::PiiKeyConfigInvalid
+            | Self::PiiRejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DatabaseUnavailable
             | Self::LaneBAuthConnectorUnavailable
             | Self::VtKmsSignerUnavailable
             | Self::RosterSignerUnavailable
             | Self::GatewaySettlerSignerUnavailable
+            | Self::PiiSignerUnavailable
             | Self::OwnerReportConnectorUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::OwnerReportRejected(err) => owner_report_status_code(*err),
             Self::PaymentGateway(err) => err.status_code(),
@@ -273,7 +283,10 @@ impl fmt::Display for ServerError {
             | Self::InvalidWebAuthnCredential
             | Self::InvalidFido2Assertion
             | Self::WebVirtualTerminalDisabled
-            | Self::VtKmsSignerUnavailable => fmt_lane_b_error(self, f),
+            | Self::VtKmsSignerUnavailable
+            | Self::PiiSignerUnavailable
+            | Self::PiiKeyConfigInvalid
+            | Self::PiiRejected(_) => fmt_lane_b_error(self, f),
             Self::RosterSignerUnavailable => write!(
                 f,
                 "Layanan penandatanganan daftar perangkat toko belum tersedia. Silakan coba lagi beberapa saat lagi."
@@ -405,6 +418,19 @@ fn fmt_lane_b_error(err: &ServerError, f: &mut fmt::Formatter<'_>) -> fmt::Resul
         ServerError::VtKmsSignerUnavailable => write!(
             f,
             "Layanan penandatanganan KMS terminal virtual belum tersedia atau gagal memproses permintaan."
+        ),
+        ServerError::PiiSignerUnavailable => write!(
+            f,
+            "Layanan penandatanganan tombstone PII belum tersedia atau gagal memproses permintaan."
+        ),
+        ServerError::PiiKeyConfigInvalid => write!(
+            f,
+            "Konfigurasi kunci publik tombstone PII tidak valid."
+        ),
+        ServerError::PiiRejected(code) => write!(
+            f,
+            "Permintaan PII ditolak ({}).",
+            code.as_str()
         ),
         _ => write!(f, "Terjadi kesalahan layanan Jalur B."),
     }

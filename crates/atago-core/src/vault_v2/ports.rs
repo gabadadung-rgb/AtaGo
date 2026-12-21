@@ -2,6 +2,8 @@
 
 use crate::vault_v2::error::{ClockError, DestroyError, StoreError};
 use crate::vault_v2::types::DestroyOutcome;
+use crate::vault_v2::vault_recovery::RECOVERY_FILE_LEN;
+use crate::vault_v2::wipe_state::WIPE_STATE_FILE_LEN;
 
 /// Storage port for `vault_keyring_v2.bin`.
 pub trait KeyringV2StorePort {
@@ -14,6 +16,19 @@ pub trait KeyringV2StorePort {
 pub trait PinStateStoreV2Port {
     fn load_bytes(&self) -> Result<Option<Vec<u8>>, StoreError>;
     fn persist_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError>;
+}
+
+/// Storage port for `vault_recovery.bin` (190 B, never deleted during wipe).
+pub trait RecoveryStorePort {
+    fn load_bytes(&self) -> Result<Option<[u8; RECOVERY_FILE_LEN]>, StoreError>;
+    fn persist_bytes(&mut self, bytes: &[u8; RECOVERY_FILE_LEN]) -> Result<(), StoreError>;
+    fn exists(&self) -> bool;
+}
+
+/// Storage port for `vault_wipe_state.bin` (71 B, never deleted during wipe).
+pub trait WipeStateStorePort {
+    fn load_bytes(&self) -> Result<Option<[u8; WIPE_STATE_FILE_LEN]>, StoreError>;
+    fn persist_bytes(&mut self, bytes: &[u8; WIPE_STATE_FILE_LEN]) -> Result<(), StoreError>;
 }
 
 /// Destroys the device-bound secret during HighValue wipe reconciliation.

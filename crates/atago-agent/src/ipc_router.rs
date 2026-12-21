@@ -1748,6 +1748,8 @@ pub(crate) fn serialize_app_view_state(state: &AppViewState) -> String {
         VaultUiStatus::Locked => "LOCKED",
         VaultUiStatus::Unlocked => "UNLOCKED",
         VaultUiStatus::WipedLocked => "WIPED_LOCKED",
+        VaultUiStatus::RecoveryDrainOnly => "RECOVERY_DRAIN_ONLY",
+        VaultUiStatus::ReEnrollRequired => "RE_ENROLL_REQUIRED",
     };
     let lock_reason = match state.lock_reason {
         None => "null".to_owned(),
@@ -1755,6 +1757,7 @@ pub(crate) fn serialize_app_view_state(state: &AppViewState) -> String {
         Some(SessionLockReason::ClockRollback) => "\"CLOCK_ROLLBACK\"".to_owned(),
         Some(SessionLockReason::ShiftChange) => "\"SHIFT_CHANGE\"".to_owned(),
         Some(SessionLockReason::PinWipe) => "\"PIN_WIPE\"".to_owned(),
+        Some(SessionLockReason::RecoveryWipe) => "\"RECOVERY_WIPE\"".to_owned(),
     };
     let protection_level = match state.protection_level {
         None => "null".to_owned(),

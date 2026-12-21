@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use atago_core::ar_allocation::SpecificInvoiceAllocation;
 use atago_core::ar_credit_common::CustomerPaymentMethod;
-use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::clock_drift_check::{CertValidityWindow, OfflinePolicy};
 use atago_core::constants::{ED25519_PUBKEY_LEN, ED25519_SIG_LEN};
 use atago_core::container_common::DepositRefundMethod;
 use atago_core::container_deposit_refund::ContainerDepositRefundRow;
@@ -152,6 +152,7 @@ pub struct EngineRuntimeConfig {
     pub idle_timeout_secs: u64,
     pub worker_tick_millis: u64,
     pub allow_oversell: bool,
+    pub offline_policy: OfflinePolicy,
     pub policy_options: VaultPolicyOptions,
     pub jalur_a: Option<JalurASyncConfig>,
     pub trusted_server_roster_pub: Option<[u8; 32]>,
@@ -181,6 +182,7 @@ impl EngineRuntimeConfig {
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             worker_tick_millis: DEFAULT_WORKER_TICK_MILLIS,
             allow_oversell: true,
+            offline_policy: OfflinePolicy::default(),
             policy_options: VaultPolicyOptions::default(),
             jalur_a: None,
             trusted_server_roster_pub: None,
@@ -215,6 +217,11 @@ impl EngineRuntimeConfig {
 
     pub fn with_capabilities(mut self, capabilities: EnabledCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_offline_policy(mut self, offline_policy: OfflinePolicy) -> Self {
+        self.offline_policy = offline_policy;
         self
     }
 }
@@ -340,6 +347,7 @@ pub enum SessionLockReason {
     ClockRollback,
     ShiftChange,
     PinWipe,
+    RecoveryWipe,
 }
 
 /// High-level vault lock/provision status displayed by thin UIs.
@@ -349,6 +357,8 @@ pub enum VaultUiStatus {
     Locked,
     Unlocked,
     WipedLocked,
+    RecoveryDrainOnly,
+    ReEnrollRequired,
 }
 
 /// Multi-industry capability flags rendered by thin UIs (`multi-industry-kernel-and-sembako-contract.md` §2.1).

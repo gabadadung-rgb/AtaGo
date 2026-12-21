@@ -8,6 +8,8 @@ pub enum FfiVaultStatus {
     Locked,
     Unlocked,
     WipedLocked,
+    RecoveryDrainOnly,
+    ReEnrollRequired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -16,6 +18,7 @@ pub enum FfiSessionLockReason {
     ClockRollback,
     ShiftChange,
     PinWipe,
+    RecoveryWipe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -76,6 +79,45 @@ pub enum FfiOperationalAlertKind {
     StockOversellDetected,
     TenderSagaTakeoverNeeded,
     PinBackoffActive,
+    SyncOverdue,
+}
+
+/// Non-blocking overdue sync severity tiers (Zero-HPP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSyncOverdueSeverity {
+    Warning,
+    Urgent,
+    Overdue,
+}
+
+/// Evaluated non-blocking overdue sync status (integer-only, Zero-HPP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSyncOverdueStatus {
+    pub severity: FfiSyncOverdueSeverity,
+    pub notify_owner_recommended: bool,
+    pub oldest_strict_lww_age_us: Option<u64>,
+    pub oldest_offline_pos_age_us: Option<u64>,
+}
+
+/// Summary of local outbox drain progress reported during recovery drain (Zero-HPP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOutboxDrainStatus {
+    pub pending_count: u64,
+    pub sent_count: u64,
+    pub unrecoverable_needs_recovery_count: u64,
+    pub is_outbox_drained: bool,
+}
+
+/// Warning record for a purged non-terminal multi-payment saga with external legs (Zero-HPP).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPurgedExternalTenderWarning {
+    pub saga_id_hex: String,
+    pub actor_id_hex: String,
+    pub status: FfiTenderSagaStatus,
+    pub net_payable_minor: i64,
+    pub net_payable_formatted: String,
+    pub captured_external_leg_count: u64,
+    pub pending_external_leg_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

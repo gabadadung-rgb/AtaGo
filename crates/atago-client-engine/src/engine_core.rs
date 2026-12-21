@@ -2086,7 +2086,7 @@ where
     }
 
     fn require_unlocked_guard(&mut self, now: MonotonicMicros) -> Result<(), ClientEngineError> {
-        if self.vault.is_wipe_required() {
+        if self.v2_idle_tracker.is_none() && self.vault.is_wipe_required() {
             self.clear_ram_session(SessionLockReason::PinWipe);
             return Err(ClientEngineError::PinWipeRequired);
         }
@@ -2360,6 +2360,8 @@ where
             let owner_path = self.owner_vault_path();
             owner_vault_flows::best_effort_remove_owner_vault_files(&owner_path);
         }
+        // Note: `SessionLockReason::RecoveryWipe` intentionally keeps `vault.db`,
+        // `owner_vault.db`, and `vault_recovery.bin` intact for `RecoveryDrainOnly` (`D10`).
         self.active_session = None;
         self.cart.clear();
         self.intent_receipts.clear();
@@ -2480,15 +2482,55 @@ where
     }
 
     fn current_vault_ui_status(&self) -> VaultUiStatus {
-        if self.vault.is_wipe_required() {
-            VaultUiStatus::WipedLocked
-        } else if self.guard.is_some() && self.active_session.is_some() {
+        if let Some(status) = self.recovery_ui_status_override() {
+            return status;
+        }
+        if self.guard.is_some() && self.active_session.is_some() {
             VaultUiStatus::Unlocked
+        } else if self.vault.is_wipe_required() {
+            VaultUiStatus::WipedLocked
         } else {
             match self.store.load() {
                 Ok(StoredPinState::NotProvisioned) => VaultUiStatus::NotProvisioned,
                 _ => VaultUiStatus::Locked,
             }
+        }
+    }
+
+    fn recovery_ui_status_override(&self) -> Option<VaultUiStatus> {
+        let dir = self.vault_v2_dir();
+        let rec_store = atago_vault_store::vault_recovery_store::FileRecoveryStore::new(&dir);
+        let ws_store = atago_vault_store::vault_recovery_store::FileWipeStateStore::new(&dir);
+        let rec_registered =
+            atago_core::vault_v2::ports::RecoveryRegistration::is_registered(&rec_store);
+        let secret = self.secret_port.device_secret().ok();
+        if secret.is_none() {
+            return rec_registered.then_some(VaultUiStatus::RecoveryDrainOnly);
+        }
+        let agws = crate::recovery_flow::classify_wipe_state_status(
+            &ws_store,
+            secret.as_deref(),
+            self.config.tenant_id,
+            *self.config.device_id.as_bytes(),
+        );
+        match agws {
+            atago_core::vault_v2::recovery_mode::WipeStateStatus::Valid(
+                atago_core::vault_v2::wipe_state::WipeState::ReEnrollRequired,
+            ) => Some(VaultUiStatus::ReEnrollRequired),
+            atago_core::vault_v2::recovery_mode::WipeStateStatus::Valid(
+                atago_core::vault_v2::wipe_state::WipeState::RecoveryDrainOnly,
+            )
+            | atago_core::vault_v2::recovery_mode::WipeStateStatus::Corrupt => {
+                if rec_registered {
+                    Some(VaultUiStatus::RecoveryDrainOnly)
+                } else {
+                    Some(VaultUiStatus::WipedLocked)
+                }
+            }
+            _ if self.last_lock_reason == Some(SessionLockReason::RecoveryWipe) => {
+                Some(VaultUiStatus::RecoveryDrainOnly)
+            }
+            _ => None,
         }
     }
 

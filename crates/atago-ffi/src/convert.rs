@@ -104,6 +104,59 @@ pub const fn from_engine_alert_kind(kind: OperationalAlertKind) -> FfiOperationa
             FfiOperationalAlertKind::TenderSagaTakeoverNeeded
         }
         OperationalAlertKind::PinBackoffActive => FfiOperationalAlertKind::PinBackoffActive,
+        OperationalAlertKind::SyncOverdue => FfiOperationalAlertKind::SyncOverdue,
+    }
+}
+
+pub const fn from_engine_sync_overdue_severity(
+    severity: atago_client_engine::SyncOverdueSeverity,
+) -> crate::types::FfiSyncOverdueSeverity {
+    match severity {
+        atago_client_engine::SyncOverdueSeverity::Warning => {
+            crate::types::FfiSyncOverdueSeverity::Warning
+        }
+        atago_client_engine::SyncOverdueSeverity::Urgent => {
+            crate::types::FfiSyncOverdueSeverity::Urgent
+        }
+        atago_client_engine::SyncOverdueSeverity::Overdue => {
+            crate::types::FfiSyncOverdueSeverity::Overdue
+        }
+    }
+}
+
+pub const fn from_engine_sync_overdue_status(
+    status: atago_client_engine::SyncOverdueStatus,
+) -> crate::types::FfiSyncOverdueStatus {
+    crate::types::FfiSyncOverdueStatus {
+        severity: from_engine_sync_overdue_severity(status.severity),
+        notify_owner_recommended: status.notify_owner_recommended,
+        oldest_strict_lww_age_us: status.oldest_strict_lww_age_us,
+        oldest_offline_pos_age_us: status.oldest_offline_pos_age_us,
+    }
+}
+
+pub const fn from_engine_outbox_drain_status(
+    status: atago_client_engine::OutboxDrainStatus,
+) -> crate::types::FfiOutboxDrainStatus {
+    crate::types::FfiOutboxDrainStatus {
+        pending_count: status.pending_count as u64,
+        sent_count: status.sent_count as u64,
+        unrecoverable_needs_recovery_count: status.unrecoverable_needs_recovery_count as u64,
+        is_outbox_drained: status.is_outbox_drained(),
+    }
+}
+
+pub fn from_engine_purged_tender_warning(
+    warning: &atago_client_engine::PurgedExternalTenderWarning,
+) -> crate::types::FfiPurgedExternalTenderWarning {
+    crate::types::FfiPurgedExternalTenderWarning {
+        saga_id_hex: encode_hex_16(&warning.saga_id),
+        actor_id_hex: encode_hex_16(&warning.owner_actor_id),
+        status: from_engine_tender_saga_status(warning.status),
+        net_payable_minor: warning.net_payable_minor,
+        net_payable_formatted: format_idr_minor(warning.net_payable_minor),
+        captured_external_leg_count: warning.captured_external_leg_count as u64,
+        pending_external_leg_count: warning.pending_external_leg_count as u64,
     }
 }
 
@@ -239,6 +292,8 @@ const fn from_engine_vault_status(status: VaultUiStatus) -> FfiVaultStatus {
         VaultUiStatus::Locked => FfiVaultStatus::Locked,
         VaultUiStatus::Unlocked => FfiVaultStatus::Unlocked,
         VaultUiStatus::WipedLocked => FfiVaultStatus::WipedLocked,
+        VaultUiStatus::RecoveryDrainOnly => FfiVaultStatus::RecoveryDrainOnly,
+        VaultUiStatus::ReEnrollRequired => FfiVaultStatus::ReEnrollRequired,
     }
 }
 
@@ -248,6 +303,7 @@ const fn from_engine_lock_reason(reason: SessionLockReason) -> FfiSessionLockRea
         SessionLockReason::ClockRollback => FfiSessionLockReason::ClockRollback,
         SessionLockReason::ShiftChange => FfiSessionLockReason::ShiftChange,
         SessionLockReason::PinWipe => FfiSessionLockReason::PinWipe,
+        SessionLockReason::RecoveryWipe => FfiSessionLockReason::RecoveryWipe,
     }
 }
 

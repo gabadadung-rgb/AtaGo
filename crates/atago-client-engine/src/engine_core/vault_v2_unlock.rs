@@ -12,9 +12,15 @@ use atago_core::vault_policy::{ProtectionAssessment, ProtectionLevel, VaultTierP
 use atago_core::vault_v2::consts::{CASHIER_BUNDLE_PLAINTEXT_LEN, OWNER_BUNDLE_PLAINTEXT_LEN};
 use atago_core::vault_v2::error::VaultV2Error;
 use atago_core::vault_v2::pin_gate::PinGate;
-use atago_core::vault_v2::types::{ActorId as V2ActorId, PinGateOutcome};
+use atago_core::vault_v2::recovery_ops::{
+    unlock_into_with_recovery, RecoveryGateOutcome, RecoveryUnlockPorts, RecoveryUnlockRequest,
+};
+use atago_core::vault_v2::types::{
+    ActorId as V2ActorId, DeviceId as V2DeviceId, TenantId as V2TenantId,
+};
 use atago_vault_platform::{DynSecretMemoryLocker, LockedActorSigner, SharedLockedKeyPage};
 use atago_vault_store::constants::DEK_BLOB_FILE_NAME;
+use atago_vault_store::vault_recovery_store::{FileRecoveryStore, FileWipeStateStore};
 use atago_vault_store::vault_v2_store::{FileKeyringV2Store, FilePinStateStoreV2};
 use zeroize::Zeroizing;
 
@@ -115,36 +121,57 @@ where
         dir: &std::path::Path,
         gate: &PinGate,
         has_v1: bool,
-    ) -> Result<Result<V2BundleSplit, PinGateOutcome>, ClientEngineError> {
+    ) -> Result<Result<V2BundleSplit, RecoveryGateOutcome>, ClientEngineError> {
+        let req = RecoveryUnlockRequest {
+            tenant_id: V2TenantId(self.config.tenant_id),
+            device_id: V2DeviceId(*self.config.device_id.as_bytes()),
+            actor_id,
+            pin,
+            has_v1_blob: has_v1,
+        };
+        let scratch_page = SharedLockedKeyPage::new_locked(Arc::clone(&self.secret_locker));
+        let outcome =
+            self.exec_gate_scratch(&scratch_page, scratch_len, expect_owner, dir, gate, &req)?;
+        scratch_page.zeroize_and_unlock();
+        Ok(outcome)
+    }
+
+    fn exec_gate_scratch(
+        &mut self,
+        scratch_page: &SharedLockedKeyPage<DynSecretMemoryLocker>,
+        scratch_len: usize,
+        expect_owner: bool,
+        dir: &std::path::Path,
+        gate: &PinGate,
+        req: &RecoveryUnlockRequest<'_>,
+    ) -> Result<Result<V2BundleSplit, RecoveryGateOutcome>, ClientEngineError> {
         let (mut kr, mut ps) = (FileKeyringV2Store::new(dir), FilePinStateStoreV2::new(dir));
+        let rec_store = FileRecoveryStore::new(dir);
+        let mut ws_store = FileWipeStateStore::new(dir);
         let clock = DynClockRef(self.mono_clock.as_ref());
         let server_time = RamServerAnchor(self.last_anchored_server_us);
         let mut destroyer = DynDestroyRef(self.destroy_port.as_mut());
-        let scratch_page = SharedLockedKeyPage::new_locked(Arc::clone(&self.secret_locker));
-        let outcome = scratch_page.with_unlock_scratch_mut(
+        Ok(scratch_page.with_unlock_scratch_mut(
             scratch_len,
-            |dst| -> Result<Result<V2BundleSplit, PinGateOutcome>, VaultV2Error> {
-                match gate.unlock_into(
-                    actor_id,
-                    pin,
-                    dst,
-                    has_v1,
-                    &self.secret_port,
-                    &clock,
-                    &server_time,
-                    &mut kr,
-                    &mut ps,
-                    &mut destroyer,
-                )? {
-                    PinGateOutcome::Unlocked { .. } => {
+            |dst| -> Result<Result<V2BundleSplit, RecoveryGateOutcome>, VaultV2Error> {
+                let mut ports = RecoveryUnlockPorts {
+                    secret_port: &self.secret_port,
+                    clock_port: &clock,
+                    server_time_port: &server_time,
+                    keyring_store: &mut kr,
+                    pin_state_store: &mut ps,
+                    destroy_port: &mut destroyer,
+                    wipe_state_store: &mut ws_store,
+                    recovery: &rec_store,
+                };
+                match unlock_into_with_recovery(gate, req, dst, &mut ports)? {
+                    RecoveryGateOutcome::Unlocked { .. } => {
                         Ok(Ok(split_unlocked_bundle(dst, expect_owner)?))
                     }
                     other => Ok(Err(other)),
                 }
             },
-        )??;
-        scratch_page.zeroize_and_unlock();
-        Ok(outcome)
+        )??)
     }
 
     fn execute_pin_gate_scratch(
@@ -174,21 +201,29 @@ where
 
     fn map_gate_outcome(
         &mut self,
-        outcome: Result<V2BundleSplit, PinGateOutcome>,
+        outcome: Result<V2BundleSplit, RecoveryGateOutcome>,
         level: ProtectionLevel,
         events: &mut Vec<EngineEvent>,
     ) -> Result<(V2BundleSplit, ProtectionLevel), ClientEngineError> {
         match outcome {
             Ok(split) => Ok((split, level)),
-            Err(PinGateOutcome::WrongPin { backoff_ms }) => {
+            Err(RecoveryGateOutcome::WrongPin { backoff_ms }) => {
                 Err(ClientEngineError::VaultV2(VaultV2Error::WrongPin {
                     backoff_ms,
                 }))
             }
-            Err(PinGateOutcome::Locked { remaining_ms }) => {
+            Err(RecoveryGateOutcome::Locked { remaining_ms }) => {
                 Err(ClientEngineError::PinBackoffActive { remaining_ms })
             }
-            Err(PinGateOutcome::Wiped(_)) => {
+            Err(RecoveryGateOutcome::RecoveryWiped) => {
+                self.clear_ram_session(SessionLockReason::RecoveryWipe);
+                events.push(EngineEvent::SessionLocked {
+                    reason: SessionLockReason::RecoveryWipe,
+                    state: self.build_view_state(),
+                });
+                Err(ClientEngineError::PinWipeRequired)
+            }
+            Err(RecoveryGateOutcome::HighValueWiped(_)) => {
                 self.clear_ram_session(SessionLockReason::PinWipe);
                 events.push(EngineEvent::SessionLocked {
                     reason: SessionLockReason::PinWipe,
@@ -196,8 +231,8 @@ where
                 });
                 Err(ClientEngineError::PinWipeRequired)
             }
-            Err(PinGateOutcome::NotEnrolled) => Err(ClientEngineError::VaultNotProvisioned),
-            Err(PinGateOutcome::Unlocked { .. }) => Err(ClientEngineError::VaultLocked),
+            Err(RecoveryGateOutcome::NotEnrolled) => Err(ClientEngineError::VaultNotProvisioned),
+            Err(RecoveryGateOutcome::Unlocked { .. }) => Err(ClientEngineError::VaultLocked),
         }
     }
 

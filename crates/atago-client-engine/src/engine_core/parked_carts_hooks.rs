@@ -18,11 +18,15 @@ use atago_vault_sql::recovery::OutboxStatus;
 
 use super::{extract_envelope_payload, ActiveSession, ClientEngineCore, EngineGuard};
 use crate::diagnostics::{
-    append_claimable_saga_alert, build_operational_alerts, OperationalAlertCounts,
-    OperationalAlertView,
+    append_claimable_saga_alert, append_sync_overdue_alert, build_operational_alerts,
+    evaluate_sync_overdue_status, OperationalAlertCounts, OperationalAlertView,
 };
 use crate::error::ClientEngineError;
 use crate::types::{CatalogItemView, OutboxSummaryView, ParkedCartSummaryView, TimeSource};
+use atago_core::type_registry::TimePolicy;
+use atago_vault_sql::vault_recovery_sql::{
+    compute_age_us, compute_effective_now_us, SyncOverdueScan,
+};
 
 const KEY_BODY: &str = "body";
 const KEY_REVERSAL_OF: &str = "reversal_of";
@@ -275,6 +279,12 @@ where
             oversell_item_count,
         });
         append_claimable_saga_alert(&mut alerts, claimable_saga_count);
+        let overdue_status = self
+            .guard
+            .as_ref()
+            .and_then(|g| scan_sync_overdue_from_guard(g, self.time_source.now_unix_micros()))
+            .and_then(|scan| evaluate_sync_overdue_status(scan, self.config.offline_policy));
+        append_sync_overdue_alert(&mut alerts, overdue_status);
         alerts
     }
 
@@ -375,4 +385,64 @@ fn extract_reversal_parent_from_payload(payload: &[u8]) -> Option<EventId> {
     };
     let arr = <[u8; UUID_LEN]>::try_from(*bytes).ok()?;
     Some(EventId::from_bytes(arr))
+}
+
+fn scan_sync_overdue_from_guard(
+    guard: &EngineGuard,
+    local_wall_clock_us: i64,
+) -> Option<SyncOverdueScan> {
+    let entries = guard.list_outbox_entries().ok()?;
+    let last_local = guard.last_local_occurred_at().ok().flatten();
+    let now_us = compute_effective_now_us(local_wall_clock_us, last_local);
+    let registry = crate::peer_verify::pos_type_registry().ok()?;
+    let mut scan = SyncOverdueScan {
+        oldest_strict_lww_age_us: None,
+        oldest_offline_pos_age_us: None,
+        now_us,
+        scanned_rows: 0,
+    };
+    for entry in entries {
+        if matches!(entry.status, OutboxStatus::Pending | OutboxStatus::Sent) {
+            record_guard_event_age(guard, &entry.event_id, now_us, &registry, &mut scan);
+        }
+    }
+    Some(scan)
+}
+
+fn record_guard_event_age(
+    guard: &EngineGuard,
+    event_id: &EventId,
+    now_us: i64,
+    registry: &atago_core::type_registry::TypeRegistry,
+    scan: &mut SyncOverdueScan,
+) {
+    scan.scanned_rows = scan.scanned_rows.saturating_add(1);
+    let Ok(Some(cbor)) = guard.read_local_event_cbor(event_id) else {
+        return;
+    };
+    let Ok(payload) = extract_envelope_payload(&cbor) else {
+        return;
+    };
+    let Ok((_, view)) = decode_payload(&payload) else {
+        return;
+    };
+    let Some(occurred_at) = extract_occurred_at_from_envelope(&cbor) else {
+        return;
+    };
+    let age_us = compute_age_us(now_us, occurred_at);
+    let slot = match registry.time_policy(view.event_type) {
+        TimePolicy::StrictLww => &mut scan.oldest_strict_lww_age_us,
+        TimePolicy::OfflinePos => &mut scan.oldest_offline_pos_age_us,
+    };
+    *slot = Some(slot.map_or(age_us, |prev| prev.max(age_us)));
+}
+
+fn extract_occurred_at_from_envelope(envelope_cbor: &[u8]) -> Option<i64> {
+    let CborValue::Map(root_entries) = decode_deterministic(envelope_cbor).ok()? else {
+        return None;
+    };
+    root_entries.iter().find_map(|(k, v)| match (*k, v) {
+        (atago_core::constants::KEY_OCCURRED_AT, CborValue::Uint(ts)) => i64::try_from(*ts).ok(),
+        _ => None,
+    })
 }

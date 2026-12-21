@@ -25,6 +25,7 @@ pub const LOCK_REASON_ARG_IDLE_TIMEOUT: u32 = 1;
 pub const LOCK_REASON_ARG_CLOCK_ROLLBACK: u32 = 2;
 pub const LOCK_REASON_ARG_SHIFT_CHANGE: u32 = 3;
 pub const LOCK_REASON_ARG_PIN_WIPE: u32 = 4;
+pub const LOCK_REASON_ARG_RECOVERY_WIPE: u32 = 5;
 
 /// Errors that force a flush: corrupt database, failed vault seal, SPKI pin mismatch, TLS
 /// version downgrade. Any other error is only recorded.
@@ -41,7 +42,9 @@ pub fn is_critical_error(err: &ClientEngineError) -> bool {
 pub fn is_critical_lock(reason: SessionLockReason) -> bool {
     matches!(
         reason,
-        SessionLockReason::ClockRollback | SessionLockReason::PinWipe
+        SessionLockReason::ClockRollback
+            | SessionLockReason::PinWipe
+            | SessionLockReason::RecoveryWipe
     )
 }
 
@@ -63,6 +66,7 @@ pub fn lock_reason_arg(reason: SessionLockReason) -> u32 {
         SessionLockReason::ClockRollback => LOCK_REASON_ARG_CLOCK_ROLLBACK,
         SessionLockReason::ShiftChange => LOCK_REASON_ARG_SHIFT_CHANGE,
         SessionLockReason::PinWipe => LOCK_REASON_ARG_PIN_WIPE,
+        SessionLockReason::RecoveryWipe => LOCK_REASON_ARG_RECOVERY_WIPE,
     }
 }
 

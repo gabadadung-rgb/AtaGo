@@ -195,6 +195,10 @@ impl fmt::Display for ClientEngineError {
                     f,
                     "Sesi dikunci karena batas percobaan PIN tercapai. Silakan hubungi pemilik untuk provisi ulang."
                 ),
+                SessionLockReason::RecoveryWipe => write!(
+                    f,
+                    "Sesi dikunci karena batas percobaan PIN tercapai. Data lokal tetap tersimpan untuk pemulihan dan pengiriman antrean."
+                ),
             },
             Self::InvalidPin { remaining } => write!(
                 f,

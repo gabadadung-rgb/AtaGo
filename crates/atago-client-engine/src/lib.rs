@@ -53,6 +53,7 @@ pub mod ppob_types;
 pub mod ppob_wire;
 pub mod provisional_sku_types;
 pub mod receipt;
+pub mod recovery_flow;
 pub mod review_inbox;
 pub mod session;
 pub mod spki_tls;
@@ -70,8 +71,10 @@ pub use crate::constants::{
     STRICT_TLS13_CIPHERSUITES, TARGET_SYNC_BATCH_COMPRESSED_BYTES,
 };
 pub use crate::diagnostics::{
-    append_claimable_saga_alert, build_operational_alerts, build_pin_backoff_alert,
+    append_claimable_saga_alert, append_sync_overdue_alert, build_operational_alerts,
+    build_pin_backoff_alert, build_sync_overdue_alert, evaluate_sync_overdue_status,
     OperationalAlertCounts, OperationalAlertKind, OperationalAlertView, RecoveryActionKind,
+    SyncOverdueSeverity, SyncOverdueStatus,
 };
 pub use crate::digital_payment_wire::{
     ClientCreateDpIntentInput, ClientDpChannel, ClientDpIntentSnapshot, ClientDpIntentStatus,
@@ -158,6 +161,11 @@ pub use crate::receipt::{
     ReceiptContainerSummaryView, ReceiptKind, ReceiptLineView, ReceiptPaymentLegView,
     ReceiptViewState,
 };
+pub use crate::recovery_flow::{
+    classify_wipe_state_status, inspect_recovery_mode_for_dir, open_recovery_drain_session,
+    recovery_mode_ui_status, reset_owner_pin_with_cross_check, OpenDrainSessionRequest,
+    RecoveryDrainSession, RecoveryDrainState, RecoveryModeContext, RecoveryResetRequest,
+};
 pub use crate::review_inbox::{
     oversell_review_storage_key, owner_inbox_pending_count, EmptySerialReviewSource,
     MergeQuickSkuOutcome, MergeQuickSkuRequest, OnboardingProgress, OnboardingStepProgress,
@@ -200,3 +208,4 @@ pub use atago_vault_sql::review_resolutions::{ReviewQueueKind, ReviewResolutionK
 pub use atago_vault_sql::tender_sagas::{
     TenderCompensationKind, TenderLegStatus, TenderSagaStatus,
 };
+pub use atago_vault_sql::vault_recovery_sql::{OutboxDrainStatus, PurgedExternalTenderWarning};

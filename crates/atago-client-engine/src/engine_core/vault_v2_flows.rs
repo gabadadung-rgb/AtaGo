@@ -18,11 +18,10 @@ use atago_core::vault_v2::keyring_ops::{
     change_owner_pin, enroll_cashier, enroll_owner, revoke_cashier_slot,
 };
 use atago_core::vault_v2::pin_policy::resolve_policy;
-use atago_core::vault_v2::ports::{
-    DeviceSecretDestroyPort, MonotonicClockPort, NoRecoveryRegistered,
-};
+use atago_core::vault_v2::ports::{DeviceSecretDestroyPort, MonotonicClockPort};
 use atago_core::vault_v2::types::{DeviceId as V2DeviceId, TenantId as V2TenantId};
 use atago_vault_store::vault_meta::VaultProtectionMeta;
+use atago_vault_store::vault_recovery_store::FileRecoveryStore;
 use atago_vault_store::vault_v2_store::{FileKeyringV2Store, FilePinStateStoreV2};
 use zeroize::Zeroizing;
 
@@ -67,6 +66,15 @@ where
         self
     }
 
+    /// Sets a pre-resolved `PinFailurePolicy` (validated via `resolve_policy`).
+    pub fn with_vault_v2_policy(
+        mut self,
+        policy: atago_core::vault_v2::pin_policy::PinFailurePolicy,
+    ) -> Self {
+        self.vault_v2_policy = Some(policy);
+        self
+    }
+
     /// Records an authentic TLS 1.3 `server_now_micros` sample in RAM only (monotonically advancing).
     pub fn note_anchored_server_time_micros(&mut self, server_now_us: i64) {
         self.last_anchored_server_us = Some(match self.last_anchored_server_us {
@@ -97,7 +105,8 @@ where
         if check_v2_dir_generation(&dir)? == KeyringGeneration::V1 {
             return Err(ClientEngineError::VaultV2(VaultV2Error::MixedGenerations));
         }
-        let policy = resolve_policy(req.tier_policy, req.requested_policy, &NoRecoveryRegistered)?;
+        let rec_store = FileRecoveryStore::new(&dir);
+        let policy = resolve_policy(req.tier_policy, req.requested_policy, &rec_store)?;
         let ctx = VaultContext {
             device_id: self.config.device_id.as_bytes(),
             tenant_id: &self.config.tenant_id,

@@ -1,8 +1,13 @@
-//! Actionable Indonesian operational diagnostics (`SAD §6.2 #5`, `D4`).
+//! Actionable Indonesian operational diagnostics (`SAD §6.2 #5`, `D4`, `RFC vault-recovery-v1 §7.4`).
 //!
 //! Translates internal engine/outbox states (`NEEDS_RECOVERY`, `QUARANTINE`,
-//! `PENDING_CAUSAL`, `oversell_flag`) into concise neutral Indonesian guidance with
+//! `PENDING_CAUSAL`, `oversell_flag`, `SYNC_OVERDUE`) into concise neutral Indonesian guidance with
 //! exactly one recovery action, never exposing raw technical codes or HPP data.
+
+use atago_core::clock_drift_check::OfflinePolicy;
+use atago_vault_sql::vault_recovery_sql::{
+    SyncOverdueScan, SYNC_OVERDUE_OVERDUE_PCT, SYNC_OVERDUE_URGENT_PCT, SYNC_OVERDUE_WARNING_PCT,
+};
 
 /// Categorized operational alert surfaced on [`crate::AppViewState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +18,24 @@ pub enum OperationalAlertKind {
     StockOversellDetected,
     TenderSagaTakeoverNeeded,
     PinBackoffActive,
+    SyncOverdue,
+}
+
+/// Non-blocking `SYNC_OVERDUE` severity tiers (`RFC vault-recovery-v1 §7.4`, `D9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOverdueSeverity {
+    Warning,
+    Urgent,
+    Overdue,
+}
+
+/// Evaluated non-blocking `SYNC_OVERDUE` status (integer-only, Zero-HPP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncOverdueStatus {
+    pub severity: SyncOverdueSeverity,
+    pub notify_owner_recommended: bool,
+    pub oldest_strict_lww_age_us: Option<u64>,
+    pub oldest_offline_pos_age_us: Option<u64>,
 }
 
 /// Single structured recovery action paired with an [`OperationalAlertView`].
@@ -121,5 +144,61 @@ pub fn build_pin_backoff_alert(remaining_ms: u64) -> OperationalAlertView {
         action: RecoveryActionKind::WaitForPinBackoff,
         action_label: "Tunggu hingga jeda selesai".to_owned(),
         affected_count: 1,
+    }
+}
+
+/// Pure evaluation of [`SyncOverdueScan`] against [`OfflinePolicy`] (`RFC §7.4`, integer-only).
+pub fn evaluate_sync_overdue_status(
+    scan: SyncOverdueScan,
+    offline_policy: OfflinePolicy,
+) -> Option<SyncOverdueStatus> {
+    let threshold = scan.highest_threshold_pct(offline_policy)?;
+    let (severity, notify_owner_recommended) = match threshold {
+        SYNC_OVERDUE_OVERDUE_PCT => (SyncOverdueSeverity::Overdue, true),
+        SYNC_OVERDUE_URGENT_PCT => (SyncOverdueSeverity::Urgent, true),
+        SYNC_OVERDUE_WARNING_PCT => (SyncOverdueSeverity::Warning, false),
+        _ => return None,
+    };
+    Some(SyncOverdueStatus {
+        severity,
+        notify_owner_recommended,
+        oldest_strict_lww_age_us: scan.oldest_strict_lww_age_us,
+        oldest_offline_pos_age_us: scan.oldest_offline_pos_age_us,
+    })
+}
+
+/// Maps a [`SyncOverdueStatus`] into a non-blocking neutral Indonesian alert (`RFC §7.4`).
+pub fn build_sync_overdue_alert(status: SyncOverdueStatus) -> OperationalAlertView {
+    let (title, message) = match status.severity {
+        SyncOverdueSeverity::Warning => (
+            "Sinkronisasi disarankan",
+            "Sebagian catatan belum terkirim. Sambungkan internet atau sinkronkan lewat LAN saat sempat.",
+        ),
+        SyncOverdueSeverity::Urgent => (
+            "Sinkronisasi segera diperlukan",
+            "Catatan transaksi mendekati batas waktu tunggu. Mohon sambungkan internet atau beri tahu pemilik toko.",
+        ),
+        SyncOverdueSeverity::Overdue => (
+            "Batas waktu sinkronisasi terlewati",
+            "Catatan tidak hilang dan tetap tersimpan. Saat terkirim nanti, catatan akan menunggu peninjauan pemilik toko.",
+        ),
+    };
+    OperationalAlertView {
+        kind: OperationalAlertKind::SyncOverdue,
+        title: title.to_owned(),
+        message: message.to_owned(),
+        action: RecoveryActionKind::SyncNow,
+        action_label: "Sinkronkan sekarang".to_owned(),
+        affected_count: 1,
+    }
+}
+
+/// Appends a non-blocking `SYNC_OVERDUE` alert when any threshold (`50`/`80`/`100%`) is met.
+pub fn append_sync_overdue_alert(
+    alerts: &mut Vec<OperationalAlertView>,
+    status: Option<SyncOverdueStatus>,
+) {
+    if let Some(status) = status {
+        alerts.push(build_sync_overdue_alert(status));
     }
 }

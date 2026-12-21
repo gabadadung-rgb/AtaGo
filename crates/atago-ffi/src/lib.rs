@@ -332,10 +332,10 @@ impl FfiEngineHandle {
     pub fn lock_session(&self, reason: FfiSessionLockReason) -> Result<(), FfiClientError> {
         let mut guard = self.lock_inner()?;
         guard.state.session_epoch = guard.state.session_epoch.saturating_add(1);
-        guard.state.vault_status = if reason == FfiSessionLockReason::PinWipe {
-            FfiVaultStatus::WipedLocked
-        } else {
-            FfiVaultStatus::Locked
+        guard.state.vault_status = match reason {
+            FfiSessionLockReason::PinWipe => FfiVaultStatus::WipedLocked,
+            FfiSessionLockReason::RecoveryWipe => FfiVaultStatus::RecoveryDrainOnly,
+            _ => FfiVaultStatus::Locked,
         };
         guard.state.lock_reason = Some(reason);
         Self::clear_locked_view_state(&mut guard.state);

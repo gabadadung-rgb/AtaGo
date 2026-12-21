@@ -1,7 +1,7 @@
 # CLAUDE.md - Kontrak Rekayasa & Standar Eksekusi AtaGO (SAD v0.5.1)
 
 Dokumen ini adalah hukum operasional wajib bagi setiap AI coding agent (Claude) dan kontributor manusia di repositori **AtaGO**.
-Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.5.1.md` (Versi 0.5.1, Diratifikasi)** (beserta **`docs/adr/0176-design-hardening-and-field-evidence-gates.md` Rev. 3, Diratifikasi**), yang menggantikan `docs/SAD-v0.5.0.md` dan versi sebelumnya (dipertahankan hanya sebagai riwayat). Kontrak turunan yang berlaku: `ROADMAP.md`, `docs/rfc/multi-industry-kernel-and-sembako-contract.md` (`12B-0 v5` + errata), `docs/rfc/atago-neuro-v1.md`, `docs/rfc/exoskeleton-extreme-and-frontier-v1.md` (`ADR-0171`), `docs/rfc/party-pii-sidechannel-v1.md` (`H2`, `ADR-0178`), `docs/rfc/owner-vault-split-v1.md` (`H3`, `ADR-0179`), dan `docs/rfc/vault-recovery-v1.md` (`H4`, `ADR-0180`). Jika terjadi perbedaan interpretasi, **`docs/SAD-v0.5.1.md` menang**.
+Acuan arsitektur tunggal proyek ini adalah **`docs/SAD-v0.5.1.md` (Versi 0.5.1, Diratifikasi)** (beserta **`docs/adr/0176-design-hardening-and-field-evidence-gates.md` Rev. 3, Diratifikasi**), yang menggantikan `docs/SAD-v0.5.0.md` dan versi sebelumnya (dipertahankan hanya sebagai riwayat). Kontrak turunan yang berlaku: `ROADMAP.md`, `docs/rfc/multi-industry-kernel-and-sembako-contract.md` (`12B-0 v5` + errata), `docs/rfc/atago-neuro-v1.md`, `docs/rfc/exoskeleton-extreme-and-frontier-v1.md` (`ADR-0171`), `docs/rfc/party-pii-sidechannel-v1.md` (`H2`/`H5`, `ADR-0178`/`ADR-0181`), `docs/rfc/owner-vault-split-v1.md` (`H3`, `ADR-0179`), dan `docs/rfc/vault-recovery-v1.md` (`H4`, `ADR-0180`). Jika terjadi perbedaan interpretasi, **`docs/SAD-v0.5.1.md` menang**.
 
 ---
 
@@ -105,7 +105,7 @@ Pelanggaran terhadap salah satu poin di bawah ini dianggap sebagai cacat kritis:
 ---
 
 ## 6. Kebersihan Konteks & Dokumentasi Progres
-- **Satu Langkah Satu Sesi:** Kerjakan proyek secara bertahap sesuai urutan `ROADMAP.md` (`H0`–`H4` selesai → `H5` → `G-FIELD-0` → `12B-5γ` → `12B-5δ`). Setelah satu irisan lulus seluruh pengujian dan di-*commit* (pisahkan *commit* kode dan *commit* dokumen, tanpa `Co-Authored-By`), sarankan memulai sesi baru agar konteks tetap bersih.
+- **Satu Langkah Satu Sesi:** Kerjakan proyek secara bertahap sesuai urutan `ROADMAP.md` (`H0`–`H5` selesai → `G-FIELD-0` → `12B-5γ` → `12B-5δ`). Setelah satu irisan lulus seluruh pengujian dan di-*commit* (pisahkan *commit* kode dan *commit* dokumen, tanpa `Co-Authored-By`), sarankan memulai sesi baru agar konteks tetap bersih.
 - **Pelacakan ADR & Progres:**
   - Setiap keputusan teknis penting dicatat di `docs/adr/` (*Konteks, Keputusan, Alternatif yang Ditolak, Konsekuensi, Bukti, Batas Bukti*).
   - Perbarui `ROADMAP.md` hanya setelah bukti kompilasi dan pengujian lulus 100%.

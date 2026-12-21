@@ -19,6 +19,8 @@ pub mod pin_policy;
 pub mod pin_state_codec;
 pub mod ports;
 pub mod recovery_code;
+pub mod recovery_mode;
+pub mod recovery_ops;
 pub mod types;
 pub mod vault_recovery;
 pub mod wipe_state;

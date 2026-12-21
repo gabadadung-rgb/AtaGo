@@ -60,6 +60,12 @@ pub enum VaultV2Error {
     Locked { remaining_ms: u64 },
     AlreadyEnrolled,
     NotEnrolled,
+    RecoveryNotRegistered,
+    InvalidRecoveryCode,
+    RecoveryDecryptionFailed,
+    RecoveryIdentityMismatch,
+    WipeStateBlocksReset,
+    ReEnrollRequired,
 }
 
 impl VaultV2Error {
@@ -155,11 +161,34 @@ fn policy_message(err: &VaultV2Error) -> Option<&'static str> {
     }
 }
 
+fn recovery_message(err: &VaultV2Error) -> Option<&'static str> {
+    match err {
+        VaultV2Error::RecoveryNotRegistered => {
+            Some("Berkas pemulihan belum terdaftar di perangkat ini.")
+        }
+        VaultV2Error::InvalidRecoveryCode => Some("Kode pemulihan tidak valid atau salah ketik."),
+        VaultV2Error::RecoveryDecryptionFailed => {
+            Some("Berkas pemulihan gagal dibuka dengan kode yang diberikan.")
+        }
+        VaultV2Error::RecoveryIdentityMismatch => {
+            Some("Identitas berkas pemulihan tidak cocok dengan perangkat ini.")
+        }
+        VaultV2Error::WipeStateBlocksReset => {
+            Some("Status penghapusan melarang pengaturan ulang PIN langsung.")
+        }
+        VaultV2Error::ReEnrollRequired => {
+            Some("Perangkat wajib didaftarkan ulang sebelum dapat digunakan kembali.")
+        }
+        _ => None,
+    }
+}
+
 impl fmt::Display for VaultV2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let static_msg = platform_or_format_message(self)
             .or_else(|| slot_message(self))
-            .or_else(|| policy_message(self));
+            .or_else(|| policy_message(self))
+            .or_else(|| recovery_message(self));
         if let Some(msg) = static_msg {
             return write!(f, "{msg}");
         }

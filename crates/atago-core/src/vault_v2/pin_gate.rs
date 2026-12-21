@@ -54,6 +54,10 @@ impl PinGate {
         self.tier
     }
 
+    pub const fn policy(&self) -> PinFailurePolicy {
+        self.policy
+    }
+
     pub const fn expected_kdf(&self) -> KdfParams {
         self.expected_kdf
     }

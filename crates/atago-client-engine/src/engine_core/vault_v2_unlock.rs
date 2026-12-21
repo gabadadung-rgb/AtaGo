@@ -317,6 +317,9 @@ where
         if let Some(prev_page) = self.key_page.take() {
             prev_page.zeroize_and_unlock();
         }
+        if self.rebuild_pii_ram_with_guard(&guard).is_err() {
+            self.pii_ram_index.clear_and_zeroize();
+        }
         self.key_page = Some(key_page);
         self.v2_idle_tracker = Some(tracker);
         self.guard = Some(guard);

@@ -88,6 +88,10 @@ pub use crate::edc_port::{
     validate_and_format_standalone_edc_ref, EcrApprovedSlip, EcrCardKind, EcrInquiryRequest,
     EcrSaleRequest, EcrTxOutcome, EdcPortError, EdcTerminalPort, StandaloneEdcSlipInput,
 };
+pub use crate::engine_core::pii_ops::{
+    ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
+    ClientPiiUpsertOutcome, OwnedPiiCert, MAX_PII_SEARCH_LIMIT,
+};
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
 pub use crate::industry_preset::{

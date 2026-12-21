@@ -16,6 +16,7 @@ pub mod config;
 pub mod ipc_router;
 pub mod neuro_ipc;
 pub mod peripheral_hal;
+pub mod pii_ipc;
 pub mod pin_dialog;
 mod ppob_ipc;
 pub mod static_ui;

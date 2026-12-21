@@ -13,6 +13,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::edc_port::EdcTerminalPort;
 use crate::engine_core::lan_sync::CoreLanSyncStore;
+use crate::engine_core::pii_ops::{
+    ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
+    ClientPiiUpsertOutcome,
+};
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
 use crate::lan_bucket_sync::{run_lan_bucket_sync, LanSyncReport};
@@ -20,8 +24,12 @@ use crate::lan_certificate::DynamicRosterVerifier;
 use crate::lan_registry::{LanSessionRegistration, LanSessionRegistry};
 use crate::lan_transport::{LanRuntimeConfig, LanSession};
 use crate::peer_roster::StoreRosterSnapshot;
+use crate::pii_ram_index::PiiSearchHit;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
 use crate::wire_client::JalurASyncClient;
+use atago_core::constants::UUID_LEN;
+use atago_core::pii_envelope::PiiServerKey;
+use atago_core::signer::SoftwareEd25519ActorSigner;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 
@@ -49,6 +57,7 @@ pub(crate) enum WorkerMessage {
             Result<[u8; atago_core::constants::MLDSA65_PUBKEY_LEN], ClientEngineError>,
         >,
     },
+    Pii(Box<PiiWorkerCommand>),
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -252,6 +261,175 @@ impl ClientEngineHandle {
             let _ = reply_rx.await;
         }
     }
+
+    async fn send_pii<R>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<R, ClientPiiError>>) -> PiiWorkerCommand,
+    ) -> Result<R, ClientPiiError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::Pii(Box::new(make(reply_tx))))
+            .map_err(|_| ClientPiiError::VaultLocked)?;
+        reply_rx.await.map_err(|_| ClientPiiError::VaultLocked)?
+    }
+
+    /// Searches active customer PII strictly in zeroized RAM (`limit <= 64`).
+    pub async fn pii_search_customers(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<PiiSearchHit>, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::Search {
+            query,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    /// Looks up one `party_ref`, distinguishing `Active`, `Tombstoned`, and `Absent`.
+    pub async fn pii_get_customer(
+        &self,
+        party_ref: [u8; UUID_LEN],
+    ) -> Result<ClientPiiLookup, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::Get { party_ref, reply })
+            .await
+    }
+
+    /// Signs, persists atomically, and indexes a local customer PII upsert.
+    pub async fn pii_upsert_customer(
+        &self,
+        input: ClientPiiUpsertInput,
+        actor_signer: SoftwareEd25519ActorSigner,
+    ) -> Result<ClientPiiUpsertOutcome, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::Upsert {
+            input,
+            actor_signer,
+            reply,
+        })
+        .await
+    }
+
+    /// Builds an Owner-signed fixed-bucket `PII_ERASE` frame without deleting local data.
+    pub async fn pii_build_erase_frame(
+        &self,
+        party_ref: [u8; UUID_LEN],
+        occurred_at_us: i64,
+        actor_signer: SoftwareEd25519ActorSigner,
+    ) -> Result<Vec<u8>, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::BuildErase {
+            party_ref,
+            occurred_at_us,
+            actor_signer,
+            reply,
+        })
+        .await
+    }
+
+    /// Stores append-only server tombstone verify keys into `local_pii_verify_keys`.
+    pub async fn pii_upsert_verify_keys(
+        &self,
+        keys: Vec<PiiServerKey>,
+    ) -> Result<usize, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::UpsertVerifyKeys { keys, reply })
+            .await
+    }
+
+    /// Verifies and applies a server tombstone, purging `local_party_pii`, `pii_outbox`, and RAM.
+    pub async fn pii_apply_tombstone(
+        &self,
+        tombstone_cbor: Vec<u8>,
+        trust: ClientPiiTombstoneTrust,
+    ) -> Result<bool, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::ApplyTombstone {
+            tombstone_cbor,
+            trust,
+            reply,
+        })
+        .await
+    }
+}
+
+pub(crate) enum PiiWorkerCommand {
+    Search {
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<PiiSearchHit>, ClientPiiError>>,
+    },
+    Get {
+        party_ref: [u8; UUID_LEN],
+        reply: oneshot::Sender<Result<ClientPiiLookup, ClientPiiError>>,
+    },
+    Upsert {
+        input: ClientPiiUpsertInput,
+        actor_signer: SoftwareEd25519ActorSigner,
+        reply: oneshot::Sender<Result<ClientPiiUpsertOutcome, ClientPiiError>>,
+    },
+    BuildErase {
+        party_ref: [u8; UUID_LEN],
+        occurred_at_us: i64,
+        actor_signer: SoftwareEd25519ActorSigner,
+        reply: oneshot::Sender<Result<Vec<u8>, ClientPiiError>>,
+    },
+    UpsertVerifyKeys {
+        keys: Vec<PiiServerKey>,
+        reply: oneshot::Sender<Result<usize, ClientPiiError>>,
+    },
+    ApplyTombstone {
+        tombstone_cbor: Vec<u8>,
+        trust: ClientPiiTombstoneTrust,
+        reply: oneshot::Sender<Result<bool, ClientPiiError>>,
+    },
+}
+
+fn handle_pii_command<S, P, D, E, T>(
+    core: &mut ClientEngineCore<S, P, D, E, T>,
+    cmd: PiiWorkerCommand,
+) where
+    S: DeviceSecretPort,
+    P: DeviceSecurityPort,
+    D: DeviceSignerPort,
+    E: EntropyPort,
+    T: TimeSource,
+{
+    match cmd {
+        PiiWorkerCommand::Search {
+            query,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(core.pii_search_customers(&query, limit));
+        }
+        PiiWorkerCommand::Get { party_ref, reply } => {
+            let _ = reply.send(core.pii_get_customer(party_ref));
+        }
+        PiiWorkerCommand::Upsert {
+            input,
+            actor_signer,
+            reply,
+        } => {
+            let _ = reply.send(core.pii_upsert_customer(input, &actor_signer));
+        }
+        PiiWorkerCommand::BuildErase {
+            party_ref,
+            occurred_at_us,
+            actor_signer,
+            reply,
+        } => {
+            let _ =
+                reply.send(core.pii_build_erase_frame(party_ref, occurred_at_us, &actor_signer));
+        }
+        PiiWorkerCommand::UpsertVerifyKeys { keys, reply } => {
+            let _ = reply.send(core.pii_upsert_verify_keys(&keys));
+        }
+        PiiWorkerCommand::ApplyTombstone {
+            tombstone_cbor,
+            trust,
+            reply,
+        } => {
+            let _ = reply.send(core.pii_apply_tombstone_owned(&tombstone_cbor, &trust));
+        }
+    }
 }
 
 async fn run_worker_loop<S, P, D, E, T>(
@@ -288,6 +466,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
+                    }
+                    WorkerMessage::Pii(cmd) => {
+                        handle_pii_command(&mut core, *cmd);
                     }
                     WorkerMessage::ExchangeLanBucketSync { session, reply } => {
                         let keep_running = Box::pin(handle_lan_bucket_sync(
@@ -795,6 +976,9 @@ where
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
                     }
+                    WorkerMessage::Pii(cmd) => {
+                        handle_pii_command(core, *cmd);
+                    }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>
                     {
@@ -898,6 +1082,9 @@ where
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let key = core.borrow_mut().device_mldsa65_public_key();
                         let _ = reply.send(key);
+                    }
+                    WorkerMessage::Pii(cmd) => {
+                        handle_pii_command(&mut core.borrow_mut(), *cmd);
                     }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>

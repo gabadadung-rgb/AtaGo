@@ -151,6 +151,10 @@ where
             return json_error_response(403, "UNAUTHORIZED_ORIGIN_OR_SESSION", &err.to_string());
         }
 
+        if req.path.starts_with("/api/v1/pii/") || req.path.starts_with("/api/v1/owner/pii/") {
+            return self.handle_pii_route(req).await;
+        }
+
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/v1/state") => self.route_get_state().await,
             ("POST", "/api/v1/vault/provision") => self.route_vault_provision().await,
@@ -1103,6 +1107,7 @@ where
 pub struct ParsedHttpRequest {
     pub method: String,
     pub path: String,
+    pub has_query: bool,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -1172,6 +1177,7 @@ async fn read_bounded_http_request(
     let raw_target = parts
         .next()
         .ok_or(AgentError::UnauthorizedOriginOrPairingToken)?;
+    let has_query = raw_target.contains('?');
     let path = raw_target
         .split(['?', '#'])
         .next()
@@ -1224,6 +1230,7 @@ async fn read_bounded_http_request(
     Ok(ParsedHttpRequest {
         method,
         path,
+        has_query,
         headers,
         body,
     })
@@ -1301,13 +1308,15 @@ pub(crate) fn json_ok_response(body_json: String, origin: Option<&str>) -> HttpR
     }
 }
 
-fn json_error_response(status: u16, code: &str, message: &str) -> HttpRawResponse {
+pub(crate) fn json_error_response(status: u16, code: &str, message: &str) -> HttpRawResponse {
     let reason = match status {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         423 => "Locked",
         _ => "Unprocessable Entity",
     };

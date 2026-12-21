@@ -8,6 +8,7 @@ mod neuro_host;
 mod onboarding_flows;
 mod owner_vault_flows;
 mod parked_carts_hooks;
+pub mod pii_ops;
 mod ppob_flows;
 mod ppob_online_flows;
 mod preset_flows;
@@ -1406,6 +1407,13 @@ where
         session: ActiveSession,
     ) -> Result<(), ClientEngineError> {
         if let Err(err) = self.rebuild_projection_with_guard(&mut guard, now) {
+            guard.lock_on_shift_change(&mut self.vault);
+            drop(guard);
+            key_page.zeroize_and_unlock();
+            self.fail_closed_vault_reset();
+            return Err(err);
+        }
+        if let Err(err) = self.rebuild_pii_ram_with_guard(&guard) {
             guard.lock_on_shift_change(&mut self.vault);
             drop(guard);
             key_page.zeroize_and_unlock();

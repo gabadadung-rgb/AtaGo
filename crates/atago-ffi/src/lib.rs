@@ -20,6 +20,7 @@ pub mod formatting;
 pub mod ios;
 pub mod neuro_convert;
 pub mod neuro_types;
+pub mod pii;
 pub mod ppob_convert;
 pub mod ppob_types;
 pub mod preset_convert;

@@ -36,6 +36,7 @@ pub mod snapshot;
 pub mod tender_sagas;
 pub(crate) mod tender_sagas_codec;
 pub mod vacuum;
+pub mod vault_recovery_sql;
 
 use atago_core::constants::VAULT_DEK_LEN;
 use atago_core::error::DomainError;

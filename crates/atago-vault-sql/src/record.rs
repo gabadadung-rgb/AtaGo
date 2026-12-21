@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const META_KEY_DEVICE_HEAD: &str = "device_head";
 const META_KEY_DEVICE_ID: &str = "device_id";
-const META_KEY_MLDSA_BLOB: &str = "mldsa65_seed_blob";
+pub(crate) const META_KEY_MLDSA_BLOB: &str = "mldsa65_seed_blob";
 const META_KEY_PROTECTION_PLATFORM: &str = "protection_platform";
 const META_KEY_PROTECTION_LEVEL: &str = "protection_level";
 const META_KEY_PROTECTION_CASUAL_LABEL: &str = "protection_casual_label";

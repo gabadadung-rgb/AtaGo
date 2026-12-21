@@ -237,6 +237,7 @@ dependencies = [
  "atago-neuro-runtime",
  "atago-server",
  "atago-vault-sql",
+ "atago-vault-store",
  "blake3",
  "ed25519-dalek",
  "zeroize",

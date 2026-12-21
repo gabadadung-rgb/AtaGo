@@ -19,6 +19,7 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 atago-client-engine = { path = "../atago-client-engine", version = "0.1.0" }
+atago-vault-store = { path = "../atago-vault-store", version = "0.1.0" }
 atago-server = { path = "../atago-server", version = "0.1.0" }
 atago-neuro-core = { path = "../atago-neuro-core", version = "0.1.0" }
 atago-neuro-memory = { path = "../atago-neuro-memory", version = "0.1.0" }

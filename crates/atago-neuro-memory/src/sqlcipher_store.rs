@@ -23,6 +23,12 @@ pub const NEURO_MASTER_KEY_LEN: usize = 32;
 /// `PRAGMA auto_vacuum` numeric value for `INCREMENTAL`.
 pub const AUTO_VACUUM_INCREMENTAL_MODE: i64 = 2;
 
+/// `PRAGMA temp_store` numeric value for `MEMORY`.
+pub const TEMP_STORE_MEMORY_MODE: i64 = 2;
+
+/// `PRAGMA secure_delete` numeric value for `ON`.
+pub const SECURE_DELETE_ON_MODE: i64 = 1;
+
 const CASHIER_KEY_DOMAIN: &str = "ATAGO_NEURO_CASHIER_SQLCIPHER_V1";
 const OWNER_KEY_DOMAIN: &str = "ATAGO_NEURO_OWNER_SQLCIPHER_V1";
 const PRAGMA_KEY_PREFIX: &str = "PRAGMA key = \"x'";
@@ -191,6 +197,7 @@ fn open_encrypted_role_connection(
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     }
+    enforce_memory_pragmas(&conn)?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
         .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
     conn.execute_batch(schema_sql)
@@ -203,6 +210,34 @@ fn open_encrypted_role_connection(
     .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
     let opened_identity = verify_post_open_identity(path)?;
     Ok((conn, opened_identity))
+}
+
+fn read_i64_pragma(conn: &Connection, sql: &str) -> Result<i64, NeuroMemoryError> {
+    conn.query_row(sql, [], |row| row.get(0))
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+}
+
+fn enforce_memory_pragmas(conn: &Connection) -> Result<(), NeuroMemoryError> {
+    conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")
+        .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    let temp_store = read_i64_pragma(conn, "PRAGMA temp_store;")
+        .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    let secure_delete = read_i64_pragma(conn, "PRAGMA secure_delete;")
+        .map_err(|_| NeuroMemoryError::DatabaseOpenFailed)?;
+    if temp_store != TEMP_STORE_MEMORY_MODE || secure_delete != SECURE_DELETE_ON_MODE {
+        return Err(NeuroMemoryError::DatabaseOpenFailed);
+    }
+    Ok(())
+}
+
+fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), NeuroMemoryError> {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+        .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)?;
+    if busy != 0 {
+        return Err(NeuroMemoryError::DatabaseQueryFailed);
+    }
+    Ok(())
 }
 
 fn require_tenant_and_role(
@@ -296,9 +331,20 @@ impl CashierMemoryStore {
     }
 
     pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {
-        self.conn
-            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
-            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+        read_i64_pragma(&self.conn, "PRAGMA auto_vacuum;")
+    }
+
+    pub fn secure_delete_mode(&self) -> Result<i64, NeuroMemoryError> {
+        read_i64_pragma(&self.conn, "PRAGMA secure_delete;")
+    }
+
+    pub fn temp_store_mode(&self) -> Result<i64, NeuroMemoryError> {
+        read_i64_pragma(&self.conn, "PRAGMA temp_store;")
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE);` fail-closed (errors when `busy != 0`).
+    pub fn checkpoint_truncate(&self) -> Result<(), NeuroMemoryError> {
+        run_wal_checkpoint_truncate(&self.conn)
     }
 
     pub fn schema_version(&self) -> Result<i64, NeuroMemoryError> {
@@ -315,6 +361,12 @@ impl CashierMemoryStore {
     ) -> Result<&Connection, NeuroMemoryError> {
         require_tenant_and_role(token, &self.tenant_id, NeuroRoleKind::Cashier)?;
         Ok(&self.conn)
+    }
+}
+
+impl Drop for CashierMemoryStore {
+    fn drop(&mut self) {
+        let _ = run_wal_checkpoint_truncate(&self.conn);
     }
 }
 
@@ -366,9 +418,20 @@ impl OwnerMemoryStore {
     }
 
     pub fn auto_vacuum_mode(&self) -> Result<i64, NeuroMemoryError> {
-        self.conn
-            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
-            .map_err(|_| NeuroMemoryError::DatabaseQueryFailed)
+        read_i64_pragma(&self.conn, "PRAGMA auto_vacuum;")
+    }
+
+    pub fn secure_delete_mode(&self) -> Result<i64, NeuroMemoryError> {
+        read_i64_pragma(&self.conn, "PRAGMA secure_delete;")
+    }
+
+    pub fn temp_store_mode(&self) -> Result<i64, NeuroMemoryError> {
+        read_i64_pragma(&self.conn, "PRAGMA temp_store;")
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE);` fail-closed (errors when `busy != 0`).
+    pub fn checkpoint_truncate(&self) -> Result<(), NeuroMemoryError> {
+        run_wal_checkpoint_truncate(&self.conn)
     }
 
     pub fn schema_version(&self) -> Result<i64, NeuroMemoryError> {
@@ -385,6 +448,12 @@ impl OwnerMemoryStore {
     ) -> Result<&Connection, NeuroMemoryError> {
         require_tenant_and_role(token, &self.tenant_id, NeuroRoleKind::Owner)?;
         Ok(&self.conn)
+    }
+}
+
+impl Drop for OwnerMemoryStore {
+    fn drop(&mut self) {
+        let _ = run_wal_checkpoint_truncate(&self.conn);
     }
 }
 

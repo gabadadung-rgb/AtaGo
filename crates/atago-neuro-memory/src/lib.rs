@@ -50,7 +50,8 @@ pub use path_guard::{
 };
 pub use sqlcipher_store::{
     ensure_distinct_role_paths, validate_db_path, verify_distinct_stores, CashierMemoryStore,
-    OwnerMemoryStore, AUTO_VACUUM_INCREMENTAL_MODE, NEURO_MASTER_KEY_LEN,
+    OwnerMemoryStore, AUTO_VACUUM_INCREMENTAL_MODE, NEURO_MASTER_KEY_LEN, SECURE_DELETE_ON_MODE,
+    TEMP_STORE_MEMORY_MODE,
 };
 pub use supplier_receipts::{
     SupplierComparisonSnapshot, SupplierPriceObservation, SupplierReceiptBinding,

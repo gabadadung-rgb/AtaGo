@@ -13,14 +13,16 @@ use std::path::Path;
 use atago_core::cbor::{decode_deterministic, CborValue};
 use atago_core::clock_drift_check::OfflinePolicy;
 use atago_core::constants::{
-    KEY_PAYLOAD, KEY_TYPE, MIN_OFFLINE_NORMAL_AGE_MICROS, UUID_LEN, VAULT_DEK_LEN,
+    HASH_LEN, KEY_PAYLOAD, KEY_TYPE, MIN_OFFLINE_NORMAL_AGE_MICROS, UUID_LEN, VAULT_DEK_LEN,
 };
 use atago_core::error::DomainError;
 use atago_core::ids::DeviceId;
+use atago_core::pii_envelope::{PiiServerKey, VerifiedTombstone};
 use atago_core::type_registry::{TimePolicy, TypeRegistry};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::owner_vault::OwnerVaultDb;
+use crate::pii_store::{self, PendingPiiOutboxEntry, PiiOutboxDrainStatus, PiiStoreError};
 use crate::record::{
     read_last_local_occurred_at, read_meta_text, verify_tx_device_id, META_KEY_MLDSA_BLOB,
     OUTBOX_STATUS_NEEDS_RECOVERY, OUTBOX_STATUS_PENDING, OUTBOX_STATUS_SENT,
@@ -39,6 +41,12 @@ const SQL_CHECK_ROSTER_TENANT: &str =
     "SELECT 1 FROM store_roster_cache WHERE tenant_id <> ?1 LIMIT 1";
 const SQL_CHECK_PARKED_TENANT: &str = "SELECT 1 FROM parked_carts WHERE tenant_id <> ?1 LIMIT 1";
 const SQL_CHECK_SAGA_TENANT: &str = "SELECT 1 FROM tender_sagas WHERE tenant_id <> ?1 LIMIT 1";
+const SQL_CHECK_PII_TENANT: &str = "SELECT 1 FROM local_party_pii WHERE tenant_id <> ?1 LIMIT 1";
+const SQL_CHECK_TOMBSTONE_TENANT: &str =
+    "SELECT 1 FROM local_party_tombstones WHERE tenant_id <> ?1 LIMIT 1";
+const SQL_CHECK_PII_OUTBOX_TENANT: &str = "SELECT 1 FROM pii_outbox WHERE tenant_id <> ?1 LIMIT 1";
+const SQL_CHECK_PII_KEYS_TENANT: &str =
+    "SELECT 1 FROM local_pii_verify_keys WHERE tenant_id <> ?1 LIMIT 1";
 
 const SQL_SELECT_RISKY_SAGAS: &str = "
     SELECT saga_id, owner_actor_id, status, net_payable_minor,
@@ -54,6 +62,7 @@ const SQL_SELECT_RISKY_SAGAS: &str = "
 const SQL_DELETE_MLDSA_BLOB: &str = "DELETE FROM local_meta WHERE key = ?1";
 const SQL_DELETE_PARKED_CARTS: &str = "DELETE FROM parked_carts";
 const SQL_DELETE_TENDER_SAGAS: &str = "DELETE FROM tender_sagas";
+const SQL_DELETE_LOCAL_PARTY_PII: &str = "DELETE FROM local_party_pii";
 
 const SQL_OUTBOX_DRAIN_COUNTS: &str = "
     SELECT
@@ -178,7 +187,8 @@ impl RecoveryVaultDb {
     }
 
     /// Verifies `local_meta['device_id']` and every populated `tenant_id`-scoped table
-    /// (`tenant_preset_state`, `store_roster_cache`, `parked_carts`, `tender_sagas`).
+    /// (`tenant_preset_state`, `store_roster_cache`, `parked_carts`, `tender_sagas`,
+    /// `local_party_pii`, `local_party_tombstones`, `pii_outbox`, `local_pii_verify_keys`).
     pub fn verify_identity(
         &self,
         expected_tenant_id: &[u8; UUID_LEN],
@@ -192,15 +202,20 @@ impl RecoveryVaultDb {
             SQL_CHECK_ROSTER_TENANT,
             SQL_CHECK_PARKED_TENANT,
             SQL_CHECK_SAGA_TENANT,
+            SQL_CHECK_PII_TENANT,
+            SQL_CHECK_TOMBSTONE_TENANT,
+            SQL_CHECK_PII_OUTBOX_TENANT,
+            SQL_CHECK_PII_KEYS_TENANT,
         ] {
             check_table_tenant_id(&tx, sql, expected_tenant_id)?;
         }
         tx.commit().map_err(map_statement_error)
     }
 
-    /// Runs the atomic `BEGIN IMMEDIATE` `RecoveryDrainOnly` purge (`RFC §6.4`, `D6`).
+    /// Runs the atomic `BEGIN IMMEDIATE` `RecoveryDrainOnly` purge (`RFC §6.4`, `D6`, `U-09`).
     /// Reads risky non-terminal `tender_sagas` before deleting `mldsa65_seed_blob`,
-    /// `parked_carts`, and `tender_sagas`; preserves `local_events`, `sync_outbox`, and
+    /// `parked_carts`, `tender_sagas`, and `local_party_pii`; preserves `local_events`,
+    /// `sync_outbox`, `local_party_tombstones`, `local_pii_verify_keys`, `pii_outbox`, and
     /// all other `local_meta` keys byte-for-byte.
     pub fn purge_for_recovery_drain(
         &mut self,
@@ -217,8 +232,61 @@ impl RecoveryVaultDb {
             .map_err(map_statement_error)?;
         tx.execute(SQL_DELETE_TENDER_SAGAS, [])
             .map_err(map_statement_error)?;
+        tx.execute(SQL_DELETE_LOCAL_PARTY_PII, [])
+            .map_err(map_statement_error)?;
         tx.commit().map_err(map_statement_error)?;
         Ok(warnings)
+    }
+
+    /// Returns `pii_outbox` drain progress for `upload_only` recovery sync (`U-09`).
+    pub fn pii_outbox_drain_status(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<PiiOutboxDrainStatus, PiiStoreError> {
+        pii_store::pii_outbox_drain_status(&self.db.conn, tenant_id)
+    }
+
+    /// Lists up to `limit` `Pending` rows in `pii_outbox` for `upload_only` drain.
+    pub fn list_pending_pii_outbox(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        limit: usize,
+    ) -> Result<Vec<PendingPiiOutboxEntry>, PiiStoreError> {
+        pii_store::list_pending_pii_outbox(&self.db.conn, tenant_id, limit)
+    }
+
+    /// Deletes an acknowledged row from `pii_outbox` during `upload_only` drain.
+    pub fn delete_acked_pii_outbox(
+        &mut self,
+        envelope_hash: &[u8; HASH_LEN],
+    ) -> Result<bool, PiiStoreError> {
+        pii_store::delete_acked_pii_outbox(&self.db.conn, envelope_hash)
+    }
+
+    /// Marks a `pii_outbox` row permanently rejected during `upload_only` drain.
+    pub fn mark_pii_outbox_permanent_rejected(
+        &mut self,
+        envelope_hash: &[u8; HASH_LEN],
+        reject_code: &str,
+    ) -> Result<bool, PiiStoreError> {
+        pii_store::mark_pii_outbox_permanent_rejected(&self.db.conn, envelope_hash, reject_code)
+    }
+
+    /// Lists append-only server tombstone verification keys preserved across `RecoveryDrainOnly`.
+    pub fn list_pii_verify_keys(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+    ) -> Result<Vec<PiiServerKey>, PiiStoreError> {
+        pii_store::list_pii_verify_keys(&self.db.conn, tenant_id)
+    }
+
+    /// Applies a verified tombstone during `upload_only` drain without writing `local_party_pii`.
+    pub fn apply_drain_tombstone(
+        &mut self,
+        verified: &VerifiedTombstone,
+        tombstone_cbor: &[u8],
+    ) -> Result<bool, PiiStoreError> {
+        pii_store::apply_drain_tombstone(&mut self.db.conn, verified, tombstone_cbor)
     }
 
     /// Returns true if `local_meta['mldsa65_seed_blob']` is still present.

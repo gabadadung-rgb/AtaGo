@@ -363,3 +363,62 @@ pub const CREATE_REVIEW_INBOX_TRIGGERS: &str = "
         PRIMARY KEY (tenant_id, queue, item_key)
     );
 ";
+
+/// Local active party PII envelopes (`RFC party-pii-sidechannel-v1` Addendum `H5-beta` `E-08`, `E-12`).
+/// Stores opaque envelope bytes only: zero plaintext name/phone columns, zero SQL indexes on PII.
+pub const CREATE_LOCAL_PARTY_PII: &str = "
+    CREATE TABLE IF NOT EXISTS local_party_pii (
+        tenant_id              BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        party_ref              BLOB NOT NULL CHECK (length(party_ref) = 16 AND party_ref <> zeroblob(16)),
+        party_kind             INTEGER NOT NULL CHECK (party_kind = 1),
+        version_occurred_at_us INTEGER NOT NULL CHECK (version_occurred_at_us >= 0),
+        version_hash           BLOB NOT NULL CHECK (length(version_hash) = 32),
+        envelope               BLOB NOT NULL CHECK (length(envelope) > 0 AND length(envelope) <= 4096),
+        PRIMARY KEY (tenant_id, party_ref)
+    ) WITHOUT ROWID;
+";
+
+/// Absorbing local party PII tombstones (`RFC party-pii-sidechannel-v1` Addendum `H5-beta` `E-09`, `E-12`).
+pub const CREATE_LOCAL_PARTY_TOMBSTONES: &str = "
+    CREATE TABLE IF NOT EXISTS local_party_tombstones (
+        tenant_id           BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        party_ref           BLOB NOT NULL CHECK (length(party_ref) = 16 AND party_ref <> zeroblob(16)),
+        erase_envelope_hash BLOB NOT NULL CHECK (length(erase_envelope_hash) = 32),
+        erased_at_us        INTEGER NOT NULL CHECK (erased_at_us >= 0),
+        tombstone           BLOB NOT NULL CHECK (length(tombstone) > 0 AND length(tombstone) <= 8192),
+        PRIMARY KEY (tenant_id, party_ref)
+    ) WITHOUT ROWID;
+";
+
+/// Dedicated PII side-channel outbox separate from ledger `sync_outbox` (`U-01`, `E-12`).
+pub const CREATE_PII_OUTBOX: &str = "
+    CREATE TABLE IF NOT EXISTS pii_outbox (
+        envelope_hash BLOB PRIMARY KEY CHECK (length(envelope_hash) = 32),
+        tenant_id     BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        party_ref     BLOB NOT NULL CHECK (length(party_ref) = 16 AND party_ref <> zeroblob(16)),
+        envelope      BLOB NOT NULL CHECK (length(envelope) > 0 AND length(envelope) <= 4096),
+        status        INTEGER NOT NULL CHECK (status IN (0, 1, 2)),
+        reject_code   TEXT
+    ) WITHOUT ROWID;
+";
+
+pub const INDEX_PII_OUTBOX_TENANT_STATUS: &str = "
+    CREATE INDEX IF NOT EXISTS idx_pii_outbox_tenant_status
+    ON pii_outbox (tenant_id, status);
+";
+
+pub const INDEX_PII_OUTBOX_TENANT_PARTY: &str = "
+    CREATE INDEX IF NOT EXISTS idx_pii_outbox_tenant_party
+    ON pii_outbox (tenant_id, party_ref);
+";
+
+/// Append-only server tombstone verification keys (`RFC party-pii-sidechannel-v1` `N-03`, `E-12`).
+pub const CREATE_LOCAL_PII_VERIFY_KEYS: &str = "
+    CREATE TABLE IF NOT EXISTS local_pii_verify_keys (
+        tenant_id     BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        server_key_id BLOB NOT NULL CHECK (length(server_key_id) = 16 AND server_key_id <> zeroblob(16)),
+        ed25519_pub   BLOB NOT NULL CHECK (length(ed25519_pub) = 32),
+        key_state     INTEGER NOT NULL CHECK (key_state IN (0, 1)),
+        PRIMARY KEY (tenant_id, server_key_id)
+    ) WITHOUT ROWID;
+";

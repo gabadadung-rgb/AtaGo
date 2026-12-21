@@ -24,6 +24,7 @@ pub mod owner_vault;
 pub mod parked_carts;
 pub mod peer_roster;
 pub mod peer_store;
+pub mod pii_store;
 pub mod preset_state;
 pub mod projection;
 pub mod provisional_sku;
@@ -80,10 +81,23 @@ impl LocalDb {
         verify_readable(&conn)?;
         reject_legacy_owner_tables(&conn)?;
         vacuum::enforce_memory_temp_store(&conn)?;
+        vacuum::enforce_secure_delete_on(&conn)?;
         let was_new = vacuum::prepare_new_file_auto_vacuum(&conn)?;
         apply_schema(&conn)?;
         let auto_vacuum = vacuum::settle_auto_vacuum(&conn, was_new)?;
         Ok(Self { conn, auto_vacuum })
+    }
+
+    pub(crate) fn secure_delete_mode(&self) -> Result<i64, DomainError> {
+        vacuum::read_secure_delete_mode(&self.conn)
+    }
+
+    pub(crate) fn temp_store_mode(&self) -> Result<i64, DomainError> {
+        vacuum::read_temp_store_mode(&self.conn)
+    }
+
+    pub(crate) fn journal_mode(&self) -> Result<String, DomainError> {
+        vacuum::read_journal_mode(&self.conn)
     }
 
     pub(crate) fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DomainError> {
@@ -121,6 +135,20 @@ pub fn inspect_query_blob(
 ) -> Result<Option<Vec<u8>>, DomainError> {
     let db = LocalDb::open(path, dek)?;
     db.query_optional_blob(sql)
+}
+
+/// Test-only read inspection helper for active SQLCipher PRAGMA state.
+#[doc(hidden)]
+pub fn inspect_pragma_state(
+    path: &Path,
+    dek: &[u8; VAULT_DEK_LEN],
+) -> Result<(i64, i64, String), DomainError> {
+    let db = LocalDb::open(path, dek)?;
+    Ok((
+        db.secure_delete_mode()?,
+        db.temp_store_mode()?,
+        db.journal_mode()?,
+    ))
 }
 
 /// Test-only raw SQL execution helper for fault/lock injection; not part of the stable API.
@@ -199,6 +227,12 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::TRIGGER_ONBOARDING_STEPS_DONE_IS_FINAL,
         schema::TRIGGER_ONBOARDING_STEPS_NO_DELETE,
         schema::CREATE_REVIEW_INBOX_TRIGGERS,
+        schema::CREATE_LOCAL_PARTY_PII,
+        schema::CREATE_LOCAL_PARTY_TOMBSTONES,
+        schema::CREATE_PII_OUTBOX,
+        schema::INDEX_PII_OUTBOX_TENANT_STATUS,
+        schema::INDEX_PII_OUTBOX_TENANT_PARTY,
+        schema::CREATE_LOCAL_PII_VERIFY_KEYS,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }
@@ -308,10 +342,9 @@ mod tests {
         let path = temp_db("correct");
         let _guard = Cleanup(path.clone());
         let db = LocalDb::open(&path, &TEST_DEK_A)?;
-        assert_eq!(
-            vacuum::read_temp_store_mode(&db.conn)?,
-            vacuum::TEMP_STORE_MEMORY
-        );
+        assert_eq!(db.temp_store_mode()?, vacuum::TEMP_STORE_MEMORY);
+        assert_eq!(db.secure_delete_mode()?, vacuum::SECURE_DELETE_ON);
+        assert_eq!(db.journal_mode()?.to_ascii_lowercase(), "delete");
         Ok(())
     }
 

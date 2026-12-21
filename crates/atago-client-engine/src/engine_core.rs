@@ -298,6 +298,7 @@ where
     last_storage_maintenance_micros: Option<u64>,
     blackbox: BlackboxRuntime,
     neuro_host: neuro_host::NeuroHostState,
+    pii_ram_index: crate::pii_ram_index::PiiRamIndex,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -403,7 +404,18 @@ where
             last_storage_maintenance_micros: None,
             blackbox,
             neuro_host: neuro_host::NeuroHostState::default(),
+            pii_ram_index: crate::pii_ram_index::PiiRamIndex::new(),
         })
+    }
+
+    /// Returns a read-only reference to the zeroized in-memory PII search index.
+    pub fn pii_ram_index(&self) -> &crate::pii_ram_index::PiiRamIndex {
+        &self.pii_ram_index
+    }
+
+    /// Returns a mutable reference to the zeroized in-memory PII search index.
+    pub fn pii_ram_index_mut(&mut self) -> &mut crate::pii_ram_index::PiiRamIndex {
+        &mut self.pii_ram_index
     }
 
     pub fn set_lan_roster_verifier(&mut self, verifier: Arc<DynamicRosterVerifier>) {
@@ -2345,6 +2357,7 @@ where
         // Required close order: (1) owner_guard & guard, (2) neuro stores, (3) zeroize pages, (4) purge on PinWipe.
         self.owner_guard = None;
         self.guard = None;
+        self.pii_ram_index.clear_and_zeroize();
         let neuro_dir = self.resolve_neuro_dir();
         self.neuro_host
             .on_session_locked_or_wipe(reason, self.session_epoch, &neuro_dir);

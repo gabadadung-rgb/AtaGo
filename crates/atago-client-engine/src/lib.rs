@@ -48,6 +48,9 @@ pub mod peer_hlc;
 pub mod peer_ingest;
 pub mod peer_roster;
 pub mod peer_verify;
+pub mod pii_lan;
+pub mod pii_ram_index;
+pub mod pii_sync;
 pub mod ppob_receipt;
 pub mod ppob_types;
 pub mod ppob_wire;
@@ -144,6 +147,19 @@ pub use crate::peer_roster::{
 };
 pub use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
+};
+pub use crate::pii_lan::{
+    apply_lan_pii_batch, decode_lan_pii_batch, encode_lan_pii_batch, LanPiiApplyContext,
+    LanPiiApplyReport, LanPiiError, LanPiiSyncBatch, MAX_LAN_PII_BATCH_BYTES,
+    MAX_LAN_PII_BATCH_ITEMS, MAX_LAN_PII_TOMBSTONE_BYTES,
+};
+pub use crate::pii_ram_index::{PiiRamIndex, PiiSearchHit};
+pub use crate::pii_sync::{
+    decode_pii_sync_response, drain_pii_outbox_non_blocking, drain_pii_outbox_page_non_blocking,
+    encode_pii_sync_request, sync_pii_jalur_a, sync_pii_recovery_drain,
+    sync_pii_recovery_drain_page, PiiDrainOutcome, PiiPullItem, PiiSyncContext, PiiSyncError,
+    PiiSyncReport, PiiSyncRequest, PiiSyncResponse, PiiSyncTransport, PiiUploadResult,
+    MAX_PII_PULL_LIMIT, MAX_PII_SYNC_BODY_BYTES, MAX_PII_UPLOAD_FRAMES, MIN_PII_PULL_LIMIT,
 };
 pub use crate::ppob_types::{
     mask_client_customer_target, ClientPpobBillerStatus, ClientPpobIntentSnapshot,

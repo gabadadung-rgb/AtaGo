@@ -127,6 +127,12 @@ impl NeuroHostState {
         self.staged_drafts.clear();
         self.confirmed_drafts.clear();
         self.pending_vlm_previews.clear();
+        if let Some(store) = self.cashier_store.as_ref() {
+            let _ = store.checkpoint_truncate();
+        }
+        if let Some(store) = self.owner_store.as_ref() {
+            let _ = store.checkpoint_truncate();
+        }
         self.cashier_store = None;
         self.owner_store = None;
         self.advance_monotonic_epoch(engine_session_epoch);
@@ -137,6 +143,9 @@ impl NeuroHostState {
 
     pub(crate) fn on_downgrade_to_cashier(&mut self) {
         self.active_cancel.cancel();
+        if let Some(store) = self.owner_store.as_ref() {
+            let _ = store.checkpoint_truncate();
+        }
         self.owner_store = None;
         self.pending_vlm_previews.clear();
         self.staged_drafts

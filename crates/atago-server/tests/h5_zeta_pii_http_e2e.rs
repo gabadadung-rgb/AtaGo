@@ -484,6 +484,7 @@ fn find<'a, 'b>(entries: &'b [(&str, CborValue<'a>)], key: &str) -> Option<&'b C
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn migration_0056_negative_privileges() -> TestResult {
     let mut api = connect_role("atago_api_user")?;
     let err = api.query(
@@ -515,6 +516,7 @@ fn migration_0056_negative_privileges() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn pii_sync_and_erase_full_e2e() -> TestResult {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

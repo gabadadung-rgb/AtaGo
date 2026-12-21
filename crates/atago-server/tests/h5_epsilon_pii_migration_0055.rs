@@ -226,6 +226,7 @@ fn wait_for_lock_waiter(
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn rls_force_rls_and_negative_privileges() -> TestResult {
     let mut su = connect_superuser()?;
     for table in NEW_TABLES {
@@ -350,6 +351,7 @@ fn rls_force_rls_and_negative_privileges() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn audit_log_immutable_and_free_of_raw_pii() -> TestResult {
     let mut su = connect_superuser()?;
     let t = seed_tenant(&mut su, 0xB1)?;
@@ -404,6 +406,7 @@ fn audit_log_immutable_and_free_of_raw_pii() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn upsert_merge_matrix_and_validation() -> TestResult {
     let mut su = connect_superuser()?;
     let t = seed_tenant(&mut su, 0xC1)?;
@@ -526,6 +529,7 @@ fn upsert_merge_matrix_and_validation() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn erase_legal_holds_sync_not_settled_and_absent_tombstone() -> TestResult {
     let mut su = connect_superuser()?;
     let t = seed_tenant(&mut su, 0xD1)?;
@@ -758,6 +762,7 @@ fn erase_legal_holds_sync_not_settled_and_absent_tombstone() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn concurrency_anti_write_skew_settlement_and_gapless_watermark() -> TestResult {
     let mut su = connect_superuser()?;
     let t = seed_tenant(&mut su, 0xE1)?;
@@ -916,6 +921,7 @@ fn concurrency_anti_write_skew_settlement_and_gapless_watermark() -> TestResult 
 }
 
 #[test]
+#[ignore = "requires temporary PostgreSQL 18 via ATAGO_TEST_DATABASE_URL"]
 fn erase_session_guards_pull_bounds_and_other_late_triggers() -> TestResult {
     let mut su = connect_superuser()?;
     let ta = seed_tenant(&mut su, 0xF1)?;

@@ -43,6 +43,33 @@ const ALLOWED_INLINE_NON_A1: [(&str, &str); 2] = [
     ),
 ];
 
+/// Directory of the only module allowed to use the closed `PII_SIDECHANNEL` key class (`U-10`).
+pub(crate) const PII_SIDECHANNEL_DIR: &str = "crates/atago-core/src/pii_envelope/";
+
+/// Closed allowlist of wire keys of the PII envelope and server tombstone (Addendum H5-beta
+/// B.1, B.2). Applies to `const KEY_*` and to inline `("...", CborValue::...)` tuples alike.
+pub(crate) const PII_SIDECHANNEL_ALLOWLIST: [&str; 19] = [
+    "schema",
+    "op",
+    "tenant_id",
+    "device_id",
+    "actor_id",
+    "party_ref",
+    "nonce_128",
+    "occurred_at",
+    "body",
+    "sig_device_ed25519",
+    "sig_actor_ed25519",
+    "party_kind",
+    "display_name",
+    "contact_phone",
+    "erase_envelope_hash",
+    "erased_at",
+    "server_key_id",
+    "erase_envelope_cbor",
+    "sig_server_ed25519",
+];
+
 /// A single Rust source file loaded from `crates/atago-core/src`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceFile {
@@ -160,6 +187,10 @@ pub(crate) fn audit_inventory(
     let mut found_defs = BTreeSet::new();
     for src in sources {
         let prod = strip_cfg_test_blocks(&src.content);
+        if is_pii_sidechannel_module(&src.rel_path) {
+            scan_pii_sidechannel(&src.rel_path, &prod, &mut violations);
+            continue;
+        }
         scan_const_defs(&src.rel_path, &prod, &mut found_defs, &mut violations);
         scan_inline_literals(&src.rel_path, &prod, &a1_wire_keys, &mut violations);
     }
@@ -172,6 +203,27 @@ pub(crate) fn audit_inventory(
         &mut violations,
     );
     violations
+}
+
+pub(crate) fn is_pii_sidechannel_module(rel_path: &str) -> bool {
+    rel_path.starts_with(PII_SIDECHANNEL_DIR)
+}
+
+/// `PII_SIDECHANNEL` class: inside `pii_envelope/**` every `const KEY_*` and inline CBOR tuple
+/// key must be in the closed allowlist; anything else is a violation (no denylist exemption
+/// beyond that list, no Annex A registration needed).
+fn scan_pii_sidechannel(rel_path: &str, prod: &str, violations: &mut Vec<String>) {
+    let const_keys = prod
+        .lines()
+        .filter_map(parse_const_key_line)
+        .map(|(_, wire_key)| wire_key);
+    for key in const_keys.chain(extract_inline_cbor_keys(prod)) {
+        if !PII_SIDECHANNEL_ALLOWLIST.contains(&key.as_str()) {
+            violations.push(format!(
+                "PII_SIDECHANNEL key \"{key}\" not in closed allowlist in {rel_path}"
+            ));
+        }
+    }
 }
 
 fn build_a1_def_set(inventory: &AnnexInventory) -> BTreeSet<ConstKeyDef> {

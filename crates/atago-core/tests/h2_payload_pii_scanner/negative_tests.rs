@@ -337,3 +337,83 @@ fn neg_11_a2_parser_rejects_bad_date_and_backtick_pipes_work() -> Result<(), Str
     assert!(parse_a2_table(bad_md).is_err());
     Ok(())
 }
+
+const PII_DIR_FILE: &str = "crates/atago-core/src/pii_envelope/consts.rs";
+
+#[test]
+fn neg_12_pii_sidechannel_allows_closed_allowlist_only_inside_pii_envelope() {
+    let inv = AnnexInventory {
+        a1_entries: Vec::new(),
+        a2_entries: Vec::new(),
+    };
+    let ok = vec![SourceFile {
+        rel_path: PII_DIR_FILE.to_string(),
+        content: r#"
+pub const KEY_DISPLAY_NAME: &str = "display_name";
+pub const KEY_CONTACT_PHONE: &str = "contact_phone";
+fn build() {
+    let _a = ("display_name", CborValue::Text("x"));
+    let _b = ("contact_phone", CborValue::Text("y"));
+}
+"#
+        .to_string(),
+    }];
+    assert_eq!(audit_inventory(&inv, &ok, 5), Vec::<String>::new());
+
+    let bad = vec![SourceFile {
+        rel_path: PII_DIR_FILE.to_string(),
+        content: r#"
+pub const KEY_NOTE_X: &str = "alamat_rumah";
+fn build() {
+    let _a = ("email_pelanggan", CborValue::Text("x"));
+}
+"#
+        .to_string(),
+    }];
+    let violations = audit_inventory(&inv, &bad, 5);
+    assert!(
+        violations.iter().any(|v| v.contains("alamat_rumah")),
+        "unlisted const key inside pii_envelope must fail: {violations:?}"
+    );
+    assert!(
+        violations.iter().any(|v| v.contains("email_pelanggan")),
+        "unlisted inline key inside pii_envelope must fail: {violations:?}"
+    );
+}
+
+#[test]
+fn neg_13_pii_sidechannel_keys_outside_pii_envelope_still_rejected() {
+    let inv = sample_inventory();
+    let src = vec![SourceFile {
+        rel_path: "crates/atago-core/src/sample.rs".to_string(),
+        content: r#"
+pub const KEY_ITEM_ID: &str = "item_id";
+pub const KEY_DISPLAY_NAME: &str = "display_name";
+pub const KEY_CONTACT_PHONE: &str = "contact_phone";
+fn build() {
+    let _a = ("sig_device_ed25519", CborValue::Bytes(&[]));
+}
+"#
+        .to_string(),
+    }];
+    let violations = audit_inventory(&inv, &src, 5);
+    for needle in ["display_name", "contact_phone", "sig_device_ed25519"] {
+        assert!(
+            violations.iter().any(|v| v.contains(needle)),
+            "`{needle}` outside pii_envelope must fail: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn neg_14_pii_sidechannel_allowlist_is_closed_and_has_no_overlap_with_other_files() {
+    use crate::scanner::{is_pii_sidechannel_module, PII_SIDECHANNEL_ALLOWLIST};
+    assert_eq!(PII_SIDECHANNEL_ALLOWLIST.len(), 19);
+    assert!(is_pii_sidechannel_module(PII_DIR_FILE));
+    assert!(!is_pii_sidechannel_module(
+        "crates/atago-core/src/pii_envelope.rs"
+    ));
+    assert!(!is_pii_sidechannel_module(
+        "crates/atago-core/src/sample.rs"
+    ));
+}

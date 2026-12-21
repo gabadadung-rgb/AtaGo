@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::constants::APPROVE_ACTION;
+use crate::constants::{APPROVE_ACTION, PII_ERASE_ACTION, PII_UPSERT_ACTION};
 use crate::decision::RejectCode;
 use crate::error::DomainError;
 use crate::payload_shape::PayloadView;
@@ -109,7 +109,10 @@ impl TypeRegistry {
         if event_type.is_empty() {
             return Err(DomainError::EmptyEventType);
         }
-        if event_type == APPROVE_ACTION {
+        if event_type == APPROVE_ACTION
+            || event_type == PII_UPSERT_ACTION
+            || event_type == PII_ERASE_ACTION
+        {
             return Err(DomainError::ReservedEventType);
         }
         if schema_versions.is_empty() {
@@ -167,5 +170,22 @@ pub fn check_known_type(view: &PayloadView<'_>, registry: &TypeRegistry) -> Resu
         Ok(())
     } else {
         Err(RejectCode::UnknownType)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pii_actions_are_reserved_event_types() {
+        for name in [PII_UPSERT_ACTION, PII_ERASE_ACTION, APPROVE_ACTION] {
+            let mut registry = TypeRegistry::new();
+            assert_eq!(
+                registry.register(name, &[1]),
+                Err(DomainError::ReservedEventType)
+            );
+            assert_eq!(registry.register("sale", &[1]), Ok(()));
+        }
     }
 }

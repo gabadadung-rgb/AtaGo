@@ -90,6 +90,7 @@ pub mod owner_report_shift_audit;
 pub mod owner_report_trial_balance;
 pub mod payload;
 pub mod payload_shape;
+pub mod pii_envelope;
 pub mod pin_attempt_store;
 pub mod pin_guard;
 pub mod ports;

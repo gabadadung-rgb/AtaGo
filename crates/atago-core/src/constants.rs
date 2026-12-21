@@ -133,6 +133,10 @@ pub const KEY_NOT_AFTER: &str = "not_after";
 /// until SAD fixes action names (SAD 14, ADR-0022).
 /// Also refused as an event type name by `TypeRegistry` (ADR-0106).
 pub const APPROVE_ACTION: &str = "approve";
+/// Capability actions of the PII side channel (H5-gamma). Like `APPROVE_ACTION` they are
+/// refused as event type names by `TypeRegistry`: PII never enters the ledger.
+pub const PII_UPSERT_ACTION: &str = "pii_upsert";
+pub const PII_ERASE_ACTION: &str = "pii_erase";
 /// Domain-separation prefix of the approver signature (SAD 4.8, ADR-0007, frozen contract, 17 bytes).
 pub const APPROVE_SIGNATURE_PREFIX: &[u8] = b"ATAGO_APPROVE_V1:";
 

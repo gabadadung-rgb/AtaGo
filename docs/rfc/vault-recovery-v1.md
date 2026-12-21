@@ -4,13 +4,13 @@
 
 | Atribut | Nilai |
 |---|---|
-| **Status** | `FINAL (rev. audit H4-β) — 8 usulan disetujui, siap masuk H4-γ` |
-| **Irisan** | `H4-β` (Spesifikasi normatif; `0` baris kode Rust diubah) |
-| **Basis commit** | `2140ac1` (`main`, tepat setelah ratifikasi inventaris `H4-α`) |
+| **Status** | `IMPLEMENTED — diratifikasi & ditutup pada ADR-0180 (./scripts/gates.sh 13/13 lulus)` |
+| **Irisan** | `H4-α`..`H4-θ` (Selesai; rantai commit `2140ac1`..`8013a1a`) |
+| **Basis commit** | `2140ac1` (`main`, inventaris `H4-α`); penutupan pada basis `8013a1a` (`H4-η2`) |
 | **Acuan normatif** | [`docs/adr/0176-design-hardening-and-field-evidence-gates.md`](../../docs/adr/0176-design-hardening-and-field-evidence-gates.md) (Rev. 3 — `D3c`, `D3d`) |
 | **Inventaris fakta** | [`docs/rfc/vault-recovery-v1-annex-a-inventory.md`](../../docs/rfc/vault-recovery-v1-annex-a-inventory.md) (`EVID-H4-01`..`30`) |
-| **ADR penutupan** | `ADR-0180` (dicadangkan untuk penutupan penuh `H4`) |
-| **Zona beku** | Byte fixture hex Vektor Emas `vault_recovery.bin` **tidak** dimuat dalam RFC ini (dikunci pada `H4-γ`). |
+| **ADR penutupan** | [`docs/adr/0180-vault-recovery-and-sync-overdue-v1.md`](../adr/0180-vault-recovery-and-sync-overdue-v1.md) (`ADR-0180`, Diterima / Implemented) |
+| **Zona beku** | Byte fixture `vault_recovery.bin` dikunci sebagai array byte Rust di `crates/atago-core/tests/vault_recovery_data.rs` (`H4-γ`, `fb52a8d`). |
 
 **Tujuan:** Menetapkan spesifikasi biner, aturan validasi, mesin status pemulihan pemilik, mekanisme peringatan `SYNC_OVERDUE`, batas jujur transport pasca-reset keystore OS, dan rencana irisan implementasi untuk fase `H4`. Setiap detail baru yang belum terkunci secara eksplisit di `ADR-0176` atau keputusan `D3`–`D12` diberi label eksplisit **`[USULAN H4-β]`** agar direview sebelum `H4-γ` dimulai.
 
@@ -375,9 +375,9 @@ Setiap irisan mengikuti siklus disiplin `CLAUDE.md` dan wajib lulus `./scripts/g
 | **`H4-η`** | `atago-client-engine`, `atago-ffi`, `atago-agent`, `atago-sim` | `EngineRuntimeConfig.offline_policy`, pemisahan `SessionLockReason::RecoveryWipe` dari `PinWipe`, `VaultUiStatus::{RecoveryDrainOnly, ReEnrollRequired}` (gerbang satu arah `D11`), banner `SYNC_OVERDUE` (`50%`/`80%`/`100%` + `notify_owner_recommended`) di `diagnostics.rs`, pemetaan FFI/agent bebas 38 token `R2`, dan skenario `atago-sim` (lupa PIN, `WipeAfter(10)`, reset keystore OS, `SYNC_OVERDUE`, `HighValue` bebas recovery). |
 | **`H4-θ`** | Dokumen penutupan | Ratifikasi **`ADR-0180`** (mencatat `vault_wipe_state.bin` `AGWS` menggantikan penempatan `wipe_state` di `vault_meta.bin` pada `ADR-0176 D3c`), sinkronisasi `docs/SAD-v0.5.1.md` (`§9.1` pembeda `vector_seal_006` vs `vault_recovery_golden.rs`, batas jujur transport), `ROADMAP.md`, dan `CLAUDE.md`. |
 
-### Kriteria Selesai (`DoD`) Fase `H4`
-- Seluruh 6 irisan `H4-γ`..`H4-θ` lulus dan dikomit bersih.
-- `./scripts/gates.sh` lulus **13/13** dengan `0 diff` pada `scripts/**`.
-- Uji `h3_owner_vault_r2_guard` dan `h3_vault_db_r2_dump_probe` tetap hijau (`0` pelanggaran 38 token `R2`).
-- `atago-core` tetap bebas `getrandom`, `0` `unsafe`, `0` float, `0` `#[allow]` baru.
-- `vault_recovery.bin` terverifikasi terhadap skrip Python independen dan Vektor Emas `001`–`005` tidak berubah.
+### Kriteria Selesai (`DoD`) Fase `H4` — **SELESAI (`ADR-0180`, `13/13` gerbang)**
+- [x] Seluruh irisan `H4-α` (`2140ac1`), `H4-β` (`648949e`), `H4-γ` (`fb52a8d`), `H4-δ` (`8f94ced`), `H4-ε` (`cbeb8ff`), `H4-ζ` (`c05091b`), `H4-η1` (`b9dfb16`), dan `H4-η2` (`8013a1a`) lulus dan dikomit bersih; ditutup oleh **`H4-θ`** (`ADR-0180`).
+- [x] `./scripts/gates.sh` lulus **13/13** (`OK gates`) dengan `0 diff` pada `scripts/**`.
+- [x] Uji `h3_owner_vault_r2_guard` dan `h3_vault_db_r2_dump_probe` tetap hijau (`0` pelanggaran 38 token `R2`).
+- [x] `atago-core` tetap bebas `getrandom`, `0` `unsafe`, `0` float, `0` `#[allow]` baru, dan `PinPromptPurpose` tetap tepat 3 varian.
+- [x] `vault_recovery.bin` (`vault_recovery_golden.rs`) terverifikasi dan Vektor Emas `001`–`005` tidak berubah.

@@ -96,6 +96,7 @@ Karena `local_meta` di `vault.db` **tidak** menyimpan `META_KEY_TENANT_ID` (`EVI
 1. **Verifikasi `owner_meta` di `owner_vault.db` (`EVID-H4-19`):** Membuka `owner_vault.db` dengan `DEK_owner` hasil dekripsi dan memanggil `ensure_or_verify_owner_meta` untuk memverifikasi kecocokan pasangan `(tenant_id, device_id)` dengan header `vault_recovery.bin`. Ketidakcocokan menolak pemulihan secara fail-closed (mencegah *swap* `vault_recovery.bin` lintas perangkat/tenant).
 2. **Verifikasi `local_meta['device_id']` di `vault.db` (`EVID-H4-16`):** Membuka `vault.db` dengan `DEK_main` dan membandingkan `local_meta['device_id']` dengan `header.device_id`.
 3. **Verifikasi tabel ber-`tenant_id` di `vault.db` (bila terisi):** Memeriksa konsistensi `tenant_id` pada tabel yang memuat kolom `tenant_id` jika memiliki baris: `tenant_preset_state` ([`crates/atago-vault-sql/src/schema.rs:192`](../../crates/atago-vault-sql/src/schema.rs#L192)), `store_roster_cache`, `parked_carts`, dan `tender_sagas`.
+   - **Errata `H5-β` (`E-04`, `U-09`):** Merujuk [`party-pii-sidechannel-v1.md`](party-pii-sidechannel-v1.md), pada irisan **`H5-δ`** cek silang `tenant_id` di `RecoveryVaultDb::verify_identity` diperluas ke `local_party_pii`, `local_party_tombstones`, `pii_outbox`, dan `local_pii_verify_keys`.
 4. **Verifikasi `owner_actor_id` **`[USULAN H4-β]`**:** Pada mode `ResetPinAndContinue`, pastikan `header.owner_actor_id` cocok dengan slot Owner `Active` di `VaultKeyringV2`.
 
 ---
@@ -275,6 +276,7 @@ Sebelum UI atau worker sync membaca antrean pasca-dekripsi `vault_recovery.bin` 
 4. **Status Drain (`D7`, `EVID-H4-20`):**
    - `is_outbox_drained = (pending_count == 0 && sent_count == 0)` (`status IN (0, 1)`).
    - Baris berstatus `NeedsRecovery` (`status = 5`) **tidak** menghalangi `is_outbox_drained`, tetapi wajib dilaporkan secara terpisah lewat field **`unrecoverable_needs_recovery_count: usize`** sebagai batas jujur bahwa baris tersebut tidak dapat di-drain otomatis.
+   - **Errata `H5-β` (`E-04`, `U-09`):** Merujuk [`party-pii-sidechannel-v1.md`](party-pii-sidechannel-v1.md), saat `RecoveryDrainOnly` tabel `local_party_pii` ikut di-purge atomik, `local_party_tombstones` dan `local_pii_verify_keys` dipertahankan, dan `pii_outbox` di-drain secara `upload_only` tanpa menghalangi transisi ke `ReEnrollRequired`.
 
 ### 6.5. Gerbang Satu Arah `ReEnrollRequired` (`D11`)
 

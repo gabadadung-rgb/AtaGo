@@ -1,10 +1,10 @@
 # RFC: Side-Channel PII Pihak, Kebersihan Teks Bebas, dan Isolasi Buku Besar (`party-pii-sidechannel-v1`)
 
-> **Status:** Draf Normatif (pasca-`H2-α`, `ADR-0176` Rev. 3, `ROADMAP.md` baris `H2`).
-> **Baseline:** commit `e05c7c9` (`main`).
-> **Lampiran Fakta:** [party-pii-sidechannel-v1-annex-a-inventory.md](party-pii-sidechannel-v1-annex-a-inventory.md) (baseline `e05c7c9`, **tidak diubah** oleh irisan ini).
-> **Acuan Arsitektur:** `docs/SAD-v0.5.1.md` (`§4`, `§6.1`, `§8.4`), `docs/adr/0176-design-hardening-and-field-evidence-gates.md` (Rev. 3), `docs/adr/0164-k2-rkyv-zstd-dict-and-wire-negotiation.md`, `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md`.
-> **Catatan:** Irisan `H2-β` adalah dokumen normatif saja. Tidak ada kode Rust, migrasi SQL, maupun fixture Vektor Emas `006`/`007` yang dibuat di sini (keduanya baru dikunci pada `H4`–`H5`).
+> **Status:** FINAL (rev. `H5-β`) — siap masuk `H5-γ` (meratifikasi errata & addendum normatif `H5` atas basis `H5-α` `89f5666`; menggantikan status Draf Normatif `H2-β`).
+> **Baseline:** commit `e05c7c9` (`H2-α`) & `89f5666` (`H5-α`, `main`).
+> **Lampiran Fakta:** [party-pii-sidechannel-v1-annex-a-inventory.md](party-pii-sidechannel-v1-annex-a-inventory.md) (baseline `e05c7c9`, **tidak diubah**) & [party-pii-sidechannel-v1-annex-b-h5-inventory.md](party-pii-sidechannel-v1-annex-b-h5-inventory.md) (basis `H5-α` `89f5666`, **tidak diubah**).
+> **Acuan Arsitektur:** `docs/SAD-v0.5.1.md` (`§4`, `§6.1`, `§8.4`), `docs/adr/0176-design-hardening-and-field-evidence-gates.md` (Rev. 3), `docs/adr/0164-k2-rkyv-zstd-dict-and-wire-negotiation.md`, `docs/adr/0179-owner-vault-split-and-zero-hpp-isolation.md` (`H3`), `docs/adr/0180-vault-recovery-and-sync-overdue-v1.md` (`H4`), `docs/rfc/12B-4-digital-payment-and-owner-reports-contract.md`.
+> **Catatan:** Irisan `H5-β` adalah dokumen normatif saja. Tidak ada kode Rust, migrasi SQL (`0055_*`), maupun byte fixture Vektor Emas `VE-007` yang ditulis di sini (ditunda ke `H5-γ` dalam format array byte Rust `[u8; N]`).
 
 ---
 
@@ -58,8 +58,8 @@ Setiap data yang melintasi batas `atago-core`, penyimpanan lokal, PG18, LAN P2P,
 2. **Isolasi absolut buku besar & arsip WORM:**
    - Tabel dan artefak berikut **DILARANG** memuat nama, telepon, alamat, nomor identitas, atau teks bebas identitas: `append_only_ledger.payload`, `ledger_entries`, `projected_events`, `sync_inbox`, arsip Parquet dingin, dan amplop WORM.
    - Setiap penghapusan PII pelanggan **tidak** memodifikasi atau menghapus baris buku besar, entri jurnal, maupun digest checkpoint.
-3. **Tombstone permanen & pelanggan kembali:**
-   - `PII_ERASE` membentuk *tombstone* LWW permanen untuk `party_ref` terkait.
+3. **Tombstone permanen & pelanggan kembali (dipertegas `H5-β` / `E-09`):**
+   - `PII_ERASE` membentuk *tombstone* sebagai **keadaan penyerap permanen** untuk `party_ref` terkait (selalu menang atas semua `PII_UPSERT` berapa pun `occurred_at_us`-nya; bukan adu timestamp LWW). LWW ketat `(occurred_at_us, envelope_hash)` hanya berlaku antar-`PII_UPSERT` sebelum `Erased`.
    - Setelah *tombstone* aktif, setiap `PII_UPSERT` berikutnya atas `party_ref` yang sama **WAJIB ditolak** (`PiiRejectCode::PartyRefErased`).
    - Pelanggan yang kembali bertransaksi setelah `PII_ERASE` **WAJIB** diberikan `party_ref` 16 byte acak baru sehingga tidak menautkan ulang identitas baru ke sejarah *tombstone* lama.
 
@@ -67,47 +67,51 @@ Setiap data yang melintasi batas `atago-core`, penyimpanan lokal, PG18, LAN P2P,
 
 ## 5. Penyimpanan PII, Kripto, dan Jejak Audit Bebas PII
 
-1. **Server (`tenant_party_pii`, PostgreSQL 18, target `H5`):**
+1. **Server (`tenant_party_pii`, PostgreSQL 18 migrasi `0055_*`, `E-08` + `U-06` + `E-11`):**
    - Tabel mutabel `atago.tenant_party_pii` di luar rantai hash `append_only_ledger`, wajib `ENABLE ROW LEVEL SECURITY` dan `FORCE ROW LEVEL SECURITY` berbasis `atago.current_tenant()`.
-   - Kolom minimal konseptual: `tenant_id`, `party_ref` (`uuid`), `party_kind` (`CUSTOMER` | `SUPPLIER` | `STAFF`, selaras `K-5`), atribut PII terstruktur mutabel (dikosongkan/`NULL` saat `PII_ERASE`), `version_seq` / `hlc_us`, `erased_at` (`NULL` bila aktif), dan penanda waktu pembaruan.
+   - **Hanya menyimpan byte `envelope` utuh** (nol kolom plaintext nama/telepon, nol indeks SQL atas PII); `H5` mengimplementasikan `party_kind = CUSTOMER (1)` saja (`SUPPLIER (2)` dan `STAFF (3)` dicadangkan per `U-11`). Penghapusan (`PII_ERASE`) mengosongkan `envelope` menjadi `NULL` sembari mempertahankan *tombstone* permanen.
    - **Tidak diekspor** ke arsip dingin Parquet maupun penyimpanan objek WORM.
-2. **Klien Kelas A — Pemisahan Realistis `vault.db` vs `owner_vault.db` (`Q5-3`):**
-   - **`vault.db` (`DEK_main`):** tabel mutabel `local_party_pii` menyimpan **hanya PII operasional minimal Kasir (`P2`)** yang diperlukan untuk transaksi kasbon/piutang atau *Titip Sisa* (nama tampil dan kontak operasional).
-   - **`owner_vault.db` (`H3`, `DEK_owner`) & `owner_neuro_memory.db` (`DEK_neuro_owner`):** menyimpan seluruh **data sensitif khusus Owner (`P3`)**, termasuk data pemasok, nomor rekening, nota modal, kebijakan margin (`owner_margin_policies`), antrean audit (`owner_audit_queue`), dan bukti nota (`owner_supplier_receipts` yang saat ini di [sqlcipher_store.rs](file:///home/galang/Documents/atago/AtaGo-Warung/crates/atago-neuro-memory/src/sqlcipher_store.rs#L110-L120)).
-   - *Catatan fakta Annex A (`e05c7c9`):* `tenant_party_pii`, `local_party_pii`, dan berkas fisik `owner_vault.db` **belum ada** di repositori (`A.4`, `A.6`) dan baru dibangun pada `H3`/`H5`.
-3. **Mekanisme penghapusan & jejak audit bebas PII (`K-1` + `Q5-1`):**
-   - Penghapusan PII menggunakan **`DELETE`/pengosongan kolom pada baris mutabel** (`tenant_party_pii` di PG18 dan `local_party_pii` di SQLCipher), bukan mempertahankan PII di tabel aktif dengan bendera *soft-delete*.
-   - Setiap operasi `PII_UPSERT` dan `PII_ERASE` mencatat satu baris ke tabel audit *append-only* terpisah (bebas PII mentah) berisi: `tenant_id`, `party_ref`, `envelope_hash` (`BLAKE3` atas byte amplop PII yang memuat `nonce_128`), `actor_id`, `device_id`, `occurred_at_us`, dan `op_kind` (`UPSERT` | `ERASE`).
-   - Karena setiap amplop PII **WAJIB** memuat `nonce_128` (nonce/salt acak 128-bit CSPRNG per operasi, `Q5-1`), `envelope_hash` tidak dapat diuji menggunakan serangan *dictionary*/*brute-force* terhadap ruang data berentropi rendah seperti nomor telepon (`0800-0000-0000`) atau nama pendek.
+2. **Klien Kelas A — Pemisahan Realistis `vault.db` vs `owner_vault.db` (`Q5-3`, `E-01`, `E-12`):**
+   - **`vault.db` (`DEK_main`):** tabel mutabel `local_party_pii` menyimpan **hanya PII operasional minimal Kasir (`P2`)** sebagai byte `envelope` utuh (nol kolom plaintext, nol indeks SQL atas PII; pencarian di RAM dan di-*zeroize* saat *idle lock*/ganti shift). Tabel lokal `local_party_pii`, `local_party_tombstones`, `pii_outbox`, dan `local_pii_verify_keys` seluruhnya membawa kolom `tenant_id BLOB(16)` eksplisit (bukan `local_meta['tenant_id']`).
+   - **`owner_vault.db` (`H3` `ADR-0179`, `DEK_owner`, `LEGACY_OWNER_TABLES_MAX = 0`) & `owner_neuro_memory.db` (`DEK_neuro_owner`):** `owner_vault.db` sudah aktif sejak `H3` untuk seluruh data sensitif khusus Owner (`P3`); `H5` tidak menyimpan PII `P3` di `vault.db`.
+3. **Mekanisme penghapusan & jejak audit bebas PII (`K-1` + `Q5-1`, `E-05`, `E-08`):**
+   - Penghapusan PII mengosongkan byte `envelope` (`NULL` di `atago.tenant_party_pii` PG18, dan hapus baris di `local_party_pii` SQLCipher) sembari mempertahankan *tombstone* permanen.
+   - Setiap operasi `PII_UPSERT` dan `PII_ERASE` mencatat satu baris ke tabel audit *append-only* `atago.pii_audit_log` (bebas PII mentah) berisi: `tenant_id`, `party_ref`, `envelope_hash = BLAKE3(preimage)` (stabil terhadap padding ember dan encoding tanda tangan, tetap mengikat `nonce_128`), `actor_id`, `device_id`, `occurred_at_us`, dan `op_kind` (`UPSERT` | `ERASE`).
+   - Karena setiap amplop PII **WAJIB** memuat `nonce_128` (nonce/salt acak 128-bit CSPRNG per operasi, `Q5-1`, `!= 0`), `envelope_hash` tidak dapat diuji menggunakan serangan *dictionary*/*brute-force* terhadap ruang data berentropi rendah seperti nomor telepon (`0800-0000-0000`) atau nama pendek.
    - ***Crypto-shredding* per-pihak** ditunda; hanya diaktifkan apabila kajian penasihat hukum pada **Bab 14** (`LQ-03`) mewajibkan penghapusan instan dari cadangan database yang belum kedaluwarsa.
-4. **Higiene PRAGMA SQLCipher (temuan Annex A `NL-04` & `NL-05`):**
-   - Status saat ini di repositori: `crates/atago-vault-sql/src/vacuum.rs` menerapkan `PRAGMA auto_vacuum = INCREMENTAL` dan `PRAGMA temp_store = MEMORY`; `crates/atago-neuro-memory/src/sqlcipher_store.rs:191-194` menerapkan `PRAGMA auto_vacuum = INCREMENTAL`, `PRAGMA journal_mode = WAL`, dan `PRAGMA foreign_keys = ON`. PRAGMA `secure_delete`, `wal_checkpoint`, dan `cipher_*` **tidak ditemukan** pada hasil grep saat ini.
-   - **Persyaratan normatif target `H5`:** pada `vault.db` (dan `owner_vault.db` `H3` serta `neuro_*.db`), wajib mengaktifkan **`PRAGMA secure_delete = ON`** agar halaman yang dihapus/`DELETE` segera ditimpa nol, mempertahankan **`PRAGMA temp_store = MEMORY`** dan **`PRAGMA auto_vacuum = INCREMENTAL`**, serta menetapkan kebijakan **`WAL` + `wal_checkpoint(TRUNCATE)`** saat *idle lock*, penutupan vault, dan pasca-`PII_ERASE` agar residu PII tidak bertahan di berkas `-wal`.
+4. **Higiene PRAGMA SQLCipher (dikoreksi `H5-β` / `E-02`, `E-03`):**
+   - **`owner_vault.db` (`EVID-H5-22`):** tetap `journal_mode = DELETE` + `secure_delete = ON` + `temp_store = MEMORY` + `auto_vacuum = INCREMENTAL` (tidak ada berkas `-wal`).
+   - **`vault.db` (`LocalDb::open`, `EVID-H5-21`):** tetap `journal_mode = DELETE` (bukan WAL) + `temp_store = MEMORY` + `auto_vacuum = INCREMENTAL`, dan **wajib** menambahkan **`PRAGMA secure_delete = ON`** + readback *fail-closed* pada setiap titik buka koneksi.
+   - **`atago-neuro-memory` (`sqlcipher_store.rs`, mode `WAL`, `EVID-H5-23`):** **wajib** menambahkan **`PRAGMA secure_delete = ON`**, **`PRAGMA temp_store = MEMORY`**, dan **`PRAGMA wal_checkpoint(TRUNCATE)`** saat *idle lock*/tutup agar residu tidak bertahan di berkas `-wal`.
 
 ---
 
 ## 6. Kontrak Amplop PII (Spesifikasi Target `H5`)
 
-> **Peringatan zona beku:** Vektor Emas **`VE-007`** (amplop PII) **belum dikunci** dan dilarang ditulis byte fixture-nya pada irisan `H2-β`. Bab ini mengunci kontrak struktural bagi implementasi `H5`.
+> **Peringatan zona beku:** Byte fixture Vektor Emas **`VE-007`** (amplop PII) ditunda ke **`H5-γ`** dalam format array byte Rust `[u8; N]` (`0` string hex 64-karakter). Kontrak struktural final dikunci di bawah dan pada **Addendum `H5-β`**.
 
 1. **Modul murni & pemisahan rantai (`ADR-0176` D5.2):**
    - Verifikasi amplop PII **WAJIB** tinggal di modul murni **`atago_core::pii_envelope`** (bebas SQL, bebas jaringan, bebas jam OS; waktu lewat argumen `clock_now`).
    - Amplop PII **TIDAK melewati `atago_core::admit()`** dan **TIDAK pernah menyentuh `device_prev_hash`** rantai buku besar agar penolakan PII tidak memutus sinkronisasi penjualan.
-2. **Domain separation & preimage konseptual (`"ATAGO_PII_V1:"`):**
-   - Encoding menggunakan CBOR deterministik (RFC 8949 §4.2.1, tanpa *float*, tanpa *indefinite length*), **tanpa kompresi** (`K-3`).
+2. **Domain separation & preimage terkunci (`"ATAGO_PII_V1:"`, `E-05`, `E-07`, `U-02`, `U-04`):**
+   - Encoding menggunakan CBOR deterministik (RFC 8949 §4.2.1, tanpa *null*, tanpa *float*, tanpa *indefinite length*, kunci tak dikenal ditolak), **tanpa kompresi** (`K-3`).
    - Preimage tanda tangan perangkat + aktor:
-     `UTF-8 "ATAGO_PII_V1:" || schema_u8 || op_kind_u8 || tenant_id(16) || device_id(16) || actor_id(16) || party_ref(16) || nonce_128(16) || occurred_at_us_i64_be(8) || body_cbor`
-   - Field wajib `nonce_128` (128-bit / `16` byte acak CSPRNG per operasi) memenuhi `Q5-1` agar `envelope_hash = BLAKE3(preimage)` tahan serangan kamus.
-   - Tanda tangan Ed25519 perangkat dan aktor diverifikasi dengan **`verify_strict`**; status perangkat wajib `ACTIVE` (tolak `REVOKED`/`STALE`); sertifikat kapabilitas diverifikasi terhadap kunci publik Owner.
+     `UTF-8 "ATAGO_PII_V1:"(13) || schema(u8) || op(u8) || tenant_id(16) || device_id(16) || actor_id(16) || party_ref(16) || nonce_128(16) || occurred_at(i64 BE) || body_cbor`
+   - Field wajib `nonce_128` (128-bit / `16` byte acak CSPRNG per operasi, `!= 0`) memenuhi `Q5-1`; **`envelope_hash = BLAKE3(preimage)`** (stabil terhadap padding ember dan encoding tanda tangan).
+   - Tanda tangan Ed25519 perangkat dan aktor diverifikasi dengan **`verify_strict`**; sertifikat kapabilitas (maks 4.096B) tetap **di luar amplop**, diverifikasi dari DB server / `store_roster_cache` (`STORE_ROSTER_SCHEMA_V1` sudah lengkap 5 komponen, `EVID-H5-01`..`02`).
 3. **Kapabilitas & aturan operasi:**
-   - **`PII_UPSERT`:** mewajibkan kapabilitas **`pii_upsert`**. Boleh dibuat secara *offline*, diresolusi secara LWW berdasarkan `(occurred_at_us, envelope_hash)` di atas `tenant_party_pii` dan `local_party_pii`, serta ditolak bila `party_ref` sudah memiliki *tombstone* `PII_ERASE`.
-   - **`PII_ERASE`:** mewajibkan kapabilitas **`pii_erase` eksklusif Owner** (dilarang diberikan kepada `Cashier`). Bersifat **wajib *online-only* via Jalur B** agar tidak pernah terjadi *split-brain* dengan *legal hold* piutang di server.
-4. **Penegakan *legal hold* `ar_open_invoices`:**
-   - Pada Jalur B server, `PII_ERASE` **WAJIB ditolak** dengan `PiiRejectCode::PiiEraseBlockedActiveAr` selama `party_ref` masih memiliki baris terbuka di `ar_open_invoices` (`open_balance_minor > 0`), sampai piutang dilunasi atau dihapusbukukan melalui `ar_ap_adjustment`.
-   - Hanya setelah server menerima `PII_ERASE`, mengosongkan kolom PII (`erased_at` diisi), mencatat baris audit `envelope_hash`, dan mengembalikan bukti *tombstone* bertanda tangan server, perangkat Owner boleh mengosongkan `local_party_pii` dan menyebarkan *tombstone* terkonfirmasi tersebut ke LAN (`LanPiiSyncBatch`) serta ke Jalur A server (`Q5-2`).
+   - **`PII_UPSERT`:** mewajibkan kapabilitas **`pii_upsert`**. Boleh dibuat secara *offline*, diresolusi secara LWW ketat `(occurred_at_us, envelope_hash)` antar-`PII_UPSERT` sebelum `Erased`, serta **selalu ditolak** bila `party_ref` sudah memiliki *tombstone* `PII_ERASE` (`E-09`, keadaan penyerap permanen).
+   - **`PII_ERASE`:** mewajibkan kapabilitas **`pii_erase` eksklusif Owner** (dilarang diberikan kepada `Cashier`). Bersifat **wajib *online-only* via Jalur B** (`POST /v1/b/pii/erase`) agar tidak pernah terjadi *split-brain* dengan *legal hold* di server.
+4. **Penegakan 3 *legal hold* & `SyncNotSettled` (dikoreksi `H5-β` / `U-07`, `U-08`, `N-02`):**
+   - Pada Jalur B server, `pii_api_erase` **wajib** menjalankan *locking upsert* pada `atago.party_hold_guard` sebelum memeriksa 3 kewajiban aktual:
+     1. `atago.ar_open_invoices`: `remaining_minor > 0` (dan `status IN ('OPEN', 'PARTIAL')`) -> `PII_ERASE_BLOCKED_ACTIVE_AR` (mengoreksi `open_balance_minor`).
+     2. `atago.customer_advance_balances`: `balance_minor <> 0` -> `PII_ERASE_BLOCKED_ADVANCE_BALANCE`.
+     3. `atago.customer_container_balances`: `loaned_qty > 0 OR deposit_qty > 0 OR deposit_minor > 0` -> `PII_ERASE_BLOCKED_ACTIVE_CONTAINER` (mengoreksi `loan_qty`).
+   - `atago.price_books.customer_id` (`0030`) **bukan** *legal hold* (`N-02`). Rincian *locking upsert*, trigger `AFTER INSERT OR UPDATE`, dan `SyncNotSettled` terarah ada pada **Addendum `H5-β` §B.3–§B.4**.
+   - Hanya setelah server menerima `PII_ERASE`, mengosongkan `envelope` (`NULL`), mencatat baris audit `envelope_hash`, dan mengembalikan bukti *tombstone* bertanda tangan KMS server (`PiiTombstoneSigner` dengan `server_key_id`), perangkat Owner boleh menghapus baris `local_party_pii` dan menyebarkan *tombstone* terkonfirmasi tersebut ke LAN (`LanPiiSyncBatch`) serta ke Jalur A server (`/v1/pii/sync`, `Q5-2`).
 5. **Enum penolakan terpisah (`PiiRejectCode`):**
    - Tidak menyentuh enum beku `RejectCode` milik `admit()`. Nilai minimal:
-     `MalformedEnvelope`, `UnsupportedSchema`, `InvalidNonce`, `InvalidSignature`, `DeviceNotActive`, `MissingCapability`, `EraseMustBeOnline`, `PiiEraseBlockedActiveAr`, `PartyRefErased`, `StaleVersion`, `PayloadTooLarge`.
+     `MalformedEnvelope`, `InvalidPadding`, `UnsupportedSchema`, `UnsupportedPartyKind`, `InvalidNonce`, `InvalidSignature`, `DeviceNotActive`, `MissingCapability`, `ClockDrift`, `EraseMustBeOnline`, `PiiEraseBlockedActiveAr`, `PiiEraseBlockedAdvanceBalance`, `PiiEraseBlockedActiveContainer`, `SyncNotSettled`, `PartyRefErased`, `StaleVersion`, `PayloadTooLarge`.
 
 ---
 
@@ -127,10 +131,10 @@ Setiap data yang melintasi batas `atago-core`, penyimpanan lokal, PG18, LAN P2P,
 
 ## 8. Transportasi Wire, `LanPiiSyncBatch`, dan Sinkronisasi Tombstone Jalur A
 
-1. **Pengecualian kompresi & *fixed-size bucket padding* (`K-3`):**
+1. **Pengecualian kompresi & *fixed-size bucket padding* (`K-3`, `E-06`, `U-03`):**
    - Mengacu `docs/adr/0164-k2-rkyv-zstd-dict-and-wire-negotiation.md` (§10, §12, §14), framing **`AGZ\x01`** dan kamus `Zstd` bersama hanya diizinkan pada `LanEnvelopeBatch` (`>= LAN_COMPRESS_MIN_BODY_BYTES`) dan halaman cache `rkyv`.
-   - **Amplop PII, `LanPiiSyncBatch`, dan balasan `/v1/pii/sync` DILARANG keras dikompres** (bebas framing `AGZ\x01` dan bebas `zstd`) agar kebal terhadap *compression oracle* (*CRIME*/*BREACH*).
-   - Setiap amplop PII pada transpor kawat **WAJIB di-*pad* ke ember ukuran tetap** (*fixed-size buckets*): **`256`**, **`512`**, **`1024`**, **`2048`**, atau **`4096` byte** (amplop yang melebihi `4096` byte ditolak `PiiRejectCode::PayloadTooLarge`) untuk menyamarkan panjang presisi nama/nomor/alamat.
+   - **Amplop PII, `LanPiiSyncBatch`, dan balasan `/v1/pii/sync` maupun `/v1/b/pii/erase` DILARANG keras dikompres** (bebas framing `AGZ\x01`, `zstd`, dan kompresi HTTP; `EVID-H5-04`, `EVID-H5-19`) agar kebal terhadap *compression oracle* (*CRIME*/*BREACH*).
+   - Setiap amplop PII pada transpor kawat **WAJIB di-*pad* ke ember ukuran tetap** `{256, 512, 1024, 2048, 4096}` byte dengan format framing **`u16 BE len || CBOR_kanonik || 0x00*`**; decoder **wajib *fail-closed*** bila terdapat byte padding bukan `0x00` atau ukuran ember bukan minimal (amplop yang melebihi `4096` byte ditolak `PiiRejectCode::PayloadTooLarge`).
 2. **Replikasi LAN P2P (`LanPiiSyncBatch`, `ADR-0176` D5.4):**
    - Berjalan sebagai jenis bingkai terpisah `LanPiiSyncBatch` di atas kanal **`mTLS 1.3 + X25519MLKEM768`**, terpisah tegas dari `LanEnvelopeBatch` ledger sehingga tidak pernah masuk `local_events` atau WORM.
    - Peer penerima wajib memverifikasi setiap amplop menggunakan `atago_core::pii_envelope::verify()` (dan untuk *tombstone* `PII_ERASE`, wajib memverifikasi tanda tangan konfirmasi server) sebelum menerapkan ke `local_party_pii`.
@@ -165,11 +169,11 @@ Setiap data yang melintasi batas `atago-core`, penyimpanan lokal, PG18, LAN P2P,
 | `append_only_ledger`, `ledger_entries`, `projected_events` | Hanya `party_ref` (`P1`); saat ini masih ada `TEXT_FREE` baseline `A.2` dan `target_hash` (`P-2`) | **Tidak pernah dihapus/diubah** (`immutable`); remediasi lewat `H2-R2`/`H2-R3` | Permanen / ikut arsip `DETACH` `S3+` | `SAD §4`, `§7.5`, `§8.4` |
 | `sync_inbox` | **0 byte PII** (hanya amplop ledger; `Q5-2` memisahkan PII) | Partisi harian `DETACH CONCURRENTLY` pasca-proses | `> 2` hari lalu `DROP` | `SAD §7.1`, `ADR-0176` D5.1 |
 | Arsip dingin S3 WORM Parquet (`Garage`/`MinIO`) | **0 byte PII** (hanya `party_ref`) | Object Lock `COMPLIANCE` (tidak dihapus) | Sesuai retensi pembukuan (`LQ-01`) | `SAD §7.5`, `§8.4` |
-| `atago.tenant_party_pii` (`H5`) | `P2` / `P3` / `P4` mutabel | `DELETE`/kosongkan kolom saat `PII_ERASE` online-only (terblokir bila `ar_open_invoices > 0`) | Sampai `PII_ERASE`; *tombstone* permanen | `K-1`, `ADR-0176` D5.3 |
-| Tabel audit amplop PII (`H5`) | Hanya `envelope_hash` (dengan `nonce_128`), `actor_id`, `device_id`, `occurred_at_us`, `op_kind` (0 PII mentah) | *Append-only* (tanpa PII) | Mengikuti retensi audit (`LQ-01`) | `K-1` + `Q5-1` |
-| `local_party_pii` (`vault.db`, `H5`) | Hanya `P2` minimal Kasir (`Q5-3`) | `DELETE`/kosongkan kolom pasca-konfirmasi server + `secure_delete = ON` + `wal_checkpoint(TRUNCATE)` | Sampai *tombstone* diterima via LAN / `/v1/pii/sync` | `Q5-2`, `Q5-3`, Bab 5 |
-| `owner_vault.db` (`H3`) & `owner_neuro_memory.db` | `P3` (pemasok, nota modal, `owner_supplier_receipts`, `alias_display`) | Kebijakan Owner + `secure_delete = ON` + `prune` 365 hari (`owner_supplier_receipts` dijaga sesuai `ADR-0175`) | Dikonfirmasi pada `H3` / `LQ-01` | `Q5-3`, Annex A `NL-05` |
-| `parked_carts` (`NL-01`) & `tender_sagas` (`NL-02`) | `label` <=64 byte (`MAX_PARKED_CART_LABEL_BYTES`), snapshot tagihan lokal | Dihapus saat selesai/batal/`PinWipe`/`RecoveryDrainOnly` (`H4`) | Sementara (selama keranjang/saga aktif) | Annex A `NL-01`, `NL-02` |
+| `atago.tenant_party_pii` (`H5`, `0055_*`) | Byte `envelope` `P2` mutabel (`CUSTOMER (1)`) | Kosongkan `envelope = NULL` saat `PII_ERASE` online-only (terblokir 3 *legal hold* `U-07` & `SyncNotSettled` `U-08`) | Sampai `PII_ERASE`; *tombstone* permanen | `K-1`, `U-06`, `U-07`, `U-11` |
+| Tabel audit amplop PII `atago.pii_audit_log` (`H5`, `0055_*`) | Hanya `envelope_hash = BLAKE3(preimage)` (dengan `nonce_128`), `actor_id`, `device_id`, `occurred_at_us`, `op_kind` (0 PII mentah) | *Append-only* (tanpa PII) | Mengikuti retensi audit (`LQ-01`) | `K-1` + `Q5-1`, `U-02` |
+| `local_party_pii`, `local_party_tombstones`, `pii_outbox`, `local_pii_verify_keys` (`vault.db`, `H5`) | Hanya `P2` minimal Kasir (`envelope` utuh) + *tombstone* + antrean + pubkey *verify* (`Q5-3`, `E-12`) | `DELETE` baris `local_party_pii` pasca-tombstone atau purge atomik `RecoveryDrainOnly` (`U-09`); `local_party_tombstones` dipertahankan; `pii_outbox` di-drain `upload_only`; `secure_delete = ON` (`E-02`) | `local_party_pii` sampai *tombstone* / `RecoveryDrainOnly` | `E-04`, `U-01`, `U-09`, errata `vault-recovery-v1` §3.5 & §6.4 |
+| `owner_vault.db` (`H3` `ADR-0179`) & `owner_neuro_memory.db` | `P3` (pemasok, nota modal, `owner_supplier_receipts`, `alias_display`) | Kebijakan Owner + `secure_delete = ON` (`owner_vault.db`: mode `DELETE`, `E-02`; `neuro_*.db`: `WAL` + `wal_checkpoint(TRUNCATE)`, `E-03`) + `prune` 365 hari | Dikonfirmasi pada `LQ-01` | `Q5-3`, `E-01`..`E-03` |
+| `parked_carts` (`NL-01`) & `tender_sagas` (`NL-02`) | `label` <=64 byte (`MAX_PARKED_CART_LABEL_BYTES`), snapshot tagihan lokal | Dihapus saat selesai/batal/`PinWipe`/`RecoveryDrainOnly` (`H4`, `vault-recovery-v1.md` §6.4) | Sementara (selama keranjang/saga aktif) | Annex A `NL-01`, `NL-02`, `E-04` |
 | `atago.ppob_intents` (`NL-08`, `0052`) | `customer_target_masked` (<=64 byte), `target_hash` (32 byte) | **Target `H2-R2`:** scrub `target_hash` operasional setelah status terminal + masa rekonsiliasi selesai | Usulan: `<= 30 hari` pasca-terminal (dikonfirmasi `H2-R2` & `LQ-06`) | `D-3`, Annex A `NL-08` |
 | `atago.tenant_ai_dedup_cache` (`NL-09`, `0054`) | `request_blake3`, `reply_cbor` (<=262144 byte) | Kedaluwarsa otomatis berdasarkan `expires_at` | Sesuai TTL `expires_at` (diperiksa `H5`) | Annex A `NL-09` |
 | Cadangan PG18 & arsip WAL (POP `H7`) | Dapat memuat salinan `tenant_party_pii` sebelum penghapusan | Rotasi & penghapusan cadangan kedaluwarsa otomatis | **`<= 35 hari`** (usulan, `ADR-0176` D5.3; wajib selaras arsip WAL di POP `H7`) | `LQ-03` |
@@ -235,7 +239,7 @@ Seluruh temuan nyata dari Annex A (`e05c7c9`) dijadwalkan sebagai irisan kecil t
    1. **Allowlist tunggal (Annex A Tabel A.1):** mem-parse seluruh baris `KEY_*` dan `EXT_NS_*` non-uji di `crates/atago-core/src` dan memastikan setiap `(berkas, konstanta, kunci_wire)` terdaftar di Tabel A.1 dengan salah satu dari 9 kelas sah (`UNKNOWN` ditolak untuk kode baru).
    2. **Baseline menyusut (Annex A Tabel A.2):** membatasi kunci kelas `TEXT_FREE`, `TEXT_ACCOUNT`, dan `HASH32` tanpa kunci hanya pada entri bernama dan bertanggal di Tabel A.2 dengan konstanta batas eksplisit **`BASELINE_MAX_ENTRIES`** (hanya boleh turun saat `H2-R2`/`H2-R3` selesai, dilarang naik).
    3. **Denylist nama field (lapis kedua):** menolak setiap kunci baru yang mengandung substring identitas berisiko (seperti `phone`, `telp`, `whatsapp`, `nik`, `ktp`, `npwp`, `email`, `address`, `alamat`, `customer_name`, `full_name`, `nama_`, `rekening`).
-   4. **Pindai *dump* pelengkap (pola `R2`):** pada uji integrasi `H5`, memindai *dump* `local_events`, `sync_inbox`, dan sampel ekspor Parquet terhadap token PII fiktif uji (`"Warung Contoh"`, `"0800-0000-0000"`) untuk memastikan nol kebocoran lintas jalur.
+   4. **Pindai *dump* pelengkap (pola `R2`, dikoreksi `H5-β` / `E-10`):** pada uji integrasi `H5`, memindai *dump* runtime `local_events`, `sync_inbox`, `append_only_ledger`, `ledger_entries`, dan `projected_events` (menggantikan target dump Parquet karena `S3+` dibekukan) terhadap token PII fiktif uji (`"Warung Contoh"`, `"0800-0000-0000"`) untuk memastikan nol kebocoran lintas jalur. Kelas tertutup `PII_SIDECHANNEL` diatur pada **Addendum `H5-β` §B.6** (`U-10`).
 
 ---
 
@@ -244,9 +248,105 @@ Seluruh temuan nyata dari Annex A (`e05c7c9`) dijadwalkan sebagai irisan kecil t
 Sesuai keputusan **`Q6`**, butir berikut **tidak memblokir** ratifikasi RFC ini maupun pengerjaan `H2-γ`/`H2-R1`/`12B-5γ`, dan wajib dikaji bersama penasihat hukum secara paralel sebelum `H5` dan pilot uang sungguhan:
 
 - **`LQ-01` — Konflik retensi pembukuan vs hak hapus UU PDP:** jangka waktu retensi wajib pajak/akuntansi atas `append_only_ledger`, `ledger_entries`, dan arsip WORM (yang hanya memuat `party_ref` + nominal, tanpa nama/telepon), serta apakah pseudonimisasi `party_ref` pasca-`PII_ERASE` cukup memenuhi kewajiban penghapusan data pribadi.
-- **`LQ-02` — Dasar hukum *legal hold* piutang aktif (`ar_open_invoices`):** apakah penolakan `PII_ERASE` dengan `PiiEraseBlockedActiveAr` selama `open_balance_minor > 0` sah sebagai pemenuhan hak/kewajiban kontraktual dan penagihan utang menurut UU PDP.
+- **`LQ-02` — Dasar hukum *legal hold* kewajiban aktif (`U-07`):** apakah penolakan `PII_ERASE` selama `ar_open_invoices.remaining_minor > 0` (`status IN ('OPEN', 'PARTIAL')`), `customer_advance_balances.balance_minor <> 0`, atau `customer_container_balances` (`loaned_qty > 0 OR deposit_qty > 0 OR deposit_minor > 0`) sah sebagai pemenuhan hak/kewajiban kontraktual dan penagihan utang menurut UU PDP.
 - **`LQ-03` — Retensi cadangan `<= 35 hari` vs *crypto-shredding*:** apakah siklus penghapusan cadangan `<= 35 hari` (plus rotasi arsip WAL) mencukupi batas waktu pemenuhan permintaan hapus data, atau apakah *crypto-shredding* per-pihak wajib diaktifkan.
 - **`LQ-04` — Transparansi & persetujuan pengolahan Cloud VLM *opt-in* (`pii_redactor.rs`):** syarat pemberitahuan privasi dan perjanjian pemrosesan data lintas batas (*cross-border transfer*) untuk penyedia Cloud VLM apabila tenant mengaktifkan fitur tersebut.
 - **`LQ-05` — Batas penyimpanan data staf/aktor (`P4`, `K-5`):** masa retensi identitas dan riwayat akses staf pasca-berhenti bekerja (pemisahan antara `actor_id` permanen di buku besar vs atribut identitas staf mutabel).
 - **`LQ-06` — Masa retensi `target_hash` dan `customer_target_masked` operasional pada `atago.ppob_intents`:** kesesuaian batas usulan `<= 30 hari` pasca-terminal terhadap kebutuhan sengketa biller/PPOB dan aturan perlindungan konsumen.
 - **`LQ-07` — Prosedur & SLA penanganan permintaan subjek data (DSAR):** siapa yang berwenang memverifikasi identitas pemohon penghapusan/akses data pada toko ritel kecil, serta batas waktu respons operasional sebelum `PII_ERASE` dieksekusi Owner.
+
+---
+
+## Addendum `H5-β` — Errata & Keputusan Final (Basis `89f5666`)
+
+Addendum ini bersifat **normatif dan mengikat** bagi seluruh irisan implementasi `H5-γ` s.d. `H5-θ`, disusun di atas inventaris fakta [party-pii-sidechannel-v1-annex-b-h5-inventory.md](party-pii-sidechannel-v1-annex-b-h5-inventory.md) (`EVID-H5-01`..`32`). Seluruh keputusan `U-01`–`U-12`, temuan baru `N-01`–`N-03`, dan koreksi errata `E-01`–`E-12` dikunci tanpa ambiguitas di bawah ini.
+
+### A. Koreksi Errata `E-01`–`E-12` (Berbasis `EVID-H5-01`..`32`)
+
+| Kode | Bagian Terdampak | Ketetapan Final `H5-β` | Bukti |
+| --- | --- | --- | --- |
+| **`E-01`** | §5.2 | `owner_vault.db` sudah ada sejak `H3` (`ADR-0179`, `LEGACY_OWNER_TABLES_MAX = 0`); `H5` tidak menyimpan PII `P3` di `vault.db`. | `EVID-H5-22`, `EVID-H5-25` |
+| **`E-02`** | §5.4 | `owner_vault.db` tetap `journal_mode = DELETE` + `secure_delete = ON`; `vault.db` (`LocalDb::open`) tetap `DELETE` (bukan WAL) dan **wajib** menambahkan `PRAGMA secure_delete = ON` + readback *fail-closed* pada setiap titik buka koneksi. | `EVID-H5-21`, `EVID-H5-22` |
+| **`E-03`** | §5.4 | `atago-neuro-memory` (`sqlcipher_store.rs`, mode `WAL`) **wajib** menambahkan `PRAGMA secure_delete = ON`, `PRAGMA temp_store = MEMORY`, dan `PRAGMA wal_checkpoint(TRUNCATE)` saat *idle lock*/tutup. | `EVID-H5-23` |
+| **`E-04`** | §10 | Nasib tabel PII lokal saat `RecoveryDrainOnly` diatur oleh `U-09` dan diselaraskan via errata pada `vault-recovery-v1.md` §3.5 & §6.4. | `EVID-H5-24` |
+| **`E-05`** | §5.3 vs §6.2 | Definisi tunggal **`envelope_hash = BLAKE3(preimage)`** (`U-02`): stabil terhadap padding ember dan encoding tanda tangan, tetap mengikat `nonce_128`. | `U-02`, `EVID-H5-28` |
+| **`E-06`** | §8.1 | Format framing ember tetap `{256, 512, 1024, 2048, 4096}` byte adalah **`u16 BE len \|\| CBOR_kanonik \|\| 0x00*`** (`U-03`); decoder **wajib *fail-closed*** bila ada byte padding bukan `0x00` atau ukuran ember bukan minimal. Tegaskan `K-3`: **nol kompresi** (`AGZ\x01`/zstd/HTTP) pada seluruh wire & endpoint PII. | `EVID-H5-04`, `EVID-H5-19` |
+| **`E-07`** | §6.2 | Sertifikat kapabilitas (maks 4.096B) tetap **di luar amplop**, diverifikasi dari DB server / `store_roster_cache` (`STORE_ROSTER_SCHEMA_V1` sudah lengkap 5 komponen, `U-04`). | `EVID-H5-01`, `EVID-H5-02` |
+| **`E-08`** | §5.1, §5.3 | Klien (`local_party_pii`) dan server (`atago.tenant_party_pii`) **hanya menyimpan byte `envelope` utuh** (`U-06`: nol kolom plaintext nama/telepon, nol indeks SQL atas PII; pencarian di RAM dan di-*zeroize* saat *idle lock*/ganti shift). Penghapusan mengosongkan `envelope` (`NULL` di server, hapus baris di `local_party_pii`) sembari mempertahankan *tombstone* permanen. | `EVID-H5-25`, `EVID-H5-29` |
+| **`E-09`** | §4.3 | *Tombstone* adalah **keadaan penyerap permanen** (selalu menang atas semua `PII_UPSERT` berapa pun `occurred_at_us`-nya; bukan adu timestamp LWW). LWW ketat `(occurred_at_us, envelope_hash)` hanya berlaku antar-`PII_UPSERT` sebelum `Erased`. | Kontrak `H5-β` |
+| **`E-10`** | §13 lapis 4 | Target pindai runtime diganti dari dump Parquet (`S3+` dibekukan) menjadi `local_events`, `sync_inbox`, `append_only_ledger`, `ledger_entries`, dan `projected_events`. | Kontrak `H5-β` |
+| **`E-11`** | Migrasi PG18 | `H5` menggunakan migrasi PG18 **`0055_*`** (`0054` adalah `0054_fase13b_heavy_brain_ai.sql`); catatan cadangan `0055+` di SAD §7.5 (di luar §4) digeser pada `H5-θ`. | `db/migrations/0054_*` |
+| **`E-12`** | Skema lokal | Tabel lokal `local_party_pii`, `local_party_tombstones`, `pii_outbox`, dan `local_pii_verify_keys` membawa kolom `tenant_id BLOB(16)` eksplisit (bukan `local_meta['tenant_id']`). | `EVID-H5-24` |
+
+### B. Kontrak Teknis Terkunci (`U-01`–`U-12`, `N-01`–`N-03`, & 6 Penguatan Arsitektur)
+
+#### B.1. `atago_core::pii_envelope` & `VE-007` (`U-02`, `U-03`, `U-11`, `EVID-H5-28`)
+- **Peta CBOR kanonik** (RFC 8949 §4.2.1, tanpa `null`, kunci tak dikenal ditolak *fail-closed*):
+  `schema = 1`, `op` (`1 = UPSERT`, `2 = ERASE`), `tenant_id(16)`, `device_id(16)`, `actor_id(16)`, `party_ref(16)`, `nonce_128(16, != 0)`, `occurred_at(uint <= i64::MAX)`, `body`, `sig_device_ed25519(64)`, `sig_actor_ed25519(64)`.
+- **`U-11` (Errata `K-5`):** `H5` mengimplementasikan **`party_kind = CUSTOMER (1)` saja**; nilai `SUPPLIER (2)` dan `STAFF (3)` dicadangkan (ditolak dengan `PiiRejectCode::UnsupportedPartyKind`).
+  - Body `UPSERT`: `party_kind`, `display_name` (`1..=128` byte, bebas karakter kontrol), `contact_phone` opsional (`<= 32` byte).
+  - Body `ERASE`: hanya `party_kind`.
+- **Preimage amplop:**
+  `"ATAGO_PII_V1:"(13) || schema(u8) || op(u8) || tenant_id(16) || device_id(16) || actor_id(16) || party_ref(16) || nonce_128(16) || occurred_at(i64 BE) || body_cbor`
+- **`envelope_hash`:** `BLAKE3(preimage)` (`32` byte; tidak berubah oleh padding ember maupun encoding tanda tangan).
+- **Framing ember tetap (`U-03`, `K-3`):** ukuran `{256, 512, 1024, 2048, 4096}` byte dengan tata letak `u16 BE len || CBOR_kanonik || 0x00*`. Decoder **wajib *fail-closed*** jika ada byte padding bukan `0x00` atau ukuran ember bukan ember minimal untuk `2 + len`.
+- **Vektor Emas `VE-007` (`H5-γ`):** `crates/atago-core/tests/pii_envelope_golden.rs` + `pii_envelope_data.rs` menggunakan array byte Rust `[u8; N]`, diverifikasi skrip Python independen di scratch (`0` string hex 64-karakter, `0 diff` pada `scripts/**`).
+
+#### B.2. Kunci *Tombstone* KMS, Distribusi *Append-Only*, & Pemisahan Verifikasi Live vs Historis (`U-05`, `N-03`, `EVID-H5-15..17`)
+- **Signer KMS khusus:** trait baru `PiiTombstoneSigner` + adapter OpenBao Transit KMS (mengikuti pola `roster_signer.rs` + `vt_signer.rs`, terpisah dari kunci segel `atago-admit` dan `StoreRosterSigner`), membawa **`server_key_id: [u8; 16]`** eksplisit.
+- **Preimage *tombstone*:**
+  `"ATAGO_PII_TOMBSTONE_V1:" || schema(u8) || tenant_id(16) || party_ref(16) || erase_envelope_hash(32) || erased_at(i64 BE) || server_key_id(16)`
+  membungkus amplop `PII_ERASE` asli Owner.
+- **Distribusi kunci publik (`N-03`):** daftar kunci publik *tombstone* bersifat ***append-only*** (`Active` + `VerifyOnly` permanen, `>= 2` kunci aktif+cadangan), didistribusikan lewat respons TLS-pinned `/v1/pii/sync` dan `/v1/b/pii/erase` serta disimpan di `local_pii_verify_keys` (`vault.db`) tanpa mengubah `STORE_ROSTER_SCHEMA_V1`. Kunci publik *tombstone* **tidak pernah** dipelajari dari peer LAN.
+- **Kontrak verifikasi terpisah (anti-*liveness bug* pasca-rotasi):**
+  1. **Intake *live* (`POST /v1/b/pii/erase`):** mewajibkan kanal `JalurB`, peran Owner, perangkat/aktor/sertifikat berstatus `ACTIVE` saat ini, aksi `pii_erase`, dan `occurred_at` dalam `±15 menit`.
+  2. **Verifikasi historis/LAN (`verify_tombstone`):** memverifikasi (a) tanda tangan server terhadap `server_key_id` di `local_pii_verify_keys` (`Active` atau `VerifyOnly`), (b) `erase_envelope_hash == BLAKE3(preimage)` serta kecocokan `(tenant_id, party_ref)`, dan (c) keabsahan tanda tangan Owner terhadap kunci/sertifikat pada rentang `occurred_at` (bukan status `ACTIVE` hari ini), sehingga *tombstone* berumur tahunan tetap diterima perangkat baru pasca-rotasi kunci/perangkat.
+
+#### B.3. Migrasi PG18 `0055_*`, *Locking Upsert* Legal Hold, & Trigger `AFTER INSERT OR UPDATE` (`U-07`, `U-12`, `N-02`, `EVID-H5-07..14`)
+- **4 tabel baru (`0055_*`):**
+  1. `atago.tenant_party_pii` (menyimpan byte `envelope` utuh atau `NULL` saat `Erased`, plus kolom metadata *tombstone* & watermark).
+  2. `atago.pii_audit_log` (*append-only*, bebas PII mentah).
+  3. `atago.pii_sync_heads` (counter watermark monotonik berkunci baris — **bukan `SEQUENCE`**).
+  4. `atago.party_hold_guard` (baris kunci serialisasi anti-*write-skew* dan penanda `late_obligation_at`).
+  Seluruhnya wajib `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` berbasis `atago.current_tenant()`, serta `REVOKE ALL` dari `PUBLIC` dan `atago_cashier_reader`.
+- **RPC `SECURITY DEFINER`:** `pii_api_upsert`, `pii_api_pull`, `pii_api_erase` dengan `SET search_path = pg_catalog, atago`, `OWNER TO atago_rls_resolver`, dan pesan galat tersanitasi (anti-bocor hex `envelope` di `DETAIL`). `pii_api_erase` `GRANT EXECUTE` **hanya** ke `atago_auth_user` (`REVOKE ALL` dari `PUBLIC`, `atago_cashier_reader`, dan `atago_api_user`).
+- **Koreksi kolom & 3 *legal hold* aktual (`U-07`):**
+  1. `atago.ar_open_invoices`: `remaining_minor > 0` (dan `status IN ('OPEN', 'PARTIAL')`) → `PII_ERASE_BLOCKED_ACTIVE_AR` (mengoreksi `open_balance_minor` di §6.4).
+  2. `atago.customer_advance_balances`: `balance_minor <> 0` → `PII_ERASE_BLOCKED_ADVANCE_BALANCE`.
+  3. `atago.customer_container_balances`: `loaned_qty > 0 OR deposit_qty > 0 OR deposit_minor > 0` → `PII_ERASE_BLOCKED_ACTIVE_CONTAINER` (mengoreksi `loan_qty`).
+  4. **`N-02`:** `atago.price_books.customer_id` (`0030`) **bukan** *legal hold* (tetap pseudonim UUID).
+- **Anti-*write-skew* `READ COMMITTED`:** `pii_api_erase` **wajib** mengunci baris lewat ***locking upsert***:
+  `INSERT INTO atago.party_hold_guard (tenant_id, party_ref) VALUES (...) ON CONFLICT (tenant_id, party_ref) DO UPDATE SET ...`
+  **sebelum** menjalankan 3 kueri *legal hold* (bukan `SELECT ... FOR UPDATE` atas baris yang belum ada).
+- **Trigger proyektor:** pasang trigger **`AFTER INSERT OR UPDATE`** (`SECURITY DEFINER`, `OWNER TO atago_rls_resolver`) pada ketiga tabel kewajiban (`ar_open_invoices`, `customer_advance_balances`, `customer_container_balances`) yang menyentuh `party_hold_guard` dan hanya mengisi `late_obligation_at` bila `NEW` menciptakan/menaikkan kewajiban positif (bukan saat pelunasan `>0 -> 0`).
+- **Uji & disiplin `scripts/**` (`U-12`):** `0 diff` pada `scripts/**` (`test_db_*.sh` memuat `0055` secara dinamis via `find`); uji RLS, privilege negatif `PUBLIC`/`atago_cashier_reader`/`atago_api_user`, race dua koneksi, dan E2E PG18 ditulis lengkap di `crates/atago-server/tests/`.
+
+#### B.4. `SyncNotSettled` Terarah & Perangkat Offline (`U-08`, `EVID-H5-11`)
+- **Anti-*self-DoS* lintas pelanggan:** cek global hanya untuk `sync_inbox (processed_at IS NULL)` dan ketertinggalan `projection_offsets` (proyektor AR/advance/container). Untuk `pending_causal_events` dan `quarantined_deltas` (belum resolved/expired), server **wajib** mendekode CBOR dan memblokir `SyncNotSettled` **hanya** bila ada baris yang merujuk `p_party_ref` (atau *fail-closed* bila dekode gagal).
+- **Perangkat offline:** perangkat yang belum sinkron ditampilkan sebagai peringatan daftar perangkat + waktu terakhir terlihat, membutuhkan konfirmasi eksplisit Owner, dan dicatat di `late_obligation_at` bila kewajiban masuk belakangan.
+
+#### B.5. Antrean Klien `pii_outbox`, Drain `Upload-Only` `H4`, & Negosiasi `lan_hello` (`U-01`, `U-09`, `N-01`, `EVID-H5-05..06,24`)
+- **`U-01`:** `pii_outbox` terpisah penuh dari `sync_outbox` buku besar.
+- **`U-09` (Drain `upload_only`):** saat `RecoveryDrainOnly`, `local_party_pii` di-purge atomik, `local_party_tombstones` dan `local_pii_verify_keys` dipertahankan (agar *tombstone* yang ditarik selama drain tetap terverifikasi), dan `pii_outbox` (amplop pra-wipe yang sudah bertanda tangan) dikirim ke `/v1/pii/sync` dengan mode **`upload_only: true`** (hanya ACK + terima *tombstone*, **dilarang** mem-pull/menulis ulang `local_party_pii`); baris gagal permanen dilaporkan terpisah dan tidak menghalangi transisi `ReEnrollRequired`. Keempat tabel PII lokal (`local_party_pii`, `local_party_tombstones`, `pii_outbox`, `local_pii_verify_keys`) masuk cek silang `tenant_id` di `RecoveryVaultDb::verify_identity`.
+- **`N-01` (`lan_hello` kanonik):** perluas `decode_hello_body` di `crates/atago-client-engine/src/lan_hello.rs` secara eksplisit dan deterministik agar menerima kombinasi kanonik `{supported_dict_ids?, pii_sync_v?}` (tetap menerima `[]` dan `[supported_dict_ids]` dari peer lama, tetap menolak kunci tak dikenal). Frame PII LAN baru (`LanPiiSyncBatch` dkk.) tidak pernah masuk `is_compressible_kind`.
+
+#### B.6. Pemindai `H2-γ`, Reservasi Aksi, & Batas Klaim Penutupan (`U-10`, `EVID-H5-26..27,29..32`)
+- **`U-10`:** tambahkan kelas tertutup `PII_SIDECHANNEL` di `h2_payload_pii_scanner` yang **hanya** berlaku pada `crates/atago-core/src/pii_envelope/**` dan mencakup **baik** `const KEY_*` maupun tuple CBOR inline `("...", CborValue::...)` sesuai allowlist tertutup amplop PII; `BASELINE_MAX_ENTRIES = 19` dan denylist 17 token tetap ketat di seluruh berkas lain. Tambahkan uji arsitektur bahwa `admit`, `type_registry`, `checkpoint_*`, dan encoder payload buku besar tidak mengimpor `pii_envelope`.
+- **Reservasi aksi:** cadangkan `"pii_upsert"` dan `"pii_erase"` di `TypeRegistry::register_with_all_policies` mengikuti `APPROVE_ACTION`.
+- **Batas `atago-ffi`/`atago-agent`:** `0` token `R2` (38 token terjaga), `PinPromptPurpose` tetap 3 varian, `PII_ERASE` tidak diekspos di `atago-ffi`/`atago-agent` (`[K]` pada engine + server Jalur B).
+- **Klaim penutupan jujur:** `H5` menutup `ADR-0181` dengan klaim tepat *"jalur PII pihak tidak menulis ke buku besar/WORM"*; `H2-R2`/`H2-R3` dan kajian hukum `LQ-01`–`LQ-07` tetap di luar `H5`.
+
+### C. Rencana Irisan `H5-α` s.d. `H5-θ` (Penutupan `ADR-0181`)
+
+| Irisan | Status | Cakupan Utama & Kriteria Lulus |
+| --- | --- | --- |
+| **`H5-α`** | Selesai (`89f5666`) | Inventaris fakta Annex B (`EVID-H5-01`..`32`). |
+| **`H5-β`** | **Aktif (dokumen ini)** | Ratifikasi errata `E-01`–`E-12`, kontrak final `U-01`–`U-12` & `N-01`–`N-03`, dan errata terarah `vault-recovery-v1.md` §3.5 & §6.4. |
+| **`H5-γ`** | Berikutnya | `atago_core::pii_envelope`, framing ember tetap `U-03`, `PiiRejectCode`, `VE-007` (`pii_envelope_golden.rs` + `pii_envelope_data.rs` array byte `[u8; N]`), kelas `PII_SIDECHANNEL` di `h2_payload_pii_scanner`, uji isolasi impor, & reservasi `"pii_upsert"`/`"pii_erase"`. |
+| **`H5-δ`** | Menunggu `H5-γ` | Skema lokal `vault.db` (`local_party_pii`, `local_party_tombstones`, `pii_outbox`, `local_pii_verify_keys` ber-`tenant_id BLOB(16)`), `PRAGMA secure_delete = ON` + readback di `LocalDb::open`, penambalan `atago-neuro-memory/src/sqlcipher_store.rs` (`secure_delete`, `temp_store`, `wal_checkpoint(TRUNCATE)`), & perluasan `RecoveryVaultDb::verify_identity` + purge `RecoveryDrainOnly` (`U-09`). |
+| **`H5-ε`** | Menunggu `H5-δ` | Migrasi PG18 `0055_*` (4 tabel `FORCE RLS`, RPC `SECURITY DEFINER` `OWNER TO atago_rls_resolver`, *locking upsert* `party_hold_guard`, 3 *legal hold* `U-07`, trigger `AFTER INSERT OR UPDATE`), & uji PG18/RLS/privilege/race di `crates/atago-server/tests/` (`0 diff` pada `scripts/**`). |
+| **`H5-ζ`** | Menunggu `H5-ε` | `PiiTombstoneSigner` + adapter OpenBao Transit KMS (`server_key_id`), endpoint `POST /v1/b/pii/erase` (`JalurB`, *live intake* + `SyncNotSettled` terarah `U-08`), `/v1/pii/sync` (tanpa kompresi, `upload_only: true`, distribusi pubkey *append-only* `N-03`), & E2E server. |
+| **`H5-η1`** | Menunggu `H5-ζ` | `atago-client-engine`: intent PII, `pii_outbox`, pencarian RAM (`zeroize` saat *idle lock*/shift), sync `/v1/pii/sync` (`upload_only` pada `RecoveryDrainOnly`), erase Jalur B Owner, `LanPiiSyncBatch` bebas kompresi, & perluasan `lan_hello` kanonik (`N-01`). |
+| **`H5-η2`** | Menunggu `H5-η1` | `atago-ffi` & `atago-agent`: DTO pelanggan Zero-HPP dengan `Debug` ter-redact, `0` token `R2` (38 token terjaga), `PinPromptPurpose` tetap 3 varian, & uji pindai runtime `E-10`. |
+| **`H5-η3`** | Menunggu `H5-η2` | `atago-sim`: 6 skenario deterministik `H5` (anti-*resurrection*, split-brain 2 kasir, tombstone duluan, kasbon terlambat, `RecoveryDrainOnly`, `ClockDrift`) + bukti determinisme 2x run & `./scripts/gates.sh` 13/13 lulus. |
+| **`H5-θ`** | Menunggu `H5-η3` | Ratifikasi `ADR-0181`, pembaruan `SAD §7.5` (geser catatan `0055+` `E-11`) & `§9.1` (`VE-007`), `ROADMAP.md`, dan `CLAUDE.md` dengan klaim penutupan jujur (*"jalur PII pihak tidak menulis ke buku besar/WORM"*). |

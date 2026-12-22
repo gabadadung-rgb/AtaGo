@@ -16,39 +16,22 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use atago_agent::{
-    AgentConfig, HostOsPinPrompter, LocalBindMode, LoopbackAgentServer, MemoryActorCredentialStore,
-    PosPeripheralHal, PosPrinterTarget, PERIPHERAL_IO_TIMEOUT_MS,
+use atago_agent::agent_state::{
+    decode_hex_fixed, load_agent_enrollment_state, load_mldsa_seed_blob, vault_db_path,
+    AgentEnrollmentState, PIN_STATE_V2_FILE, VAULT_KEYRING_V2_FILE,
 };
-use atago_client_engine::{ClientEngineHandle, EngineRuntimeConfig, SystemTimeSource};
+use atago_agent::{
+    AgentConfig, HostOsPinPrompter, LocalBindMode, LoopbackAgentServer, PosPeripheralHal,
+    PosPrinterTarget, PERIPHERAL_IO_TIMEOUT_MS,
+};
+use atago_client_engine::{
+    ClientEngineHandle, EngineRuntimeConfig, OsMonotonicClock, SystemTimeSource,
+    VaultV2SpawnOptions,
+};
 use atago_core::ids::DeviceId;
 use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_vault_platform::{provision_secret, FileDeviceSecret, OsEntropy};
 use zeroize::Zeroizing;
-
-fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let trimmed = hex.trim();
-    if trimmed.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    let bytes = trimmed.as_bytes();
-    for (idx, dst) in out.iter_mut().enumerate() {
-        let hi = bytes.get(idx * 2).and_then(|b| decode_nibble(*b))?;
-        let lo = bytes.get(idx * 2 + 1).and_then(|b| decode_nibble(*b))?;
-        *dst = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-const fn decode_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
 
 fn default_state_dir() -> PathBuf {
     if let Ok(explicit) = env::var("ATAGO_AGENT_STATE_DIR") {
@@ -131,13 +114,28 @@ async fn run_daemon() -> Result<(), String> {
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(0);
 
-    let store_name = env::var("ATAGO_STORE_NAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "Toko AtaGO Lokal".to_owned());
+    let (store_name, device_id_bytes, tenant_id_bytes, presealed_mldsa_blob) =
+        match load_agent_enrollment_state(&state_dir) {
+            AgentEnrollmentState::Enrolled(meta) => {
+                let blob = load_mldsa_seed_blob(&state_dir)
+                    .map_err(|err| format!("Gagal memuat blob ML-DSA perangkat: {err}"))?;
+                (meta.store_name, meta.device_id, meta.tenant_id, Some(blob))
+            }
+            AgentEnrollmentState::Unenrolled => {
+                let fallback_name = env::var("ATAGO_STORE_NAME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "Toko AtaGO Lokal".to_owned());
+                let dev_id = load_or_provision_fixed_id::<16>(&state_dir.join("device.id"))?;
+                (fallback_name, dev_id, [0u8; 16], None)
+            }
+            AgentEnrollmentState::CorruptOrIncomplete => {
+                return Err(
+                    "Data pengaturan perangkat ini belum lengkap atau tidak terbaca.".to_owned(),
+                );
+            }
+        };
 
-    let device_id_bytes = load_or_provision_fixed_id::<16>(&state_dir.join("device.id"))?;
-    let tenant_id_bytes = load_or_provision_fixed_id::<16>(&state_dir.join("tenant.id"))?;
     let signer_seed = Zeroizing::new(load_or_provision_fixed_id::<32>(
         &state_dir.join("device_ed25519.seed"),
     )?);
@@ -150,9 +148,9 @@ async fn run_daemon() -> Result<(), String> {
         store_name,
         device_id,
         tenant_id_bytes,
-        state_dir.join("pin.state"),
-        state_dir.join("dek.blob"),
-        state_dir.join("pos.sqlite"),
+        state_dir.join(PIN_STATE_V2_FILE),
+        state_dir.join(VAULT_KEYRING_V2_FILE),
+        vault_db_path(&state_dir),
     );
 
     #[cfg(target_os = "linux")]
@@ -161,18 +159,26 @@ async fn run_daemon() -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     let security_port = atago_vault_platform::StaticSecurityAdapter::new(
         atago_core::vault_policy::VaultPlatform::Unknown,
-        atago_core::vault_policy::ProtectionLevel::SoftwareFallback,
+        atago_core::vault_policy::ProtectionLevel::Software,
         atago_core::vault_policy::DevicePasscodeStatus::Unknown,
         None,
     );
 
-    let engine = ClientEngineHandle::spawn(
+    let v2_options = VaultV2SpawnOptions {
+        monotonic_clock: Some(std::sync::Arc::new(OsMonotonicClock)),
+        expected_kdf: None,
+        policy: None,
+        presealed_mldsa_blob,
+    };
+
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         engine_cfg,
         secret_port,
         security_port,
         device_signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
+        v2_options,
     )
     .map_err(|err| format!("Gagal memulai mesin kasir lokal: {err}"))?;
 
@@ -189,7 +195,6 @@ async fn run_daemon() -> Result<(), String> {
         agent_cfg,
         engine,
         HostOsPinPrompter::new(),
-        MemoryActorCredentialStore::default(),
         PosPeripheralHal::new(PosPrinterTarget::Disabled, PERIPHERAL_IO_TIMEOUT_MS),
     )
     .await

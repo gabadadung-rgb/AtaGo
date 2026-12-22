@@ -107,6 +107,9 @@ pub use crate::engine_core::pii_ops::{
     ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
     ClientPiiUpsertOutcome, OwnedPiiCert, MAX_PII_SEARCH_LIMIT,
 };
+pub use crate::engine_core::vault_v2_step_up::{
+    PpobDepositTopupV2Input, PpobRefundV2Input, StepUpV2Action, StepUpWithPinV2Request,
+};
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
 pub use crate::fulfillment_guard::{
@@ -254,7 +257,7 @@ pub use crate::vault_v2_types::{
     RevokeCashierSlotV2Request, UnlockOwnerVaultV2Request, UnlockVaultV2Request,
 };
 pub use crate::wire_client::RosterFetchOutcome;
-pub use crate::worker::ClientEngineHandle;
+pub use crate::worker::{ClientEngineHandle, VaultV2SpawnOptions};
 pub use crate::worker_gamma5::{
     OwnedPhoneRescueRequest, OwnedPrintPickingSlipRequest, OwnedSandboxPickingSlipRequest,
 };

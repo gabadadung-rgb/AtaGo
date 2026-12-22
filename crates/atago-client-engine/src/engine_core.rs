@@ -27,6 +27,7 @@ mod tender_saga_support;
 mod tender_saga_takeover_flows;
 mod vault_v2_flows;
 mod vault_v2_session;
+pub mod vault_v2_step_up;
 mod vault_v2_unlock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -282,6 +283,9 @@ where
     last_anchored_server_us: Option<i64>,
     vault_v2_policy: Option<atago_core::vault_v2::pin_policy::PinFailurePolicy>,
     vault_v2_expected_kdf: Option<atago_core::argon2id::KdfParams>,
+    presealed_mldsa_blob: Option<atago_core::mldsa_blob::MldsaSeedBlob>,
+    active_locked_actor: Option<LockedActorSigner<DynSecretMemoryLocker>>,
+    last_seen_occurred_at_micros: Option<i64>,
     v2_idle_tracker: Option<vault_v2_session::V2IdleTracker>,
     guard: Option<EngineGuard>,
     owner_guard: Option<atago_vault_sql::owner_vault::OwnerGuardedDb>,
@@ -395,6 +399,9 @@ where
             last_anchored_server_us: None,
             vault_v2_policy: None,
             vault_v2_expected_kdf: None,
+            presealed_mldsa_blob: None,
+            active_locked_actor: None,
+            last_seen_occurred_at_micros: None,
             v2_idle_tracker: None,
             guard: None,
             owner_guard: None,
@@ -2389,6 +2396,7 @@ where
         if let Some(page) = self.key_page.take() {
             page.zeroize_and_unlock();
         }
+        self.active_locked_actor = None;
         self.v2_idle_tracker = None;
         self.last_anchored_server_us = None;
         if matches!(

@@ -87,7 +87,7 @@ pub fn serialize_neuro_draft_json(draft: &NeuroDraftView) -> String {
     )
 }
 
-impl<P, R> LocalAgentRuntime<P, R> {
+impl<P> LocalAgentRuntime<P> {
     pub(crate) fn route_neuro_status(&self) -> HttpRawResponse {
         let state = self.engine.current_state();
         let unlocked = state.vault_status == VaultUiStatus::Unlocked;

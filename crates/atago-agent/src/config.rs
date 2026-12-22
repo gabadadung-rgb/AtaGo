@@ -97,6 +97,14 @@ pub enum AgentError {
     ActorCredentialsUnavailable,
     SessionLocked(SessionLockReason),
     CheckoutIdempotencyConflict,
+    CertExpiredOffline,
+    OwnerKeyRosterSyncRequired,
+    AgentAlreadyEnrolled,
+    AgentUnenrolled,
+    AgentStateCorruptOrIncomplete,
+    ApproverSameAsActor,
+    SupervisorSlotNotEnrolled,
+    SoftwareFallbackDisallowedHighValue,
     Engine(ClientEngineError),
     PeripheralIoFailed(String),
 }
@@ -156,6 +164,51 @@ impl std::fmt::Display for AgentError {
                 write!(
                     f,
                     "Permintaan checkout berulang dengan rincian belanja berbeda ditolak."
+                )
+            }
+            Self::CertExpiredOffline => {
+                write!(
+                    f,
+                    "Akses perangkat ini perlu diperpanjang dulu. Sambungkan ke internet sebentar supaya pemilik toko bisa menyetujuinya."
+                )
+            }
+            Self::OwnerKeyRosterSyncRequired => {
+                write!(
+                    f,
+                    "Data kunci pemilik toko baru diperbarui. Sambungkan ke internet dan tarik pembaruan data toko dulu, ya."
+                )
+            }
+            Self::AgentAlreadyEnrolled => {
+                write!(f, "Perangkat ini sudah terhubung ke sebuah toko.")
+            }
+            Self::AgentUnenrolled => {
+                write!(
+                    f,
+                    "Perangkat ini belum terhubung ke toko mana pun. Masukkan kode undangan dari pemilik toko dulu."
+                )
+            }
+            Self::AgentStateCorruptOrIncomplete => {
+                write!(
+                    f,
+                    "Data pengaturan perangkat ini belum lengkap atau tidak terbaca. Biarkan dulu data yang ada dan minta pemilik toko mengeceknya."
+                )
+            }
+            Self::ApproverSameAsActor => {
+                write!(
+                    f,
+                    "Persetujuan ini perlu pakai akun supervisor lain, bukan akun yang sedang aktif."
+                )
+            }
+            Self::SupervisorSlotNotEnrolled => {
+                write!(
+                    f,
+                    "Akun supervisor ini belum terdaftar di perangkat ini. Minta pemilik toko menambahkannya dulu."
+                )
+            }
+            Self::SoftwareFallbackDisallowedHighValue => {
+                write!(
+                    f,
+                    "Toko ini wajib memakai perangkat dengan chip keamanan bawaan (TPM/Keystore). Gunakan perangkat yang mendukung untuk lanjut."
                 )
             }
             Self::Engine(err) => write!(f, "{err}"),

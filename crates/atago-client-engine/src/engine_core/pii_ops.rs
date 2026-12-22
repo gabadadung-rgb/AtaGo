@@ -376,6 +376,40 @@ where
         self.apply_upsert_outcome(outcome, verified)
     }
 
+    /// Signs, persists atomically, and indexes a local upsert using the active locked session signer.
+    pub fn pii_upsert_customer_active(
+        &mut self,
+        input: ClientPiiUpsertInput,
+    ) -> Result<ClientPiiUpsertOutcome, ClientPiiError> {
+        let (now, active_actor) = self.require_pii_session(false)?;
+        let actor_signer = self
+            .active_locked_actor
+            .as_ref()
+            .ok_or(ClientPiiError::VaultLocked)?;
+        if actor_signer.actor_id() != active_actor {
+            return Err(ClientPiiError::ActorMismatch);
+        }
+        validate_nonzero_party_ref(&input.party_ref)?;
+        let body = PiiBody::Upsert {
+            display_name: input.display_name.as_str().to_owned(),
+            contact_phone: input.contact_phone.as_ref().map(|p| p.as_str().to_owned()),
+        };
+        body.validate()?;
+        let nonce = fill_nonzero_nonce(&mut self.entropy)?;
+        let (hash, cbor, env) = sign_envelope(
+            &self.device_signer,
+            actor_signer,
+            self.config.tenant_id,
+            input.party_ref,
+            nonce,
+            input.occurred_at_us,
+            body,
+        )?;
+        let verified = to_verified_upsert(hash, env);
+        let outcome = self.persist_local_upsert(now, &verified, &cbor)?;
+        self.apply_upsert_outcome(outcome, verified)
+    }
+
     fn persist_local_upsert(
         &mut self,
         now: MonotonicMicros,

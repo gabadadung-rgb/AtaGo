@@ -93,6 +93,46 @@ where
         self.owner_dek_page.is_some()
     }
 
+    /// Injects a pre-sealed 73-byte `MldsaSeedBlob` loaded from external staging (`ADR-0182`).
+    pub fn with_presealed_mldsa_blob(
+        mut self,
+        blob: atago_core::mldsa_blob::MldsaSeedBlob,
+    ) -> Self {
+        self.presealed_mldsa_blob = Some(blob);
+        self
+    }
+
+    /// Reads the persisted local HLC high-water mark (falling back to the last seen in RAM while locked).
+    pub fn last_local_occurred_at_micros(&mut self) -> Result<Option<i64>, ClientEngineError> {
+        if let Some(guard) = self.guard.as_ref() {
+            if let Some(ts) = guard.last_local_occurred_at()? {
+                self.last_seen_occurred_at_micros = Some(match self.last_seen_occurred_at_micros {
+                    Some(prev) => prev.max(ts),
+                    None => ts,
+                });
+            }
+        }
+        Ok(self.last_seen_occurred_at_micros)
+    }
+
+    /// Returns trusted owner Ed25519 public keys from the configured anchor and local roster cache.
+    pub fn trusted_owner_pub_keys(&self) -> Result<Vec<[u8; 32]>, ClientEngineError> {
+        let mut keys = Vec::new();
+        if let Some(anchor) = self.config.trusted_owner_pub {
+            keys.push(anchor);
+        }
+        if let Some(guard) = self.guard.as_ref() {
+            if let Some(roster) = guard.load_store_roster(&self.config.tenant_id)? {
+                for entry in &roster.snapshot.owner_keys {
+                    if !keys.contains(&entry.ed25519_pub) {
+                        keys.push(entry.ed25519_pub);
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     pub(super) fn vault_v2_dir(&self) -> PathBuf {
         vault_dir_from_dek_path(&self.config.dek_blob_path)
     }

@@ -115,6 +115,9 @@ pub enum ClientEngineError {
     PhoneRescueTenantMismatch,
     PhoneRescueRosterRejected,
     PhoneRescueSnapshotCorrupt,
+    ApproverSameAsActor,
+    SupervisorSlotNotEnrolled,
+    SoftwareFallbackDisallowedHighValue,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -206,6 +209,18 @@ impl fmt::Display for ClientEngineError {
                     "Salinan katalog pemulihan tidak valid atau rusak sehingga dibatalkan."
                 )
             }
+            Self::ApproverSameAsActor => write!(
+                f,
+                "Persetujuan ini perlu pakai akun supervisor lain, bukan akun yang sedang aktif."
+            ),
+            Self::SupervisorSlotNotEnrolled => write!(
+                f,
+                "Akun supervisor ini belum terdaftar di perangkat ini. Minta pemilik toko menambahkannya dulu."
+            ),
+            Self::SoftwareFallbackDisallowedHighValue => write!(
+                f,
+                "Toko ini wajib memakai perangkat dengan chip keamanan bawaan (TPM/Keystore). Gunakan perangkat yang mendukung untuk lanjut."
+            ),
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
             }

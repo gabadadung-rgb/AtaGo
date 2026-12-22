@@ -12,7 +12,9 @@
     clippy::fallible_impl_from
 )]
 
+pub mod agent_state;
 pub mod config;
+mod enrollment_ipc;
 mod fulfillment_sandbox_codec;
 mod fulfillment_sandbox_ipc;
 pub mod ipc_router;
@@ -39,9 +41,8 @@ pub use crate::peripheral_hal::{
     ESC_POS_INIT,
 };
 pub use crate::pin_dialog::{
-    ensure_gui_session_available, sanitize_and_validate_pin, ActorCredentialResolver,
-    HostOsPinPrompter, MemoryActorCredentialStore, OsPinPromptPort, PinPromptFuture,
-    PinPromptPurpose, VirtualPinPrompter,
+    ensure_gui_session_available, sanitize_and_validate_pin, HostOsPinPrompter, OsPinPromptPort,
+    PinPromptFuture, PinPromptPurpose, VirtualPinPrompter,
 };
 pub use crate::static_ui::{load_verified_static_asset, VerifiedStaticAsset, STRICT_WEB_UI_CSP};
 pub use crate::tls_loopback::{

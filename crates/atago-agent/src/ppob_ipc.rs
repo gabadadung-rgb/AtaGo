@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use atago_client_engine::{
-    ClientPpobIntentSnapshot, Intent, PpobDepositTopupRequest, PpobExecuteInput, PpobInquiryInput,
-    PpobRefundRequest, PpobSaleRequest, ReceiptPpobDetailsView,
+    ClientPpobIntentSnapshot, Intent, PpobDepositTopupV2Input, PpobExecuteInput, PpobInquiryInput,
+    PpobRefundV2Input, PpobSaleRequest, ReceiptPpobDetailsView, StepUpV2Action,
+    StepUpWithPinV2Request,
 };
 use atago_core::ppob_common::{PpobPaymentMethod, PpobProductKind, PpobRefundMethod};
 use atago_core::shift_cash_common::TreasuryAccount;
@@ -16,7 +17,7 @@ use crate::ipc_router::{
     opt_string, parse_hex_uuid, parse_json_object_bounded, req_u64, serialize_app_view_state,
     HttpRawResponse, JsonVal, LocalAgentRuntime,
 };
-use crate::pin_dialog::{ActorCredentialResolver, OsPinPromptPort, PinPromptPurpose};
+use crate::pin_dialog::{OsPinPromptPort, PinPromptPurpose};
 
 fn req_uuid(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<[u8; 16], AgentError> {
     match map.get(key) {
@@ -141,10 +142,9 @@ pub(crate) fn serialize_opt_ppob_intent(snap: Option<&ClientPpobIntentSnapshot>)
     )
 }
 
-impl<P, R> LocalAgentRuntime<P, R>
+impl<P> LocalAgentRuntime<P>
 where
     P: OsPinPromptPort + 'static,
-    R: ActorCredentialResolver + 'static,
 {
     async fn finish_ppob_with_peripherals(
         &self,
@@ -309,7 +309,7 @@ where
             Ok(opt) => opt.map(atago_core::ids::ActorId::from_bytes),
             Err(err) => return agent_err_to_http(&err),
         };
-        let _pin = match self
+        let pin = match self
             .pin_prompter
             .prompt_pin(&PinPromptPurpose::StepUpApproval {
                 action_label: "Pengembalian Dana Transaksi PPOB".to_owned(),
@@ -319,20 +319,20 @@ where
             Ok(p) => p,
             Err(err) => return agent_err_to_http(&err),
         };
-        let approver = match self
-            .credential_resolver
-            .resolve_approver_credentials(requested_approver)
-        {
-            Ok(a) => a,
-            Err(err) => return agent_err_to_http(&err),
-        };
-        let req = match build_refund_request(&map, approver) {
+        let input = match build_refund_v2_input(&map) {
             Ok(r) => r,
             Err(err) => return agent_err_to_http(&err),
         };
+        let allow_owner_fallback = opt_bool(&map, "allow_owner_fallback").unwrap_or(true);
         match self
             .engine
-            .dispatch(Intent::RecordPpobRefund(Box::new(req)))
+            .dispatch_step_up_with_pin_v2(StepUpWithPinV2Request {
+                approver_actor_id: requested_approver,
+                pin,
+                allow_owner_fallback,
+                allowed_supervisor_actor_ids: self.allowed_supervisor_actor_ids(),
+                action: StepUpV2Action::RecordPpobRefund(Box::new(input)),
+            })
             .await
         {
             Ok(state) => {
@@ -352,7 +352,7 @@ where
             Ok(opt) => opt.map(atago_core::ids::ActorId::from_bytes),
             Err(err) => return agent_err_to_http(&err),
         };
-        let _pin = match self
+        let pin = match self
             .pin_prompter
             .prompt_pin(&PinPromptPurpose::StepUpApproval {
                 action_label: "Isi Saldo Deposit PPOB".to_owned(),
@@ -362,20 +362,20 @@ where
             Ok(p) => p,
             Err(err) => return agent_err_to_http(&err),
         };
-        let approver = match self
-            .credential_resolver
-            .resolve_approver_credentials(requested_approver)
-        {
-            Ok(a) => a,
-            Err(err) => return agent_err_to_http(&err),
-        };
-        let req = match build_topup_request(&map, approver) {
+        let input = match build_topup_v2_input(&map) {
             Ok(r) => r,
             Err(err) => return agent_err_to_http(&err),
         };
+        let allow_owner_fallback = opt_bool(&map, "allow_owner_fallback").unwrap_or(true);
         match self
             .engine
-            .dispatch(Intent::RecordPpobDepositTopup(Box::new(req)))
+            .dispatch_step_up_with_pin_v2(StepUpWithPinV2Request {
+                approver_actor_id: requested_approver,
+                pin,
+                allow_owner_fallback,
+                allowed_supervisor_actor_ids: self.allowed_supervisor_actor_ids(),
+                action: StepUpV2Action::RecordPpobDepositTopup(Box::new(input)),
+            })
             .await
         {
             Ok(state) => json_ok_response(
@@ -420,11 +420,8 @@ fn build_sale_request(map: &BTreeMap<String, JsonVal>) -> Result<PpobSaleRequest
     })
 }
 
-fn build_refund_request(
-    map: &BTreeMap<String, JsonVal>,
-    approver: atago_client_engine::StepUpApproverCredentials,
-) -> Result<PpobRefundRequest, AgentError> {
-    Ok(PpobRefundRequest {
+fn build_refund_v2_input(map: &BTreeMap<String, JsonVal>) -> Result<PpobRefundV2Input, AgentError> {
+    Ok(PpobRefundV2Input {
         location_id: req_uuid(map, "location_id")?,
         sale_event_id: req_uuid(map, "sale_event_id")?,
         intent_id: req_uuid(map, "intent_id")?,
@@ -434,21 +431,18 @@ fn build_refund_request(
         refund_method: parse_refund_method(&req_str(map, "refund_method")?)?,
         refund_minor: req_u64(map, "refund_minor")?,
         note: req_str(map, "note")?,
-        approver,
     })
 }
 
-fn build_topup_request(
+fn build_topup_v2_input(
     map: &BTreeMap<String, JsonVal>,
-    approver: atago_client_engine::StepUpApproverCredentials,
-) -> Result<PpobDepositTopupRequest, AgentError> {
-    Ok(PpobDepositTopupRequest {
+) -> Result<PpobDepositTopupV2Input, AgentError> {
+    Ok(PpobDepositTopupV2Input {
         location_id: req_uuid(map, "location_id")?,
         topup_id: req_uuid(map, "topup_id")?,
         source_account: parse_treasury_account(&req_str(map, "source_account")?)?,
         amount_minor: req_u64(map, "amount_minor")?,
         external_ref: req_str(map, "external_ref")?,
         note: opt_string(map, "note").unwrap_or_default(),
-        approver,
     })
 }

@@ -2,18 +2,12 @@
 //!
 //! Ensures raw PIN bytes, DEKs, and Ed25519 actor signing keys never enter browser JS/WASM memory.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use atago_client_engine::{ActorCredentials, StepUpApproverCredentials};
-use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::constants::ED25519_SEED_LEN;
-use atago_core::ids::ActorId;
-use atago_core::signer::SoftwareEd25519ActorSigner;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zeroize::{Zeroize, Zeroizing};
@@ -282,138 +276,6 @@ async fn run_pin_subprocess(
         .map_err(|_| PinSubprocessError::CancelledOrFailed)??;
 
     sanitize_and_validate_pin(raw_pin).map_err(|_| PinSubprocessError::CancelledOrFailed)
-}
-
-/// Resolves Ed25519 cashier and step-up approver signing credentials strictly inside `atago-agent`.
-pub trait ActorCredentialResolver: Send + Sync {
-    fn resolve_cashier_credentials(
-        &self,
-        requested_actor_id: Option<ActorId>,
-    ) -> Result<ActorCredentials, AgentError>;
-
-    fn resolve_approver_credentials(
-        &self,
-        requested_approver_id: Option<ActorId>,
-    ) -> Result<StepUpApproverCredentials, AgentError>;
-}
-
-struct StoredActorEntry {
-    actor_id: ActorId,
-    seed: Zeroizing<[u8; ED25519_SEED_LEN]>,
-    cert_validity: CertValidityWindow,
-    is_supervisor: bool,
-}
-
-/// In-memory zeroized actor credential store managed exclusively by the local daemon.
-#[derive(Default)]
-pub struct MemoryActorCredentialStore {
-    entries: Mutex<BTreeMap<[u8; 16], StoredActorEntry>>,
-    default_cashier_id: Mutex<Option<ActorId>>,
-    default_supervisor_id: Mutex<Option<ActorId>>,
-}
-
-impl std::fmt::Debug for MemoryActorCredentialStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryActorCredentialStore")
-            .finish_non_exhaustive()
-    }
-}
-
-impl MemoryActorCredentialStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register_actor(
-        &self,
-        actor_id: ActorId,
-        seed: Zeroizing<[u8; ED25519_SEED_LEN]>,
-        cert_validity: CertValidityWindow,
-        is_supervisor: bool,
-    ) -> Result<(), AgentError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| AgentError::ActorCredentialsUnavailable)?;
-        guard.insert(
-            *actor_id.as_bytes(),
-            StoredActorEntry {
-                actor_id,
-                seed,
-                cert_validity,
-                is_supervisor,
-            },
-        );
-        drop(guard);
-
-        if is_supervisor {
-            if let Ok(mut sup) = self.default_supervisor_id.lock() {
-                if sup.is_none() {
-                    *sup = Some(actor_id);
-                }
-            }
-        }
-        if let Ok(mut cash) = self.default_cashier_id.lock() {
-            if cash.is_none() {
-                *cash = Some(actor_id);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl ActorCredentialResolver for MemoryActorCredentialStore {
-    fn resolve_cashier_credentials(
-        &self,
-        requested_actor_id: Option<ActorId>,
-    ) -> Result<ActorCredentials, AgentError> {
-        let target_id = match requested_actor_id {
-            Some(id) => id,
-            None => self
-                .default_cashier_id
-                .lock()
-                .map_err(|_| AgentError::ActorCredentialsUnavailable)?
-                .ok_or(AgentError::ActorCredentialsUnavailable)?,
-        };
-        let guard = self
-            .entries
-            .lock()
-            .map_err(|_| AgentError::ActorCredentialsUnavailable)?;
-        let entry = guard
-            .get(target_id.as_bytes())
-            .ok_or(AgentError::ActorCredentialsUnavailable)?;
-        Ok(ActorCredentials {
-            signer: SoftwareEd25519ActorSigner::new(entry.actor_id, entry.seed.clone()),
-            cert_validity: entry.cert_validity,
-        })
-    }
-
-    fn resolve_approver_credentials(
-        &self,
-        requested_approver_id: Option<ActorId>,
-    ) -> Result<StepUpApproverCredentials, AgentError> {
-        let target_id = match requested_approver_id {
-            Some(id) => id,
-            None => self
-                .default_supervisor_id
-                .lock()
-                .map_err(|_| AgentError::ActorCredentialsUnavailable)?
-                .ok_or(AgentError::ActorCredentialsUnavailable)?,
-        };
-        let guard = self
-            .entries
-            .lock()
-            .map_err(|_| AgentError::ActorCredentialsUnavailable)?;
-        let entry = guard
-            .get(target_id.as_bytes())
-            .ok_or(AgentError::ActorCredentialsUnavailable)?;
-        if !entry.is_supervisor {
-            return Err(AgentError::ActorCredentialsUnavailable);
-        }
-        Ok(StepUpApproverCredentials {
-            signer: SoftwareEd25519ActorSigner::new(entry.actor_id, entry.seed.clone()),
-        })
-    }
 }
 
 /// Deterministic mock PIN prompter for automated testing without spawning GUI binaries.

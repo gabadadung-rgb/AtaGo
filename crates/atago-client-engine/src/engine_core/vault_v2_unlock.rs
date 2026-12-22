@@ -9,6 +9,7 @@ use atago_core::ports::{DeviceSecretPort, DeviceSecurityPort, EntropyPort};
 use atago_core::signer::{DeviceSignerPort, SoftwareEd25519ActorSigner};
 use atago_core::vault_blob::VaultContext;
 use atago_core::vault_policy::{ProtectionAssessment, ProtectionLevel, VaultTierPolicy};
+use atago_core::vault_unlock::VaultSessionPort;
 use atago_core::vault_v2::consts::{CASHIER_BUNDLE_PLAINTEXT_LEN, OWNER_BUNDLE_PLAINTEXT_LEN};
 use atago_core::vault_v2::error::VaultV2Error;
 use atago_core::vault_v2::pin_gate::PinGate;
@@ -41,24 +42,26 @@ fn protection_label_for(level: ProtectionLevel) -> Option<String> {
     (level == ProtectionLevel::Software).then(|| "perlindungan kasual".to_owned())
 }
 
+type PreparedV2KeyPage = (
+    SharedLockedKeyPage<DynSecretMemoryLocker>,
+    LockedActorSigner<DynSecretMemoryLocker>,
+    LockedActorSigner<DynSecretMemoryLocker>,
+);
+
 fn prepare_v2_key_page(
     locker: DynSecretMemoryLocker,
     actor_id: ActorId,
     dek_main: Zeroizing<[u8; VAULT_DEK_LEN]>,
     actor_seed: Zeroizing<[u8; 32]>,
-) -> Result<
-    (
-        SharedLockedKeyPage<DynSecretMemoryLocker>,
-        LockedActorSigner<DynSecretMemoryLocker>,
-    ),
-    ClientEngineError,
-> {
+) -> Result<PreparedV2KeyPage, ClientEngineError> {
     let key_page = SharedLockedKeyPage::new_locked(locker);
     key_page.store_dek(dek_main)?;
+    let seed_copy = Zeroizing::new(*actor_seed);
     let signer = SoftwareEd25519ActorSigner::new(actor_id, actor_seed);
     let (_, seed) = signer.into_parts();
     let locked_actor = key_page.store_actor_signer(actor_id, seed)?;
-    Ok((key_page, locked_actor))
+    let pii_actor = key_page.store_actor_signer(actor_id, seed_copy)?;
+    Ok((key_page, locked_actor, pii_actor))
 }
 
 fn rebuild_v2_projection(
@@ -174,7 +177,7 @@ where
         )??)
     }
 
-    fn execute_pin_gate_scratch(
+    pub(super) fn execute_pin_gate_scratch(
         &mut self,
         actor_id: V2ActorId,
         pin: &[u8],
@@ -249,22 +252,56 @@ where
             tracker: &mut tracker,
             key_page,
         };
-        let open = atago_vault_sql::guarded::MldsaGuardOpen {
-            path: &self.config.db_path,
-            device_id: self.config.device_id,
-            actor: locked_actor,
-            assessment: Some(assessment),
+        let open_res = if let Some(blob) = self.presealed_mldsa_blob.as_ref() {
+            let seed = v2_session
+                .with_dek(now, |dek| {
+                    atago_core::mldsa_blob::open_mldsa_seed(
+                        blob.as_bytes(),
+                        dek,
+                        &self.config.device_id,
+                    )
+                })
+                .and_then(|r| r);
+            match seed.and_then(|s| {
+                atago_core::signer::SoftwareMldsa65DeviceSigner::new(self.config.device_id, s)
+            }) {
+                Ok(raw_mldsa) => {
+                    let (dev_id, mldsa_seed, mldsa_pub) = raw_mldsa.into_parts();
+                    key_page
+                        .store_mldsa_signer(dev_id, mldsa_seed, mldsa_pub)
+                        .and_then(|locked_mldsa| {
+                            atago_vault_sql::guarded::GuardedDb::open_with_policy(
+                                &self.config.db_path,
+                                &mut v2_session,
+                                self.config.device_id,
+                                locked_actor,
+                                locked_mldsa,
+                                assessment,
+                                now,
+                            )
+                        })
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            let open = atago_vault_sql::guarded::MldsaGuardOpen {
+                path: &self.config.db_path,
+                device_id: self.config.device_id,
+                actor: locked_actor,
+                assessment: Some(assessment),
+            };
+            atago_vault_sql::guarded::GuardedDb::open_with_mldsa_builder(
+                &mut v2_session,
+                open,
+                &mut self.entropy,
+                now,
+                |raw_mldsa| {
+                    let (dev_id, mldsa_seed, mldsa_pub) = raw_mldsa.into_parts();
+                    key_page.store_mldsa_signer(dev_id, mldsa_seed, mldsa_pub)
+                },
+            )
         };
-        match atago_vault_sql::guarded::GuardedDb::open_with_mldsa_builder(
-            &mut v2_session,
-            open,
-            &mut self.entropy,
-            now,
-            |raw_mldsa| {
-                let (dev_id, mldsa_seed, mldsa_pub) = raw_mldsa.into_parts();
-                key_page.store_mldsa_signer(dev_id, mldsa_seed, mldsa_pub)
-            },
-        ) {
+        match open_res {
             Ok(guard) => Ok((guard, tracker)),
             Err(err) => {
                 key_page.zeroize_and_unlock();
@@ -320,6 +357,12 @@ where
         if self.rebuild_pii_ram_with_guard(&guard).is_err() {
             self.pii_ram_index.clear_and_zeroize();
         }
+        if let Ok(Some(ts)) = guard.last_local_occurred_at() {
+            self.last_seen_occurred_at_micros = Some(match self.last_seen_occurred_at_micros {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
         self.key_page = Some(key_page);
         self.v2_idle_tracker = Some(tracker);
         self.guard = Some(guard);
@@ -369,7 +412,7 @@ where
             self.execute_pin_gate_scratch(req.actor_id, &req.pin, false, events)?;
         let actor_id = ActorId::from_bytes(req.actor_id.0);
         let assessment = current_assessment(&self.security_port, VaultTierPolicy::Standard);
-        let (key_page, locked_actor) = prepare_v2_key_page(
+        let (key_page, locked_actor, pii_actor) = prepare_v2_key_page(
             Arc::clone(&self.secret_locker),
             actor_id,
             split.dek_main,
@@ -382,6 +425,7 @@ where
             self.config.idle_timeout_secs,
             now,
         )?;
+        self.active_locked_actor = Some(pii_actor);
         let next_epoch = self.session_epoch.saturating_add(1);
         let session = ActiveSession::Cashier(Session::new_cashier(
             next_epoch,
@@ -460,7 +504,7 @@ where
         let actor_pub =
             SoftwareEd25519ActorSigner::new(actor_id, Zeroizing::new(*split.actor_seed))
                 .public_key_bytes();
-        let (key_page, locked_actor) = prepare_v2_key_page(
+        let (key_page, locked_actor, pii_actor) = prepare_v2_key_page(
             Arc::clone(&self.secret_locker),
             actor_id,
             split.dek_main,
@@ -478,6 +522,7 @@ where
             owner_timeout_secs,
             now,
         )?;
+        self.active_locked_actor = Some(pii_actor);
         self.verify_owner_proof_or_reset(
             &mut guard,
             &mut tracker,

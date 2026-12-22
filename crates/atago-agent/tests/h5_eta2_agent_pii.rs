@@ -25,13 +25,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 use atago_agent::{
-    AgentConfig, LocalBindMode, LoopbackAgentServer, MemoryActorCredentialStore, PosPeripheralHal,
-    PosPrinterTarget, VirtualPinPrompter,
+    AgentConfig, LocalBindMode, LoopbackAgentServer, PosPeripheralHal, PosPrinterTarget,
+    VirtualPinPrompter,
 };
 use atago_client_engine::{ClientEngineHandle, EngineRuntimeConfig, SystemTimeSource, TimeSource};
 use atago_core::cbor::{encode, CborValue};
-use atago_core::clock_drift_check::CertValidityWindow;
 use atago_core::constants::{
     CAP_CERT_SCHEMA_VERSION, CAP_CERT_SIGNATURE_PREFIX, ED25519_PUBKEY_LEN, ED25519_SEED_LEN,
     ED25519_SIG_LEN, KEY_ACTIONS, KEY_ACTOR_ID, KEY_NOT_AFTER, KEY_NOT_BEFORE, KEY_SCHEMA,
@@ -190,7 +191,7 @@ impl LoopbackClient<'_> {
     }
 }
 
-fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
+async fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
     let device_id = DeviceId::from_bytes(DEVICE_BYTES);
     let secret_path = dir.join("device.secret");
     let mut entropy = OsEntropy::new();
@@ -206,49 +207,47 @@ fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
         }),
     );
     let device_signer = SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new(DEVICE_SEED));
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).map_err(|e| format!("{e:?}"))?;
     let mut cfg = EngineRuntimeConfig::new(
         "Warung H5 Eta2",
         device_id,
         TENANT_ID,
-        dir.join("pin.state"),
-        dir.join("dek.blob"),
-        dir.join("pos.sqlite"),
+        state_dir.join("pin_state.bin"),
+        state_dir.join("vault_keyring_v2.bin"),
+        state_dir.join("vault.db"),
     );
     cfg.worker_tick_millis = 20;
-    ClientEngineHandle::spawn(
+    cfg.trusted_owner_pub = Some(common::owner_pubkey_from_seed([0x99; 32]));
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         cfg,
         secret_port,
         security_port,
         device_signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
-    )
-    .map_err(|e| format!("{e:?}"))
-}
-
-fn build_cred_store() -> Result<MemoryActorCredentialStore, String> {
-    let now_us = SystemTimeSource::new().now_unix_micros();
-    let window = CertValidityWindow::new(
-        now_us.saturating_sub(60_000_000),
-        now_us.saturating_add(3_600_000_000),
+        common::test_v2_options(),
     )
     .map_err(|e| format!("{e:?}"))?;
-    let store = MemoryActorCredentialStore::new();
-    store
-        .register_actor(
-            ActorId::from_bytes(CASHIER_BYTES),
-            Zeroizing::new(CASHIER_SEED),
-            window,
-            false,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(store)
+    let _ = common::enroll_owner_and_cashier_v2(
+        &engine,
+        &state_dir,
+        TENANT_ID,
+        device_id,
+        "Warung H5 Eta2",
+        [0x55; 16],
+        [0x99; 32],
+        CASHIER_BYTES,
+        CASHIER_SEED,
+    )
+    .await?;
+    Ok(engine)
 }
 
 async fn start_agent_server(
     dir: &Path,
     engine: ClientEngineHandle,
-) -> Result<LoopbackAgentServer<VirtualPinPrompter, MemoryActorCredentialStore>, String> {
+) -> Result<LoopbackAgentServer<VirtualPinPrompter>, String> {
     let hal = PosPeripheralHal::new(PosPrinterTarget::VirtualBuffer(Default::default()), 1000);
     LoopbackAgentServer::start(
         AgentConfig {
@@ -260,8 +259,7 @@ async fn start_agent_server(
             peripheral_timeout_ms: 1000,
         },
         engine,
-        VirtualPinPrompter::with_pin(b"123456"),
-        build_cred_store()?,
+        VirtualPinPrompter::with_pin(common::TEST_CASHIER_PIN),
         hal,
     )
     .await
@@ -355,7 +353,7 @@ fn build_tombstone_json(now_us: i64) -> Result<String, Box<dyn std::error::Error
 #[tokio::test]
 async fn agent_pii_routes_enforce_hygiene_auth_and_tombstone_purge() -> TestResult {
     let tmp = TempDir::new("routes")?;
-    let engine = spawn_test_engine(&tmp.0)?;
+    let engine = spawn_test_engine(&tmp.0).await?;
     let server = start_agent_server(&tmp.0, engine.clone()).await?;
     let addr = server.local_addr();
     let host = format!("127.0.0.1:{}", addr.port());
@@ -377,7 +375,7 @@ async fn agent_pii_routes_enforce_hygiene_auth_and_tombstone_purge() -> TestResu
 
     // Provision (still locked) -> PII routes fail closed with 423 + no-store.
     let (st_prov, _, _) = client.post(&cookie, "/api/v1/vault/provision", "").await?;
-    assert_eq!(st_prov, 200);
+    assert_eq!(st_prov, 409);
     let (st_lk, hd_lk, bd_lk) = client
         .post(&cookie, "/api/v1/pii/search", "{\"query\":\"warung\"}")
         .await?;

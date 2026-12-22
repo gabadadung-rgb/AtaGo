@@ -20,13 +20,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 use atago_agent::{
-    AgentConfig, LocalBindMode, LoopbackAgentServer, MemoryActorCredentialStore, PinPromptPurpose,
-    PosPeripheralHal, PosPrinterTarget, VirtualPinPrompter,
+    AgentConfig, LocalBindMode, LoopbackAgentServer, PinPromptPurpose, PosPeripheralHal,
+    PosPrinterTarget, VirtualPinPrompter,
 };
 use atago_client_engine::{ClientEngineHandle, EngineRuntimeConfig, SystemTimeSource};
-use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::DeviceId;
 use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
@@ -164,7 +165,7 @@ impl LoopbackClient<'_> {
     }
 }
 
-fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
+async fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
     let device_id = DeviceId::from_bytes([0x11; 16]);
     let tenant_id = [0x22; 16];
     let secret_path = dir.join("device.secret");
@@ -181,52 +182,47 @@ fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
         }),
     );
     let device_signer = SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0x33; 32]));
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).map_err(|e| format!("{e:?}"))?;
     let mut cfg = EngineRuntimeConfig::new(
         "Warung H3 Zeta",
         device_id,
         tenant_id,
-        dir.join("pin.state"),
-        dir.join("dek.blob"),
-        dir.join("pos.sqlite"),
+        state_dir.join("pin_state.bin"),
+        state_dir.join("vault_keyring_v2.bin"),
+        state_dir.join("vault.db"),
     );
     cfg.worker_tick_millis = 20;
-    ClientEngineHandle::spawn(
+    cfg.trusted_owner_pub = Some(common::owner_pubkey_from_seed([0x99; 32]));
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         cfg,
         secret_port,
         security_port,
         device_signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
-    )
-    .map_err(|e| format!("{e:?}"))
-}
-
-fn build_cred_store() -> Result<MemoryActorCredentialStore, String> {
-    let now_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(0))
-        .unwrap_or(0);
-    let window = CertValidityWindow::new(
-        now_us.saturating_sub(60_000_000),
-        now_us.saturating_add(3_600_000_000),
+        common::test_v2_options(),
     )
     .map_err(|e| format!("{e:?}"))?;
-    let store = MemoryActorCredentialStore::new();
-    store
-        .register_actor(
-            ActorId::from_bytes([0x44; 16]),
-            Zeroizing::new([0x66; 32]),
-            window,
-            false,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(store)
+    let _ = common::enroll_owner_and_cashier_v2(
+        &engine,
+        &state_dir,
+        tenant_id,
+        device_id,
+        "Warung H3 Zeta",
+        [0x55; 16],
+        [0x99; 32],
+        [0x44; 16],
+        [0x66; 32],
+    )
+    .await?;
+    Ok(engine)
 }
 
 async fn start_agent_server(
     dir: &Path,
     engine: ClientEngineHandle,
-) -> Result<LoopbackAgentServer<VirtualPinPrompter, MemoryActorCredentialStore>, String> {
+) -> Result<LoopbackAgentServer<VirtualPinPrompter>, String> {
     let hal = PosPeripheralHal::new(PosPrinterTarget::VirtualBuffer(Default::default()), 1000);
     LoopbackAgentServer::start(
         AgentConfig {
@@ -238,8 +234,7 @@ async fn start_agent_server(
             peripheral_timeout_ms: 1000,
         },
         engine,
-        VirtualPinPrompter::with_pin(b"123456"),
-        build_cred_store()?,
+        VirtualPinPrompter::with_pin(common::TEST_CASHIER_PIN),
         hal,
     )
     .await
@@ -293,8 +288,13 @@ async fn verify_cashier_session_and_status(
     assert_no_forbidden_tokens("pair", &body_pair);
     let cookie = extract_cookie(&head_pair)?;
 
+    let (st_prov, _, resp_prov) = client
+        .send("POST", &cookie, "/api/v1/vault/provision", "")
+        .await?;
+    assert_eq!(st_prov, 409, "provision V1 must be retired: {resp_prov}");
+    assert_no_forbidden_tokens("/api/v1/vault/provision", &resp_prov);
+
     for (method, path, body) in [
-        ("POST", "/api/v1/vault/provision", ""),
         ("POST", "/api/v1/vault/unlock", "{}"),
         ("GET", "/api/v1/state", ""),
     ] {
@@ -347,7 +347,7 @@ fn pin_prompt_purpose_has_no_owner_unlock_variant() {
 #[tokio::test]
 async fn agent_cashier_flows_and_owner_probes_enforce_zero_hpp_and_fail_closed() -> TestResult {
     let tmp = TempDir::new("boundary")?;
-    let engine = spawn_test_engine(&tmp.path)?;
+    let engine = spawn_test_engine(&tmp.path).await?;
     let server = start_agent_server(&tmp.path, engine.clone()).await?;
     let addr = server.local_addr();
     let host = format!("127.0.0.1:{}", addr.port());

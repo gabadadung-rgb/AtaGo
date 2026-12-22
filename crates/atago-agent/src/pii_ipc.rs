@@ -22,7 +22,6 @@ use crate::ipc_router::{
     hex16, json_error_response, json_ok_response, json_quote, parse_json_object_bounded,
     HttpRawResponse, JsonVal, LocalAgentRuntime, ParsedHttpRequest,
 };
-use crate::pin_dialog::ActorCredentialResolver;
 
 /// Strict maximum body size accepted on loopback PII routes (16 KiB).
 pub const MAX_PII_HTTP_BODY_BYTES: usize = 16 * 1024;
@@ -236,10 +235,7 @@ fn parse_tombstone_trust(
     Ok((tombstone_cbor, trust))
 }
 
-impl<P, R> LocalAgentRuntime<P, R>
-where
-    R: ActorCredentialResolver + 'static,
-{
+impl<P> LocalAgentRuntime<P> {
     pub(crate) async fn handle_pii_route(&self, req: &ParsedHttpRequest) -> HttpRawResponse {
         if let Some(resp) = validate_pii_request_hygiene(req) {
             return resp;
@@ -315,15 +311,7 @@ where
             Ok(i) => i,
             Err(resp) => return resp,
         };
-        let active_actor = self.engine.current_state().active_actor_id;
-        let creds = match self
-            .credential_resolver
-            .resolve_cashier_credentials(active_actor)
-        {
-            Ok(c) => c,
-            Err(_) => return pii_error_response(ClientPiiError::VaultLocked),
-        };
-        match self.engine.pii_upsert_customer(input, creds.signer).await {
+        match self.engine.pii_upsert_customer_active(input).await {
             Ok(ClientPiiUpsertOutcome::Applied { occurred_at_us, .. }) => json_ok_response(
                 format!(
                     "{{\"ok\":true,\"outcome\":\"APPLIED\",\"occurred_at_us\":{occurred_at_us}}}"

@@ -11,8 +11,11 @@ use atago_client_engine::{
     AppViewState, CartLineView, CatalogItemView, ClientEngineError, ClientEngineHandle, Intent,
     OutboxSummaryView, ReceiptKind, ReceiptViewState, SessionLockReason, VaultUiStatus,
 };
+use atago_client_engine::{StepUpV2Action, StepUpWithPinV2Request, UnlockVaultV2Request};
 use atago_core::ids::{EventId, ItemId};
 use atago_core::vault_policy::ProtectionLevel;
+use atago_core::vault_v2::error::VaultV2Error;
+use atago_core::vault_v2::types::ActorId as VaultV2ActorId;
 use openssl::sha::sha256;
 use openssl::ssl::{Ssl, SslAcceptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,11 +24,14 @@ use tokio::sync::watch;
 use tokio_openssl::SslStream;
 use zeroize::Zeroizing;
 
+use crate::agent_state::{
+    load_agent_enrollment_state, verify_local_cert_for_unlock, AgentEnrollmentState,
+};
 use crate::config::{AgentConfig, AgentError, MAX_LOCAL_HTTP_HEAD_BYTES, MAX_LOCAL_IPC_BODY_BYTES};
 use crate::peripheral_hal::{
     normalize_barcode_scan, resolve_catalog_item_by_barcode, PosPeripheralHal,
 };
-use crate::pin_dialog::{ActorCredentialResolver, OsPinPromptPort, PinPromptPurpose};
+use crate::pin_dialog::{OsPinPromptPort, PinPromptPurpose};
 use crate::static_ui::{load_verified_static_asset, STRICT_WEB_UI_CSP};
 use crate::tls_loopback::{
     build_loopback_tls13_acceptor, format_strict_session_cookie, generate_pairing_token_hex,
@@ -44,11 +50,10 @@ struct CachedCheckoutRecord {
 }
 
 /// Shared runtime state backing the local TLS 1.3 loopback agent server.
-pub struct LocalAgentRuntime<P, R> {
-    config: AgentConfig,
+pub struct LocalAgentRuntime<P> {
+    pub(crate) config: AgentConfig,
     pub(crate) engine: ClientEngineHandle,
     pub(crate) pin_prompter: P,
-    pub(crate) credential_resolver: R,
     pub(crate) peripheral_hal: PosPeripheralHal,
     pairing_token_hex: Zeroizing<String>,
     session_cookie_hex: Zeroizing<String>,
@@ -57,10 +62,9 @@ pub struct LocalAgentRuntime<P, R> {
     checkout_cache: Mutex<BTreeMap<[u8; 16], CachedCheckoutRecord>>,
 }
 
-impl<P, R> LocalAgentRuntime<P, R>
+impl<P> LocalAgentRuntime<P>
 where
     P: OsPinPromptPort + 'static,
-    R: ActorCredentialResolver + 'static,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -68,7 +72,6 @@ where
         bound_addr: SocketAddr,
         engine: ClientEngineHandle,
         pin_prompter: P,
-        credential_resolver: R,
         peripheral_hal: PosPeripheralHal,
         pairing_token_hex: Zeroizing<String>,
         session_cookie_hex: Zeroizing<String>,
@@ -107,7 +110,6 @@ where
             config,
             engine,
             pin_prompter,
-            credential_resolver,
             peripheral_hal,
             pairing_token_hex,
             session_cookie_hex,
@@ -119,6 +121,22 @@ where
 
     pub fn pairing_token(&self) -> &str {
         self.pairing_token_hex.as_str()
+    }
+
+    pub fn pin_prompter(&self) -> &P {
+        &self.pin_prompter
+    }
+
+    pub(crate) fn allowed_supervisor_actor_ids(&self) -> Option<Vec<atago_core::ids::ActorId>> {
+        match load_agent_enrollment_state(&self.config.state_dir) {
+            AgentEnrollmentState::Enrolled(meta) => Some(
+                meta.supervisor_actor_ids
+                    .into_iter()
+                    .map(atago_core::ids::ActorId::from_bytes)
+                    .collect(),
+            ),
+            _ => Some(Vec::new()),
+        }
     }
 
     pub fn session_cookie_token(&self) -> &str {
@@ -165,6 +183,8 @@ where
 
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/v1/state") => self.route_get_state().await,
+            ("GET", "/api/v1/enrollment/status") => self.route_enrollment_status(),
+            ("POST", "/api/v1/enrollment/complete") => self.route_enrollment_complete(),
             ("POST", "/api/v1/vault/provision") => self.route_vault_provision().await,
             ("POST", "/api/v1/vault/unlock") => self.route_vault_unlock(&req.body).await,
             ("POST", "/api/v1/vault/lock") => self.route_vault_lock().await,
@@ -381,49 +401,51 @@ where
     }
 
     async fn route_vault_provision(&self) -> HttpRawResponse {
-        let pin = match self
-            .pin_prompter
-            .prompt_pin(&PinPromptPurpose::InitialProvision)
-            .await
-        {
-            Ok(p) => p,
-            Err(err) => return agent_err_to_http(&err),
-        };
-        match self
-            .engine
-            .dispatch(Intent::ProvisionVault(
-                atago_client_engine::ProvisionVaultRequest { pin },
-            ))
-            .await
-        {
-            Ok(state) => json_ok_response(
-                format!(
-                    "{{\"ok\":true,\"state\":{}}}",
-                    serialize_app_view_state(&state)
-                ),
-                None,
-            ),
-            Err(err) => engine_err_to_http(&err),
-        }
+        self.route_enrollment_complete()
     }
 
     async fn route_vault_unlock(&self, body: &[u8]) -> HttpRawResponse {
+        let meta = match load_agent_enrollment_state(&self.config.state_dir) {
+            AgentEnrollmentState::Enrolled(m) => m,
+            AgentEnrollmentState::Unenrolled => {
+                return agent_err_to_http(&AgentError::AgentUnenrolled);
+            }
+            AgentEnrollmentState::CorruptOrIncomplete => {
+                return agent_err_to_http(&AgentError::AgentStateCorruptOrIncomplete);
+            }
+        };
         let map = match parse_json_object_bounded(body) {
             Ok(m) => m,
             Err(err) => return agent_err_to_http(&err),
         };
-        let requested_actor = match map.get("actor_id") {
+        let actor_bytes = match map.get("actor_id") {
             Some(JsonVal::Str(s)) if !s.trim().is_empty() => match parse_hex_uuid(s) {
-                Ok(b) => Some(atago_core::ids::ActorId::from_bytes(b)),
+                Ok(b) => b,
                 Err(err) => return agent_err_to_http(&err),
             },
-            _ => None,
+            _ => meta.default_actor_id,
         };
-        let actor = match self
-            .credential_resolver
-            .resolve_cashier_credentials(requested_actor)
-        {
-            Ok(a) => a,
+        let last_local_us = self
+            .engine
+            .last_local_occurred_at_micros()
+            .await
+            .ok()
+            .flatten();
+        let trusted_keys = self
+            .engine
+            .trusted_owner_pub_keys()
+            .await
+            .unwrap_or_default();
+        let wall_now_us = current_unix_micros();
+        let cert_validity = match verify_local_cert_for_unlock(
+            &self.config.state_dir,
+            &meta.tenant_id,
+            &actor_bytes,
+            &trusted_keys,
+            wall_now_us,
+            last_local_us,
+        ) {
+            Ok(window) => window,
             Err(err) => return agent_err_to_http(&err),
         };
         let pin = match self
@@ -436,9 +458,11 @@ where
         };
         match self
             .engine
-            .dispatch(Intent::UnlockVault(
-                atago_client_engine::UnlockVaultRequest { pin, actor },
-            ))
+            .dispatch(Intent::UnlockVaultV2(UnlockVaultV2Request {
+                actor_id: VaultV2ActorId(actor_bytes),
+                pin,
+                cert_validity,
+            }))
             .await
         {
             Ok(state) => json_ok_response(
@@ -539,7 +563,7 @@ where
             _ => None,
         };
 
-        let _pin = match self
+        let pin = match self
             .pin_prompter
             .prompt_pin(&PinPromptPurpose::StepUpApproval {
                 action_label: "Perubahan Harga Katalog".to_owned(),
@@ -549,21 +573,20 @@ where
             Ok(p) => p,
             Err(err) => return agent_err_to_http(&err),
         };
-        let approver = match self
-            .credential_resolver
-            .resolve_approver_credentials(requested_approver)
-        {
-            Ok(a) => a,
-            Err(err) => return agent_err_to_http(&err),
-        };
+        let allow_owner_fallback = opt_bool(&map, "allow_owner_fallback").unwrap_or(true);
 
         match self
             .engine
-            .dispatch(Intent::UpdateCatalogPrice {
-                item_id,
-                selling_price_minor,
-                is_active,
-                approver,
+            .dispatch_step_up_with_pin_v2(StepUpWithPinV2Request {
+                approver_actor_id: requested_approver,
+                pin,
+                allow_owner_fallback,
+                allowed_supervisor_actor_ids: self.allowed_supervisor_actor_ids(),
+                action: StepUpV2Action::UpdateCatalogPrice {
+                    item_id,
+                    selling_price_minor,
+                    is_active,
+                },
             })
             .await
         {
@@ -810,7 +833,7 @@ where
         };
         let print_receipt = opt_bool(&map, "print_receipt").unwrap_or(false);
 
-        let _pin = match self
+        let pin = match self
             .pin_prompter
             .prompt_pin(&PinPromptPurpose::StepUpApproval {
                 action_label: "Pembatalan Transaksi (Void)".to_owned(),
@@ -820,19 +843,16 @@ where
             Ok(p) => p,
             Err(err) => return agent_err_to_http(&err),
         };
-        let approver = match self
-            .credential_resolver
-            .resolve_approver_credentials(requested_approver)
-        {
-            Ok(a) => a,
-            Err(err) => return agent_err_to_http(&err),
-        };
+        let allow_owner_fallback = opt_bool(&map, "allow_owner_fallback").unwrap_or(true);
 
         let state = match self
             .engine
-            .dispatch(Intent::VoidSale {
-                parent_event_id,
-                approver,
+            .dispatch_step_up_with_pin_v2(StepUpWithPinV2Request {
+                approver_actor_id: requested_approver,
+                pin,
+                allow_owner_fallback,
+                allowed_supervisor_actor_ids: self.allowed_supervisor_actor_ids(),
+                action: StepUpV2Action::VoidSale { parent_event_id },
             })
             .await
         {
@@ -886,8 +906,15 @@ where
             Err(err) => return agent_err_to_http(&err),
         };
         let needs_step_up = opt_bool(&map, "requires_step_up").unwrap_or(false);
-        let approver = if needs_step_up {
-            let _pin = match self
+        let requested_approver = match map.get("approver_actor_id") {
+            Some(JsonVal::Str(s)) if !s.trim().is_empty() => match parse_hex_uuid(s) {
+                Ok(b) => Some(atago_core::ids::ActorId::from_bytes(b)),
+                Err(err) => return agent_err_to_http(&err),
+            },
+            _ => None,
+        };
+        let dispatch_res = if needs_step_up {
+            let pin = match self
                 .pin_prompter
                 .prompt_pin(&PinPromptPurpose::StepUpApproval {
                     action_label: "Penandatanganan Ulang Pemulihan Outbox".to_owned(),
@@ -897,22 +924,26 @@ where
                 Ok(p) => p,
                 Err(err) => return agent_err_to_http(&err),
             };
-            match self.credential_resolver.resolve_approver_credentials(None) {
-                Ok(a) => Some(a),
-                Err(err) => return agent_err_to_http(&err),
-            }
+            let allow_owner_fallback = opt_bool(&map, "allow_owner_fallback").unwrap_or(true);
+            self.engine
+                .dispatch_step_up_with_pin_v2(StepUpWithPinV2Request {
+                    approver_actor_id: requested_approver,
+                    pin,
+                    allow_owner_fallback,
+                    allowed_supervisor_actor_ids: self.allowed_supervisor_actor_ids(),
+                    action: StepUpV2Action::ResignRecoveryEvent { original_event_id },
+                })
+                .await
         } else {
-            None
+            self.engine
+                .dispatch(Intent::ResignRecoveryEvent {
+                    original_event_id,
+                    approver: None,
+                })
+                .await
         };
 
-        match self
-            .engine
-            .dispatch(Intent::ResignRecoveryEvent {
-                original_event_id,
-                approver,
-            })
-            .await
-        {
+        match dispatch_res {
             Ok(state) => json_ok_response(
                 format!(
                     "{{\"ok\":true,\"state\":{}}}",
@@ -987,25 +1018,23 @@ where
 }
 
 /// Running local TLS 1.3 loopback HTTPS server handle.
-pub struct LoopbackAgentServer<P, R> {
+pub struct LoopbackAgentServer<P> {
     local_addr: SocketAddr,
     tls_bundle: LoopbackTlsBundle,
-    runtime: Arc<LocalAgentRuntime<P, R>>,
+    runtime: Arc<LocalAgentRuntime<P>>,
     shutdown_tx: watch::Sender<bool>,
     join_handle: tokio::task::JoinHandle<()>,
 }
 
-impl<P, R> LoopbackAgentServer<P, R>
+impl<P> LoopbackAgentServer<P>
 where
     P: OsPinPromptPort + 'static,
-    R: ActorCredentialResolver + 'static,
 {
     /// Provisions per-device TLS 1.3 material, binds socket, and starts accepting TLS 1.3 connections.
     pub async fn start(
         config: AgentConfig,
         engine: ClientEngineHandle,
         pin_prompter: P,
-        credential_resolver: R,
         peripheral_hal: PosPeripheralHal,
     ) -> Result<Self, AgentError> {
         let bind_addr = config.bind_mode.validated_socket_addr()?;
@@ -1028,7 +1057,6 @@ where
             actual_addr,
             engine,
             pin_prompter,
-            credential_resolver,
             peripheral_hal,
             pairing_token,
             session_cookie,
@@ -1079,7 +1107,7 @@ where
         self.runtime.pairing_token()
     }
 
-    pub fn runtime(&self) -> &Arc<LocalAgentRuntime<P, R>> {
+    pub fn runtime(&self) -> &Arc<LocalAgentRuntime<P>> {
         &self.runtime
     }
 
@@ -1089,14 +1117,13 @@ where
     }
 }
 
-async fn serve_single_tls_connection<P, R>(
+async fn serve_single_tls_connection<P>(
     tcp: TcpStream,
     acceptor: &SslAcceptor,
-    runtime: &LocalAgentRuntime<P, R>,
+    runtime: &LocalAgentRuntime<P>,
 ) -> Result<(), AgentError>
 where
     P: OsPinPromptPort + 'static,
-    R: ActorCredentialResolver + 'static,
 {
     let ssl = Ssl::new(acceptor.context()).map_err(|_| AgentError::TlsProvisioningFailed)?;
     let mut tls_stream = SslStream::new(ssl, tcp).map_err(|_| AgentError::TlsProvisioningFailed)?;
@@ -1348,6 +1375,8 @@ pub(crate) fn json_error_response(status: u16, code: &str, message: &str) -> Htt
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         423 => "Locked",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Unprocessable Entity",
     };
     let mut headers = base_security_headers();
@@ -1388,6 +1417,32 @@ pub(crate) fn agent_err_to_http(err: &AgentError) -> HttpRawResponse {
         AgentError::CheckoutIdempotencyConflict => {
             json_error_response(409, "IDEMPOTENCY_CONFLICT", &err.to_string())
         }
+        AgentError::CertExpiredOffline => {
+            json_error_response(403, "CERT_EXPIRED_OFFLINE", &err.to_string())
+        }
+        AgentError::OwnerKeyRosterSyncRequired => {
+            json_error_response(409, "OWNER_KEY_ROSTER_SYNC_REQUIRED", &err.to_string())
+        }
+        AgentError::AgentAlreadyEnrolled => {
+            json_error_response(409, "AGENT_ALREADY_ENROLLED", &err.to_string())
+        }
+        AgentError::AgentUnenrolled => {
+            json_error_response(409, "AGENT_UNENROLLED", &err.to_string())
+        }
+        AgentError::AgentStateCorruptOrIncomplete => {
+            json_error_response(503, "AGENT_STATE_CORRUPT_OR_INCOMPLETE", &err.to_string())
+        }
+        AgentError::ApproverSameAsActor => {
+            json_error_response(403, "APPROVER_SAME_AS_ACTOR", &err.to_string())
+        }
+        AgentError::SupervisorSlotNotEnrolled => {
+            json_error_response(403, "SUPERVISOR_SLOT_NOT_ENROLLED", &err.to_string())
+        }
+        AgentError::SoftwareFallbackDisallowedHighValue => json_error_response(
+            403,
+            "SOFTWARE_FALLBACK_DISALLOWED_HIGH_VALUE",
+            &err.to_string(),
+        ),
         AgentError::Engine(e) => engine_err_to_http(e),
         _ => json_error_response(400, "AGENT_ERROR", &err.to_string()),
     }
@@ -1422,6 +1477,51 @@ pub(crate) fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
         }
         ClientEngineError::OwnerRoleRequired => {
             json_error_response(403, "FORBIDDEN_OWNER_ROLE", &err.to_string())
+        }
+        ClientEngineError::ApproverSameAsActor => {
+            json_error_response(403, "APPROVER_SAME_AS_ACTOR", &err.to_string())
+        }
+        ClientEngineError::SupervisorSlotNotEnrolled => {
+            json_error_response(403, "SUPERVISOR_SLOT_NOT_ENROLLED", &err.to_string())
+        }
+        ClientEngineError::SoftwareFallbackDisallowedHighValue => json_error_response(
+            403,
+            "SOFTWARE_FALLBACK_DISALLOWED_HIGH_VALUE",
+            &err.to_string(),
+        ),
+        ClientEngineError::PinBackoffActive { remaining_ms } => {
+            let body = format!(
+                "{{\"ok\":false,\"error_code\":\"PIN_BACKOFF_ACTIVE\",\"remaining_ms\":{remaining_ms},\"message\":{}}}",
+                json_quote(&err.to_string())
+            );
+            let mut headers = base_security_headers();
+            headers.push((
+                "Content-Type".to_owned(),
+                "application/json; charset=utf-8".to_owned(),
+            ));
+            HttpRawResponse {
+                status: 429,
+                reason: "Too Many Requests",
+                headers,
+                body: body.into_bytes(),
+            }
+        }
+        ClientEngineError::VaultV2(VaultV2Error::WrongPin { backoff_ms }) => {
+            let body = format!(
+                "{{\"ok\":false,\"error_code\":\"INVALID_PIN\",\"backoff_ms\":{backoff_ms},\"message\":{}}}",
+                json_quote(&err.to_string())
+            );
+            let mut headers = base_security_headers();
+            headers.push((
+                "Content-Type".to_owned(),
+                "application/json; charset=utf-8".to_owned(),
+            ));
+            HttpRawResponse {
+                status: 403,
+                reason: "Forbidden",
+                headers,
+                body: body.into_bytes(),
+            }
         }
         ClientEngineError::ItemNotFound
         | ClientEngineError::ParentSaleNotFound
@@ -1742,6 +1842,14 @@ fn req_event_id(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<EventId, A
             "Field '{key}' wajib berupa UUID hex 32 karakter."
         ))),
     }
+}
+
+fn current_unix_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn parse_hex_uuid(raw: &str) -> Result<[u8; 16], AgentError> {

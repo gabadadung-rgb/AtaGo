@@ -26,7 +26,6 @@ use crate::ipc_router::{
     opt_bool, opt_string, parse_json_object_bounded, serialize_receipt, HttpRawResponse,
     LocalAgentRuntime,
 };
-use crate::pin_dialog::ActorCredentialResolver;
 
 pub(crate) fn sandbox_blocked_response(effect: SandboxBlockedSideEffect) -> HttpRawResponse {
     let msg = format!(
@@ -65,10 +64,7 @@ pub(crate) fn map_gamma5_engine_error(err: &ClientEngineError) -> Option<HttpRaw
     }
 }
 
-impl<P, R> LocalAgentRuntime<P, R>
-where
-    R: ActorCredentialResolver + 'static,
-{
+impl<P> LocalAgentRuntime<P> {
     pub(crate) async fn route_fulfillment_ticket_get(&self, body: &[u8]) -> HttpRawResponse {
         let map = match parse_json_object_bounded(body) {
             Ok(m) => m,

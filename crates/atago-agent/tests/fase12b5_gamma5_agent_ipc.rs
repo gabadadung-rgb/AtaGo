@@ -17,17 +17,18 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 use atago_agent::{
-    AgentConfig, LocalBindMode, LoopbackAgentServer, MemoryActorCredentialStore, PosPeripheralHal,
-    PosPrinterTarget, VirtualPinPrompter,
+    AgentConfig, LocalBindMode, LoopbackAgentServer, PosPeripheralHal, PosPrinterTarget,
+    VirtualPinPrompter,
 };
 use atago_client_engine::sandbox::{SANDBOX_DIR_NAME, SANDBOX_WATERMARK};
 use atago_client_engine::{
     compute_receipt_qr_commitment, ClientEngineHandle, EngineRuntimeConfig, FulfillmentStatus,
     ReceiptQrCommitmentInput, SystemTimeSource,
 };
-use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::DeviceId;
 use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
@@ -156,7 +157,7 @@ impl LoopbackClient<'_> {
     }
 }
 
-fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
+async fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
     let device_id = DeviceId::from_bytes([0x11; 16]);
     let secret_path = dir.join("device.secret");
     provision_secret(secret_path.clone(), &mut OsEntropy::new()).map_err(|e| format!("{e:?}"))?;
@@ -171,46 +172,41 @@ fn spawn_test_engine(dir: &Path) -> Result<ClientEngineHandle, String> {
         }),
     );
     let signer = SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0x33; 32]));
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).map_err(|e| format!("{e:?}"))?;
     let mut cfg = EngineRuntimeConfig::new(
         "Warung Gamma5",
         device_id,
         TENANT_ID,
-        dir.join("pin.state"),
-        dir.join("dek.blob"),
-        dir.join("pos.sqlite"),
+        state_dir.join("pin_state.bin"),
+        state_dir.join("vault_keyring_v2.bin"),
+        state_dir.join("vault.db"),
     );
     cfg.worker_tick_millis = 20;
-    ClientEngineHandle::spawn(
+    cfg.trusted_owner_pub = Some(common::owner_pubkey_from_seed([0x99; 32]));
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         cfg,
         secret,
         sec,
         signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
-    )
-    .map_err(|e| format!("{e:?}"))
-}
-
-fn build_cred_store() -> Result<MemoryActorCredentialStore, String> {
-    let now_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(0))
-        .unwrap_or(0);
-    let window = CertValidityWindow::new(
-        now_us.saturating_sub(60_000_000),
-        now_us.saturating_add(3_600_000_000),
+        common::test_v2_options(),
     )
     .map_err(|e| format!("{e:?}"))?;
-    let store = MemoryActorCredentialStore::new();
-    store
-        .register_actor(
-            ActorId::from_bytes(ACTOR_ID),
-            Zeroizing::new([0x66; 32]),
-            window,
-            false,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(store)
+    let _ = common::enroll_owner_and_cashier_v2(
+        &engine,
+        &state_dir,
+        TENANT_ID,
+        device_id,
+        "Warung Gamma5",
+        [0x55; 16],
+        [0x99; 32],
+        ACTOR_ID,
+        [0x66; 32],
+    )
+    .await?;
+    Ok(engine)
 }
 
 fn build_signed_roster(
@@ -250,7 +246,7 @@ fn extract_cookie(headers: &str) -> Result<String, String> {
 #[tokio::test]
 async fn gamma5_agent_ipc_fulfillment_sandbox_and_phone_rescue_zero_hpp() -> TestResult {
     let tmp = TempDir::new("ipc")?;
-    let engine = spawn_test_engine(&tmp.0)?;
+    let engine = spawn_test_engine(&tmp.0).await?;
     let hal = PosPeripheralHal::new(PosPrinterTarget::VirtualBuffer(Default::default()), 1000);
     let server = LoopbackAgentServer::start(
         AgentConfig {
@@ -262,8 +258,7 @@ async fn gamma5_agent_ipc_fulfillment_sandbox_and_phone_rescue_zero_hpp() -> Tes
             peripheral_timeout_ms: 1000,
         },
         engine.clone(),
-        VirtualPinPrompter::with_pin(b"123456"),
-        build_cred_store()?,
+        VirtualPinPrompter::with_pin(common::TEST_CASHIER_PIN),
         hal,
     )
     .await?;
@@ -290,7 +285,7 @@ async fn gamma5_agent_ipc_fulfillment_sandbox_and_phone_rescue_zero_hpp() -> Tes
             .send("POST", &cookie, "/api/v1/vault/provision", "")
             .await?
             .0,
-        200
+        409
     );
     assert_eq!(
         client
@@ -404,7 +399,7 @@ async fn gamma5_agent_ipc_fulfillment_sandbox_and_phone_rescue_zero_hpp() -> Tes
         .await?;
     assert_eq!(st, 200, "sandbox enter failed: {body}");
     assert!(body.contains(SANDBOX_WATERMARK));
-    assert!(tmp.0.join(SANDBOX_DIR_NAME).exists());
+    assert!(tmp.0.join("state").join(SANDBOX_DIR_NAME).exists());
 
     let (st, _, body) = client
         .send("POST", &cookie, "/api/v1/peripheral/open-drawer", "{}")
@@ -445,7 +440,7 @@ async fn gamma5_agent_ipc_fulfillment_sandbox_and_phone_rescue_zero_hpp() -> Tes
         .await?;
     assert_eq!(st, 200, "sandbox exit failed: {body}");
     assert!(body.contains("\"active\":false"));
-    assert!(!tmp.0.join(SANDBOX_DIR_NAME).exists());
+    assert!(!tmp.0.join("state").join(SANDBOX_DIR_NAME).exists());
 
     server.shutdown().await;
     engine.shutdown().await;

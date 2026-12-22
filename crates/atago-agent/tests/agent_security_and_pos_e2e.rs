@@ -7,15 +7,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 use atago_agent::{
     load_verified_static_asset, AgentConfig, AgentError, LanTransportCipherMode, LocalBindMode,
-    LoopbackAgentServer, MemoryActorCredentialStore, PosPeripheralHal, PosPrinterTarget,
-    VirtualPinPrompter, ESC_POS_DRAWER_KICK_PIN2, ESC_POS_INIT, LOCAL_SESSION_COOKIE_NAME,
-    STRICT_WEB_UI_CSP,
+    LoopbackAgentServer, PosPeripheralHal, PosPrinterTarget, VirtualPinPrompter,
+    ESC_POS_DRAWER_KICK_PIN2, ESC_POS_INIT, LOCAL_SESSION_COOKIE_NAME, STRICT_WEB_UI_CSP,
 };
 use atago_client_engine::{ClientEngineHandle, EngineRuntimeConfig, SystemTimeSource};
-use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::DeviceId;
 use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
@@ -165,6 +165,7 @@ async fn end_to_end_pos_lifecycle_over_tls13_loopback() {
     let dir = unique_temp_dir("e2e_pos");
     let ui_dir = dir.join("ui");
     let state_dir = dir.join("agent_state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
     let pubkey = setup_signed_static_ui(&ui_dir);
 
     let device_id = DeviceId::from_bytes([0x11; 16]);
@@ -188,48 +189,44 @@ async fn end_to_end_pos_lifecycle_over_tls13_loopback() {
         "Warung Sembako Berkah",
         device_id,
         tenant_id,
-        dir.join("pin.state"),
-        dir.join("dek.blob"),
-        dir.join("pos.sqlite"),
+        state_dir.join("pin_state.bin"),
+        state_dir.join("vault_keyring_v2.bin"),
+        state_dir.join("vault.db"),
     );
     engine_cfg.worker_tick_millis = 20;
+    engine_cfg.trusted_owner_pub = Some(common::owner_pubkey_from_seed([0x77; 32]));
 
-    let engine = ClientEngineHandle::spawn(
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         engine_cfg,
         secret_port,
         security_port,
         device_signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
+        common::test_v2_options(),
     )
     .expect("spawn engine");
 
-    let cashier_id = ActorId::from_bytes([0x44; 16]);
-    let supervisor_id = ActorId::from_bytes([0x55; 16]);
-    let now_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(0))
-        .unwrap_or(0);
-    let cert_window = CertValidityWindow::new(
-        now_us.saturating_sub(60_000_000),
-        now_us.saturating_add(3_600_000_000),
+    let _ = common::enroll_owner_and_cashier_v2(
+        &engine,
+        &state_dir,
+        tenant_id,
+        device_id,
+        "Warung Agen E2E",
+        [0x55; 16],
+        [0x77; 32],
+        [0x44; 16],
+        [0x66; 32],
     )
-    .expect("cert window");
-
-    let cred_store = MemoryActorCredentialStore::new();
-    cred_store
-        .register_actor(cashier_id, Zeroizing::new([0x66; 32]), cert_window, false)
-        .expect("register cashier");
-    cred_store
-        .register_actor(supervisor_id, Zeroizing::new([0x77; 32]), cert_window, true)
-        .expect("register supervisor");
+    .await
+    .expect("enroll v2");
 
     let printer_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let hal = PosPeripheralHal::new(
         PosPrinterTarget::VirtualBuffer(Arc::clone(&printer_buf)),
         1000,
     );
-    let pin_prompter = VirtualPinPrompter::with_pin(b"123456");
+    let pin_prompter = VirtualPinPrompter::with_pin(common::TEST_CASHIER_PIN);
 
     let agent_cfg = AgentConfig {
         bind_mode: LocalBindMode::LoopbackOnly { port: 0 },
@@ -240,10 +237,9 @@ async fn end_to_end_pos_lifecycle_over_tls13_loopback() {
         peripheral_timeout_ms: 1000,
     };
 
-    let server =
-        LoopbackAgentServer::start(agent_cfg, engine.clone(), pin_prompter, cred_store, hal)
-            .await
-            .expect("start loopback agent server");
+    let server = LoopbackAgentServer::start(agent_cfg, engine.clone(), pin_prompter, hal)
+        .await
+        .expect("start loopback agent server");
 
     let addr = server.local_addr();
     let port = addr.port();
@@ -338,9 +334,9 @@ async fn end_to_end_pos_lifecycle_over_tls13_loopback() {
     )
     .await
     .expect("provision");
-    assert_eq!(st_prov, 200, "provision body: {body_prov}");
+    assert_eq!(st_prov, 409, "provision V1 retired: {body_prov}");
     assert!(
-        !body_prov.contains("123456"),
+        !body_prov.contains("246810"),
         "PIN must never appear in HTTP JSON"
     );
 

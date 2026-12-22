@@ -17,6 +17,7 @@ use crate::engine_core::pii_ops::{
     ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
     ClientPiiUpsertOutcome,
 };
+use crate::engine_core::vault_v2_step_up::StepUpWithPinV2Request;
 use crate::engine_core::{ClientEngineCore, DispatchOutput};
 use crate::error::ClientEngineError;
 use crate::lan_bucket_sync::{run_lan_bucket_sync, LanSyncReport};
@@ -27,16 +28,39 @@ use crate::peer_roster::StoreRosterSnapshot;
 use crate::pii_ram_index::PiiSearchHit;
 use crate::types::{AppViewState, EngineEvent, EngineRuntimeConfig, Intent, TimeSource};
 use crate::wire_client::JalurASyncClient;
+use atago_core::argon2id::KdfParams;
 use atago_core::constants::UUID_LEN;
+use atago_core::mldsa_blob::MldsaSeedBlob;
 use atago_core::pii_envelope::PiiServerKey;
 use atago_core::signer::SoftwareEd25519ActorSigner;
+use atago_core::vault_v2::pin_policy::PinFailurePolicy;
+use atago_core::vault_v2::ports::MonotonicClockPort;
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
+
+/// Optional V2 vault configuration supplied when spawning [`ClientEngineHandle`].
+#[derive(Default)]
+pub struct VaultV2SpawnOptions {
+    pub monotonic_clock: Option<Arc<dyn MonotonicClockPort + Send + Sync>>,
+    pub expected_kdf: Option<KdfParams>,
+    pub policy: Option<PinFailurePolicy>,
+    pub presealed_mldsa_blob: Option<MldsaSeedBlob>,
+}
 
 pub(crate) enum WorkerMessage {
     Dispatch {
         intent: Box<Intent>,
         reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    },
+    DispatchStepUpV2 {
+        req: Box<StepUpWithPinV2Request>,
+        reply: oneshot::Sender<Result<AppViewState, ClientEngineError>>,
+    },
+    ReadLastLocalOccurredAt {
+        reply: oneshot::Sender<Result<Option<i64>, ClientEngineError>>,
+    },
+    ReadTrustedOwnerPubKeys {
+        reply: oneshot::Sender<Result<Vec<[u8; 32]>, ClientEngineError>>,
     },
     ExchangeLanRosterSnapshot {
         session: Box<LanSession>,
@@ -93,6 +117,34 @@ impl ClientEngineHandle {
         E: EntropyPort + Send + 'static,
         T: TimeSource,
     {
+        Self::spawn_with_v2_options(
+            config,
+            secret_port,
+            security_port,
+            device_signer,
+            entropy,
+            time_source,
+            VaultV2SpawnOptions::default(),
+        )
+    }
+
+    /// Spawns the engine worker with optional `vault_v2` clock, KDF, policy, and pre-sealed ML-DSA blob.
+    pub fn spawn_with_v2_options<S, P, D, E, T>(
+        config: EngineRuntimeConfig,
+        secret_port: S,
+        security_port: P,
+        device_signer: D,
+        entropy: E,
+        time_source: T,
+        v2_options: VaultV2SpawnOptions,
+    ) -> Result<Self, ClientEngineError>
+    where
+        S: DeviceSecretPort + Send + 'static,
+        P: DeviceSecurityPort + Send + 'static,
+        D: DeviceSignerPort + Send + 'static,
+        E: EntropyPort + Send + 'static,
+        T: TimeSource,
+    {
         let tick_millis = config.worker_tick_millis.max(5);
         let device_id = config.device_id;
         let tenant_id = config.tenant_id;
@@ -122,6 +174,18 @@ impl ClientEngineHandle {
                         return;
                     }
                 };
+                if let Some(clock) = v2_options.monotonic_clock {
+                    core = core.with_monotonic_clock(clock);
+                }
+                if let Some(kdf) = v2_options.expected_kdf {
+                    core = core.with_vault_v2_expected_kdf(kdf);
+                }
+                if let Some(policy) = v2_options.policy {
+                    core = core.with_vault_v2_policy(policy);
+                }
+                if let Some(blob) = v2_options.presealed_mldsa_blob {
+                    core = core.with_presealed_mldsa_blob(blob);
+                }
                 core.set_lan_session_registry(lan_registry_worker);
                 let (state_tx, state_rx) = watch::channel(core.view_state());
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -189,6 +253,45 @@ impl ClientEngineHandle {
                 intent: Box::new(intent),
                 reply: reply_tx,
             })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Executes one supervisor step-up protected V2 action without opening `owner_vault.db`.
+    pub async fn dispatch_step_up_with_pin_v2(
+        &self,
+        req: StepUpWithPinV2Request,
+    ) -> Result<AppViewState, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::DispatchStepUpV2 {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Reads the persisted local HLC high-water mark (microseconds).
+    pub async fn last_local_occurred_at_micros(&self) -> Result<Option<i64>, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::ReadLastLocalOccurredAt { reply: reply_tx })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .await
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Reads trusted owner Ed25519 public keys from the configured anchor and local roster cache.
+    pub async fn trusted_owner_pub_keys(&self) -> Result<Vec<[u8; 32]>, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::ReadTrustedOwnerPubKeys { reply: reply_tx })
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
         reply_rx
             .await
@@ -317,6 +420,15 @@ impl ClientEngineHandle {
         .await
     }
 
+    /// Signs, persists atomically, and indexes a local customer PII upsert using the active locked actor signer.
+    pub async fn pii_upsert_customer_active(
+        &self,
+        input: ClientPiiUpsertInput,
+    ) -> Result<ClientPiiUpsertOutcome, ClientPiiError> {
+        self.send_pii(|reply| PiiWorkerCommand::UpsertActive { input, reply })
+            .await
+    }
+
     /// Builds an Owner-signed fixed-bucket `PII_ERASE` frame without deleting local data.
     pub async fn pii_build_erase_frame(
         &self,
@@ -372,6 +484,10 @@ pub(crate) enum PiiWorkerCommand {
         actor_signer: SoftwareEd25519ActorSigner,
         reply: oneshot::Sender<Result<ClientPiiUpsertOutcome, ClientPiiError>>,
     },
+    UpsertActive {
+        input: ClientPiiUpsertInput,
+        reply: oneshot::Sender<Result<ClientPiiUpsertOutcome, ClientPiiError>>,
+    },
     BuildErase {
         party_ref: [u8; UUID_LEN],
         occurred_at_us: i64,
@@ -416,6 +532,9 @@ fn handle_pii_command<S, P, D, E, T>(
             reply,
         } => {
             let _ = reply.send(core.pii_upsert_customer(input, &actor_signer));
+        }
+        PiiWorkerCommand::UpsertActive { input, reply } => {
+            let _ = reply.send(core.pii_upsert_customer_active(input));
         }
         PiiWorkerCommand::BuildErase {
             party_ref,
@@ -473,6 +592,32 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
+                    }
+                    WorkerMessage::ReadLastLocalOccurredAt { reply } => {
+                        let _ = reply.send(core.last_local_occurred_at_micros());
+                    }
+                    WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
+                        let _ = reply.send(core.trusted_owner_pub_keys());
+                    }
+                    WorkerMessage::DispatchStepUpV2 { req, reply } => {
+                        match core.dispatch_step_up_with_pin_v2(*req) {
+                            Ok(output) => {
+                                publish_output(&output, &event_tx, &state_tx);
+                                let _ = reply.send(Ok(output.state));
+                            }
+                            Err((err, emitted)) => {
+                                let _ = state_tx.send(core.view_state());
+                                for evt in emitted {
+                                    let _ = event_tx.send(evt);
+                                }
+                                let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    session_epoch: core.view_state().session_epoch,
+                                    command_name: "step_up_v2",
+                                    message: err.to_string(),
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
                     }
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(&mut core, *cmd);
@@ -986,6 +1131,32 @@ where
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let _ = reply.send(core.device_mldsa65_public_key());
                     }
+                    WorkerMessage::ReadLastLocalOccurredAt { reply } => {
+                        let _ = reply.send(core.last_local_occurred_at_micros());
+                    }
+                    WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
+                        let _ = reply.send(core.trusted_owner_pub_keys());
+                    }
+                    WorkerMessage::DispatchStepUpV2 { req, reply } => {
+                        match core.dispatch_step_up_with_pin_v2(*req) {
+                            Ok(output) => {
+                                publish_output(&output, event_tx, state_tx);
+                                let _ = reply.send(Ok(output.state));
+                            }
+                            Err((err, emitted)) => {
+                                let _ = state_tx.send(core.view_state());
+                                for evt in emitted {
+                                    let _ = event_tx.send(evt);
+                                }
+                                let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    session_epoch: core.view_state().session_epoch,
+                                    command_name: "step_up_v2",
+                                    message: err.to_string(),
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(core, *cmd);
                     }
@@ -1095,6 +1266,37 @@ where
                     WorkerMessage::ReadDeviceMldsaPublicKey { reply } => {
                         let key = core.borrow_mut().device_mldsa65_public_key();
                         let _ = reply.send(key);
+                    }
+                    WorkerMessage::ReadLastLocalOccurredAt { reply } => {
+                        let ts = core.borrow_mut().last_local_occurred_at_micros();
+                        let _ = reply.send(ts);
+                    }
+                    WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
+                        let keys = core.borrow().trusted_owner_pub_keys();
+                        let _ = reply.send(keys);
+                    }
+                    WorkerMessage::DispatchStepUpV2 { req, reply } => {
+                        let result = core.borrow_mut().dispatch_step_up_with_pin_v2(*req);
+                        match result {
+                            Ok(out) => {
+                                publish_output(&out, event_tx, state_tx);
+                                let _ = reply.send(Ok(out.state));
+                            }
+                            Err((err, evts)) => {
+                                let state = core.borrow_mut().view_state();
+                                let epoch = state.session_epoch;
+                                let _ = state_tx.send(state);
+                                for e in evts {
+                                    let _ = event_tx.send(e);
+                                }
+                                let _ = event_tx.send(EngineEvent::CommandFailed {
+                                    session_epoch: epoch,
+                                    command_name: "step_up_v2",
+                                    message: err.to_string(),
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
                     }
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(&mut core.borrow_mut(), *cmd);

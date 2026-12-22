@@ -7,13 +7,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod common;
+
 use atago_agent::{
-    AgentConfig, LocalBindMode, LoopbackAgentServer, MemoryActorCredentialStore, PosPeripheralHal,
-    PosPrinterTarget, VirtualPinPrompter, ESC_POS_DRAWER_KICK_PIN2, ESC_POS_INIT,
+    AgentConfig, LocalBindMode, LoopbackAgentServer, PosPeripheralHal, PosPrinterTarget,
+    VirtualPinPrompter, ESC_POS_DRAWER_KICK_PIN2, ESC_POS_INIT,
 };
 use atago_client_engine::{ClientEngineHandle, EngineRuntimeConfig, SystemTimeSource};
-use atago_core::clock_drift_check::CertValidityWindow;
-use atago_core::ids::{ActorId, DeviceId};
+use atago_core::ids::DeviceId;
 use atago_core::signer::SoftwareEd25519DeviceSigner;
 use atago_core::vault_policy::{
     DeviceMemoryMib, DevicePasscodeStatus, ProtectionLevel, VaultPlatform,
@@ -139,43 +140,41 @@ async fn agent_ppob_routes_and_escpos_receipt_enforce_zero_hpp() -> Result<(), S
         }),
     );
     let device_signer = SoftwareEd25519DeviceSigner::new(device_id, Zeroizing::new([0x33; 32]));
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).map_err(|e| format!("{e:?}"))?;
     let mut engine_cfg = EngineRuntimeConfig::new(
         "Warung PPOB Agent",
         device_id,
         tenant_id,
-        dir.join("pin.state"),
-        dir.join("dek.blob"),
-        dir.join("pos.sqlite"),
+        state_dir.join("pin_state.bin"),
+        state_dir.join("vault_keyring_v2.bin"),
+        state_dir.join("vault.db"),
     );
     engine_cfg.worker_tick_millis = 20;
-    let engine = ClientEngineHandle::spawn(
+    engine_cfg.trusted_owner_pub = Some(common::owner_pubkey_from_seed([0x77; 32]));
+    let engine = ClientEngineHandle::spawn_with_v2_options(
         engine_cfg,
         secret_port,
         security_port,
         device_signer,
         OsEntropy::new(),
         SystemTimeSource::new(),
+        common::test_v2_options(),
     )
     .map_err(|e| format!("{e:?}"))?;
 
-    let cashier_id = ActorId::from_bytes([0x44; 16]);
-    let supervisor_id = ActorId::from_bytes([0x55; 16]);
-    let now_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(0))
-        .unwrap_or(0);
-    let cert_window = CertValidityWindow::new(
-        now_us.saturating_sub(60_000_000),
-        now_us.saturating_add(3_600_000_000),
+    let _ = common::enroll_owner_and_cashier_v2(
+        &engine,
+        &state_dir,
+        tenant_id,
+        device_id,
+        "Warung PPOB Agent",
+        [0x55; 16],
+        [0x77; 32],
+        [0x44; 16],
+        [0x66; 32],
     )
-    .map_err(|e| format!("{e:?}"))?;
-    let cred_store = MemoryActorCredentialStore::new();
-    cred_store
-        .register_actor(cashier_id, Zeroizing::new([0x66; 32]), cert_window, false)
-        .map_err(|e| format!("{e:?}"))?;
-    cred_store
-        .register_actor(supervisor_id, Zeroizing::new([0x77; 32]), cert_window, true)
-        .map_err(|e| format!("{e:?}"))?;
+    .await?;
 
     let printer_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let hal = PosPeripheralHal::new(
@@ -188,12 +187,11 @@ async fn agent_ppob_routes_and_escpos_receipt_enforce_zero_hpp() -> Result<(), S
             allowed_origins: Vec::new(),
             static_ui_dir: dir.join("ui"),
             ui_release_pubkey_ed25519: [0u8; 32],
-            state_dir: dir.join("state"),
+            state_dir,
             peripheral_timeout_ms: 1000,
         },
         engine.clone(),
-        VirtualPinPrompter::with_pin(b"123456"),
-        cred_store,
+        VirtualPinPrompter::with_pin(common::TEST_CASHIER_PIN),
         hal,
     )
     .await
@@ -222,11 +220,15 @@ async fn agent_ppob_routes_and_escpos_receipt_enforce_zero_hpp() -> Result<(), S
         .ok_or("missing session cookie")?;
 
     let (st_prov, _, _) = client.post(&cookie, "/api/v1/vault/provision", "").await?;
-    assert_eq!(st_prov, 200);
+    assert_eq!(st_prov, 409);
     let (st_unl, _, _) = client.post(&cookie, "/api/v1/vault/unlock", "{}").await?;
     assert_eq!(st_unl, 200);
 
-    // 1. Deposit top-up via Step-Up PIN gate.
+    // 1. Deposit top-up via Step-Up PIN gate (real owner supervisor PIN).
+    server
+        .runtime()
+        .pin_prompter()
+        .set_pin(common::TEST_OWNER_PIN);
     let topup_body = r#"{"location_id":"33333333333333333333333333333333","topup_id":"61616161616161616161616161616161","source_account":"CASH_VAULT","amount_minor":500000,"external_ref":"VA-TOPUP-01","note":"Topup awal"}"#;
     let (st_topup, _, body_topup) = client
         .post(&cookie, "/api/v1/ppob/deposit-topup", topup_body)

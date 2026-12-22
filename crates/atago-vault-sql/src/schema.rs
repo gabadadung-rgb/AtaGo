@@ -422,3 +422,70 @@ pub const CREATE_LOCAL_PII_VERIFY_KEYS: &str = "
         PRIMARY KEY (tenant_id, server_key_id)
     ) WITHOUT ROWID;
 ";
+
+/// Cashier-safe local fulfillment tickets (`ADR-0174` P3/P4, `RFC 12B-5` P3/P4).
+/// Strictly Zero-HPP and zero PII: no price, cost, margin, or customer name/phone columns.
+pub const CREATE_FULFILLMENT_TICKETS: &str = "
+    CREATE TABLE IF NOT EXISTS fulfillment_tickets (
+        tenant_id              BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        ticket_id              BLOB NOT NULL CHECK (length(ticket_id) = 16 AND ticket_id <> zeroblob(16)),
+        sale_id                BLOB CHECK (sale_id IS NULL OR length(sale_id) = 16),
+        parked_cart_id         BLOB CHECK (parked_cart_id IS NULL OR length(parked_cart_id) = 16),
+        status                 TEXT NOT NULL CHECK (status IN (
+            'AWAITING_PAYMENT_CHECK', 'PENDING_PICKUP', 'PARTIALLY_COLLECTED', 'HANDED_OVER'
+        )),
+        qty_ordered_scaled     INTEGER NOT NULL CHECK (qty_ordered_scaled > 0),
+        over_collected         INTEGER NOT NULL DEFAULT 0 CHECK (over_collected IN (0, 1)),
+        print_copy_counts      BLOB NOT NULL DEFAULT X'',
+        release_owner_actor_id BLOB CHECK (release_owner_actor_id IS NULL OR length(release_owner_actor_id) = 16),
+        release_approved_at_us INTEGER CHECK (release_approved_at_us IS NULL OR release_approved_at_us >= 0),
+        release_sig_ed25519    BLOB CHECK (release_sig_ed25519 IS NULL OR length(release_sig_ed25519) = 64),
+        created_at_us          INTEGER NOT NULL CHECK (created_at_us >= 0),
+        updated_at_us          INTEGER NOT NULL CHECK (updated_at_us >= 0),
+        PRIMARY KEY (tenant_id, ticket_id),
+        CHECK (sale_id IS NOT NULL OR parked_cart_id IS NOT NULL)
+    ) WITHOUT ROWID;
+";
+
+pub const INDEX_FULFILLMENT_TICKETS_STATUS: &str = "
+    CREATE INDEX IF NOT EXISTS idx_fulfillment_tickets_status
+    ON fulfillment_tickets (tenant_id, status, updated_at_us);
+";
+
+/// Append-only local handover events for partial/full pickups (`ADR-0174` P3, `RFC 12B-5` P3).
+/// Total collected is always computed as `SUM(qty_delta_scaled)` — never `max()`.
+pub const CREATE_FULFILLMENT_HANDOVER_EVENTS: &str = "
+    CREATE TABLE IF NOT EXISTS fulfillment_handover_events (
+        tenant_id        BLOB NOT NULL CHECK (length(tenant_id) = 16 AND tenant_id <> zeroblob(16)),
+        ticket_id        BLOB NOT NULL CHECK (length(ticket_id) = 16 AND ticket_id <> zeroblob(16)),
+        handover_id      BLOB NOT NULL CHECK (length(handover_id) = 16 AND handover_id <> zeroblob(16)),
+        line_item_id     BLOB NOT NULL CHECK (length(line_item_id) = 16 AND line_item_id <> zeroblob(16)),
+        qty_delta_scaled INTEGER NOT NULL CHECK (qty_delta_scaled > 0),
+        actor_id         BLOB NOT NULL CHECK (length(actor_id) = 16 AND actor_id <> zeroblob(16)),
+        device_id        BLOB NOT NULL CHECK (length(device_id) = 16 AND device_id <> zeroblob(16)),
+        occurred_at_us   INTEGER NOT NULL CHECK (occurred_at_us >= 0),
+        sig_ed25519      BLOB NOT NULL CHECK (length(sig_ed25519) = 64),
+        PRIMARY KEY (tenant_id, ticket_id, handover_id)
+    ) WITHOUT ROWID;
+";
+
+pub const INDEX_FULFILLMENT_HANDOVER_TICKET: &str = "
+    CREATE INDEX IF NOT EXISTS idx_fulfillment_handover_ticket
+    ON fulfillment_handover_events (tenant_id, ticket_id, occurred_at_us);
+";
+
+pub const TRIGGER_FULFILLMENT_HANDOVER_NO_UPDATE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_fulfillment_handover_update
+    BEFORE UPDATE ON fulfillment_handover_events
+    BEGIN
+        SELECT RAISE(ABORT, 'fulfillment_handover_events is append-only');
+    END;
+";
+
+pub const TRIGGER_FULFILLMENT_HANDOVER_NO_DELETE: &str = "
+    CREATE TRIGGER IF NOT EXISTS prevent_fulfillment_handover_delete
+    BEFORE DELETE ON fulfillment_handover_events
+    BEGIN
+        SELECT RAISE(ABORT, 'fulfillment_handover_events is append-only');
+    END;
+";

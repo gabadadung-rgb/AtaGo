@@ -53,6 +53,7 @@ use crate::recovery::{
 use crate::snapshot::CatalogSnapshotBytes;
 use crate::LocalDb;
 
+mod fulfillment_impl;
 mod onboarding_impl;
 mod pii_impl;
 pub use onboarding_impl::{AtomicQuickSkuCreateInput, AtomicQuickSkuMergeInput};

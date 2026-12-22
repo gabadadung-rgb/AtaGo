@@ -71,6 +71,7 @@ pub mod equity_movement;
 pub mod error;
 pub mod ext_common;
 pub mod ext_step_up;
+pub mod fulfillment;
 pub mod idle_lock;
 pub mod ids;
 pub mod initial_stock;

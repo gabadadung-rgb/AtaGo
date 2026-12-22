@@ -28,6 +28,7 @@ pub mod digital_payment_wire;
 pub mod edc_port;
 pub mod engine_core;
 pub mod error;
+pub mod fulfillment_guard;
 pub mod grosir;
 pub mod industry_preset;
 pub mod lan_body_codec;
@@ -94,6 +95,14 @@ pub use crate::engine_core::pii_ops::{
 };
 pub use crate::engine_core::ClientEngineCore;
 pub use crate::error::ClientEngineError;
+pub use crate::fulfillment_guard::{
+    authorize_fulfillment_release, build_fulfillment_release_preimage,
+    compute_receipt_qr_commitment, evaluate_handover_progress, over_collected_review_key,
+    verify_fulfillment_release, FulfillmentReleaseExpectation, FulfillmentReleaseProof,
+    FulfillmentStatus, HandoverProgress, PrintCopyCounter, ReceiptQrCommitment,
+    ReceiptQrCommitmentInput, VerifiedFulfillmentRelease, FULFILLMENT_RELEASE_DOMAIN,
+    FULFILLMENT_RELEASE_PREIMAGE_LEN, RECEIPT_QR_DOMAIN, RECEIPT_QR_HASH_LEN,
+};
 pub use crate::industry_preset::{
     is_valid_cash_rounding_step, preset_spec, IndustryPresetId, IndustryPresetSpec, UomTemplate,
     DEFAULT_CASH_ROUNDING_STEP_MINOR, PRESET_ID_SEMBAKO_GROSIR, QUICK_SKU_DAILY_QUOTA_PER_ACTOR,

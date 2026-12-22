@@ -12,6 +12,8 @@
 )]
 
 pub(crate) mod catalog_read;
+pub mod fulfillment_store;
+pub mod fulfillment_types;
 pub mod guarded;
 pub mod hpp_guard;
 pub mod lan_bucket_rows;
@@ -233,6 +235,12 @@ fn apply_schema(conn: &Connection) -> Result<(), DomainError> {
         schema::INDEX_PII_OUTBOX_TENANT_STATUS,
         schema::INDEX_PII_OUTBOX_TENANT_PARTY,
         schema::CREATE_LOCAL_PII_VERIFY_KEYS,
+        schema::CREATE_FULFILLMENT_TICKETS,
+        schema::INDEX_FULFILLMENT_TICKETS_STATUS,
+        schema::CREATE_FULFILLMENT_HANDOVER_EVENTS,
+        schema::INDEX_FULFILLMENT_HANDOVER_TICKET,
+        schema::TRIGGER_FULFILLMENT_HANDOVER_NO_UPDATE,
+        schema::TRIGGER_FULFILLMENT_HANDOVER_NO_DELETE,
     ] {
         conn.execute_batch(statement).map_err(map_statement_error)?;
     }

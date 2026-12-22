@@ -6,6 +6,7 @@ use atago_core::owner_report_common::OwnerReportError;
 use atago_core::pii_envelope::PiiRejectCode;
 use http::StatusCode;
 
+use crate::genesis_error::GenesisError;
 use crate::heavy_brain_error::HeavyBrainError;
 use crate::payment_gateway_error::PaymentGatewayError;
 use crate::ppob_biller_error::PpobBillerError;
@@ -62,6 +63,7 @@ pub enum ServerError {
     PaymentGateway(PaymentGatewayError),
     PpobBiller(PpobBillerError),
     HeavyBrain(HeavyBrainError),
+    Genesis(GenesisError),
     InternalServerError,
 }
 
@@ -117,6 +119,7 @@ impl ServerError {
             Self::PaymentGateway(err) => err.error_code(),
             Self::PpobBiller(err) => err.error_code(),
             Self::HeavyBrain(err) => err.error_code(),
+            Self::Genesis(err) => err.error_code(),
             Self::InternalServerError => "INTERNAL_SERVER_ERROR",
         }
     }
@@ -168,6 +171,7 @@ impl ServerError {
             Self::PaymentGateway(err) => err.status_code(),
             Self::PpobBiller(err) => err.status_code(),
             Self::HeavyBrain(err) => err.status_code(),
+            Self::Genesis(err) => err.status_code(),
             Self::InvalidDatabaseValue
             | Self::UnknownRejectCode
             | Self::DatabaseOther { .. }
@@ -298,6 +302,7 @@ impl fmt::Display for ServerError {
             Self::PaymentGateway(err) => write!(f, "{err}"),
             Self::PpobBiller(err) => write!(f, "{err}"),
             Self::HeavyBrain(err) => write!(f, "{err}"),
+            Self::Genesis(err) => write!(f, "{err}"),
             Self::InternalServerError => write!(
                 f,
                 "Terjadi kesalahan internal pada layanan sinkronisasi."

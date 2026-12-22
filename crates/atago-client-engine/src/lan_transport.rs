@@ -51,6 +51,8 @@ pub enum LanFrameKind {
     LanBucketRequest,
     LanEnvelopeBatch,
     LanPiiSyncBatch,
+    LanFulfillmentRelease,
+    LanOwnerAlert,
     LanAck,
     LanError,
 }
@@ -449,6 +451,8 @@ fn lan_frame_kind_text(kind: LanFrameKind) -> &'static str {
         LanFrameKind::LanBucketRequest => "lan_bucket_request",
         LanFrameKind::LanEnvelopeBatch => "lan_envelope_batch",
         LanFrameKind::LanPiiSyncBatch => "lan_pii_sync_batch",
+        LanFrameKind::LanFulfillmentRelease => "lan_fulfillment_release",
+        LanFrameKind::LanOwnerAlert => "lan_owner_alert",
         LanFrameKind::LanAck => "lan_ack",
         LanFrameKind::LanError => "lan_error",
     }
@@ -529,6 +533,8 @@ fn cbor_kind(entries: &[(&str, CborValue<'_>)]) -> Option<LanFrameKind> {
         "lan_bucket_request" => Some(LanFrameKind::LanBucketRequest),
         "lan_envelope_batch" => Some(LanFrameKind::LanEnvelopeBatch),
         "lan_pii_sync_batch" => Some(LanFrameKind::LanPiiSyncBatch),
+        "lan_fulfillment_release" => Some(LanFrameKind::LanFulfillmentRelease),
+        "lan_owner_alert" => Some(LanFrameKind::LanOwnerAlert),
         "lan_ack" => Some(LanFrameKind::LanAck),
         "lan_error" => Some(LanFrameKind::LanError),
         _ => None,

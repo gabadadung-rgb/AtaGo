@@ -1,6 +1,7 @@
 //! Single-source-of-truth unidirectional client state engine (`ADR-0122`, `ADR-0137`).
 
 mod blackbox_hooks;
+pub mod fulfillment_flows;
 pub(crate) mod lan_sync;
 mod neuro_deferred_flows;
 mod neuro_draft_flows;

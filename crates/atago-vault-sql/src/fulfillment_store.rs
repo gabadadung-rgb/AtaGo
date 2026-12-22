@@ -93,17 +93,16 @@ pub fn load_fulfillment_ticket_in_conn(
         )
         .map_err(map_statement_error)?;
     let row = stmt
-        .query_row(
-            params![tenant_id.as_slice(), ticket_id.as_slice()],
-            decode_ticket_row,
-        )
+        .query_row(params![tenant_id.as_slice(), ticket_id.as_slice()], |row| {
+            decode_ticket_row(row, 0)
+        })
         .optional()
         .map_err(map_statement_error)?;
     row.map(|r| build_stored_ticket(*tenant_id, *ticket_id, r))
         .transpose()
 }
 
-type RawTicketRow = (
+pub(crate) type RawTicketRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     String,
@@ -117,23 +116,26 @@ type RawTicketRow = (
     i64,
 );
 
-fn decode_ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTicketRow> {
+pub(crate) fn decode_ticket_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<RawTicketRow> {
     Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
+        row.get(offset)?,
+        row.get(offset + 1)?,
+        row.get(offset + 2)?,
+        row.get(offset + 3)?,
+        row.get(offset + 4)?,
+        row.get(offset + 5)?,
+        row.get(offset + 6)?,
+        row.get(offset + 7)?,
+        row.get(offset + 8)?,
+        row.get(offset + 9)?,
+        row.get(offset + 10)?,
     ))
 }
 
-fn build_stored_ticket(
+pub(crate) fn build_stored_ticket(
     tenant_id: [u8; UUID_LEN],
     ticket_id: [u8; UUID_LEN],
     raw: RawTicketRow,

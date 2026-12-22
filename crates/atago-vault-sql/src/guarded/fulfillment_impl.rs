@@ -3,13 +3,14 @@
 
 use atago_core::constants::{ED25519_PUBKEY_LEN, UUID_LEN};
 use atago_core::error::DomainError;
-use atago_core::fulfillment::{FulfillmentReleaseProof, PrintCopyCounter};
+use atago_core::fulfillment::{FulfillmentReleaseProof, FulfillmentStatus, PrintCopyCounter};
 use atago_core::idle_lock::MonotonicMicros;
 use atago_core::signer::{ActorSignerPort, DeviceMldsaSignerPort};
 use atago_core::vault_unlock::VaultSessionPort;
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::GuardedDb;
+use crate::fulfillment_queries::list_fulfillment_tickets_by_status_in_conn;
 use crate::fulfillment_store::{
     create_fulfillment_ticket_in_conn, increment_print_copy_in_conn, list_handover_events_in_conn,
     load_fulfillment_ticket_in_conn, merge_print_copy_counts_in_conn,
@@ -120,5 +121,16 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         let total = merge_print_copy_counts_in_conn(&tx, tenant_id, ticket_id, peer, now_us)?;
         tx.commit().map_err(map_statement_error)?;
         Ok(total)
+    }
+
+    /// Lists fulfillment tickets in `status`, oldest `updated_at_us` first (bounded).
+    pub fn list_fulfillment_tickets_by_status(
+        &self,
+        tenant_id: &[u8; UUID_LEN],
+        status: FulfillmentStatus,
+        limit: usize,
+    ) -> Result<Vec<StoredFulfillmentTicket>, DomainError> {
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        list_fulfillment_tickets_by_status_in_conn(&db.conn, tenant_id, status, limit)
     }
 }

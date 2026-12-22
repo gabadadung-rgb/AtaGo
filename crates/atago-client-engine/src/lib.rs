@@ -29,6 +29,7 @@ pub mod edc_port;
 pub mod engine_core;
 pub mod error;
 pub mod fulfillment_guard;
+pub mod fulfillment_lan;
 pub mod grosir;
 pub mod industry_preset;
 pub mod lan_body_codec;
@@ -43,12 +44,14 @@ pub mod lan_runtime;
 pub mod lan_transport;
 pub mod neuro_types;
 pub mod neuro_wire;
+pub mod owner_payment_inbox;
 mod owner_snapshot;
 pub mod peer_envelope;
 pub mod peer_hlc;
 pub mod peer_ingest;
 pub mod peer_roster;
 pub mod peer_verify;
+pub mod picking_slip;
 pub mod pii_lan;
 pub mod pii_ram_index;
 pub mod pii_sync;
@@ -89,6 +92,7 @@ pub use crate::edc_port::{
     validate_and_format_standalone_edc_ref, EcrApprovedSlip, EcrCardKind, EcrInquiryRequest,
     EcrSaleRequest, EcrTxOutcome, EdcPortError, EdcTerminalPort, StandaloneEdcSlipInput,
 };
+pub use crate::engine_core::fulfillment_flows::PrintPickingSlipRequest;
 pub use crate::engine_core::pii_ops::{
     ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
     ClientPiiUpsertOutcome, OwnedPiiCert, MAX_PII_SEARCH_LIMIT,
@@ -102,6 +106,13 @@ pub use crate::fulfillment_guard::{
     FulfillmentStatus, HandoverProgress, PrintCopyCounter, ReceiptQrCommitment,
     ReceiptQrCommitmentInput, VerifiedFulfillmentRelease, FULFILLMENT_RELEASE_DOMAIN,
     FULFILLMENT_RELEASE_PREIMAGE_LEN, RECEIPT_QR_DOMAIN, RECEIPT_QR_HASH_LEN,
+};
+pub use crate::fulfillment_lan::{
+    apply_lan_fulfillment_release, decode_lan_fulfillment_release, decode_lan_owner_alert,
+    encode_lan_fulfillment_release, encode_lan_owner_alert, owner_alert_from_sync_overdue,
+    verify_owner_release_against_roster, LanFulfillmentError, LanFulfillmentReleaseMessage,
+    LanOwnerAlertKind, LanOwnerAlertNotice, LAN_FULFILLMENT_SCHEMA_V1, LAN_OWNER_ALERT_SCHEMA_V1,
+    MAX_LAN_FULFILLMENT_RELEASE_BYTES, MAX_LAN_OWNER_ALERT_BYTES,
 };
 pub use crate::industry_preset::{
     is_valid_cash_rounding_step, preset_spec, IndustryPresetId, IndustryPresetSpec, UomTemplate,
@@ -145,6 +156,9 @@ pub use crate::neuro_wire::{
     encode_client_ai_usage_status_request, ClientAiExtractReply, ClientAiExtractedLine,
     ClientAiPolicyUpsertInput, ClientAiUsageStatusReply, MAX_CLIENT_AI_CBOR_BYTES,
 };
+pub use crate::owner_payment_inbox::{
+    OwnerPaymentVerificationInbox, OwnerPaymentVerificationItem, MAX_OWNER_PAYMENT_INBOX_ITEMS,
+};
 pub use crate::peer_envelope::{parse_peer_envelope, PeerEnvelopeError, PeerEnvelopeFields};
 pub use crate::peer_hlc::{
     evaluate_peer_occurred_at, PeerHlcDecision, PeerHlcError, LAN_PEER_DRIFT_BOUND_MICROS,
@@ -160,6 +174,10 @@ pub use crate::peer_roster::{
 };
 pub use crate::peer_verify::{
     pos_type_registry, verify_and_ingest_peer_event, PeerVerifyError, VerifiedPeerIngestOutcome,
+};
+pub use crate::picking_slip::{
+    build_zone_split_picking_slips, format_qr_payload, PickingSlipInput, PickingSlipItemInput,
+    PickingSlipZoneLine, WarehouseZone, ZonePickingSlipView,
 };
 pub use crate::pii_lan::{
     apply_lan_pii_batch, decode_lan_pii_batch, encode_lan_pii_batch, LanPiiApplyContext,

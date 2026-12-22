@@ -36,6 +36,8 @@ fn non_batch_kinds() -> Vec<LanFrameKind> {
         LanFrameKind::LanBucketSummary,
         LanFrameKind::LanBucketRequest,
         LanFrameKind::LanPiiSyncBatch,
+        LanFrameKind::LanFulfillmentRelease,
+        LanFrameKind::LanOwnerAlert,
         LanFrameKind::LanAck,
         LanFrameKind::LanError,
     ]

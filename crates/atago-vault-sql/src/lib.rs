@@ -12,6 +12,7 @@
 )]
 
 pub(crate) mod catalog_read;
+pub mod fulfillment_queries;
 pub mod fulfillment_store;
 pub mod fulfillment_types;
 pub mod guarded;

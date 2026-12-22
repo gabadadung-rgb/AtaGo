@@ -155,6 +155,11 @@ Seluruh komponen berikut **dilarang** diubah oleh implementasi `ADR-0182`:
   "ATAGO_ENROLL_STATUS_V1:" || request_id(16) || ts_micros_be(8)
   ```
   Toleransi jam `±ENROLLMENT_STATUS_CLOCK_SKEW_SECS` (`300` detik).
+- `sig_device_ed25519` (`verify_strict`), `sig_device_mldsa65` (FIPS 204 pure, konteks kosong), dan `sig_actor_ed25519` (`verify_strict`, pada `/v1/enrollment/renew-request`):
+  ```text
+  "ATAGO_ENROLL_RENEW_REQ_V1:" || tenant_id(16) || device_id(16) || actor_id(16) || request_id(16) || ts_micros_be(8)
+  ```
+  Toleransi jam `±ENROLLMENT_STATUS_CLOCK_SKEW_SECS` (`300` detik); `request_id(16)` diikat di dalam preimage.
 
 ### 3.4 Payload QR *Zero-Hex*
 - `atago://claim?v=1&c=<CLAIM_CODE_12>` (12 simbol tanpa tanda hubung)
@@ -183,7 +188,7 @@ Seluruh rute memakai encoding CBOR deterministik (`cbor_response`) dan `DefaultB
      3. Dalam **1 transaksi DB**: cek rate-limit `GENESIS_RATE_LIMIT_PER_HOUR_PER_IP`, konsumsi atomik `challenge_id` ke `genesis_consumed_challenges`, dan eksekusi insert `genesis_commit_direct` (`tenants`, `tenant_profiles`, `tenant_billing_contacts` dengan `verified_at = NULL`, `tenant_devices`, `actors`, `capability_certs`, serta `tenant_owner_keys` `key_version = 1`, `status = 'ACTIVE'`, `rotated_by_key_id = NULL`, `rotation_sig_ed25519 = NULL`) tanpa mengubah `admin_register_initial_owner_key` (`0026`).
 3. **`POST /v1/genesis/pending`** (Jalur A2 tahap 1: Browser tanpa PIN & tanpa kunci privat)
    - **Urutan validasi terkunci:**
-     1. Cek **idempotensi `(registration_id, request_digest)`** terlebih dahulu. Pada *replay* idempoten (`registration_id` + `request_digest` sama), server **tidak** mengembalikan ulang `claim_code` plaintext: `{ ..., claim_code: null, code_already_issued: true }`; jika beda digest, tolak `409 Conflict` (`GENESIS_IDEMPOTENCY_CONFLICT`).
+     1. Cek **idempotensi `(registration_id, request_digest)`** terlebih dahulu. Pada *replay* idempoten (`registration_id` + `request_digest` sama), server **tidak** mengembalikan ulang `claim_code` plaintext: `{ ..., code_already_issued: true }` (key `claim_code` dan `qr_payload` dihilangkan saat di-withhold karena `atago_core::cbor::CborValue` tidak memiliki varian `Null`); jika beda digest, tolak `409 Conflict` (`GENESIS_IDEMPOTENCY_CONFLICT`).
      2. Validasi seluruh sintaks teks, solusi PoW, MAC token *stateless*, TTL, dan kecocokan `ip_bucket_hash` **di CPU**.
      3. Dalam **1 transaksi DB**: cek rate-limit `GENESIS_RATE_LIMIT_PER_HOUR_PER_IP`, konsumsi atomik `challenge_id` ke `genesis_consumed_challenges`, dan simpan baris `PENDING` pada `atago.tenant_genesis_claims`.
    - Tidak meminta PIN maupun kunci privat dari browser; menerbitkan `claim_code` 12 simbol (`lookup_4` + `secret_8`, hanya dikembalikan sekali) beserta `{ claim_id, tenant_id, claim_code, qr_payload, expires_at_us, code_already_issued: false }`.
@@ -358,7 +363,7 @@ Seluruh implementasi server, engine, agent, dan UI Irisan 4 wajib menjaga makna 
 | `SUPERVISOR_SLOT_NOT_ENROLLED` | `403` | `"Akun supervisor ini belum terdaftar di perangkat ini. Minta pemilik toko menambahkannya dulu."` |
 | `SOFTWARE_FALLBACK_DISALLOWED_HIGH_VALUE` | `403` | `"Toko ini wajib memakai perangkat dengan chip keamanan bawaan (TPM/Keystore). Gunakan perangkat yang mendukung untuk lanjut."` |
 
-**Catatan non-galat (*replay* idempoten `PendingGenesis`, `claim_code: null, code_already_issued: true`):**
+**Catatan non-galat (*replay* idempoten `PendingGenesis`, key `claim_code` dihilangkan, `code_already_issued: true`):**
 `"Pendaftaran toko sudah tercatat. Kalau kode sebelumnya belum sempat tersimpan, ulangi pendaftaran setelah jeda sebentar."`
 
 ---
@@ -384,7 +389,7 @@ Seluruh implementasi server, engine, agent, dan UI Irisan 4 wajib menjaga makna 
 ### 10.2 Matriks Uji Wajib Irisan 2–3
 - **Irisan 2 (DB `0057` & `atago-server`):**
   - Uji PoW valid/kedaluwarsa/bit kurang, rotasi `current_key` + `prev_key`, normalisasi IPv6 `/64`, dan pengabaian `X-Forwarded-For` dari peer non-tepercaya.
-  - Uji idempotensi `DirectGenesis` (sama digest & beda digest `409`) dan `PendingGenesis` (`claim_code: null, code_already_issued: true`).
+  - Uji idempotensi `DirectGenesis` (sama digest & beda digest `409`) dan `PendingGenesis` (key `claim_code` dihilangkan, `code_already_issued: true`).
   - Uji *dummy hash* & batas `failed_attempts = 5` pada `claim_code` dan `join_code`, serta `prepare` bebas PII WA/email.
   - Uji `FORCE RLS` dan *zero-grant* `atago_cashier_reader` / `atago_api_user` pada `tenant_billing_contacts` dan seluruh tabel pra-tenant; uji *bounded cleanup* `<= 256`.
   - Uji kuota `5/10` *concurrent* (`FOR UPDATE`): `INITIAL` menolak `409`, `RENEWAL` lolos meski kuota penuh, bentrokan ID `INITIAL` menolak `409`.

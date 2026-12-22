@@ -50,6 +50,7 @@ pub enum LanFrameKind {
     LanBucketSummary,
     LanBucketRequest,
     LanEnvelopeBatch,
+    LanPiiSyncBatch,
     LanAck,
     LanError,
 }
@@ -447,6 +448,7 @@ fn lan_frame_kind_text(kind: LanFrameKind) -> &'static str {
         LanFrameKind::LanBucketSummary => "lan_bucket_summary",
         LanFrameKind::LanBucketRequest => "lan_bucket_request",
         LanFrameKind::LanEnvelopeBatch => "lan_envelope_batch",
+        LanFrameKind::LanPiiSyncBatch => "lan_pii_sync_batch",
         LanFrameKind::LanAck => "lan_ack",
         LanFrameKind::LanError => "lan_error",
     }
@@ -526,6 +528,7 @@ fn cbor_kind(entries: &[(&str, CborValue<'_>)]) -> Option<LanFrameKind> {
         "lan_bucket_summary" => Some(LanFrameKind::LanBucketSummary),
         "lan_bucket_request" => Some(LanFrameKind::LanBucketRequest),
         "lan_envelope_batch" => Some(LanFrameKind::LanEnvelopeBatch),
+        "lan_pii_sync_batch" => Some(LanFrameKind::LanPiiSyncBatch),
         "lan_ack" => Some(LanFrameKind::LanAck),
         "lan_error" => Some(LanFrameKind::LanError),
         _ => None,

@@ -701,12 +701,15 @@ async fn handle_server_session(
         .receive()
         .await
         .map_err(|e| format!("recv batch failed: {}", err_code(&e)))?;
+    if incoming.kind != LanFrameKind::LanPiiSyncBatch {
+        return Err(format!("unexpected frame kind: {:?}", incoming.kind));
+    }
     let (up, tb, vk, hash_pref) =
         verify_received_batch(fixture, expected_peer, &incoming.body_cbor)?;
     let reply_bytes =
         build_tombstone_batch(fixture, local_device(fixture, role), fixture.party_2, 19)?;
     session
-        .send_body(LanFrameKind::LanEnvelopeBatch, reply_bytes.clone())
+        .send_body(LanFrameKind::LanPiiSyncBatch, reply_bytes.clone())
         .await
         .map_err(|e| format!("send reply batch failed: {}", err_code(&e)))?;
     Ok(format!(
@@ -779,9 +782,12 @@ async fn run_scenario_positive(
     }
     let tx_bytes = build_upsert_batch(fixture, local, fixture.party_1, 11)?;
     let reply = session
-        .exchange_body(LanFrameKind::LanEnvelopeBatch, tx_bytes.clone())
+        .exchange_body(LanFrameKind::LanPiiSyncBatch, tx_bytes.clone())
         .await
         .map_err(|e| format!("S1 batch exchange failed: {}", err_code(&e)))?;
+    if reply.kind != LanFrameKind::LanPiiSyncBatch {
+        return Err(format!("S1 unexpected frame kind: {:?}", reply.kind));
+    }
     let (up, tb, vk, hash_pref) = verify_received_batch(fixture, remote, &reply.body_cbor)?;
     if tb != 1 || up != 0 || vk != 2 {
         return Err(format!(
@@ -877,9 +883,12 @@ async fn run_scenario_reconnect(
     }
     let tx_bytes = build_upsert_batch(fixture, local, fixture.party_1, 23)?;
     let reply = s2
-        .exchange_body(LanFrameKind::LanEnvelopeBatch, tx_bytes.clone())
+        .exchange_body(LanFrameKind::LanPiiSyncBatch, tx_bytes.clone())
         .await
         .map_err(|e| format!("S3b exchange failed: {}", err_code(&e)))?;
+    if reply.kind != LanFrameKind::LanPiiSyncBatch {
+        return Err(format!("S3b unexpected frame kind: {:?}", reply.kind));
+    }
     let (_, tb, _, hash_pref) = verify_received_batch(fixture, remote, &reply.body_cbor)?;
     let _ = s2.abort().await;
 

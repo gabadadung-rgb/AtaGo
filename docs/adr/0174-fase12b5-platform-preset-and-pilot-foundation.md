@@ -1,6 +1,6 @@
 # ADR-0174: Fase `12B-5` — Fondasi Platform Preset Industri, *Closed-Loop Fulfillment*, *Sandbox* Latihan, & *90-Second Phone Rescue*
 
-- **Status:** Disetujui (Kontrak Pra-Implementasi — Menunggu Bukti `12B-5α`–`12B-5δ`)
+- **Status:** Disetujui (Kontrak Pra-Implementasi — Bukti **`[K]`** `12B-5α`–`12B-5δ` lulus di host Linux; **ratifikasi fisik final ditahan hingga `H8` / `G-FIELD-1` & `A-1` (`H7`) lulus**)
 - **Tanggal:** 2026-12-18
 - **Kontrak Normatif:** `docs/rfc/12B-5-platform-preset-and-pilot-foundation.md`
 - **Acuan Terkait:** `docs/SAD-v0.5.0.md`, `ADR-0163`, `ADR-0164`, `ADR-0169`, `ADR-0170`, `ADR-0171`, `ADR-0172`, `ADR-0173`, `ADR-0175`

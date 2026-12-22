@@ -1,6 +1,6 @@
 # ADR-0175: Preset Vertikal `IndustryPreset::SembakoGrosir` — *Master Blueprint* 15 Pilar Sistem Operasi Grosir Sembako
 
-- **Status:** Disetujui (Kontrak Pra-Implementasi — Menunggu Bukti `12B-5α`–`12B-5δ`)
+- **Status:** Disetujui (Kontrak Pra-Implementasi — Bukti **`[K]`** `12B-5α`–`12B-5δ` lulus di host Linux; **ratifikasi fisik final ditahan hingga `H8` / `G-FIELD-1` & `A-1` (`H7`) lulus**)
 - **Tanggal:** 2026-12-18
 - **Kontrak Normatif:** `docs/rfc/12B-5-preset-sembako-grosir-contract.md`
 - **Fondasi Platform:** `docs/adr/0174-fase12b5-platform-preset-and-pilot-foundation.md` (`ADR-0174`)

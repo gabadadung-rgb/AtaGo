@@ -11,6 +11,7 @@ mod neuro_host;
 mod onboarding_flows;
 mod owner_vault_flows;
 mod parked_carts_hooks;
+pub mod phone_rescue;
 pub mod pii_ops;
 mod ppob_flows;
 mod ppob_online_flows;
@@ -18,6 +19,7 @@ mod preset_flows;
 mod provisional_sku_flows;
 mod review_inbox_flows;
 mod sale_v2_flows;
+pub mod sandbox_flows;
 mod special_flows;
 mod tender_saga_flows;
 mod tender_saga_seal;
@@ -303,6 +305,7 @@ where
     blackbox: BlackboxRuntime,
     neuro_host: neuro_host::NeuroHostState,
     pii_ram_index: crate::pii_ram_index::PiiRamIndex,
+    sandbox: Option<crate::sandbox::SandboxSessionState>,
 }
 
 impl<S, P, D, E, T> ClientEngineCore<S, P, D, E, T>
@@ -348,6 +351,12 @@ where
             )?),
             None => None,
         };
+        let sandbox_base = match config.db_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        // Startup crash recovery (P5): sweep leftover sandbox files/-wal/-shm before opening.
+        let _ = crate::sandbox::cleanup_sandbox_dir_safely(&sandbox_base);
         let store = FilePinStateStore::open(
             config.pin_state_path.clone(),
             config.dek_blob_path.clone(),
@@ -409,6 +418,7 @@ where
             blackbox,
             neuro_host: neuro_host::NeuroHostState::default(),
             pii_ram_index: crate::pii_ram_index::PiiRamIndex::new(),
+            sandbox: None,
         })
     }
 
@@ -2368,6 +2378,7 @@ where
         // Required close order: (1) owner_guard & guard, (2) neuro stores, (3) zeroize pages, (4) purge on PinWipe.
         self.owner_guard = None;
         self.guard = None;
+        self.sandbox = None;
         self.pii_ram_index.clear_and_zeroize();
         let neuro_dir = self.resolve_neuro_dir();
         self.neuro_host
@@ -2380,6 +2391,13 @@ where
         }
         self.v2_idle_tracker = None;
         self.last_anchored_server_us = None;
+        if matches!(
+            reason,
+            SessionLockReason::PinWipe | SessionLockReason::RecoveryWipe
+        ) {
+            let sandbox_base = self.sandbox_base_dir();
+            let _ = crate::sandbox::cleanup_sandbox_dir_safely(&sandbox_base);
+        }
         if reason == SessionLockReason::PinWipe {
             let owner_path = self.owner_vault_path();
             owner_vault_flows::best_effort_remove_owner_vault_files(&owner_path);

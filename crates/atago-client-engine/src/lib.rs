@@ -62,6 +62,7 @@ pub mod provisional_sku_types;
 pub mod receipt;
 pub mod recovery_flow;
 pub mod review_inbox;
+pub mod sandbox;
 pub mod session;
 pub mod spki_tls;
 mod storage_maintenance;
@@ -98,6 +99,9 @@ pub use crate::engine_core::grosir_audit_flows::{
     SupplierReceiptEvalOutcome, SupplierReceiptEvalRequest,
 };
 pub use crate::engine_core::grosir_flows::OwnerRepriceQuery;
+pub use crate::engine_core::phone_rescue::{
+    PhoneRescueReport, PhoneRescueRequest, PHONE_RESCUE_LOCAL_ONLY_NOTICE,
+};
 pub use crate::engine_core::pii_ops::{
     ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
     ClientPiiUpsertOutcome, OwnedPiiCert, MAX_PII_SEARCH_LIMIT,

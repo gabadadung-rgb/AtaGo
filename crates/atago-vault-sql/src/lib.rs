@@ -66,6 +66,22 @@ const LEGACY_OWNER_TABLES: [&str; 4] = [
 
 /// Local SQLCipher handle. Restricted to `pub(crate)` so production callers can only open
 /// the database through `GuardedDb` with an active `VaultSession` and actor key.
+/// Ephemeral isolated SQLCipher handle used exclusively by Sandbox Training Mode (`P5`).
+pub struct SandboxVaultDb(LocalDb);
+
+impl SandboxVaultDb {
+    /// Opens an isolated SQLCipher database inside the sandbox directory with an ephemeral DEK.
+    pub fn open(path: &Path, ephemeral_dek: &[u8; VAULT_DEK_LEN]) -> Result<Self, DomainError> {
+        let db = LocalDb::open(path, ephemeral_dek)?;
+        Ok(Self(db))
+    }
+
+    /// Confirms the isolated sandbox SQLCipher handle remains readable.
+    pub fn verify_readable(&self) -> Result<(), DomainError> {
+        verify_readable(&self.0.conn)
+    }
+}
+
 pub(crate) struct LocalDb {
     pub(crate) conn: Connection,
     pub(crate) auto_vacuum: vacuum::AutoVacuumOutcome,

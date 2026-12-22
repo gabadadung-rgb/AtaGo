@@ -637,6 +637,21 @@ impl<A: ActorSignerPort, M: DeviceMldsaSignerPort> GuardedDb<A, M> {
         crate::snapshot::read_catalog_snapshot(&db.conn)
     }
 
+    /// Validates raw `rkyv` Zero-HPP `CatalogSnapshot` bytes and installs them into `vault.db`
+    /// (`RFC 12B-5 P6` 90-Second Phone Rescue).
+    pub fn install_catalog_snapshot_raw<V: VaultSessionPort>(
+        &mut self,
+        session: &mut V,
+        now: MonotonicMicros,
+        raw_bytes: &[u8],
+    ) -> Result<usize, DomainError> {
+        self.require_live_session(session, now)?;
+        let db = self.db.as_ref().ok_or(DomainError::VaultLocked)?;
+        let count = crate::snapshot::validate_and_write_catalog_snapshot_raw(&db.conn, raw_bytes)?;
+        session.touch(now)?;
+        Ok(count)
+    }
+
     fn require_live_session<V: VaultSessionPort>(
         &mut self,
         session: &mut V,

@@ -268,6 +268,44 @@ pub(crate) fn read_owner_snapshot(
     Ok(Some(bytes))
 }
 
+/// Serializes a Zero-HPP `CatalogSnapshot` to raw `rkyv` bytes for verified transport (`P6`).
+pub fn encode_catalog_snapshot_raw_bytes(
+    snapshot: &CatalogSnapshot,
+) -> Result<Vec<u8>, DomainError> {
+    let raw: SnapshotBuf =
+        rkyv::to_bytes::<RkyvError>(snapshot).map_err(|_| DomainError::DatabaseFailed)?;
+    if raw.len() > MAX_SNAPSHOT_BLOB_BYTES {
+        return Err(DomainError::InvalidLength {
+            field: SNAPSHOT_FIELD,
+            expected: MAX_SNAPSHOT_BLOB_BYTES,
+            actual: raw.len(),
+        });
+    }
+    Ok(raw.into_vec())
+}
+
+/// Validates untrusted raw `rkyv` `CatalogSnapshot` bytes via `rkyv::access` (zero `unsafe`),
+/// rejects oversize or corrupt payloads fail-closed, compresses, and persists to `vault.db`.
+pub(crate) fn validate_and_write_catalog_snapshot_raw(
+    conn: &Connection,
+    raw_bytes: &[u8],
+) -> Result<usize, DomainError> {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_SNAPSHOT_BLOB_BYTES {
+        return Err(DomainError::DatabaseCorrupt);
+    }
+    let mut buf = SnapshotBuf::with_capacity(raw_bytes.len());
+    buf.extend_from_slice(raw_bytes);
+    let item_count = rkyv::access::<ArchivedCatalogSnapshot, RkyvError>(&buf)
+        .map_err(|_| DomainError::DatabaseCorrupt)?
+        .items
+        .len();
+    let mut framed = encode_raw_framed(buf)?;
+    let res = write_snapshot_blob(conn, SnapshotKind::Catalog, &framed);
+    framed.zeroize();
+    res?;
+    Ok(item_count)
+}
+
 #[doc(hidden)]
 pub fn write_catalog_snapshot_for_test(
     conn: &Connection,

@@ -109,6 +109,12 @@ pub enum ClientEngineError {
     },
     OwnerVaultUnavailableV1,
     Grosir(crate::grosir::GrosirError),
+    SandboxNotActive,
+    SandboxPathInvalid,
+    SandboxSideEffectBlocked(crate::sandbox::SandboxBlockedSideEffect),
+    PhoneRescueTenantMismatch,
+    PhoneRescueRosterRejected,
+    PhoneRescueSnapshotCorrupt,
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -171,6 +177,35 @@ impl fmt::Display for ClientEngineError {
                 "Brankas pemilik tidak tersedia pada mode vault V1. Gunakan provisi vault V2."
             ),
             Self::Grosir(err) => err.fmt(f),
+            Self::SandboxNotActive => {
+                write!(f, "Mode latihan sedang tidak aktif.")
+            }
+            Self::SandboxPathInvalid => {
+                write!(f, "Direktori mode latihan tidak valid atau tidak aman.")
+            }
+            Self::SandboxSideEffectBlocked(effect) => write!(
+                f,
+                "Tindakan {} dinonaktifkan selama mode latihan.",
+                effect.label_id()
+            ),
+            Self::PhoneRescueTenantMismatch => {
+                write!(
+                    f,
+                    "Data pemulihan perangkat tidak cocok dengan identitas toko ini."
+                )
+            }
+            Self::PhoneRescueRosterRejected => {
+                write!(
+                    f,
+                    "Daftar perangkat pemulihan tidak dapat diverifikasi atau sudah usang."
+                )
+            }
+            Self::PhoneRescueSnapshotCorrupt => {
+                write!(
+                    f,
+                    "Salinan katalog pemulihan tidak valid atau rusak sehingga dibatalkan."
+                )
+            }
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
             }

@@ -232,6 +232,7 @@ dependencies = [
  "atago-admit",
  "atago-client-engine",
  "atago-core",
+ "atago-ffi",
  "atago-neuro-core",
  "atago-neuro-memory",
  "atago-neuro-runtime",

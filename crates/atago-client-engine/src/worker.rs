@@ -58,6 +58,7 @@ pub(crate) enum WorkerMessage {
         >,
     },
     Pii(Box<PiiWorkerCommand>),
+    Gamma5(Box<crate::worker_gamma5::Gamma5WorkerCommand>),
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -156,6 +157,12 @@ impl ClientEngineHandle {
 
     pub fn device_id(&self) -> atago_core::ids::DeviceId {
         self.device_id
+    }
+
+    pub(crate) fn send_worker_message(&self, msg: WorkerMessage) -> Result<(), ClientEngineError> {
+        self.tx
+            .send(msg)
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)
     }
 
     pub(crate) fn tenant_id(&self) -> [u8; 16] {
@@ -469,6 +476,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(&mut core, *cmd);
+                    }
+                    WorkerMessage::Gamma5(cmd) => {
+                        crate::worker_gamma5::handle_gamma5_command(&mut core, *cmd);
                     }
                     WorkerMessage::ExchangeLanBucketSync { session, reply } => {
                         let keep_running = Box::pin(handle_lan_bucket_sync(
@@ -979,6 +989,9 @@ where
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(core, *cmd);
                     }
+                    WorkerMessage::Gamma5(cmd) => {
+                        crate::worker_gamma5::handle_gamma5_command(core, *cmd);
+                    }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>
                     {
@@ -1085,6 +1098,9 @@ where
                     }
                     WorkerMessage::Pii(cmd) => {
                         handle_pii_command(&mut core.borrow_mut(), *cmd);
+                    }
+                    WorkerMessage::Gamma5(cmd) => {
+                        crate::worker_gamma5::handle_gamma5_command(&mut core.borrow_mut(), *cmd);
                     }
                     WorkerMessage::Dispatch { intent, reply }
                         if matches!(*intent, Intent::LockShiftChange) =>

@@ -101,3 +101,14 @@ pub fn neuro_draft_to_ffi(draft: &NeuroDraftView) -> FfiNeuroDraftView {
         confirmed: draft.confirmed,
     }
 }
+
+/// Returns the default idle Zero-HPP neuro runtime status for a fresh FFI session.
+pub(crate) fn default_neuro_status() -> FfiNeuroRuntimeStatusView {
+    FfiNeuroRuntimeStatusView {
+        fsm_state: FfiNeuroFsmState::Idle,
+        operating_mode: FfiNeuroOperatingMode::Active,
+        epoch_session_gen: 1,
+        consecutive_crashes: 0,
+        degraded_to_manual: false,
+    }
+}

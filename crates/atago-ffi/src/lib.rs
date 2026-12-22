@@ -17,6 +17,8 @@
 pub mod clock;
 pub mod convert;
 pub mod formatting;
+pub mod fulfillment_sandbox_convert;
+pub mod fulfillment_sandbox_types;
 pub mod ios;
 pub mod neuro_convert;
 pub mod neuro_types;
@@ -79,6 +81,7 @@ pub trait FfiEngineObserver: Send + Sync {
     fn on_event(&self, event: FfiEngineEvent);
 }
 
+use crate::fulfillment_sandbox_types::{FfiGamma5SnapshotView, FfiGamma5ViewState};
 use crate::neuro_types::{FfiNeuroDraftView, FfiNeuroFsmState, FfiNeuroRuntimeStatusView};
 
 struct EngineInner {
@@ -89,6 +92,7 @@ struct EngineInner {
     active_neuro_draft: Option<FfiNeuroDraftView>,
     neuro_status: FfiNeuroRuntimeStatusView,
     mono_clock_bridge: Option<Arc<dyn crate::clock::FfiMonotonicClockBridge>>,
+    gamma5: FfiGamma5ViewState,
 }
 
 #[derive(uniffi::Object)]
@@ -190,8 +194,9 @@ impl FfiEngineHandle {
                 biometry_enrolled: false,
                 last_activity_seq: 0,
                 active_neuro_draft: None,
-                neuro_status: crate::clock::default_neuro_status(),
+                neuro_status: crate::neuro_convert::default_neuro_status(),
                 mono_clock_bridge: None,
+                gamma5: FfiGamma5ViewState::default(),
             }),
             observer,
         }))
@@ -214,8 +219,9 @@ impl FfiEngineHandle {
                 biometry_enrolled,
                 last_activity_seq: 0,
                 active_neuro_draft: None,
-                neuro_status: crate::clock::default_neuro_status(),
+                neuro_status: crate::neuro_convert::default_neuro_status(),
                 mono_clock_bridge: None,
+                gamma5: FfiGamma5ViewState::default(),
             }),
             observer,
         }))
@@ -319,6 +325,7 @@ impl FfiEngineHandle {
         guard.state.lock_reason = Some(FfiSessionLockReason::PinWipe);
         Self::clear_locked_view_state(&mut guard.state);
         guard.active_neuro_draft = None;
+        guard.gamma5.clear();
         guard.neuro_status.fsm_state = FfiNeuroFsmState::Idle;
         guard.neuro_status.epoch_session_gen = guard.state.session_epoch;
         let snapshot = guard.state.clone();
@@ -341,6 +348,7 @@ impl FfiEngineHandle {
         guard.state.lock_reason = Some(reason);
         Self::clear_locked_view_state(&mut guard.state);
         guard.active_neuro_draft = None;
+        guard.gamma5.clear();
         guard.neuro_status.fsm_state = FfiNeuroFsmState::Idle;
         guard.neuro_status.epoch_session_gen = guard.state.session_epoch;
         let snapshot = guard.state.clone();
@@ -421,69 +429,34 @@ impl FfiEngineHandle {
         }
         Ok(())
     }
+
+    pub fn stage_gamma5_snapshot(
+        &self,
+        snapshot: FfiGamma5SnapshotView,
+    ) -> Result<(), FfiClientError> {
+        let mut guard = self.lock_inner()?;
+        if guard.state.vault_status != FfiVaultStatus::Unlocked {
+            return Err(FfiClientError::SessionLocked {
+                message: "Sesi belum dibuka.".to_string(),
+            });
+        }
+        guard.gamma5 = FfiGamma5ViewState {
+            active_fulfillment_ticket: snapshot.active_fulfillment_ticket,
+            last_picking_slips: snapshot.last_picking_slips,
+            sandbox_status: snapshot.sandbox_status,
+            last_phone_rescue: snapshot.last_phone_rescue,
+        };
+        Ok(())
+    }
+
+    pub fn gamma5_snapshot(&self) -> Result<FfiGamma5SnapshotView, FfiClientError> {
+        let guard = self.lock_inner()?;
+        if guard.state.vault_status != FfiVaultStatus::Unlocked {
+            return Ok(FfiGamma5SnapshotView::default());
+        }
+        Ok(guard.gamma5.snapshot())
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::FfiCatalogItemView;
-
-    struct NoopObserver;
-    impl FfiEngineObserver for NoopObserver {
-        fn on_event(&self, _event: FfiEngineEvent) {}
-    }
-
-    fn dummy_catalog_item() -> FfiCatalogItemView {
-        FfiCatalogItemView {
-            item_id_hex: "11".repeat(16),
-            base_uom_code: "pcs".to_owned(),
-            sku: Some("SKU-1".to_owned()),
-            item_name: Some("Gula".to_owned()),
-            selling_price_minor: 15_000,
-            selling_price_formatted: "Rp 15.000".to_owned(),
-            stock_qty_scaled: 10_000,
-            stock_qty_formatted: "1".to_owned(),
-            available_stock_scaled: 10_000,
-            available_stock_formatted: "1".to_owned(),
-            oversell_flag: false,
-            is_active: true,
-            uom_options: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn lock_session_and_pin_wipe_clear_catalog_and_last_sync_error() -> Result<(), FfiClientError> {
-        let handle = FfiEngineHandle::new(
-            "Toko".to_owned(),
-            "aa".repeat(16),
-            FfiProtectionLevel::Hardware,
-            Arc::new(NoopObserver),
-        )?;
-        handle.provision_vault(b"123456".to_vec())?;
-        handle.unlock_with_pin(b"123456".to_vec(), "bb".repeat(16))?;
-        {
-            let mut inner = handle.lock_inner()?;
-            inner.state.catalog.push(dummy_catalog_item());
-            inner.state.last_sync_error = Some("sync err".to_owned());
-        }
-        handle.lock_session(FfiSessionLockReason::IdleTimeout)?;
-        let locked = handle.current_state()?;
-        assert!(locked.catalog.is_empty());
-        assert!(locked.last_sync_error.is_none());
-
-        handle.unlock_with_pin(b"123456".to_vec(), "bb".repeat(16))?;
-        {
-            let mut inner = handle.lock_inner()?;
-            inner.state.catalog.push(dummy_catalog_item());
-            inner.state.last_sync_error = Some("sync err 2".to_owned());
-        }
-        for _ in 0..MAX_FAILED_PIN_ATTEMPTS {
-            let _ = handle.record_failed_pin_attempt()?;
-        }
-        let wiped = handle.current_state()?;
-        assert_eq!(wiped.vault_status, FfiVaultStatus::WipedLocked);
-        assert!(wiped.catalog.is_empty());
-        assert!(wiped.last_sync_error.is_none());
-        Ok(())
-    }
-}
+mod lib_tests;

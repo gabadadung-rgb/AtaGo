@@ -70,6 +70,7 @@ pub mod types;
 pub mod vault_v2_types;
 pub mod wire_client;
 pub mod worker;
+mod worker_gamma5;
 mod worker_ppob;
 
 pub use crate::constants::{
@@ -254,10 +255,14 @@ pub use crate::vault_v2_types::{
 };
 pub use crate::wire_client::RosterFetchOutcome;
 pub use crate::worker::ClientEngineHandle;
+pub use crate::worker_gamma5::{
+    OwnedPhoneRescueRequest, OwnedPrintPickingSlipRequest, OwnedSandboxPickingSlipRequest,
+};
 pub use atago_vault_platform::{
     DynSecretMemoryLocker, HostMonotonicClock, MemlockDegradedReason, MemlockStatus,
     OsMonotonicClock, OsSecretMemoryLocker, SecretMemoryLocker,
 };
+pub use atago_vault_sql::fulfillment_types::StoredFulfillmentTicket;
 pub use atago_vault_sql::onboarding_steps::{OnboardingStepKind, OnboardingStepStatus};
 pub use atago_vault_sql::preset_state::{StoredCapabilityFlags, TenantPresetState};
 pub use atago_vault_sql::review_resolutions::{ReviewQueueKind, ReviewResolutionKind};

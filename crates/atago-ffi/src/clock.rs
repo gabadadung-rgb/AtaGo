@@ -41,16 +41,6 @@ pub fn read_mono_ms_or_fail_closed(
     b.now_mono_ms().map_err(|_| ClockError::Unavailable)
 }
 
-pub(crate) fn default_neuro_status() -> crate::neuro_types::FfiNeuroRuntimeStatusView {
-    crate::neuro_types::FfiNeuroRuntimeStatusView {
-        fsm_state: crate::neuro_types::FfiNeuroFsmState::Idle,
-        operating_mode: crate::neuro_types::FfiNeuroOperatingMode::Active,
-        epoch_session_gen: 1,
-        consecutive_crashes: 0,
-        degraded_to_manual: false,
-    }
-}
-
 /// Maps `read_mono_ms_or_fail_closed` directly into a neutral Indonesian `FfiClientError`.
 pub(crate) fn sample_mono_ms_ffi(
     bridge: Option<&Arc<dyn FfiMonotonicClockBridge>>,

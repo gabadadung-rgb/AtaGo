@@ -143,10 +143,11 @@ fn p6_fail_closed_on_locked_tenant_sig_rollback_and_corrupt_rkyv() {
         }),
         Err(ClientEngineError::PhoneRescueSnapshotCorrupt)
     );
-    assert!(engine
-        .read_catalog_snapshot()
+    assert!(engine.read_catalog_snapshot().unwrap().is_none_or(|b| b
+        .view()
         .unwrap()
-        .is_none_or(|b| b.view().unwrap().items.is_empty()));
+        .items
+        .is_empty()));
 
     // 5. Rollback roster_seq (1 < 2) rejected fail-closed.
     let roster_v1 = signed_roster_snapshot(TENANT_ID, 1, BASE_UNIX_US);

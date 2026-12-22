@@ -155,6 +155,14 @@ where
             return self.handle_pii_route(req).await;
         }
 
+        if req.path.starts_with("/api/v1/ppob/")
+            && matches!(self.engine.sandbox_active().await, Ok(true))
+        {
+            return crate::fulfillment_sandbox_ipc::sandbox_blocked_response(
+                atago_client_engine::sandbox::SandboxBlockedSideEffect::PpobBiller,
+            );
+        }
+
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/v1/state") => self.route_get_state().await,
             ("POST", "/api/v1/vault/provision") => self.route_vault_provision().await,
@@ -184,6 +192,23 @@ where
             ("POST", "/api/v1/ppob/deposit-topup") => {
                 self.route_ppob_deposit_topup(&req.body).await
             }
+            ("POST", "/api/v1/fulfillment/ticket/get") => {
+                self.route_fulfillment_ticket_get(&req.body).await
+            }
+            ("POST", "/api/v1/fulfillment/handover") => {
+                self.route_fulfillment_handover(&req.body).await
+            }
+            ("POST", "/api/v1/fulfillment/picking-slip") => {
+                self.route_fulfillment_picking_slip(&req.body).await
+            }
+            ("GET", "/api/v1/sandbox/status") => self.route_sandbox_status().await,
+            ("POST", "/api/v1/sandbox/enter") => self.route_sandbox_enter().await,
+            ("POST", "/api/v1/sandbox/exit") => self.route_sandbox_exit().await,
+            ("POST", "/api/v1/sandbox/sale") => self.route_sandbox_sale(&req.body).await,
+            ("POST", "/api/v1/sandbox/picking-slip") => {
+                self.route_sandbox_picking_slip(&req.body).await
+            }
+            ("POST", "/api/v1/rescue/phone") => self.route_phone_rescue(&req.body).await,
             _ => json_error_response(404, "ROUTE_NOT_FOUND", "Endpoint lokal tidak ditemukan."),
         }
     }
@@ -947,6 +972,11 @@ where
         if state.vault_status != VaultUiStatus::Unlocked {
             return engine_err_to_http(&ClientEngineError::VaultLocked);
         }
+        if matches!(self.engine.sandbox_active().await, Ok(true)) {
+            return crate::fulfillment_sandbox_ipc::sandbox_blocked_response(
+                atago_client_engine::sandbox::SandboxBlockedSideEffect::CashDrawerRj11,
+            );
+        }
         match self.peripheral_hal.kick_cash_drawer().await {
             Ok(opened) => {
                 json_ok_response(format!("{{\"ok\":true,\"drawer_opened\":{opened}}}"), None)
@@ -1364,6 +1394,9 @@ pub(crate) fn agent_err_to_http(err: &AgentError) -> HttpRawResponse {
 }
 
 pub(crate) fn engine_err_to_http(err: &ClientEngineError) -> HttpRawResponse {
+    if let Some(resp) = crate::fulfillment_sandbox_ipc::map_gamma5_engine_error(err) {
+        return resp;
+    }
     match err {
         ClientEngineError::VaultLocked
         | ClientEngineError::SessionLocked(_)
@@ -1888,7 +1921,7 @@ fn serialize_cart(lines: &[CartLineView], total_minor: i64, total_lines: usize) 
     )
 }
 
-fn serialize_receipt(r: &ReceiptViewState) -> String {
+pub(crate) fn serialize_receipt(r: &ReceiptViewState) -> String {
     let kind = match r.kind {
         ReceiptKind::Sale => "SALE",
         ReceiptKind::SaleReversal => "SALE_REVERSAL",

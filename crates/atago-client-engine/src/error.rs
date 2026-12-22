@@ -108,6 +108,7 @@ pub enum ClientEngineError {
         remaining_ms: u64,
     },
     OwnerVaultUnavailableV1,
+    Grosir(crate::grosir::GrosirError),
 }
 
 impl From<DomainError> for ClientEngineError {
@@ -169,6 +170,7 @@ impl fmt::Display for ClientEngineError {
                 f,
                 "Brankas pemilik tidak tersedia pada mode vault V1. Gunakan provisi vault V2."
             ),
+            Self::Grosir(err) => err.fmt(f),
             Self::VaultAlreadyProvisioned => {
                 write!(f, "Vault perangkat sudah terprovisi sebelumnya.")
             }
@@ -401,6 +403,12 @@ impl From<atago_neuro_memory::NeuroMemoryError> for ClientEngineError {
 impl From<atago_neuro_runtime::NeuroRuntimeError> for ClientEngineError {
     fn from(value: atago_neuro_runtime::NeuroRuntimeError) -> Self {
         Self::NeuroRuntime(value)
+    }
+}
+
+impl From<crate::grosir::GrosirError> for ClientEngineError {
+    fn from(value: crate::grosir::GrosirError) -> Self {
+        Self::Grosir(value)
     }
 }
 

@@ -93,6 +93,11 @@ pub use crate::edc_port::{
     EcrSaleRequest, EcrTxOutcome, EdcPortError, EdcTerminalPort, StandaloneEdcSlipInput,
 };
 pub use crate::engine_core::fulfillment_flows::PrintPickingSlipRequest;
+pub use crate::engine_core::grosir_audit_flows::{
+    OwnerRollingAuditInput, RecordRollingAuditCountRequest, RollingAuditCountOutcome,
+    SupplierReceiptEvalOutcome, SupplierReceiptEvalRequest,
+};
+pub use crate::engine_core::grosir_flows::OwnerRepriceQuery;
 pub use crate::engine_core::pii_ops::{
     ClientPiiError, ClientPiiLookup, ClientPiiTombstoneTrust, ClientPiiUpsertInput,
     ClientPiiUpsertOutcome, OwnedPiiCert, MAX_PII_SEARCH_LIMIT,

@@ -47,6 +47,10 @@ pub const OPPORTUNISTIC_TLS13_GROUPS: &str = "X25519MLKEM768:X25519";
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 const UNIX_SOCKET_PREFIX: char = '/';
 
+/// Direct TCP peer socket address injected into Axum request extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerSocketAddr(pub SocketAddr);
+
 /// Optional mTLS client verification and CRL configuration for `atago-server` (ADR-0131).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerClientMtlsConfig {
@@ -147,6 +151,9 @@ pub enum StartupConfigError {
     VtKmsConfigInvalid {
         message: String,
     },
+    GenesisConfigInvalid {
+        message: String,
+    },
     ClientMtlsRequiresServerTls,
     MissingClientCaCertForCrl,
 }
@@ -227,6 +234,10 @@ impl fmt::Display for StartupConfigError {
                 "Berkas kunci publik pemilik '{path}' gagal dimuat atau tidak valid ({io_kind:?}). Proses belum dimulai."
             ),
             Self::VtKmsConfigInvalid { message } => write!(f, "{message}"),
+            Self::GenesisConfigInvalid { message } => write!(
+                f,
+                "Konfigurasi pendaftaran toko tidak valid: {message}. Proses belum dimulai."
+            ),
             Self::ClientMtlsRequiresServerTls => write!(
                 f,
                 "Opsi --tls-client-ca / --tls-client-crl memerlukan TLS server (--tls-cert dan --tls-key). Proses belum dimulai."
@@ -668,13 +679,13 @@ where
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
+                let Ok((stream, peer)) = accepted else {
                     continue;
                 };
                 let app_clone = app.clone();
                 let acceptor_clone = acceptor.clone();
                 tokio::spawn(async move {
-                    serve_single_connection(stream, acceptor_clone, app_clone).await;
+                    serve_single_connection(stream, peer, acceptor_clone, app_clone).await;
                 });
             }
         }
@@ -683,10 +694,12 @@ where
 
 async fn serve_single_connection(
     stream: TcpStream,
+    peer: SocketAddr,
     acceptor: Option<Arc<SslAcceptor>>,
     app: Router,
 ) {
-    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+        req.extensions_mut().insert(PeerSocketAddr(peer));
         let mut svc = app.clone();
         async move { svc.call(req).await }
     });

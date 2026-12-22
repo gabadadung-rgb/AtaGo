@@ -532,3 +532,82 @@ pub(crate) fn map_dp_pg_error(error: &postgres::Error) -> ServerError {
         }
     }
 }
+
+/// Returns `true` when `error` is a PostgreSQL `23505` unique violation on `constraint`.
+pub(crate) fn is_pg_constraint_violation(error: &postgres::Error, constraint: &str) -> bool {
+    error.as_db_error().is_some_and(|db_err| {
+        db_err.code().code() == "23505" && db_err.constraint() == Some(constraint)
+    })
+}
+
+fn map_genesis_p0001(msg: &str) -> ServerError {
+    if msg.contains("GENESIS_RATE_LIMITED") {
+        ServerError::Genesis(GenesisError::GenesisRateLimited)
+    } else if msg.contains("QUOTA_DEVICES_EXCEEDED") {
+        ServerError::Genesis(GenesisError::QuotaDevicesExceeded)
+    } else if msg.contains("QUOTA_ACTORS_EXCEEDED") {
+        ServerError::Genesis(GenesisError::QuotaActorsExceeded)
+    } else if msg.contains("MAX_ACTIVE_JOIN_CODES_EXCEEDED") {
+        ServerError::Conflict
+    } else {
+        ServerError::DomainRuleRejected
+    }
+}
+
+fn map_genesis_unique(msg: &str, constraint: Option<&str>) -> ServerError {
+    if msg.contains("GENESIS_IDEMPOTENCY_CONFLICT") {
+        ServerError::Genesis(GenesisError::GenesisIdempotencyConflict)
+    } else if constraint == Some("genesis_consumed_challenges_pkey") {
+        ServerError::Genesis(GenesisError::PowInvalidOrExpired)
+    } else if msg.contains("DEVICE_OR_ACTOR_ALREADY_EXISTS")
+        || matches!(
+            constraint,
+            Some("tenants_pkey" | "tenant_devices_pkey" | "actors_pkey")
+        )
+    {
+        ServerError::Genesis(GenesisError::DeviceOrActorAlreadyExists)
+    } else {
+        ServerError::Conflict
+    }
+}
+
+fn map_genesis_not_found_or_denied(code: &str, msg: &str) -> ServerError {
+    if msg.contains("CLAIM_CODE_INVALID_OR_EXPIRED") {
+        ServerError::Genesis(GenesisError::ClaimCodeInvalidOrExpired)
+    } else if msg.contains("JOIN_CODE_INVALID_OR_EXPIRED") {
+        ServerError::Genesis(GenesisError::JoinCodeInvalidOrExpired)
+    } else if msg.contains("DEVICE_OR_ACTOR_NOT_ACTIVE") {
+        ServerError::Genesis(GenesisError::DeviceKeyInvalidOrPopFailed)
+    } else if code == "P0002" {
+        ServerError::ResourceNotFound
+    } else {
+        ServerError::DatabasePermissionDenied
+    }
+}
+
+/// Maps PostgreSQL errors from migration `0057` genesis/enrollment RPCs to `ServerError`.
+pub(crate) fn map_genesis_pg_error(error: &postgres::Error) -> ServerError {
+    if let Some(db_err) = error.as_db_error() {
+        let code = db_err.code().code();
+        let msg = db_err.message();
+        return match code {
+            "P0001" => map_genesis_p0001(msg),
+            "23505" => map_genesis_unique(msg, db_err.constraint()),
+            "23514" => ServerError::Genesis(GenesisError::DeviceKeyInvalidOrPopFailed),
+            "22023" => ServerError::Genesis(GenesisError::InvalidInputField),
+            "P0002" | "42501" => map_genesis_not_found_or_denied(code, msg),
+            "57P01" => ServerError::DatabaseUnavailable,
+            _ if code.starts_with("08") => ServerError::DatabaseUnavailable,
+            _ => ServerError::DatabaseOther {
+                sqlstate: code.to_owned(),
+            },
+        };
+    }
+    if error.is_closed() {
+        ServerError::DatabaseUnavailable
+    } else {
+        ServerError::DatabaseOther {
+            sqlstate: String::new(),
+        }
+    }
+}

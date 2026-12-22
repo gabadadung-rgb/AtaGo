@@ -4,12 +4,16 @@ use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::cli_roster::{
     attach_roster_signer, finish_roster_kms, take_roster_flag, RosterKmsCliConfig, RosterKmsRaw,
     FLAG_ROSTER_KMS_PREFIX,
 };
+use crate::enrollment_db::PgEnrollmentStore;
+use crate::genesis_db::PgGenesisStore;
+use crate::genesis_gate::{parse_pow_target_bits, PowMacKeyRing, TrustedProxies};
+use crate::genesis_http::{now_secs, PowOnlyRegistrationGate};
 use crate::http_transport::{build_jalur_a_router, ServerAppState};
 use crate::lane_b_session::AuthDbConnector;
 use crate::owner_keys::{EmptyOwnerPubResolver, FileOwnerPubMap, OwnerPubResolver};
@@ -137,6 +141,10 @@ pub struct VtKmsCliConfig {
     pub webauthn_origin: String,
 }
 
+const ENV_GENESIS_POW_TARGET_BITS: &str = "ATAGO_GENESIS_POW_TARGET_BITS";
+const ENV_TRUSTED_PROXIES: &str = "ATAGO_TRUSTED_PROXIES";
+const ENV_GENESIS_POW_KEY_FILE: &str = "ATAGO_GENESIS_POW_KEY_FILE";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCliArgs {
     pub bind_addr: SocketAddr,
@@ -148,6 +156,38 @@ pub struct ServerCliArgs {
     pub owner_keys_path: Option<PathBuf>,
     pub vt_kms: Option<VtKmsCliConfig>,
     pub roster_kms: Option<RosterKmsCliConfig>,
+    pub genesis_pow_target_bits: u8,
+    pub trusted_proxies: TrustedProxies,
+    pub genesis_pow_key_file: Option<PathBuf>,
+}
+
+/// Parses genesis anti-abuse environment variables (`ATAGO_GENESIS_POW_TARGET_BITS`,
+/// `ATAGO_TRUSTED_PROXIES`, and `ATAGO_GENESIS_POW_KEY_FILE` path only).
+pub fn parse_genesis_env_with<F>(
+    get_env: F,
+) -> Result<(u8, TrustedProxies, Option<PathBuf>), StartupConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_bits = get_env(ENV_GENESIS_POW_TARGET_BITS);
+    let target_bits = parse_pow_target_bits(raw_bits.as_deref()).map_err(|_| {
+        StartupConfigError::GenesisConfigInvalid {
+            message: format!("{ENV_GENESIS_POW_TARGET_BITS} harus berupa angka 12..=26"),
+        }
+    })?;
+    let trusted_proxies = match get_env(ENV_TRUSTED_PROXIES) {
+        Some(csv) if !csv.trim().is_empty() => TrustedProxies::parse_csv(&csv).map_err(|_| {
+            StartupConfigError::GenesisConfigInvalid {
+                message: format!("{ENV_TRUSTED_PROXIES} bukan daftar IP/CIDR valid"),
+            }
+        })?,
+        _ => TrustedProxies::empty(),
+    };
+    let key_file = match get_env(ENV_GENESIS_POW_KEY_FILE) {
+        Some(path) if !path.trim().is_empty() => Some(PathBuf::from(path.trim())),
+        _ => None,
+    };
+    Ok((target_bits, trusted_proxies, key_file))
 }
 
 /// Outcome of CLI argument parsing.
@@ -653,6 +693,9 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         b.roster,
         matches!(tls_mode, ServerTlsMode::InsecureLoopbackHttp),
     )?;
+    let (genesis_pow_target_bits, trusted_proxies, genesis_pow_key_file) =
+        parse_genesis_env_with(|key| std::env::var(key).ok())
+            .map_err(ServerCliParseError::Startup)?;
     Ok(ServerCliOutcome::Run(Box::new(ServerCliArgs {
         bind_addr,
         tls_mode,
@@ -663,6 +706,9 @@ fn finish_server_args(b: RawServerCliBuilder) -> Result<ServerCliOutcome, Server
         owner_keys_path: b.owner_keys,
         vt_kms,
         roster_kms,
+        genesis_pow_target_bits,
+        trusted_proxies,
+        genesis_pow_key_file,
     })))
 }
 
@@ -723,17 +769,56 @@ where
     }
 }
 
+fn build_pow_key_ring(
+    key_file: Option<&std::path::Path>,
+) -> Result<PowMacKeyRing, StartupConfigError> {
+    let ts_secs = now_secs().map_err(|_| StartupConfigError::GenesisConfigInvalid {
+        message: "waktu sistem tidak valid".to_owned(),
+    })?;
+    match key_file {
+        Some(path) => PowMacKeyRing::from_key_file(path, ts_secs).map_err(|_| {
+            StartupConfigError::GenesisConfigInvalid {
+                message: format!(
+                    "berkas kunci PoW '{}' gagal dimuat (wajib file 32 byte mode 0600)",
+                    path.display()
+                ),
+            }
+        }),
+        None => {
+            PowMacKeyRing::generate(ts_secs).map_err(|_| StartupConfigError::GenesisConfigInvalid {
+                message: "gagal membuat kunci PoW acak".to_owned(),
+            })
+        }
+    }
+}
+
 /// Builds the shared server state (connectors, owner keys, optional KMS signers).
 pub fn build_app_state_from_args(
     parsed: &ServerCliArgs,
 ) -> Result<ServerAppState<PostgresApiConnector>, StartupConfigError> {
     let connector = Arc::new(PostgresApiConnector::from_config(parsed.db.clone())?);
+    let pow_ring = Arc::new(Mutex::new(build_pow_key_ring(
+        parsed.genesis_pow_key_file.as_deref(),
+    )?));
+    let genesis_gate = Arc::new(PowOnlyRegistrationGate::new(
+        Arc::clone(&pow_ring),
+        parsed.genesis_pow_target_bits,
+    ));
     let mut state = ServerAppState::new(connector)
-        .with_tls_enabled(matches!(parsed.tls_mode, ServerTlsMode::Tls { .. }));
+        .with_tls_enabled(matches!(parsed.tls_mode, ServerTlsMode::Tls { .. }))
+        .with_pow_keys(pow_ring)
+        .with_genesis_gate(genesis_gate)
+        .with_trusted_proxies(Arc::new(parsed.trusted_proxies.clone()))
+        .with_min_pow_target_bits(parsed.genesis_pow_target_bits);
     if let Some(auth_cfg) = parsed.auth_db.clone() {
         let auth_conn: Arc<dyn AuthDbConnector> =
             Arc::new(PostgresAuthConnector::from_config(auth_cfg)?);
-        state = state.with_auth_connector(auth_conn);
+        let genesis_store = Arc::new(PgGenesisStore::new(Arc::clone(&auth_conn)));
+        let enrollment_store = Arc::new(PgEnrollmentStore::new(Arc::clone(&auth_conn)));
+        state = state
+            .with_auth_connector(auth_conn)
+            .with_genesis_store(genesis_store)
+            .with_enrollment_store(enrollment_store);
     }
     if let Some(owner_cfg) = parsed.owner_report_db.clone() {
         let owner_conn: Arc<dyn OwnerReportConnector> =

@@ -4,7 +4,7 @@
 //! to `VerifiedApiTx` (`atago_api_user`, `role_name = 'API'`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use atago_core::constants::UUID_LEN;
 use axum::body::Bytes;
@@ -22,6 +22,20 @@ use crate::api_error::ServerError;
 use crate::digital_payment_http::{
     handle_dp_intent_cancel, handle_dp_intent_create, handle_dp_intent_status,
     handle_dp_profile_upsert, handle_dp_settler_configure, handle_dp_webhook,
+};
+use crate::enrollment_db::EnrollmentStore;
+use crate::enrollment_http::{
+    handle_enrollment_claim, handle_enrollment_claim_status, handle_enrollment_join_code_create,
+    handle_enrollment_join_code_revoke, handle_enrollment_renew_request,
+    handle_enrollment_requests_approve, handle_enrollment_requests_list,
+    handle_enrollment_requests_reject,
+};
+use crate::genesis_constants::{GENESIS_MAX_BODY_BYTES, POW_TARGET_BITS_DEFAULT};
+use crate::genesis_db::GenesisStore;
+use crate::genesis_gate::{PowMacKeyRing, RegistrationGatePort, TrustedProxies};
+use crate::genesis_http::{
+    handle_genesis_challenge, handle_genesis_claim_commit, handle_genesis_claim_prepare,
+    handle_genesis_direct, handle_genesis_pending,
 };
 use crate::heavy_brain_http::{
     handle_ai_extract_lines, handle_ai_policy_upsert, handle_ai_usage_status,
@@ -156,6 +170,32 @@ pub const ROUTE_LANE_B_AI_POLICY_UPSERT: &str = "/v1/b/ai/policy/upsert";
 pub const ROUTE_LANE_B_AI_EXTRACT_LINES: &str = "/v1/b/ai/extract-lines";
 /// HTTP route for Owner AI daily usage & quota status (ADR-0173, 13B-gamma).
 pub const ROUTE_LANE_B_AI_USAGE_STATUS: &str = "/v1/b/ai/usage/status";
+/// HTTP route for stateless genesis PoW challenge issuance (`ADR-0182`).
+pub const ROUTE_GENESIS_CHALLENGE: &str = "/v1/genesis/challenge";
+/// HTTP route for direct single-device tenant genesis (`ADR-0182`).
+pub const ROUTE_GENESIS_DIRECT: &str = "/v1/genesis/direct";
+/// HTTP route for pending tenant genesis returning a claim code (`ADR-0182`).
+pub const ROUTE_GENESIS_PENDING: &str = "/v1/genesis/pending";
+/// HTTP route for pre-tenant claim preparation returning non-PII summary (`ADR-0182`).
+pub const ROUTE_GENESIS_CLAIM_PREPARE: &str = "/v1/genesis/claim/prepare";
+/// HTTP route for committing a claimed pending tenant (`ADR-0182`).
+pub const ROUTE_GENESIS_CLAIM_COMMIT: &str = "/v1/genesis/claim/commit";
+/// HTTP route for pre-tenant cashier device enrollment claim (`ADR-0182`).
+pub const ROUTE_ENROLLMENT_CLAIM: &str = "/v1/enrollment/claim";
+/// HTTP route for device-signed enrollment claim status polling (`ADR-0182`).
+pub const ROUTE_ENROLLMENT_CLAIM_STATUS: &str = "/v1/enrollment/claim-status";
+/// HTTP route for 3-key signed certificate renewal requests (`ADR-0182`).
+pub const ROUTE_ENROLLMENT_RENEW_REQUEST: &str = "/v1/enrollment/renew-request";
+/// HTTP route for Owner Jalur B join code creation (`ADR-0182`).
+pub const ROUTE_LANE_B_ENROLLMENT_JOIN_CODE_CREATE: &str = "/v1/b/enrollment/join-codes/create";
+/// HTTP route for Owner Jalur B join code revocation (`ADR-0182`).
+pub const ROUTE_LANE_B_ENROLLMENT_JOIN_CODE_REVOKE: &str = "/v1/b/enrollment/join-codes/revoke";
+/// HTTP route for Owner Jalur B enrollment request listing (`ADR-0182`).
+pub const ROUTE_LANE_B_ENROLLMENT_REQUESTS_LIST: &str = "/v1/b/enrollment/requests/list";
+/// HTTP route for Owner Jalur B enrollment request approval (`ADR-0182`).
+pub const ROUTE_LANE_B_ENROLLMENT_REQUESTS_APPROVE: &str = "/v1/b/enrollment/requests/approve";
+/// HTTP route for Owner Jalur B enrollment request rejection (`ADR-0182`).
+pub const ROUTE_LANE_B_ENROLLMENT_REQUESTS_REJECT: &str = "/v1/b/enrollment/requests/reject";
 /// Canonical HSTS response header value when serving over TLS 1.3 (SAD 2.1, ADR-0125).
 pub const HSTS_HEADER_VALUE: &str = "max-age=31536000; includeSubDomains";
 
@@ -204,6 +244,12 @@ pub struct ServerAppState<C: ApiDbConnector> {
     pub max_lane_b_body_bytes: usize,
     pub max_vt_event_body_bytes: usize,
     pub max_ai_body_bytes: usize,
+    pub genesis_gate: Option<Arc<dyn RegistrationGatePort>>,
+    pub pow_keys: Option<Arc<Mutex<PowMacKeyRing>>>,
+    pub trusted_proxies: Arc<TrustedProxies>,
+    pub min_pow_target_bits: u8,
+    pub genesis_store: Option<Arc<dyn GenesisStore>>,
+    pub enrollment_store: Option<Arc<dyn EnrollmentStore>>,
 }
 
 impl<C: ApiDbConnector> Clone for ServerAppState<C> {
@@ -228,6 +274,12 @@ impl<C: ApiDbConnector> Clone for ServerAppState<C> {
             max_lane_b_body_bytes: self.max_lane_b_body_bytes,
             max_vt_event_body_bytes: self.max_vt_event_body_bytes,
             max_ai_body_bytes: self.max_ai_body_bytes,
+            genesis_gate: self.genesis_gate.as_ref().map(Arc::clone),
+            pow_keys: self.pow_keys.as_ref().map(Arc::clone),
+            trusted_proxies: Arc::clone(&self.trusted_proxies),
+            min_pow_target_bits: self.min_pow_target_bits,
+            genesis_store: self.genesis_store.as_ref().map(Arc::clone),
+            enrollment_store: self.enrollment_store.as_ref().map(Arc::clone),
         }
     }
 }
@@ -259,6 +311,12 @@ impl<C: ApiDbConnector> ServerAppState<C> {
             max_lane_b_body_bytes: MAX_LANE_B_BODY_BYTES,
             max_vt_event_body_bytes: MAX_VT_EVENT_BODY_BYTES,
             max_ai_body_bytes: MAX_AI_REQUEST_BYTES,
+            genesis_gate: None,
+            pow_keys: None,
+            trusted_proxies: Arc::new(TrustedProxies::empty()),
+            min_pow_target_bits: POW_TARGET_BITS_DEFAULT,
+            genesis_store: None,
+            enrollment_store: None,
         }
     }
 
@@ -335,6 +393,42 @@ impl<C: ApiDbConnector> ServerAppState<C> {
     /// Attaches an explicit KMS-backed signer for `GATEWAY_SETTLER` (`D2`).
     pub fn with_settler_signer(mut self, signer: Arc<dyn VirtualTerminalSigner>) -> Self {
         self.settler_signer = Some(signer);
+        self
+    }
+
+    /// Attaches the anti-abuse registration gate for `/v1/genesis/*`.
+    pub fn with_genesis_gate(mut self, gate: Arc<dyn RegistrationGatePort>) -> Self {
+        self.genesis_gate = Some(gate);
+        self
+    }
+
+    /// Attaches the rotating PoW MAC key ring for stateless genesis challenges.
+    pub fn with_pow_keys(mut self, keys: Arc<Mutex<PowMacKeyRing>>) -> Self {
+        self.pow_keys = Some(keys);
+        self
+    }
+
+    /// Configures trusted reverse proxy CIDRs for `X-Forwarded-For` resolution.
+    pub fn with_trusted_proxies(mut self, trusted: Arc<TrustedProxies>) -> Self {
+        self.trusted_proxies = trusted;
+        self
+    }
+
+    /// Configures the minimum PoW difficulty target (leading zero bits).
+    pub fn with_min_pow_target_bits(mut self, bits: u8) -> Self {
+        self.min_pow_target_bits = bits;
+        self
+    }
+
+    /// Attaches the pre-tenant genesis persistence store.
+    pub fn with_genesis_store(mut self, store: Arc<dyn GenesisStore>) -> Self {
+        self.genesis_store = Some(store);
+        self
+    }
+
+    /// Attaches the enrollment persistence store.
+    pub fn with_enrollment_store(mut self, store: Arc<dyn EnrollmentStore>) -> Self {
+        self.enrollment_store = Some(store);
         self
     }
 }
@@ -463,6 +557,68 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(
             ROUTE_LANE_B_AI_USAGE_STATUS,
             post(handle_ai_usage_status::<C>),
+        )
+        .route(
+            ROUTE_GENESIS_CHALLENGE,
+            post(handle_genesis_challenge::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_GENESIS_DIRECT,
+            post(handle_genesis_direct::<C>).layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_GENESIS_PENDING,
+            post(handle_genesis_pending::<C>).layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_GENESIS_CLAIM_PREPARE,
+            post(handle_genesis_claim_prepare::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_GENESIS_CLAIM_COMMIT,
+            post(handle_genesis_claim_commit::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_ENROLLMENT_CLAIM,
+            post(handle_enrollment_claim::<C>).layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_ENROLLMENT_CLAIM_STATUS,
+            post(handle_enrollment_claim_status::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_ENROLLMENT_RENEW_REQUEST,
+            post(handle_enrollment_renew_request::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_LANE_B_ENROLLMENT_JOIN_CODE_CREATE,
+            post(handle_enrollment_join_code_create::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_LANE_B_ENROLLMENT_JOIN_CODE_REVOKE,
+            post(handle_enrollment_join_code_revoke::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_LANE_B_ENROLLMENT_REQUESTS_LIST,
+            post(handle_enrollment_requests_list::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_LANE_B_ENROLLMENT_REQUESTS_APPROVE,
+            post(handle_enrollment_requests_approve::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_LANE_B_ENROLLMENT_REQUESTS_REJECT,
+            post(handle_enrollment_requests_reject::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(
             body_limit.max(state.max_ai_body_bytes.saturating_add(1024)),

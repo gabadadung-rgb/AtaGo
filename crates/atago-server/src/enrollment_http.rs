@@ -34,13 +34,14 @@ use crate::genesis_http::{
 };
 use crate::genesis_wire::{
     decode_approve_request, decode_claim_status_request, decode_create_join_code_request,
-    decode_enrollment_claim_request, decode_list_requests_request, decode_reject_request,
-    decode_renew_request, decode_revoke_join_code_request, encode_approve_reply,
-    encode_claim_status_reply, encode_create_join_code_reply, encode_enrollment_claim_reply,
-    encode_list_requests_reply, encode_reject_reply, encode_renew_request_reply,
-    encode_revoke_join_code_reply, ApproveEnrollmentReply, ClaimStatusReply, CreateJoinCodeReply,
-    EnrollmentClaimReply, EnrollmentClaimRequest, ListEnrollmentRequestsReply,
-    RejectEnrollmentReply, RenewRequestReply, RevokeJoinCodeReply,
+    decode_enrollment_claim_request, decode_join_prepare_request, decode_list_requests_request,
+    decode_reject_request, decode_renew_request, decode_revoke_join_code_request,
+    encode_approve_reply, encode_claim_status_reply, encode_create_join_code_reply,
+    encode_enrollment_claim_reply, encode_join_prepare_reply, encode_list_requests_reply,
+    encode_reject_reply, encode_renew_request_reply, encode_revoke_join_code_reply,
+    ApproveEnrollmentReply, ClaimStatusReply, CreateJoinCodeReply, EnrollmentClaimReply,
+    EnrollmentClaimRequest, JoinPrepareReply, ListEnrollmentRequestsReply, RejectEnrollmentReply,
+    RenewRequestReply, RevokeJoinCodeReply,
 };
 use crate::http_transport::{error_response, extract_api_session, ApiDbConnector, ServerAppState};
 use crate::lane_b_ops::{read_lane_b_db_owner_keys, LaneBDbOwnerKeys};
@@ -205,6 +206,47 @@ fn resolve_owner_pub(
     fallback
         .owner_pub(&session.tenant_id)?
         .ok_or(ServerError::OwnerKeyUnavailable)
+}
+
+/// `POST /v1/enrollment/prepare` — validates join code read-only without consuming it (0 PII).
+/// Returns `(tenant_id, owner_ed25519_pub, expires_at_us)` from `JoinCodeLookupRow` (`0057`)
+/// so an `UNENROLLED` device can construct valid `sig_device_pop` / `sig_device_mldsa65_pop`
+/// from the 12-char zero-hex join code alone.
+pub(crate) async fn handle_enrollment_prepare<C: ApiDbConnector>(
+    State(state): State<ServerAppState<C>>,
+    peer: Option<Extension<PeerSocketAddr>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = validate_cbor_genesis_request(state.tls_enabled, &headers, body.len()) {
+        return error_response(&err);
+    }
+    let ip_bucket = match resolve_request_ip_bucket(
+        peer.as_ref().map(|e| &e.0),
+        &headers,
+        &state.trusted_proxies,
+    ) {
+        Ok(b) => b,
+        Err(err) => return error_response(&err),
+    };
+    let req = match decode_join_prepare_request(&body).map_err(ServerError::Genesis) {
+        Ok(r) => r,
+        Err(err) => return error_response(&err),
+    };
+    let store = match require_enrollment_store(&state) {
+        Ok(s) => s,
+        Err(err) => return error_response(&err),
+    };
+    run_genesis_blocking(move || {
+        let (found, _) = lookup_and_verify_join_code(store.as_ref(), &req.join_code, &ip_bucket)?;
+        encode_join_prepare_reply(&JoinPrepareReply {
+            tenant_id: found.tenant_id,
+            owner_ed25519_pub: found.owner_ed25519_pub,
+            expires_at_us: found.expires_at_us,
+        })
+        .map_err(ServerError::Genesis)
+    })
+    .await
 }
 
 /// `POST /v1/enrollment/claim` — validates join code + 3-key PoP, creates `CASHIER` request.

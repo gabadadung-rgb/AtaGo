@@ -44,6 +44,7 @@ pub mod lan_runtime;
 pub mod lan_transport;
 pub mod neuro_types;
 pub mod neuro_wire;
+pub mod onboarding;
 pub mod owner_payment_inbox;
 mod owner_snapshot;
 pub mod peer_envelope;
@@ -272,4 +273,8 @@ pub use atago_vault_sql::review_resolutions::{ReviewQueueKind, ReviewResolutionK
 pub use atago_vault_sql::tender_sagas::{
     TenderCompensationKind, TenderLegStatus, TenderSagaStatus,
 };
-pub use atago_vault_sql::vault_recovery_sql::{OutboxDrainStatus, PurgedExternalTenderWarning};
+pub use atago_vault_sql::vault_recovery_sql::{
+    OutboxDrainStatus, PurgedExternalTenderWarning, RecoveryVaultDb,
+};
+pub use atago_vault_store::vault_recovery_store::{FileRecoveryStore, FileWipeStateStore};
+pub use atago_vault_store::vault_v2_store::{FileKeyringV2Store, FilePinStateStoreV2};

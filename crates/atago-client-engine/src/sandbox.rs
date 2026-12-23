@@ -131,6 +131,11 @@ impl SandboxSessionState {
         self.catalog.len()
     }
 
+    /// Number of training sales recorded in the current sandbox session.
+    pub fn training_tx_count(&self) -> usize {
+        usize::try_from(self.training_tx_seq).unwrap_or(0)
+    }
+
     /// Builds a watermarked training receipt without touching production `vault.db`.
     pub fn record_training_sale(
         &mut self,

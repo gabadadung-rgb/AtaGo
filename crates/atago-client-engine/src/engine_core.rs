@@ -686,6 +686,7 @@ where
                     | Intent::ChangeOwnerPinV2(_)
                     | Intent::CheckIdleTimer
                     | Intent::LockShiftChange
+                    | Intent::LockIdle
             ) {
                 return Err((ClientEngineError::SessionLocked(reason), events));
             }
@@ -732,6 +733,17 @@ where
                 if let Some(first) = out.events.into_iter().next() {
                     events.push(first);
                 }
+                Ok(())
+            }
+            Intent::LockIdle => {
+                let _ = self.handle_park_active_cart(Some("AUTO_IDLE".to_owned()));
+                let _ = self.exit_sandbox_mode();
+                self.clear_ram_session(SessionLockReason::IdleTimeout);
+                let state = self.build_view_state();
+                events.push(EngineEvent::SessionLocked {
+                    reason: SessionLockReason::IdleTimeout,
+                    state,
+                });
                 Ok(())
             }
             Intent::LoadCatalogSnapshot {
@@ -2535,10 +2547,16 @@ where
         if let Some(status) = self.recovery_ui_status_override() {
             return status;
         }
+        let is_v2_vault = self
+            .vault_v2_dir()
+            .join(atago_vault_store::vault_v2_store::KEYRING_V2_FILE_NAME)
+            .exists();
         if self.guard.is_some() && self.active_session.is_some() {
             VaultUiStatus::Unlocked
-        } else if self.vault.is_wipe_required() {
+        } else if !is_v2_vault && self.vault.is_wipe_required() {
             VaultUiStatus::WipedLocked
+        } else if is_v2_vault {
+            VaultUiStatus::Locked
         } else {
             match self.store.load() {
                 Ok(StoredPinState::NotProvisioned) => VaultUiStatus::NotProvisioned,
@@ -2553,9 +2571,15 @@ where
         let ws_store = atago_vault_store::vault_recovery_store::FileWipeStateStore::new(&dir);
         let rec_registered =
             atago_core::vault_v2::ports::RecoveryRegistration::is_registered(&rec_store);
+        if self.last_lock_reason == Some(SessionLockReason::PinWipe) {
+            return Some(VaultUiStatus::WipedLocked);
+        }
         let secret = self.secret_port.device_secret().ok();
         if secret.is_none() {
             return rec_registered.then_some(VaultUiStatus::RecoveryDrainOnly);
+        }
+        if !rec_registered && self.is_high_value_v2_pin_wiped(&dir, secret.as_deref()) {
+            return Some(VaultUiStatus::WipedLocked);
         }
         let agws = crate::recovery_flow::classify_wipe_state_status(
             &ws_store,
@@ -2582,6 +2606,38 @@ where
             }
             _ => None,
         }
+    }
+
+    fn is_high_value_v2_pin_wiped(
+        &self,
+        dir: &std::path::Path,
+        secret: Option<&[u8; atago_core::constants::KDF_SECRET_LEN]>,
+    ) -> bool {
+        let Some(wipe_after) = self.vault_v2_policy.and_then(|p| p.wipe_after()) else {
+            return false;
+        };
+        if wipe_after != atago_core::vault_v2::consts::WIPE_THRESHOLD_HIGH_VALUE {
+            return false;
+        }
+        let Some(secret_bytes) = secret else {
+            return false;
+        };
+        let pin_store = atago_vault_store::vault_v2_store::FilePinStateStoreV2::new(dir);
+        let Ok(Some(raw)) =
+            atago_core::vault_v2::ports::PinStateStoreV2Port::load_bytes(&pin_store)
+        else {
+            return false;
+        };
+        matches!(
+            atago_core::vault_v2::pin_state_codec::decode_pin_state(
+                &raw,
+                secret_bytes,
+                atago_core::vault_v2::types::TenantId(self.config.tenant_id),
+                atago_core::vault_v2::types::DeviceId(*self.config.device_id.as_bytes()),
+            ),
+            atago_core::vault_v2::types::LoadedPinState::Valid(st)
+                if st.device_failed_count >= u16::from(wipe_after)
+        )
     }
 
     fn build_roster_status_view(

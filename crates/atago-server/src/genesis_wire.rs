@@ -699,6 +699,45 @@ pub fn encode_revoke_join_code_reply(reply: &RevokeJoinCodeReply) -> Result<Vec<
 }
 
 // ============================================================================
+// 7b. POST /v1/enrollment/prepare (pre-tenant, read-only, 0 PII)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPrepareRequest {
+    pub join_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPrepareReply {
+    pub tenant_id: [u8; UUID_LEN],
+    pub owner_ed25519_pub: [u8; ED25519_PUBKEY_LEN],
+    pub expires_at_us: i64,
+}
+
+pub fn decode_join_prepare_request(bytes: &[u8]) -> Result<JoinPrepareRequest, GenesisError> {
+    let root = decode_checked_map(bytes)?;
+    let entries = expect_exact_keys(&root, &[KEY_SCHEMA, KEY_JOIN_CODE])?;
+    Ok(JoinPrepareRequest {
+        join_code: req_text(entries, KEY_JOIN_CODE)?.to_owned(),
+    })
+}
+
+pub fn encode_join_prepare_reply(reply: &JoinPrepareReply) -> Result<Vec<u8>, GenesisError> {
+    encode_checked(&CborValue::Map(vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (KEY_TENANT_ID, CborValue::Bytes(&reply.tenant_id)),
+        (
+            KEY_OWNER_ED25519_PUB,
+            CborValue::Bytes(&reply.owner_ed25519_pub),
+        ),
+        (
+            KEY_EXPIRES_AT_US,
+            CborValue::Uint(to_u64(reply.expires_at_us)?),
+        ),
+    ]))
+}
+
+// ============================================================================
 // 8. POST /v1/enrollment/claim
 // ============================================================================
 

@@ -803,3 +803,36 @@ fn all_twenty_rfc_error_codes_and_messages_exact() {
         "Pendaftaran toko sudah tercatat. Kalau kode sebelumnya belum sempat tersimpan, ulangi pendaftaran setelah jeda sebentar."
     );
 }
+
+#[test]
+fn join_prepare_wire_roundtrip_is_zero_pii_and_rejects_extra_keys() -> TestResult {
+    let req_cbor = atago_core::cbor::encode(&atago_core::cbor::CborValue::Map(vec![
+        ("schema", atago_core::cbor::CborValue::Uint(1)),
+        (
+            "join_code",
+            atago_core::cbor::CborValue::Text("23456789ABCD"),
+        ),
+    ]))?;
+    let decoded = atago_server::genesis_wire::decode_join_prepare_request(&req_cbor)?;
+    assert_eq!(decoded.join_code, "23456789ABCD");
+
+    let bad_cbor = atago_core::cbor::encode(&atago_core::cbor::CborValue::Map(vec![
+        ("schema", atago_core::cbor::CborValue::Uint(1)),
+        (
+            "join_code",
+            atago_core::cbor::CborValue::Text("23456789ABCD"),
+        ),
+        ("extra", atago_core::cbor::CborValue::Uint(9)),
+    ]))?;
+    assert!(atago_server::genesis_wire::decode_join_prepare_request(&bad_cbor).is_err());
+
+    let reply_cbor = atago_server::genesis_wire::encode_join_prepare_reply(
+        &atago_server::genesis_wire::JoinPrepareReply {
+            tenant_id: [0x11u8; 16],
+            owner_ed25519_pub: [0x22u8; 32],
+            expires_at_us: 1_900_000_000_000_000,
+        },
+    )?;
+    assert!(!reply_cbor.is_empty());
+    Ok(())
+}

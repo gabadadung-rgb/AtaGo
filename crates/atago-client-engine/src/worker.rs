@@ -259,6 +259,37 @@ impl ClientEngineHandle {
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?
     }
 
+    /// Dispatches an [`Intent`] synchronously to the off-main-thread worker (for UniFFI sync bridges).
+    pub fn dispatch_blocking(&self, intent: Intent) -> Result<AppViewState, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::Dispatch {
+                intent: Box::new(intent),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Dispatches a V2 step-up PIN request synchronously to the off-main-thread worker.
+    pub fn dispatch_step_up_v2_blocking(
+        &self,
+        req: StepUpWithPinV2Request,
+    ) -> Result<AppViewState, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::DispatchStepUpV2 {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
     /// Executes one supervisor step-up protected V2 action without opening `owner_vault.db`.
     pub async fn dispatch_step_up_with_pin_v2(
         &self,
@@ -1176,6 +1207,28 @@ where
                             true,
                         );
                     }
+                    WorkerMessage::Dispatch { intent, reply }
+                        if matches!(*intent, Intent::LockIdle) =>
+                    {
+                        match core.dispatch_local(Intent::LockIdle) {
+                            Ok(out) => {
+                                publish_output(&out, event_tx, state_tx);
+                                let _ = reply.send(Ok(out.state));
+                            }
+                            Err((err, events)) => {
+                                for event in events {
+                                    let _ = event_tx.send(event);
+                                }
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                        return (
+                            Err(ClientEngineError::SessionLocked(
+                                crate::types::SessionLockReason::IdleTimeout,
+                            )),
+                            true,
+                        );
+                    }
                     WorkerMessage::ExchangeLanRosterSnapshot { mut session, reply } => {
                         let error = ClientEngineError::LanGossipInProgress;
                         let error = close_session_with_error(&mut session, error).await;
@@ -1317,6 +1370,28 @@ where
                             true,
                         );
                     }
+                    WorkerMessage::Dispatch { intent, reply }
+                        if matches!(*intent, Intent::LockIdle) =>
+                    {
+                        match core.borrow_mut().dispatch_local(Intent::LockIdle) {
+                            Ok(out) => {
+                                publish_output(&out, event_tx, state_tx);
+                                let _ = reply.send(Ok(out.state));
+                            }
+                            Err((err, events)) => {
+                                for event in events {
+                                    let _ = event_tx.send(event);
+                                }
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                        return (
+                            Err(ClientEngineError::SessionLocked(
+                                crate::types::SessionLockReason::IdleTimeout,
+                            )),
+                            true,
+                        );
+                    }
                     WorkerMessage::ExchangeLanRosterSnapshot { mut session, reply } => {
                         let error = ClientEngineError::LanGossipInProgress;
                         let error = close_session_with_error(&mut session, error).await;
@@ -1385,6 +1460,7 @@ pub(crate) const fn intent_label(intent: &Intent) -> &'static str {
         Intent::RecordActivity => "record_activity",
         Intent::CheckIdleTimer => "check_idle_timer",
         Intent::LockShiftChange => "lock_shift_change",
+        Intent::LockIdle => "lock_idle",
         Intent::LoadCatalogSnapshot { .. } => "load_catalog_snapshot",
         Intent::LoadCatalogEpochLww { .. } => "load_catalog_epoch_lww",
         Intent::UpsertCatalogItem { .. } => "upsert_catalog_item",

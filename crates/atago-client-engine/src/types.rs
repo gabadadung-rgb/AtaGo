@@ -809,6 +809,7 @@ pub enum Intent {
     RecordActivity,
     CheckIdleTimer,
     LockShiftChange,
+    LockIdle,
     LoadCatalogSnapshot {
         snapshot: Vec<LwwCatalogSnapshotItem>,
         quarantined_ids: BTreeSet<EventId>,
@@ -964,6 +965,7 @@ impl fmt::Debug for Intent {
             Self::RecordActivity => write!(f, "RecordActivity"),
             Self::CheckIdleTimer => write!(f, "CheckIdleTimer"),
             Self::LockShiftChange => write!(f, "LockShiftChange"),
+            Self::LockIdle => write!(f, "LockIdle"),
             Self::LoadCatalogSnapshot { .. } => write!(f, "LoadCatalogSnapshot(..)"),
             Self::LoadCatalogEpochLww { .. } => write!(f, "LoadCatalogEpochLww(..)"),
             Self::UpsertCatalogItem { item_id, .. } => f

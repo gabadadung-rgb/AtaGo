@@ -26,7 +26,7 @@ use crate::digital_payment_http::{
 use crate::enrollment_db::EnrollmentStore;
 use crate::enrollment_http::{
     handle_enrollment_claim, handle_enrollment_claim_status, handle_enrollment_join_code_create,
-    handle_enrollment_join_code_revoke, handle_enrollment_renew_request,
+    handle_enrollment_join_code_revoke, handle_enrollment_prepare, handle_enrollment_renew_request,
     handle_enrollment_requests_approve, handle_enrollment_requests_list,
     handle_enrollment_requests_reject,
 };
@@ -180,6 +180,8 @@ pub const ROUTE_GENESIS_PENDING: &str = "/v1/genesis/pending";
 pub const ROUTE_GENESIS_CLAIM_PREPARE: &str = "/v1/genesis/claim/prepare";
 /// HTTP route for committing a claimed pending tenant (`ADR-0182`).
 pub const ROUTE_GENESIS_CLAIM_COMMIT: &str = "/v1/genesis/claim/commit";
+/// HTTP route for pre-tenant zero-hex join code preparation returning `(tenant_id, owner_ed25519_pub)` (0 PII).
+pub const ROUTE_ENROLLMENT_PREPARE: &str = "/v1/enrollment/prepare";
 /// HTTP route for pre-tenant cashier device enrollment claim (`ADR-0182`).
 pub const ROUTE_ENROLLMENT_CLAIM: &str = "/v1/enrollment/claim";
 /// HTTP route for device-signed enrollment claim status polling (`ADR-0182`).
@@ -579,6 +581,11 @@ pub fn build_jalur_a_router<C: ApiDbConnector>(state: ServerAppState<C>) -> Rout
         .route(
             ROUTE_GENESIS_CLAIM_COMMIT,
             post(handle_genesis_claim_commit::<C>)
+                .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
+        )
+        .route(
+            ROUTE_ENROLLMENT_PREPARE,
+            post(handle_enrollment_prepare::<C>)
                 .layer(DefaultBodyLimit::max(GENESIS_MAX_BODY_BYTES)),
         )
         .route(

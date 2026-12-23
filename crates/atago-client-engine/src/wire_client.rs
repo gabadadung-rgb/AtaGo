@@ -421,14 +421,14 @@ async fn read_chunk_with_timeout(
         .map_err(|_| ClientEngineError::HttpTransportFailed)
 }
 
-fn validate_header_component(val: &str) -> Result<(), ClientEngineError> {
+pub(crate) fn validate_header_component(val: &str) -> Result<(), ClientEngineError> {
     if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(ClientEngineError::InvalidEndpointUrl);
     }
     Ok(())
 }
 
-async fn read_http_response(
+pub(crate) async fn read_http_response(
     stream: &mut SslStream<TcpStream>,
 ) -> Result<(u16, Vec<u8>), ClientEngineError> {
     let mut head_buf = Vec::with_capacity(1024);
@@ -1024,7 +1024,7 @@ fn decode_status_row(row: &[(&str, CborValue<'_>)]) -> Result<SyncStatusEntry, C
     })
 }
 
-fn parse_error_response(status: u16, raw: &[u8]) -> ClientEngineError {
+pub(crate) fn parse_error_response(status: u16, raw: &[u8]) -> ClientEngineError {
     let Ok(CborValue::Map(entries)) = decode_deterministic(raw) else {
         return ClientEngineError::InvalidServerResponse;
     };

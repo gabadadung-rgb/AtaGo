@@ -16,12 +16,18 @@
 
 pub mod clock;
 pub mod convert;
+pub mod device_secret;
 pub mod formatting;
 pub mod fulfillment_sandbox_convert;
 pub mod fulfillment_sandbox_types;
 pub mod ios;
+pub mod live_engine;
+pub mod live_onboarding;
+pub mod live_recovery;
 pub mod neuro_convert;
 pub mod neuro_types;
+pub mod onboarding_convert;
+pub mod onboarding_types;
 pub mod pii;
 pub mod ppob_convert;
 pub mod ppob_types;
@@ -51,6 +57,9 @@ pub enum FfiClientError {
     SessionLocked { message: String },
     HardwareSecurityRequired { message: String },
     PinBackoff { remaining_ms: u64, message: String },
+    KeystoreReset { message: String },
+    NetworkError { message: String },
+    OnboardingRejected { code: String, message: String },
     EngineFailure { message: String },
 }
 
@@ -61,6 +70,9 @@ impl std::fmt::Display for FfiClientError {
             | Self::SessionLocked { message }
             | Self::HardwareSecurityRequired { message }
             | Self::PinBackoff { message, .. }
+            | Self::KeystoreReset { message }
+            | Self::NetworkError { message }
+            | Self::OnboardingRejected { message, .. }
             | Self::EngineFailure { message } => write!(f, "{message}"),
         }
     }

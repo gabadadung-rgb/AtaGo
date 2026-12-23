@@ -75,6 +75,9 @@ pub(crate) enum Gamma5WorkerCommand {
     SandboxActive {
         reply: oneshot::Sender<bool>,
     },
+    SandboxStatus {
+        reply: oneshot::Sender<Option<(usize, usize)>>,
+    },
     EnterSandboxMode {
         reply: oneshot::Sender<Result<usize, ClientEngineError>>,
     },
@@ -128,6 +131,9 @@ pub(crate) fn handle_gamma5_command<S, P, D, E, T>(
         }
         Gamma5WorkerCommand::SandboxActive { reply } => {
             let _ = reply.send(core.sandbox_active());
+        }
+        Gamma5WorkerCommand::SandboxStatus { reply } => {
+            let _ = reply.send(core.sandbox_status());
         }
         Gamma5WorkerCommand::EnterSandboxMode { reply } => {
             let _ = reply.send(core.enter_sandbox_mode());
@@ -229,6 +235,64 @@ impl ClientEngineHandle {
     pub async fn exit_sandbox_mode(&self) -> Result<bool, ClientEngineError> {
         self.send_gamma5(|reply| Gamma5WorkerCommand::ExitSandboxMode { reply })
             .await
+    }
+
+    pub fn sandbox_active_blocking(&self) -> Result<bool, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_worker_message(WorkerMessage::Gamma5(Box::new(
+            Gamma5WorkerCommand::SandboxActive { reply: reply_tx },
+        )))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)
+    }
+
+    pub fn sandbox_status_blocking(&self) -> Result<Option<(usize, usize)>, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_worker_message(WorkerMessage::Gamma5(Box::new(
+            Gamma5WorkerCommand::SandboxStatus { reply: reply_tx },
+        )))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)
+    }
+
+    pub fn enter_sandbox_mode_blocking(&self) -> Result<usize, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_worker_message(WorkerMessage::Gamma5(Box::new(
+            Gamma5WorkerCommand::EnterSandboxMode { reply: reply_tx },
+        )))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    pub fn exit_sandbox_mode_blocking(&self) -> Result<bool, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_worker_message(WorkerMessage::Gamma5(Box::new(
+            Gamma5WorkerCommand::ExitSandboxMode { reply: reply_tx },
+        )))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    pub fn sandbox_record_training_sale_blocking(
+        &self,
+        requested: Vec<(ItemId, u64)>,
+        cash_received_minor: i64,
+    ) -> Result<ReceiptViewState, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_worker_message(WorkerMessage::Gamma5(Box::new(
+            Gamma5WorkerCommand::SandboxRecordTrainingSale {
+                requested,
+                cash_received_minor,
+                reply: reply_tx,
+            },
+        )))?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
     }
 
     pub async fn sandbox_record_training_sale(

@@ -41,6 +41,13 @@ where
         self.sandbox.is_some()
     }
 
+    /// Returns `(catalog_items_loaded, training_tx_count)` when sandbox is active.
+    pub fn sandbox_status(&self) -> Option<(usize, usize)> {
+        self.sandbox
+            .as_ref()
+            .map(|s| (s.catalog_len(), s.training_tx_count()))
+    }
+
     /// Fails closed when Sandbox Training Mode is active for any external/monetary side effect.
     pub fn guard_no_sandbox_side_effect(
         &self,

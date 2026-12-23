@@ -1,4 +1,4 @@
-package com.example.ui
+package id.atago.pos.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -42,13 +42,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.example.R
-import com.example.ffi.FfiReceiptViewState
-import com.example.ffi.FfiStepUpReason
-import com.example.hal.EscPosReceiptEncoder
-import com.example.hal.PrinterHealth
-import com.example.ui.theme.NumericTabularStyle
-import com.example.ui.theme.ReceiptMonoStyle
+import id.atago.pos.R
+import id.atago.pos.ffi.FfiReceiptViewState
+import id.atago.pos.ffi.FfiStepUpReason
+import id.atago.pos.hal.EscPosReceiptEncoder
+import id.atago.pos.hal.PrinterHealth
+import id.atago.pos.ui.theme.NumericTabularStyle
+import id.atago.pos.ui.theme.ReceiptMonoStyle
 
 /**
  * In-window M3 modal container so `MainActivity`'s `FLAG_SECURE` protects sensitive

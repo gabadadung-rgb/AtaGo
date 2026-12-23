@@ -1,4 +1,4 @@
-package com.example.security
+package id.atago.pos.security
 
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt

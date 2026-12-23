@@ -1,26 +1,26 @@
-package com.example.ui
+package id.atago.pos.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.ffi.AtagoEnginePort
-import com.example.ffi.FfiAppViewState
-import com.example.ffi.FfiEngineEvent
-import com.example.ffi.FfiProtectionLevel
-import com.example.ffi.FfiQtyInputRule
-import com.example.ffi.FfiReceiptViewState
-import com.example.ffi.FfiSessionLockReason
-import com.example.ffi.FfiStepUpReason
-import com.example.ffi.FfiVaultStatus
-import com.example.hal.BarcodeScannerHalPort
-import com.example.hal.DefaultBarcodeScannerHal
-import com.example.hal.PrintOutcome
-import com.example.hal.PrinterHealth
-import com.example.hal.ThermalPrinterHalPort
-import com.example.security.BiometricGatePort
-import com.example.security.BiometricGateResult
-import com.example.security.BiometricUseCase
-import com.example.security.HardwareKeystorePort
-import com.example.security.HardwareKeystoreStatus
+import id.atago.pos.ffi.AtagoEnginePort
+import id.atago.pos.ffi.FfiAppViewState
+import id.atago.pos.ffi.FfiEngineEvent
+import id.atago.pos.ffi.FfiProtectionLevel
+import id.atago.pos.ffi.FfiQtyInputRule
+import id.atago.pos.ffi.FfiReceiptViewState
+import id.atago.pos.ffi.FfiSessionLockReason
+import id.atago.pos.ffi.FfiStepUpReason
+import id.atago.pos.ffi.FfiVaultStatus
+import id.atago.pos.hal.BarcodeScannerHalPort
+import id.atago.pos.hal.DefaultBarcodeScannerHal
+import id.atago.pos.hal.PrintOutcome
+import id.atago.pos.hal.PrinterHealth
+import id.atago.pos.hal.ThermalPrinterHalPort
+import id.atago.pos.security.BiometricGatePort
+import id.atago.pos.security.BiometricGateResult
+import id.atago.pos.security.BiometricUseCase
+import id.atago.pos.security.HardwareKeystorePort
+import id.atago.pos.security.HardwareKeystoreStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -463,12 +463,14 @@ class PosViewModel(
       FfiSessionLockReason.SHIFT_CHANGE -> "Sesi dikunci untuk pergantian shift kasir."
       FfiSessionLockReason.CLOCK_ROLLBACK -> "Sesi dikunci karena jam perangkat mundur."
       FfiSessionLockReason.PIN_WIPE -> "Brankas di-wipe setelah 5 kali gagal PIN."
+      FfiSessionLockReason.RECOVERY_WIPE ->
+        "Brankas dalam mode pemulihan drain-only; transaksi baru dinonaktifkan."
     }
 
   private fun createInitialPlaceholderState(): FfiAppViewState =
     FfiAppViewState(
       sessionEpoch = 0L,
-      capabilities = com.example.ffi.FfiEnabledCapabilities(),
+      capabilities = id.atago.pos.ffi.FfiEnabledCapabilities(),
       vaultStatus = FfiVaultStatus.NOT_PROVISIONED,
       lockReason = null,
       protectionLevel = FfiProtectionLevel.HARDWARE,
@@ -477,9 +479,9 @@ class PosViewModel(
       storeName = "AtaGO Kasir",
       deviceIdHex = "",
       catalog = emptyList(),
-      cart = com.example.ffi.FfiCartViewState(),
+      cart = id.atago.pos.ffi.FfiCartViewState(),
       lastReceipt = null,
-      outbox = com.example.ffi.FfiOutboxSummaryView(),
+      outbox = id.atago.pos.ffi.FfiOutboxSummaryView(),
       lastSyncError = null,
     )
 }

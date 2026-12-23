@@ -22,6 +22,7 @@
     <string name="lock_reason_shift">Sesi dikunci untuk pergantian shift kasir.</string>
     <string name="lock_reason_rollback">Sesi dikunci karena deteksi kemunduran jam perangkat.</string>
     <string name="lock_reason_pin_wipe">Bungkus kunci dihapus setelah batas gagal PIN tercapai.</string>
+    <string name="lock_reason_recovery_wipe">Brankas dalam mode pemulihan drain-only. Transaksi baru dinonaktifkan.</string>
 
     <string name="nav_cashier">Kasir</string>
     <string name="nav_outbox">Sinkron</string>

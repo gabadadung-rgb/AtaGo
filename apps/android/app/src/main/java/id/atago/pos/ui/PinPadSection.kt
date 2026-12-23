@@ -1,4 +1,4 @@
-package com.example.ui
+package id.atago.pos.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,7 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import com.example.R
+import id.atago.pos.R
 
 /**
  * Zero-Secret PIN keypad (`ADR-0138`):

@@ -1,4 +1,4 @@
-package com.example
+package id.atago.pos
 
 import android.content.Context
 import androidx.compose.runtime.collectAsState
@@ -10,14 +10,14 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
-import com.example.ffi.FfiProtectionLevel
-import com.example.ffi.FfiVaultStatus
-import com.example.ffi.LocalContractEngine
-import com.example.hal.AndroidThermalPrinterHal
-import com.example.hal.DefaultBarcodeScannerHal
-import com.example.security.HardwareKeystorePort
-import com.example.security.HardwareKeystoreStatus
-import com.example.ui.PosViewModel
+import id.atago.pos.ffi.FfiProtectionLevel
+import id.atago.pos.ffi.FfiVaultStatus
+import id.atago.pos.ffi.LocalContractEngine
+import id.atago.pos.hal.AndroidThermalPrinterHal
+import id.atago.pos.hal.DefaultBarcodeScannerHal
+import id.atago.pos.security.HardwareKeystorePort
+import id.atago.pos.security.HardwareKeystoreStatus
+import id.atago.pos.ui.PosViewModel
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

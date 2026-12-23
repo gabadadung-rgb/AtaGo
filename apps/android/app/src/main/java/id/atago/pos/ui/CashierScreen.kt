@@ -1,4 +1,4 @@
-package com.example.ui
+package id.atago.pos.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -71,11 +71,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.example.R
-import com.example.ffi.FfiCatalogItemView
-import com.example.ffi.FfiQtyInputRule
-import com.example.hal.PrinterHealth
-import com.example.ui.theme.NumericTabularStyle
+import id.atago.pos.R
+import id.atago.pos.ffi.FfiCatalogItemView
+import id.atago.pos.ffi.FfiQtyInputRule
+import id.atago.pos.hal.PrinterHealth
+import id.atago.pos.ui.theme.NumericTabularStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

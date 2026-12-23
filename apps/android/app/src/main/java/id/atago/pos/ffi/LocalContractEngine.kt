@@ -1,4 +1,4 @@
-package com.example.ffi
+package id.atago.pos.ffi
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow

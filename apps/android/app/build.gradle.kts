@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-  namespace = "com.example"
+  namespace = "id.atago.pos"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.atagopos.xkqmpz"
+    applicationId = "id.atago.pos"
     minSdk = 26
     targetSdk = 36
     versionCode = 1

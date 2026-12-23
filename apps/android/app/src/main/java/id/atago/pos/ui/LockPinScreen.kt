@@ -1,4 +1,4 @@
-package com.example.ui
+package id.atago.pos.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -38,10 +38,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import com.example.R
-import com.example.ffi.FfiSessionLockReason
-import com.example.ffi.FfiVaultStatus
-import com.example.security.BiometricGatePort
+import id.atago.pos.R
+import id.atago.pos.ffi.FfiSessionLockReason
+import id.atago.pos.ffi.FfiVaultStatus
+import id.atago.pos.security.BiometricGatePort
 
 @Composable
 fun LockPinScreen(
@@ -176,6 +176,7 @@ fun LockPinScreen(
               FfiSessionLockReason.SHIFT_CHANGE -> stringResource(R.string.lock_reason_shift)
               FfiSessionLockReason.CLOCK_ROLLBACK -> stringResource(R.string.lock_reason_rollback)
               FfiSessionLockReason.PIN_WIPE -> stringResource(R.string.lock_reason_pin_wipe)
+              FfiSessionLockReason.RECOVERY_WIPE -> stringResource(R.string.lock_reason_recovery_wipe)
             }
           Card(
             colors =

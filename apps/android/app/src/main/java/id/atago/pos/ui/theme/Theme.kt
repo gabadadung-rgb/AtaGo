@@ -1,4 +1,4 @@
-package com.example.ui.theme
+package id.atago.pos.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape

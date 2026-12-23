@@ -1,4 +1,4 @@
-package com.example
+package id.atago.pos
 
 import android.os.Bundle
 import android.view.WindowManager
@@ -10,17 +10,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.res.stringResource
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.ffi.FfiVaultStatus
-import com.example.ffi.LocalContractEngine
-import com.example.hal.AndroidThermalPrinterHal
-import com.example.hal.DefaultBarcodeScannerHal
-import com.example.security.AndroidBiometricVaultGate
-import com.example.security.AndroidHardwareKeystoreManager
-import com.example.ui.CashierScreen
-import com.example.ui.LockPinScreen
-import com.example.ui.PosUiState
-import com.example.ui.PosViewModel
-import com.example.ui.theme.AtaGoTheme
+import id.atago.pos.ffi.FfiVaultStatus
+import id.atago.pos.ffi.LocalContractEngine
+import id.atago.pos.ffi.NativeLibraryLoader
+import id.atago.pos.hal.AndroidThermalPrinterHal
+import id.atago.pos.hal.DefaultBarcodeScannerHal
+import id.atago.pos.security.AndroidBiometricVaultGate
+import id.atago.pos.security.AndroidDeviceSecretBridge
+import id.atago.pos.security.AndroidHardwareKeystoreManager
+import id.atago.pos.security.AndroidMonotonicClockBridge
+import id.atago.pos.ui.CashierScreen
+import id.atago.pos.ui.LockPinScreen
+import id.atago.pos.ui.PosUiState
+import id.atago.pos.ui.PosViewModel
+import id.atago.pos.ui.theme.AtaGoTheme
 
 /**
  * Main entry point extending [FragmentActivity] as required by `androidx.biometric.BiometricPrompt`.
@@ -34,8 +37,20 @@ class MainActivity : FragmentActivity() {
 
     val keystoreManager = AndroidHardwareKeystoreManager()
     val biometricGate = AndroidBiometricVaultGate(this, keystoreManager)
+    val secretBridge = AndroidDeviceSecretBridge(applicationContext)
+    val clockBridge = AndroidMonotonicClockBridge()
     val printerHal = AndroidThermalPrinterHal(applicationContext)
-    val engine = LocalContractEngine()
+    val nativeLoaded = NativeLibraryLoader.isLoaded()
+    // Simulation engine is used explicitly until `libatago_ffi.so` is packaged in jniLibs/.
+    val engine =
+      if (nativeLoaded) {
+        LocalContractEngine(initialProtectionLabel = "Native Ready (Menunggu Binding UniFFI)")
+      } else {
+        LocalContractEngine()
+      }
+    // Keep references reachable for AN-3 onboarding / native bridge wiring.
+    check(clockBridge.nowMonoMs() >= 0UL)
+    val _vaultDir = secretBridge.let { AndroidDeviceSecretBridge.defaultVaultDir(applicationContext) }
     val viewModel =
       PosViewModel(
         engine = engine,
@@ -73,7 +88,7 @@ class MainActivity : FragmentActivity() {
 fun AtaGoRootApp(
   uiState: PosUiState,
   viewModel: PosViewModel,
-  biometricGate: com.example.security.BiometricGatePort?,
+  biometricGate: id.atago.pos.security.BiometricGatePort?,
 ) {
   AtaGoTheme {
     if (uiState.engineState.vaultStatus == FfiVaultStatus.UNLOCKED) {

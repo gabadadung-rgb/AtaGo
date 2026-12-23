@@ -1,4 +1,4 @@
-package com.example.hal
+package id.atago.pos.hal
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
-import com.example.ffi.FfiReceiptViewState
+import id.atago.pos.ffi.FfiReceiptViewState
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID

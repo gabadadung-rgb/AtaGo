@@ -1,11 +1,11 @@
-package com.example.security
+package id.atago.pos.security
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
-import com.example.ffi.FfiProtectionLevel
+import id.atago.pos.ffi.FfiProtectionLevel
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -85,6 +85,7 @@ class AndroidHardwareKeystoreManager(
         )
         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setRandomizedEncryptionRequired(true)
         .setKeySize(256)
         .setUserAuthenticationRequired(requireBiometricAuth)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && useStrongBox) {

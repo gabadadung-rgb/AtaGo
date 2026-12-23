@@ -1,4 +1,4 @@
-package com.example.hal
+package id.atago.pos.hal
 
 /**
  * Thin Barcode Scanner HAL supporting HID keyboard wedge and manual/camera barcode triggers.

@@ -107,14 +107,22 @@ fn scan_owner_vault_code_hygiene(
     crates_root: &Path,
 ) -> Result<(usize, Vec<String>), std::io::Error> {
     let owner_dir = crates_root.join("atago-vault-sql/src/owner_vault");
+    let owner_ffi_dir = crates_root.join("atago-owner-ffi/src");
     let flows_file = crates_root.join("atago-client-engine/src/engine_core/owner_vault_flows.rs");
     let mut files = Vec::new();
     collect_rs_files(&owner_dir, &mut files)?;
+    collect_rs_files(&owner_ffi_dir, &mut files)?;
     let mut violations = Vec::new();
     if !owner_dir.join("mod.rs").exists() {
         violations.push(format!(
             "missing required module {}",
             owner_dir.join("mod.rs").display()
+        ));
+    }
+    if !owner_ffi_dir.join("lib.rs").exists() {
+        violations.push(format!(
+            "missing required module {}",
+            owner_ffi_dir.join("lib.rs").display()
         ));
     }
     if flows_file.exists() {

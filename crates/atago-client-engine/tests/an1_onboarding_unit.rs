@@ -333,3 +333,188 @@ fn pending_join_is_aead_sealed_and_staging_commits_atomically() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn direct_genesis_pow_and_wire_match_atago_server_verifiers() {
+    use atago_client_engine::onboarding::{
+        decode_direct_genesis_reply, decode_genesis_challenge_reply, encode_direct_genesis_request,
+        encode_genesis_challenge_request, solve_pow_challenge, DirectGenesisInput,
+    };
+    use atago_server::genesis_gate::{
+        issue_stateless_challenge, verify_stateless_challenge, PowMacKeyRing, PowProof,
+    };
+    use atago_server::genesis_wire::{
+        decode_direct_genesis_request, decode_genesis_challenge_request,
+        encode_direct_genesis_reply, encode_genesis_challenge_reply, DirectGenesisReply,
+        GenesisChallengeReply,
+    };
+
+    let mut entropy = DeterministicEntropy(13);
+    let now_us = 1_760_000_000_000_000i64;
+    let ip_bucket = [0x42u8; 32];
+    let key_ring = PowMacKeyRing::from_keys([0x7Au8; 32], None, now_us / 1_000_000);
+
+    // 1. Challenge request/reply parity
+    let chall_req = encode_genesis_challenge_request().expect("encode challenge req");
+    let _ = decode_genesis_challenge_request(&chall_req).expect("server decode challenge req");
+
+    let srv_challenge = issue_stateless_challenge(
+        &key_ring,
+        [0x10u8; 16],
+        [0x20u8; 16],
+        12,
+        &ip_bucket,
+        now_us,
+    )
+    .expect("issue challenge");
+    let chall_reply_bytes = encode_genesis_challenge_reply(&GenesisChallengeReply {
+        challenge_id: srv_challenge.challenge_id,
+        nonce: srv_challenge.nonce,
+        target_bits: srv_challenge.target_bits,
+        reserved_tenant_id: srv_challenge.reserved_tenant_id,
+        expires_at_us: srv_challenge.expires_at_us,
+        challenge_token: srv_challenge.challenge_token,
+    })
+    .expect("encode challenge reply");
+    let cli_challenge =
+        decode_genesis_challenge_reply(&chall_reply_bytes).expect("client decode challenge reply");
+    assert_eq!(cli_challenge.challenge_id, srv_challenge.challenge_id);
+    assert_eq!(cli_challenge.target_bits, 12);
+
+    // 2. PoW solver matches server verifier 1:1
+    let solved = solve_pow_challenge(&cli_challenge, 1 << 20).expect("solve pow");
+    verify_stateless_challenge(
+        &key_ring,
+        12,
+        &PowProof {
+            challenge_id: solved.challenge_id,
+            nonce: solved.nonce,
+            target_bits: solved.target_bits,
+            reserved_tenant_id: solved.reserved_tenant_id,
+            expires_at_us: solved.expires_at_us,
+            challenge_token: solved.challenge_token,
+            solution_nonce: solved.solution_nonce,
+        },
+        &ip_bucket,
+        now_us,
+    )
+    .expect("server verifies client pow solution");
+
+    // 3. DirectGenesisRequest wire + cert + 3-key PoP parity (with email & without email)
+    let crypto = build_claim_commit_crypto(cli_challenge.reserved_tenant_id, now_us, &mut entropy)
+        .expect("direct crypto");
+    for email_opt in [Some("owner@warung.test".to_owned()), None] {
+        let req_bytes = encode_direct_genesis_request(&DirectGenesisInput {
+            registration_id: [0x33u8; 16],
+            pow: solved.clone(),
+            store_name: "Warung Berkah".to_owned(),
+            industry_preset_id: "SEMBAKO_GROSIR".to_owned(),
+            whatsapp_e164: "+6281234567890".to_owned(),
+            email: email_opt.clone(),
+            owner_key_id: crypto.owner_key_id,
+            owner_ed25519_pub: crypto.owner_ed25519_pub,
+            owner_actor_id: crypto.owner_actor_id,
+            device_id: crypto.device_id,
+            device_ed25519_pub: crypto.device_ed25519_pub,
+            device_mldsa65_pub: crypto.device_mldsa65_pub.to_vec(),
+            cert_id: crypto.cert_id,
+            cert_cbor: crypto.cert_cbor.clone(),
+            owner_sig_ed25519: crypto.owner_sig_ed25519,
+            sig_owner_pop: crypto.sig_owner_pop,
+            sig_device_pop: crypto.sig_device_pop,
+            sig_device_mldsa65_pop: crypto.sig_device_mldsa65_pop.to_vec(),
+        })
+        .expect("encode direct req");
+        let srv_req = decode_direct_genesis_request(&req_bytes).expect("server decode direct req");
+        assert_eq!(srv_req.store_name, "Warung Berkah");
+        assert_eq!(srv_req.industry_preset_id, "SEMBAKO_GROSIR");
+        assert_eq!(srv_req.whatsapp_e164, "+6281234567890");
+        assert_eq!(srv_req.email, email_opt);
+        assert_eq!(srv_req.pow.solution_nonce, solved.solution_nonce);
+
+        let cert_hash = blake3_32(&srv_req.cert_cbor);
+        verify_initial_owner_cert(
+            &srv_req.cert_cbor,
+            &srv_req.owner_sig_ed25519,
+            &srv_req.owner_ed25519_pub,
+            &srv_req.pow.reserved_tenant_id,
+            &srv_req.owner_actor_id,
+            now_us,
+        )
+        .expect("direct cert valid");
+        verify_owner_pop(
+            &srv_req.owner_ed25519_pub,
+            &srv_req.pow.reserved_tenant_id,
+            &srv_req.owner_actor_id,
+            &srv_req.device_id,
+            &cert_hash,
+            &srv_req.sig_owner_pop,
+        )
+        .expect("direct owner pop valid");
+        verify_device_pop(
+            &srv_req.device_ed25519_pub,
+            &srv_req.pow.reserved_tenant_id,
+            &srv_req.device_id,
+            &srv_req.owner_ed25519_pub,
+            &cert_hash,
+            &srv_req.sig_device_pop,
+        )
+        .expect("direct device pop valid");
+        verify_device_mldsa65_pop(
+            &crypto.device_mldsa65_pub,
+            &srv_req.pow.reserved_tenant_id,
+            &srv_req.device_id,
+            &srv_req.device_ed25519_pub,
+            &cert_hash,
+            &crypto.sig_device_mldsa65_pop,
+        )
+        .expect("direct mldsa pop valid");
+    }
+
+    // 4. DirectGenesisReply roundtrip
+    for replayed in [false, true] {
+        let reply_bytes = encode_direct_genesis_reply(&DirectGenesisReply {
+            tenant_id: cli_challenge.reserved_tenant_id,
+            replayed,
+        })
+        .expect("encode direct reply");
+        let decoded =
+            decode_direct_genesis_reply(&reply_bytes).expect("client decode direct reply");
+        assert_eq!(decoded.tenant_id, cli_challenge.reserved_tenant_id);
+        assert_eq!(decoded.replayed, replayed);
+    }
+}
+
+#[test]
+fn tls13_opportunistic_group_fallback_and_pem_validation() {
+    use atago_client_engine::constants::FALLBACK_TLS13_GROUPS;
+    use atago_client_engine::spki_tls::{
+        build_strict_tls13_connector, configure_opportunistic_tls13_groups, validate_ca_pem_bundle,
+    };
+    use openssl::ssl::{SslConnector, SslMethod};
+
+    let mut builder = SslConnector::builder(SslMethod::tls_client()).expect("ssl builder");
+    let chosen = configure_opportunistic_tls13_groups(
+        &mut builder,
+        "NONEXISTENT_PQ_GROUP:ALSO_INVALID",
+        FALLBACK_TLS13_GROUPS,
+    )
+    .expect("fallback to X25519 must succeed");
+    assert_eq!(chosen, "fallback");
+
+    // Both preferred and fallback invalid must fail closed.
+    let mut bad_builder = SslConnector::builder(SslMethod::tls_client()).expect("ssl builder");
+    assert!(configure_opportunistic_tls13_groups(
+        &mut bad_builder,
+        "NONEXISTENT_PQ_GROUP",
+        "ALSO_INVALID",
+    )
+    .is_err());
+
+    // Strict connector builds cleanly with no custom CA.
+    assert!(build_strict_tls13_connector(None, None).is_ok());
+
+    // PEM validation separates empty / invalid bundles.
+    assert!(validate_ca_pem_bundle(b"").is_err());
+    assert!(validate_ca_pem_bundle(b"not-a-valid-pem").is_err());
+}

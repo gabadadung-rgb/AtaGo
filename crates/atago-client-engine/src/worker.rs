@@ -83,6 +83,12 @@ pub(crate) enum WorkerMessage {
     },
     Pii(Box<PiiWorkerCommand>),
     Gamma5(Box<crate::worker_gamma5::Gamma5WorkerCommand>),
+    SuggestDuplicateSkus {
+        query: String,
+        reply: oneshot::Sender<
+            Result<Vec<crate::provisional_sku_types::DuplicateSuggestion>, ClientEngineError>,
+        >,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -265,6 +271,23 @@ impl ClientEngineHandle {
         self.tx
             .send(WorkerMessage::Dispatch {
                 intent: Box::new(intent),
+                reply: reply_tx,
+            })
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
+        reply_rx
+            .blocking_recv()
+            .map_err(|_| ClientEngineError::WorkerChannelClosed)?
+    }
+
+    /// Runs offline `CatalogMatcher` + role-scoped neuro aliases synchronously (Zero-HPP).
+    pub fn suggest_duplicate_skus_blocking(
+        &self,
+        query: String,
+    ) -> Result<Vec<crate::provisional_sku_types::DuplicateSuggestion>, ClientEngineError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMessage::SuggestDuplicateSkus {
+                query,
                 reply: reply_tx,
             })
             .map_err(|_| ClientEngineError::WorkerChannelClosed)?;
@@ -629,6 +652,9 @@ async fn run_worker_loop<S, P, D, E, T>(
                     }
                     WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
                         let _ = reply.send(core.trusted_owner_pub_keys());
+                    }
+                    WorkerMessage::SuggestDuplicateSkus { query, reply } => {
+                        let _ = reply.send(core.search_catalog_ranked(&query, 20));
                     }
                     WorkerMessage::DispatchStepUpV2 { req, reply } => {
                         match core.dispatch_step_up_with_pin_v2(*req) {
@@ -1168,6 +1194,9 @@ where
                     WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
                         let _ = reply.send(core.trusted_owner_pub_keys());
                     }
+                    WorkerMessage::SuggestDuplicateSkus { query, reply } => {
+                        let _ = reply.send(core.search_catalog_ranked(&query, 20));
+                    }
                     WorkerMessage::DispatchStepUpV2 { req, reply } => {
                         match core.dispatch_step_up_with_pin_v2(*req) {
                             Ok(output) => {
@@ -1327,6 +1356,10 @@ where
                     WorkerMessage::ReadTrustedOwnerPubKeys { reply } => {
                         let keys = core.borrow().trusted_owner_pub_keys();
                         let _ = reply.send(keys);
+                    }
+                    WorkerMessage::SuggestDuplicateSkus { query, reply } => {
+                        let result = core.borrow_mut().search_catalog_ranked(&query, 20);
+                        let _ = reply.send(result);
                     }
                     WorkerMessage::DispatchStepUpV2 { req, reply } => {
                         let result = core.borrow_mut().dispatch_step_up_with_pin_v2(*req);
@@ -1507,6 +1540,7 @@ pub(crate) const fn intent_label(intent: &Intent) -> &'static str {
         Intent::RecordPpobSale(_) => "record_ppob_sale",
         Intent::RecordPpobRefund(_) => "record_ppob_refund",
         Intent::RecordPpobDepositTopup(_) => "record_ppob_deposit_topup",
+        Intent::OpenShift { .. } => "open_shift",
     }
 }
 

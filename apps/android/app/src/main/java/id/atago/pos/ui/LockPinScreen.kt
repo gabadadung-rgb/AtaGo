@@ -132,7 +132,7 @@ fun LockPinScreen(
                 style = MaterialTheme.typography.titleLarge,
               )
               Text(
-                text = "Epoch #${uiState.engineState.sessionEpoch}",
+                text = "Akses Kasir",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )

@@ -28,11 +28,44 @@ interface NativeLiveEngineBridge {
   ): FfiAppViewState
   fun triggerSyncOnce(): FfiAppViewState
   fun outboxDrainStatus(): FfiOutboxDrainStatus
+
+  /** Catalog rows matching [query] (name or SKU) from the live engine; never invented data. */
+  fun searchCatalog(query: String): List<FfiCatalogItemView> {
+    val q = query.trim()
+    if (q.isEmpty()) return currentState().catalog
+    return currentState().catalog.filter {
+      it.itemName?.contains(q, ignoreCase = true) == true ||
+        it.sku?.contains(q, ignoreCase = true) == true
+    }
+  }
+
+  /** Persists a catalog item into the live engine (integer Rupiah `Long`, Zero-HPP). */
+  fun upsertCatalogItem(
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String?,
+  ): FfiCatalogItemView
+
+  /** Updates an existing active catalog item (integer Rupiah `Long`, Zero-HPP). */
+  fun updateCatalogItem(
+    itemIdHex: String,
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String?,
+  ): FfiCatalogItemView =
+    throw FfiClientError.EngineFailure("Perubahan produk belum tersedia pada mode ini.")
+
+  /** Activates or deactivates an existing catalog item without deleting ledger history. */
+  fun setCatalogItemActive(
+    itemIdHex: String,
+    isActive: Boolean,
+  ): Unit =
+    throw FfiClientError.EngineFailure("Perubahan status produk belum tersedia pada mode ini.")
 }
 
 /**
  * Maps host security bridge exceptions into neutral [FfiClientError] variants.
- * Preserves strict `KeystoreReset` semantics (`ADR-0065`, `ADR-0180`).
+ * Preserves strict `KeystoreReset` semantics.
  */
 object NativeFfiErrorMapper {
   fun map(throwable: Throwable): FfiClientError =
@@ -180,7 +213,20 @@ class NativeAtagoEngineAdapter(
   }
 
   override suspend fun scanBarcode(barcode: String) {
-    emitFailure("scan_barcode", "Pemindaian barcode native menunggu katalog aktif.")
+    try {
+      val match =
+        liveBridge.searchCatalog(barcode.trim()).firstOrNull {
+          it.sku.equals(barcode.trim(), ignoreCase = true)
+        }
+      if (match == null) {
+        emitFailure("scan_barcode", "Barang dengan kode $barcode tidak ditemukan di toko ini.")
+        return
+      }
+      val updated = liveBridge.addToCartItem(match.itemIdHex, FfiQtyInputRule.QTY_SCALE)
+      _events.tryEmit(FfiEngineEvent.StateUpdated(updated))
+    } catch (ex: Throwable) {
+      emitFailure("scan_barcode", NativeFfiErrorMapper.map(ex).message)
+    }
   }
 
   override suspend fun checkoutSale(
@@ -271,6 +317,60 @@ class NativeAtagoEngineAdapter(
   override suspend fun abandonRecoveryEvent(originalEventIdHex: String) {
     _events.tryEmit(FfiEngineEvent.StateUpdated(liveBridge.currentState()))
   }
+
+  override suspend fun searchCatalog(query: String): List<FfiCatalogItemView> =
+    liveBridge.searchCatalog(query)
+
+  override suspend fun upsertCatalogItem(
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String?,
+  ): Result<FfiCatalogItemView> =
+    try {
+      val created = liveBridge.upsertCatalogItem(itemName, sellingPriceMinor, sku)
+      val refreshedCatalog = liveBridge.searchCatalog("")
+      val refreshedState = liveBridge.currentState().copy(catalog = refreshedCatalog)
+      _events.tryEmit(FfiEngineEvent.StateUpdated(refreshedState))
+      Result.success(created)
+    } catch (ex: Throwable) {
+      val mapped = NativeFfiErrorMapper.map(ex)
+      emitFailure("upsert_catalog_item", mapped.message)
+      Result.failure(mapped)
+    }
+
+  override suspend fun updateCatalogItem(
+    itemIdHex: String,
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String?,
+  ): Result<FfiCatalogItemView> =
+    try {
+      val updated = liveBridge.updateCatalogItem(itemIdHex, itemName, sellingPriceMinor, sku)
+      val refreshedCatalog = liveBridge.searchCatalog("")
+      val refreshedState = liveBridge.currentState().copy(catalog = refreshedCatalog)
+      _events.tryEmit(FfiEngineEvent.StateUpdated(refreshedState))
+      Result.success(updated)
+    } catch (ex: Throwable) {
+      val mapped = NativeFfiErrorMapper.map(ex)
+      emitFailure("update_catalog_item", mapped.message)
+      Result.failure(mapped)
+    }
+
+  override suspend fun setCatalogItemActive(
+    itemIdHex: String,
+    isActive: Boolean,
+  ): Result<Unit> =
+    try {
+      liveBridge.setCatalogItemActive(itemIdHex, isActive)
+      val refreshedCatalog = liveBridge.searchCatalog("")
+      val refreshedState = liveBridge.currentState().copy(catalog = refreshedCatalog)
+      _events.tryEmit(FfiEngineEvent.StateUpdated(refreshedState))
+      Result.success(Unit)
+    } catch (ex: Throwable) {
+      val mapped = NativeFfiErrorMapper.map(ex)
+      emitFailure("set_catalog_item_active", mapped.message)
+      Result.failure(mapped)
+    }
 
   private fun emitFailure(commandName: String, message: String) {
     val epoch = runCatching { liveBridge.currentState().sessionEpoch }.getOrDefault(0L)

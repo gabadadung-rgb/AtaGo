@@ -33,6 +33,9 @@ use atago_core::sales_return::{RefundMethod, EVENT_TYPE_SALES_RETURN};
 use atago_core::sales_return_journal_match::{
     parse_and_validate_sales_return_with_journal, refund_credit_account, ACCOUNT_SALES_RETURN,
 };
+use atago_core::shift_open::{
+    encode_shift_open, parse_shift_open, ShiftOpenSpec, EVENT_TYPE_SHIFT_OPEN,
+};
 use atago_core::signer::{ActorSignerPort, DeviceSignerPort};
 use atago_core::stock_journal_match::{ACCOUNT_AP_SUPPLIER, ACCOUNT_CASH_VAULT, ACCOUNT_INVENTORY};
 use atago_core::supplier_container_exchange::{
@@ -557,6 +560,59 @@ where
             session_epoch: self.session_epoch,
             receipt,
         });
+        self.touch_unlocked(now)
+    }
+
+    pub(super) fn handle_open_shift(
+        &mut self,
+        opening_cash_minor: u64,
+        location_id_override: Option<[u8; UUID_LEN]>,
+    ) -> Result<(), ClientEngineError> {
+        let location_id = match location_id_override {
+            Some(loc) if loc != [0u8; UUID_LEN] => loc,
+            Some(_) => return Err(ClientEngineError::LocationNotConfigured),
+            None => self.require_configured_location()?,
+        };
+        let (now, occurred_at, actor_id, cert_validity) = self.prepare_signed_write()?;
+        let shift_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let debit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let credit_id = self.fresh_uuidv7_bytes(occurred_at)?;
+        let amount_minor = i64::try_from(opening_cash_minor).map_err(|_| {
+            ClientEngineError::InvalidConfig("Nominal modal awal laci melebihi batas.".to_owned())
+        })?;
+        let spec = ShiftOpenSpec {
+            actor_id,
+            shift_id,
+            location_id: atago_core::ids::LocationId::from_bytes(location_id),
+            opening_cash_minor,
+            entries: vec![
+                JournalRow {
+                    entry_id: debit_id,
+                    account_code: ACCOUNT_CASH_DRAWER.to_owned(),
+                    side: JournalSide::Debit,
+                    amount_minor,
+                },
+                JournalRow {
+                    entry_id: credit_id,
+                    account_code: ACCOUNT_CASH_VAULT.to_owned(),
+                    side: JournalSide::Credit,
+                    amount_minor,
+                },
+            ],
+        };
+        let full_payload = encode_shift_open(&spec)?;
+        let _ = parse_shift_open(&full_payload)?;
+        let body_cbor = extract_body_cbor(&full_payload)?;
+        let _ = self.commit_special_event(
+            now,
+            occurred_at,
+            cert_validity,
+            SpecialRecordArgs {
+                event_type: EVENT_TYPE_SHIFT_OPEN,
+                body_cbor: &body_cbor,
+                approver: None,
+            },
+        )?;
         self.touch_unlocked(now)
     }
 

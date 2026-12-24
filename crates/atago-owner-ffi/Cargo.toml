@@ -1,0 +1,17 @@
+[package]
+name = "atago-owner-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Owner-only UniFFI boundary crate over atago-client-engine and atago-ffi (ADR-0183)"
+
+[lib]
+crate-type = ["rlib"]
+name = "atago_owner_ffi"
+
+[dependencies]
+atago-client-engine = { path = "../atago-client-engine", version = "0.1.0" }
+atago-core = { path = "../atago-core", version = "0.1.0" }
+atago-ffi = { path = "../atago-ffi", version = "0.1.0" }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

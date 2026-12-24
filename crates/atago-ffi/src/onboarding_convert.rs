@@ -4,8 +4,10 @@ use std::path::PathBuf;
 
 use atago_client_engine::onboarding::{
     ClaimCommitOutcome, ClaimPreparePreview, ClaimStatusKind, ClaimStatusOutcome,
-    EnrollmentClaimOutcome, JoinPreparePreview, OnboardingQrKind, ParsedOnboardingQr,
+    DirectGenesisOutcome, EnrollmentClaimOutcome, JoinPreparePreview, OnboardingQrKind,
+    ParsedOnboardingQr,
 };
+use atago_client_engine::spki_tls::{build_strict_tls13_connector, validate_ca_pem_bundle};
 use atago_client_engine::SpkiPinSet;
 
 use crate::ios::validate_device_id_hex;
@@ -71,6 +73,29 @@ pub fn validate_pre_tenant_config(
         message: "Konfigurasi pin SPKI tidak valid atau duplikat.".to_owned(),
     })?;
     Ok((dir, pin_set))
+}
+
+/// Validates optional CA trust bundle bytes fail-closed:
+/// separates X.509 PEM parsing errors from TLS 1.3 connector setup errors so
+/// error messages never misattribute TLS library issues to the CA PEM bundle.
+pub fn validate_optional_ca_pem_bytes(
+    ca_pem_bytes: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, FfiClientError> {
+    let Some(bytes) = ca_pem_bytes else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Err(FfiClientError::InvalidInput {
+            message: "Bundle CA PEM tidak boleh kosong.".to_owned(),
+        });
+    }
+    validate_ca_pem_bundle(bytes).map_err(|_| FfiClientError::InvalidInput {
+        message: "Bundle CA PEM X.509 tidak valid.".to_owned(),
+    })?;
+    build_strict_tls13_connector(None, Some(bytes)).map_err(|_| FfiClientError::EngineFailure {
+        message: "Gagal menyiapkan konfigurasi TLS 1.3 perangkat.".to_owned(),
+    })?;
+    Ok(Some(bytes.to_vec()))
 }
 
 pub fn decode_hex_32(raw: &str) -> Result<[u8; 32], FfiClientError> {
@@ -204,6 +229,22 @@ pub fn from_claim_commit(
         device_id_hex: encode_hex_lower(device_id),
         store_name: outcome.store_name.clone(),
         industry_preset_id: outcome.industry_preset_id.clone(),
+        recovery_code_56,
+    }
+}
+
+pub fn from_direct_genesis_commit(
+    outcome: &DirectGenesisOutcome,
+    device_id: &[u8; 16],
+    store_name: String,
+    industry_preset_id: String,
+    recovery_code_56: Option<String>,
+) -> FfiClaimCommitView {
+    FfiClaimCommitView {
+        tenant_id_hex: encode_hex_lower(&outcome.tenant_id),
+        device_id_hex: encode_hex_lower(device_id),
+        store_name,
+        industry_preset_id,
         recovery_code_56,
     }
 }

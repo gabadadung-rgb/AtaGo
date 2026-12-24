@@ -1,43 +1,28 @@
-//! Real `DeviceSignerPort` (zeroized on lock) and `ADR-0180` vault recovery helpers (`AN-1b`).
+//! Real `DeviceSignerPort` (zeroized on lock) and neutral keyring/anchor helpers (`AN-1b`, `ADR-0183`).
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use atago_client_engine::onboarding::{
-    open_device_ed25519_seed, DEVICE_ED25519_BLOB_FILE, VAULT_DB_FILE,
-};
-use atago_client_engine::{
-    FileKeyringV2Store, FilePinStateStoreV2, FileRecoveryStore, FileWipeStateStore,
-    OutboxDrainStatus, RecoveryVaultDb,
-};
+use atago_client_engine::onboarding::{open_device_ed25519_seed, DEVICE_ED25519_BLOB_FILE};
+use atago_client_engine::{FileKeyringV2Store, OutboxDrainStatus};
 use atago_core::constants::{
-    ED25519_SEED_LEN, ED25519_SIG_LEN, UUID_LEN, VAULT_DEK_LEN, VAULT_NONCE_LEN, VAULT_SALT_LEN,
+    ED25519_PUBKEY_LEN, ED25519_SEED_LEN, ED25519_SIG_LEN, UUID_LEN, VAULT_DEK_LEN,
 };
 use atago_core::error::DomainError;
 use atago_core::ids::DeviceId;
-use atago_core::ports::{DeviceSecretPort, EntropyPort};
-use atago_core::signer::{sign_ed25519_with_seed, DeviceSignerPort};
-use atago_core::vault_policy::VaultTierPolicy;
+use atago_core::ports::DeviceSecretPort;
+use atago_core::signer::DeviceSignerPort;
 use atago_core::vault_v2::aad::build_slot_aad;
 use atago_core::vault_v2::consts::{CASHIER_BUNDLE_PLAINTEXT_LEN, OWNER_BUNDLE_PLAINTEXT_LEN};
 use atago_core::vault_v2::kek::open_bundle_into;
 use atago_core::vault_v2::keyring_codec::decode_keyring;
-use atago_core::vault_v2::ports::{KeyringV2StorePort, RecoveryStorePort, WipeStateStorePort};
-use atago_core::vault_v2::recovery_mode::{
-    resolve_recovery_mode, KeyringStatus, RecoveryModeDecision, RecoveryModeInput,
-};
-use atago_core::vault_v2::recovery_ops::{
-    open_recovery_drain_only, reset_owner_pin_with_recovery, OpenDrainRequest, ResetPinPorts,
-    ResetPinRequest,
-};
+use atago_core::vault_v2::ports::KeyringV2StorePort;
 use atago_core::vault_v2::types::{
     ActorId as V2ActorId, DeviceId as V2DeviceId, RoleClass, SlotStatus, TenantId as V2TenantId,
 };
-use atago_core::vault_v2::wipe_state::{encode_wipe_state, WipeState, WipeStateRecord};
 use zeroize::Zeroizing;
 
 use crate::device_secret::BridgeDeviceSecretPort;
-use crate::onboarding_types::FfiRecoveryOutcomeView;
 use crate::types::FfiOutboxDrainStatus;
 use crate::FfiClientError;
 
@@ -79,11 +64,11 @@ impl DeviceSignerPort for UnlockableDeviceSigner {
         let Some(seed) = guard.as_ref() else {
             return Err(DomainError::VaultLocked);
         };
-        Ok(sign_ed25519_with_seed(seed, preimage))
+        Ok(atago_core::signer::sign_ed25519_with_seed(seed, preimage))
     }
 }
 
-/// Unseals `device_ed25519.blob` using the unlocked actor's `DEK_main` and installs it into signer.
+/// Unlocks `device_ed25519.bin` using `DEK_main` extracted from the active keyring slot.
 pub fn unlock_device_signer_from_keyring(
     signer: &UnlockableDeviceSigner,
     vault_dir: &Path,
@@ -93,32 +78,38 @@ pub fn unlock_device_signer_from_keyring(
     pin: &[u8],
     secret_port: &BridgeDeviceSecretPort,
 ) -> Result<(), FfiClientError> {
-    let blob_path = vault_dir.join(DEVICE_ED25519_BLOB_FILE);
-    if !blob_path.exists() {
-        return Ok(());
-    }
-    let blob = std::fs::read(&blob_path).map_err(|_| FfiClientError::EngineFailure {
-        message: "Blob kunci perangkat tidak dapat dibaca.".to_owned(),
-    })?;
     let dek_main =
         extract_dek_main_for_actor(vault_dir, tenant_id, device_id, actor_id, pin, secret_port)?;
-    let seed = open_device_ed25519_seed(&blob, &dek_main, &device_id, &tenant_id).map_err(|e| {
-        FfiClientError::EngineFailure {
-            message: e.to_string(),
-        }
+    let blob_path = vault_dir.join(DEVICE_ED25519_BLOB_FILE);
+    let blob = std::fs::read(&blob_path).map_err(|_| FfiClientError::EngineFailure {
+        message: "Berkas kunci penandatangan perangkat tidak ditemukan.".to_owned(),
     })?;
+    let seed =
+        open_device_ed25519_seed(&blob, &dek_main, &device_id, &tenant_id).map_err(|_| {
+            FfiClientError::EngineFailure {
+                message: "Kunci penandatangan perangkat gagal didekripsi.".to_owned(),
+            }
+        })?;
     signer.set_seed(seed);
     Ok(())
 }
 
-fn extract_dek_main_for_actor(
+/// Decrypted keyring slot bundle returned by [`open_actor_bundle`].
+pub struct OpenedActorBundle {
+    pub role: RoleClass,
+    pub plain: Zeroizing<Vec<u8>>,
+    pub matched: bool,
+}
+
+/// Opens an active keyring slot bundle with `pin` and the hardware device secret.
+pub fn open_actor_bundle(
     vault_dir: &Path,
     tenant_id: [u8; UUID_LEN],
     device_id: [u8; UUID_LEN],
     actor_id: [u8; UUID_LEN],
     pin: &[u8],
     secret_port: &BridgeDeviceSecretPort,
-) -> Result<Zeroizing<[u8; VAULT_DEK_LEN]>, FfiClientError> {
+) -> Result<OpenedActorBundle, FfiClientError> {
     let secret =
         secret_port
             .device_secret()
@@ -166,219 +157,94 @@ fn extract_dek_main_for_actor(
     };
     let matched = open_bundle_into(&req, plain.as_mut_slice()).map_err(|_| {
         FfiClientError::EngineFailure {
-            message: "Gagal membuka kunci perangkat dari keyring.".to_owned(),
+            message:
+                "Pembukaan kunci perangkat dari keyring gagal: format paket kunci tidak cocok."
+                    .to_owned(),
         }
     })?;
-    if !matched {
+    Ok(OpenedActorBundle {
+        role: slot.role,
+        plain,
+        matched,
+    })
+}
+
+fn extract_dek_main_for_actor(
+    vault_dir: &Path,
+    tenant_id: [u8; UUID_LEN],
+    device_id: [u8; UUID_LEN],
+    actor_id: [u8; UUID_LEN],
+    pin: &[u8],
+    secret_port: &BridgeDeviceSecretPort,
+) -> Result<Zeroizing<[u8; VAULT_DEK_LEN]>, FfiClientError> {
+    let opened = open_actor_bundle(vault_dir, tenant_id, device_id, actor_id, pin, secret_port)?;
+    if !opened.matched {
         return Err(FfiClientError::SessionLocked {
             message: "PIN tidak cocok.".to_owned(),
         });
     }
     let mut dek = Zeroizing::new([0u8; VAULT_DEK_LEN]);
-    if let Some(src) = plain.get(0..VAULT_DEK_LEN) {
+    if let Some(src) = opened.plain.get(0..VAULT_DEK_LEN) {
         dek.copy_from_slice(src);
     }
     Ok(dek)
 }
 
-/// Real recovery execution context persisted while in `RecoveryDrainOnly`.
-pub struct RecoveryContext<'a> {
-    pub vault_dir: &'a Path,
-    pub tier: VaultTierPolicy,
-    pub tenant_id: [u8; UUID_LEN],
-    pub device_id: [u8; UUID_LEN],
-    pub recovery_code: &'a str,
-    pub new_pin: &'a [u8],
-}
+/// File storing the Owner's public Ed25519 key (public verification trust anchor).
+pub const OWNER_PUB_ANCHOR_FILE: &str = "owner_ed25519.pub";
 
-/// Result of running real `ADR-0180` recovery.
-pub struct ExecutedRecovery {
-    pub outcome: FfiRecoveryOutcomeView,
-    pub drain_status: Option<OutboxDrainStatus>,
-}
-
-/// Executes real recovery via `resolve_recovery_mode`, `reset_owner_pin_with_recovery`,
-/// and `open_recovery_drain_only` + `RecoveryVaultDb::purge_for_recovery_drain`.
-pub fn execute_real_recovery(
-    ctx: &RecoveryContext<'_>,
-    secret_port: &BridgeDeviceSecretPort,
-    entropy: &mut dyn EntropyPort,
-) -> Result<ExecutedRecovery, FfiClientError> {
-    if ctx.tier == VaultTierPolicy::HighValue {
-        return Err(FfiClientError::HardwareSecurityRequired {
-            message: "Vault kelas HighValue tidak mengizinkan pemulihan lokal.".to_owned(),
-        });
+/// Loads the persisted Owner public key; `Ok(None)` when absent (legacy enrollment).
+pub fn load_owner_pub_anchor(
+    vault_dir: &Path,
+) -> Result<Option<[u8; ED25519_PUBKEY_LEN]>, FfiClientError> {
+    let path = vault_dir.join(OWNER_PUB_ANCHOR_FILE);
+    if !path.exists() {
+        return Ok(None);
     }
-    let secret_opt = secret_port.load_existing_zeroized()?;
-    let rec_store = FileRecoveryStore::new(ctx.vault_dir);
-    let mut wipe_store = FileWipeStateStore::new(ctx.vault_dir);
-    let mut keyring_store = FileKeyringV2Store::new(ctx.vault_dir);
-    let vault_db_path = ctx.vault_dir.join(VAULT_DB_FILE);
-
-    let keyring_status = classify_keyring_status(&keyring_store, secret_opt.as_deref());
-    let wipe_state_status = atago_client_engine::recovery_flow::classify_wipe_state_status(
-        &wipe_store,
-        secret_opt.as_deref(),
-        ctx.tenant_id,
-        ctx.device_id,
-    );
-    let decision = resolve_recovery_mode(RecoveryModeInput {
-        tier: ctx.tier,
-        device_secret_present: secret_opt.is_some(),
-        wipe_state_status,
-        keyring_status,
-        recovery_file_present: rec_store.exists(),
-        vault_db_present: vault_db_path.is_file(),
-    });
-
-    match decision {
-        RecoveryModeDecision::ResetPinAndContinueAllowed => {
-            run_reset_pin(
-                ctx,
-                secret_port,
-                &mut keyring_store,
-                &rec_store,
-                &wipe_store,
-                entropy,
-            )?;
-            Ok(ExecutedRecovery {
-                outcome: FfiRecoveryOutcomeView::ResetPinAndContinue,
-                drain_status: None,
-            })
-        }
-        RecoveryModeDecision::RecoveryDrainOnly => {
-            let drain_status = run_recovery_drain(
-                ctx,
-                secret_opt.as_deref(),
-                &rec_store,
-                &mut wipe_store,
-                &vault_db_path,
-            )?;
-            Ok(ExecutedRecovery {
-                outcome: FfiRecoveryOutcomeView::RecoveryDrainOnly,
-                drain_status: Some(drain_status),
-            })
-        }
-        _ => Err(FfiClientError::EngineFailure {
-            message: "Status vault tidak mengizinkan pemulihan lokal.".to_owned(),
-        }),
-    }
-}
-
-fn classify_keyring_status(store: &FileKeyringV2Store, secret: Option<&[u8; 32]>) -> KeyringStatus {
-    let raw = match store.load_bytes() {
-        Ok(Some(b)) => b,
-        Ok(None) => return KeyringStatus::Absent,
-        Err(_) => return KeyringStatus::InvalidOrNoActiveOwner,
-    };
-    let Some(sec) = secret else {
-        return KeyringStatus::InvalidOrNoActiveOwner;
-    };
-    match decode_keyring(&raw, sec) {
-        Ok(kr)
-            if kr
-                .slots
-                .iter()
-                .any(|s| s.role == RoleClass::Owner && s.status == SlotStatus::Active) =>
-        {
-            KeyringStatus::ValidOwnerActive
-        }
-        Ok(_) | Err(_) => KeyringStatus::InvalidOrNoActiveOwner,
-    }
-}
-
-fn run_reset_pin(
-    ctx: &RecoveryContext<'_>,
-    secret_port: &BridgeDeviceSecretPort,
-    keyring_store: &mut FileKeyringV2Store,
-    rec_store: &FileRecoveryStore,
-    wipe_store: &FileWipeStateStore,
-    entropy: &mut dyn EntropyPort,
-) -> Result<(), FfiClientError> {
-    let mut pin_state_store = FilePinStateStoreV2::new(ctx.vault_dir);
-    let mut new_salt = [0u8; VAULT_SALT_LEN];
-    let mut new_nonce = [0u8; VAULT_NONCE_LEN];
-    entropy
-        .fill(&mut new_salt)
-        .map_err(|_| FfiClientError::EngineFailure {
-            message: "Entropi perangkat tidak tersedia.".to_owned(),
-        })?;
-    entropy
-        .fill(&mut new_nonce)
-        .map_err(|_| FfiClientError::EngineFailure {
-            message: "Entropi perangkat tidak tersedia.".to_owned(),
-        })?;
-    let mut ports = ResetPinPorts {
-        secret_port,
-        keyring_store,
-        pin_state_store: &mut pin_state_store,
-        recovery_store: rec_store,
-        wipe_state_store: wipe_store,
-    };
-    reset_owner_pin_with_recovery(
-        &ResetPinRequest {
-            tier: ctx.tier,
-            tenant_id: V2TenantId(ctx.tenant_id),
-            device_id: V2DeviceId(ctx.device_id),
-            recovery_code: ctx.recovery_code,
-            new_owner_pin: ctx.new_pin,
-            new_salt,
-            new_nonce,
-        },
-        &mut ports,
-    )
-    .map_err(|e| FfiClientError::InvalidInput {
-        message: e.to_string(),
-    })
-}
-
-fn run_recovery_drain(
-    ctx: &RecoveryContext<'_>,
-    device_secret: Option<&[u8; 32]>,
-    rec_store: &FileRecoveryStore,
-    wipe_store: &mut FileWipeStateStore,
-    vault_db_path: &Path,
-) -> Result<OutboxDrainStatus, FfiClientError> {
-    let (_header, drain_keys) = open_recovery_drain_only(
-        &OpenDrainRequest {
-            tier: ctx.tier,
-            tenant_id: V2TenantId(ctx.tenant_id),
-            device_id: V2DeviceId(ctx.device_id),
-            recovery_code: ctx.recovery_code,
-            device_secret,
-        },
-        rec_store,
-        wipe_store,
-    )
-    .map_err(|e| FfiClientError::InvalidInput {
-        message: e.to_string(),
+    let bytes = std::fs::read(&path).map_err(|_| FfiClientError::EngineFailure {
+        message: "Kunci publik pemilik tidak dapat dibaca.".to_owned(),
     })?;
-    if let Some(secret) = device_secret {
-        let record = WipeStateRecord {
-            tenant_id: V2TenantId(ctx.tenant_id),
-            device_id: V2DeviceId(ctx.device_id),
-            state: WipeState::RecoveryDrainOnly,
-        };
-        let encoded = encode_wipe_state(&record, secret);
-        wipe_store
-            .persist_bytes(&encoded)
+    let arr: [u8; ED25519_PUBKEY_LEN] =
+        bytes
+            .as_slice()
+            .try_into()
             .map_err(|_| FfiClientError::EngineFailure {
-                message: "Gagal menulis status pemulihan drain.".to_owned(),
+                message: "Berkas kunci publik pemilik rusak.".to_owned(),
             })?;
-    }
-    let mut db = RecoveryVaultDb::open(vault_db_path, drain_keys.dek_main()).map_err(|_| {
-        FfiClientError::EngineFailure {
-            message: "Gagal membuka vault.db dengan kunci pemulihan.".to_owned(),
-        }
-    })?;
-    let _warnings = db
-        .purge_for_recovery_drain()
+    Ok(Some(arr))
+}
+
+/// Returns the role of the active keyring slot for `actor_id`.
+pub fn actor_role_for_slot(
+    vault_dir: &Path,
+    actor_id: [u8; UUID_LEN],
+    secret_port: &BridgeDeviceSecretPort,
+) -> Result<RoleClass, FfiClientError> {
+    let secret =
+        secret_port
+            .device_secret()
+            .map_err(|_| FfiClientError::HardwareSecurityRequired {
+                message: "Kunci perangkat keras tidak tersedia.".to_owned(),
+            })?;
+    let store = FileKeyringV2Store::new(vault_dir);
+    let raw = store
+        .load_bytes()
         .map_err(|_| FfiClientError::EngineFailure {
-            message: "Gagal membersihkan data sementara saat pemulihan drain.".to_owned(),
+            message: "Keyring vault tidak dapat dibaca.".to_owned(),
+        })?
+        .ok_or_else(|| FfiClientError::EngineFailure {
+            message: "Keyring vault belum tersedia.".to_owned(),
         })?;
-    db.outbox_drain_status()
-        .map_err(|_| FfiClientError::EngineFailure {
-            message: "Gagal membaca status outbox saat pemulihan drain.".to_owned(),
+    let keyring = decode_keyring(&raw, &secret).map_err(|_| FfiClientError::EngineFailure {
+        message: "Keyring vault tidak valid.".to_owned(),
+    })?;
+    keyring
+        .slots
+        .iter()
+        .find(|s| s.actor_id.0 == actor_id && s.status == SlotStatus::Active)
+        .map(|s| s.role)
+        .ok_or_else(|| FfiClientError::EngineFailure {
+            message: "Slot aktor tidak ditemukan.".to_owned(),
         })
 }
 

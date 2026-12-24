@@ -1,0 +1,9 @@
+[bindings.kotlin.rename]
+"FfiClientError.InvalidInput.message" = "detail"
+"FfiClientError.SessionLocked.message" = "detail"
+"FfiClientError.HardwareSecurityRequired.message" = "detail"
+"FfiClientError.PinBackoff.message" = "detail"
+"FfiClientError.KeystoreReset.message" = "detail"
+"FfiClientError.NetworkError.message" = "detail"
+"FfiClientError.OnboardingRejected.message" = "detail"
+"FfiClientError.EngineFailure.message" = "detail"

@@ -561,6 +561,7 @@ data class FfiAndroidVaultConfig(
   val deviceIdHex: String,
   val serverBaseUrl: String,
   val spkiPinsSha256: List<ByteArray>,
+  val caPemBytes: ByteArray? = null,
   val protectionLevel: FfiProtectionLevel,
   val isHighValueTier: Boolean,
   val idleTimeoutSecs: Long = 300L,
@@ -568,7 +569,8 @@ data class FfiAndroidVaultConfig(
   override fun toString(): String =
     "FfiAndroidVaultConfig(vaultDir=$vaultDir, storeName=$storeName, tenantIdHex=$tenantIdHex, " +
       "deviceIdHex=$deviceIdHex, serverBaseUrl=$serverBaseUrl, spkiPinCount=${spkiPinsSha256.size}, " +
-      "protectionLevel=$protectionLevel, isHighValueTier=$isHighValueTier, idleTimeoutSecs=$idleTimeoutSecs)"
+      "hasCaPemBytes=${caPemBytes != null}, protectionLevel=$protectionLevel, " +
+      "isHighValueTier=$isHighValueTier, idleTimeoutSecs=$idleTimeoutSecs)"
 }
 
 enum class FfiOnboardingQrKind {
@@ -745,4 +747,34 @@ interface AtagoEnginePort {
   )
 
   suspend fun abandonRecoveryEvent(originalEventIdHex: String)
+
+  suspend fun searchCatalog(query: String = ""): List<FfiCatalogItemView> =
+    currentState().catalog
+
+  suspend fun upsertCatalogItem(
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String? = null,
+  ): Result<FfiCatalogItemView> =
+    Result.failure(
+      FfiClientError.EngineFailure("Penambahan produk belum tersedia pada mode ini.")
+    )
+
+  suspend fun updateCatalogItem(
+    itemIdHex: String,
+    itemName: String,
+    sellingPriceMinor: Long,
+    sku: String? = null,
+  ): Result<FfiCatalogItemView> =
+    Result.failure(
+      FfiClientError.EngineFailure("Perubahan produk belum tersedia pada mode ini.")
+    )
+
+  suspend fun setCatalogItemActive(
+    itemIdHex: String,
+    isActive: Boolean,
+  ): Result<Unit> =
+    Result.failure(
+      FfiClientError.EngineFailure("Perubahan status produk belum tersedia pada mode ini.")
+    )
 }

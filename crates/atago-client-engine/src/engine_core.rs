@@ -845,6 +845,10 @@ where
             Intent::RecordSupplierContainerExchange(req) => {
                 self.handle_record_supplier_container_exchange(req, events)
             }
+            Intent::OpenShift {
+                opening_cash_minor,
+                location_id,
+            } => self.handle_open_shift(opening_cash_minor, location_id),
             Intent::ResignRecoveryEvent {
                 original_event_id,
                 approver,

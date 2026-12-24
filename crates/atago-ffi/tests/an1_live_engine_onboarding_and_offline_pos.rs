@@ -17,9 +17,7 @@ use atago_core::vault_policy::{ProtectionLevel, VaultTierPolicy};
 use atago_ffi::clock::FfiMonotonicClockBridge;
 use atago_ffi::device_secret::FfiDeviceSecretBridge;
 use atago_ffi::live_engine::FfiLiveEngineHandle;
-use atago_ffi::onboarding_types::{
-    FfiAndroidVaultConfig, FfiOnboardingQrKind, FfiRecoveryOutcomeView,
-};
+use atago_ffi::onboarding_types::{FfiAndroidVaultConfig, FfiOnboardingQrKind};
 use atago_ffi::types::{FfiEngineEvent, FfiProtectionLevel, FfiSessionLockReason, FfiVaultStatus};
 use atago_ffi::{FfiClientError, FfiEngineObserver};
 use zeroize::Zeroizing;
@@ -107,6 +105,7 @@ fn valid_config(
         device_id_hex: hex_16(device_id),
         server_base_url: "https://sync.atago.test".to_owned(),
         spki_pins_sha256: vec![vec![0x11u8; 32], vec![0x22u8; 32]],
+        ca_pem_bytes: None,
         protection_level: FfiProtectionLevel::Hardware,
         is_high_value_tier: false,
         idle_timeout_secs: 300,
@@ -266,6 +265,12 @@ fn android_live_engine_enforces_qr_slots_idle_lock_and_keystore_reset_drain() {
     assert_eq!(slots[1].actor_id_hex, hex_16(&cashier_actor_id));
     assert!(slots[1].is_active);
 
+    // ADR-0183: Cashier boundary `atago-ffi` MUST reject Owner slots fail-closed.
+    assert!(matches!(
+        handle.unlock_with_pin(b"123456".to_vec(), hex_16(&crypto.owner_actor_id)),
+        Err(FfiClientError::InvalidInput { .. })
+    ));
+
     // Wrong PIN must not unlock.
     assert!(handle
         .unlock_with_pin(b"000000".to_vec(), hex_16(&cashier_actor_id))
@@ -283,6 +288,50 @@ fn android_live_engine_enforces_qr_slots_idle_lock_and_keystore_reset_drain() {
         handle.add_to_cart_item(dummy_item, 0),
         Err(FfiClientError::InvalidInput { .. })
     ));
+
+    // Level-1 fuzzy search through FfiLiveEngineHandle -> ClientEngine -> atago-neuro-core.
+    let sanaflu = handle
+        .upsert_catalog_item("Sanaflu".to_owned(), 5_000, Some("OBT-001".to_owned()))
+        .expect("upsert sanaflu");
+    let tolak = handle
+        .upsert_catalog_item("Tolak Angin".to_owned(), 4_500, Some("OBT-002".to_owned()))
+        .expect("upsert tolak angin");
+    let minyak = handle
+        .upsert_catalog_item(
+            "Minyak Goreng".to_owned(),
+            18_000,
+            Some("SMB-001".to_owned()),
+        )
+        .expect("upsert minyak goreng");
+
+    let hit_space = handle
+        .search_catalog("sana flu".to_owned())
+        .expect("search sana flu");
+    assert_eq!(
+        hit_space.first().map(|i| i.item_id_hex.as_str()),
+        Some(sanaflu.item_id_hex.as_str())
+    );
+    let hit_phon = handle
+        .search_catalog("sana plu".to_owned())
+        .expect("search sana plu");
+    assert_eq!(
+        hit_phon.first().map(|i| i.item_id_hex.as_str()),
+        Some(sanaflu.item_id_hex.as_str())
+    );
+    let hit_glued = handle
+        .search_catalog("tolakangin".to_owned())
+        .expect("search tolakangin");
+    assert_eq!(
+        hit_glued.first().map(|i| i.item_id_hex.as_str()),
+        Some(tolak.item_id_hex.as_str())
+    );
+    let hit_prefix = handle
+        .search_catalog("min gor".to_owned())
+        .expect("search min gor");
+    assert_eq!(
+        hit_prefix.first().map(|i| i.item_id_hex.as_str()),
+        Some(minyak.item_id_hex.as_str())
+    );
 
     // Real sandbox isolation: enter/exit updates gamma5_snapshot().sandbox_status.active,
     // AND production checkout MUST fail closed while sandbox is active!
@@ -308,130 +357,139 @@ fn android_live_engine_enforces_qr_slots_idle_lock_and_keystore_reset_drain() {
         Some(FfiSessionLockReason::IdleTimeout)
     );
 
-    // Invalid recovery code MUST fail closed!
-    assert!(handle
-        .recover_vault_with_code("INVALID-CODE".to_owned(), b"998877".to_vec())
-        .is_err());
-
-    // Valid recovery code with intact keystore -> ResetPinAndContinue!
-    let reset_outcome = handle
-        .recover_vault_with_code(recovery_code.as_str().to_owned(), b"998877".to_vec())
-        .expect("reset pin with recovery");
-    assert_eq!(reset_outcome, FfiRecoveryOutcomeView::ResetPinAndContinue);
-
-    // Old Owner PIN must FAIL; new Owner PIN must SUCCEED on the real VaultKeyringV2 Owner slot!
-    let verify_owner_pin = |pin: &[u8]| -> bool {
-        let store = atago_client_engine::FileKeyringV2Store::new(&dir);
-        let raw = atago_core::vault_v2::ports::KeyringV2StorePort::load_bytes(&store)
-            .expect("load keyring")
-            .expect("some keyring");
-        let kr = atago_core::vault_v2::keyring_codec::decode_keyring(&raw, &secret.secret)
-            .expect("decode keyring");
-        let slot = kr
-            .slots
-            .iter()
-            .find(|s| s.actor_id.0 == crypto.owner_actor_id)
-            .expect("owner slot");
-        let aad = atago_core::vault_v2::aad::build_slot_aad(
-            atago_core::vault_v2::types::TenantId(tenant),
-            atago_core::vault_v2::types::DeviceId(crypto.device_id),
-            atago_core::vault_v2::types::ActorId(crypto.owner_actor_id),
-            atago_core::vault_v2::types::RoleClass::Owner,
-        );
-        let mut plain =
-            Zeroizing::new([0u8; atago_core::vault_v2::consts::OWNER_BUNDLE_PLAINTEXT_LEN]);
-        atago_core::vault_v2::kek::open_bundle_into(
-            &atago_core::vault_v2::kek::OpenBundleRequest {
-                pin,
-                device_secret: &secret.secret,
-                salt: &slot.salt,
-                nonce: &slot.nonce,
-                params: slot.kdf_params,
-                aad: &aad,
-                wrapped: &slot.wrapped_bundle,
-            },
-            plain.as_mut_slice(),
-        )
-        .expect("open bundle")
-    };
-    assert!(
-        !verify_owner_pin(b"123456"),
-        "old PIN must fail after reset"
-    );
-    assert!(
-        verify_owner_pin(b"998877"),
-        "new PIN must unlock Owner slot after reset"
-    );
-
     // Explicit lock_session leaves state locked.
     let _ = handle
         .lock_session(FfiSessionLockReason::ShiftChange)
         .expect("lock");
-
-    // Keystore reset + valid recovery code -> RecoveryDrainOnly opening real vault.db!
-    secret.reset.store(true, Ordering::Release);
-    let rec_outcome = handle
-        .recover_vault_with_code(recovery_code.as_str().to_owned(), b"654321".to_vec())
-        .expect("recover");
-    assert_eq!(rec_outcome, FfiRecoveryOutcomeView::RecoveryDrainOnly);
     assert_eq!(
-        handle.current_state().expect("state").vault_status,
-        FfiVaultStatus::RecoveryDrainOnly
+        handle.current_state().expect("locked").vault_status,
+        FfiVaultStatus::Locked
     );
-    assert!(handle.checkout_cash_fast(10_000).is_err());
-    let drain = handle.outbox_drain_status().expect("drain status");
-    assert!(drain.is_outbox_drained);
-    assert!(!secret.destroyed.load(Ordering::Acquire));
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn high_value_v2_wipe_after_5_reports_wiped_locked() {
-    let dir = std::env::temp_dir().join(format!("atago_an1_hv_wipe_{}", std::process::id()));
+fn onboarding_and_live_engine_validate_ca_pem_bytes_fail_closed() {
+    use atago_ffi::live_onboarding::FfiOnboardingHandle;
+
+    let dir = std::env::temp_dir().join(format!("atago_an3a_ca_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("mkdir");
 
-    let tenant = [0x42u8; 16];
-    let mut entropy = TestEntropy(29);
-    let crypto =
-        build_claim_commit_crypto(tenant, 1_760_000_000_000_000, &mut entropy).expect("crypto");
     let secret = Arc::new(TestSecretBridge {
-        secret: [0x66u8; 32],
+        secret: [0x77u8; 32],
         reset: AtomicBool::new(false),
         destroyed: AtomicBool::new(false),
     });
-    finalize_claim_local_vault(
-        ClaimFinalizeInput {
-            vault_dir: &dir,
-            tenant_id: tenant,
-            owner_pin: Zeroizing::new(b"123456".to_vec()),
-            tier: VaultTierPolicy::HighValue,
-            protection_level: ProtectionLevel::Hardware,
-            kdf_params: KdfParams::hardware_tier(),
-            crypto: &crypto,
-        },
-        secret.as_ref(),
-        &mut entropy,
-    )
-    .expect("finalize hv claim");
-    assert!(!dir.join("vault_recovery.bin").exists());
+    let pins = vec![vec![0x11u8; 32], vec![0x22u8; 32]];
 
-    let clock = Arc::new(TestMonoClock(AtomicU64::new(10_000)));
+    // Empty CA bundle must fail closed on FfiOnboardingHandle.
+    let err_empty = FfiOnboardingHandle::new(
+        dir.to_string_lossy().into_owned(),
+        "https://127.0.0.1:8443".to_owned(),
+        pins.clone(),
+        Some(Vec::new()),
+        secret.clone(),
+    );
+    assert!(matches!(
+        err_empty,
+        Err(FfiClientError::InvalidInput { .. })
+    ));
+
+    // Invalid PEM bytes must fail closed on FfiOnboardingHandle.
+    let err_invalid = FfiOnboardingHandle::new(
+        dir.to_string_lossy().into_owned(),
+        "https://127.0.0.1:8443".to_owned(),
+        pins.clone(),
+        Some(b"not-a-valid-x509-pem".to_vec()),
+        secret.clone(),
+    );
+    assert!(matches!(
+        err_invalid,
+        Err(FfiClientError::InvalidInput { ref message })
+            if message == "Bundle CA PEM X.509 tidak valid."
+    ));
+
+    // Invalid PEM bytes must also fail closed on FfiLiveEngineHandle.
+    let clock = Arc::new(TestMonoClock(AtomicU64::new(1_000)));
     let obs = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
-    let mut cfg = valid_config(&dir.to_string_lossy(), &tenant, &crypto.device_id);
-    cfg.is_high_value_tier = true;
-    let handle =
-        FfiLiveEngineHandle::new_android_live(cfg, secret, clock.clone(), obs).expect("open hv");
+    let mut cfg = valid_config(&dir.to_string_lossy(), &[0x51u8; 16], &[0x52u8; 16]);
+    cfg.ca_pem_bytes = Some(b"not-a-valid-x509-pem".to_vec());
+    assert!(matches!(
+        FfiLiveEngineHandle::new_android_live(cfg, secret.clone(), clock, obs),
+        Err(FfiClientError::InvalidInput { ref message })
+            if message == "Bundle CA PEM X.509 tidak valid."
+    ));
 
-    // 5 consecutive wrong PIN attempts trigger WipeAfter(5) -> WipedLocked (NOT Locked!).
-    for i in 0..5u64 {
-        clock
-            .0
-            .store(10_000 + (i + 1) * 3_600_000, Ordering::Release);
-        let _ = handle.unlock_with_pin(b"000000".to_vec(), hex_16(&crypto.owner_actor_id));
-    }
-    let st = handle.current_state().expect("hv state after wipe");
-    assert_eq!(st.vault_status, FfiVaultStatus::WipedLocked);
+    // Generate a fresh self-signed X.509 certificate in temp dir via openssl CLI.
+    let key_path = dir.join("ca.key.pem");
+    let cert_path = dir.join("ca.crt.pem");
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+        ])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&cert_path)
+        .args(["-subj", "/CN=atago-ffi-test-ca", "-days", "2"])
+        .status()
+        .expect("run openssl");
+    assert!(status.success(), "openssl cert generation failed");
+    let valid_pem = fs::read(&cert_path).expect("read cert pem");
+
+    let ok_handle = FfiOnboardingHandle::new(
+        dir.to_string_lossy().into_owned(),
+        "https://127.0.0.1:8443".to_owned(),
+        pins,
+        Some(valid_pem),
+        secret,
+    );
+    assert!(ok_handle.is_ok(), "valid self-signed CA PEM must succeed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_actor_slots_errors_when_enrolled_but_keyring_missing() {
+    let dir = std::env::temp_dir().join(format!("atago_an3a_missing_kr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let tenant = [0x61u8; 16];
+    let device = [0x62u8; 16];
+    let secret = Arc::new(TestSecretBridge {
+        secret: [0x88u8; 32],
+        reset: AtomicBool::new(false),
+        destroyed: AtomicBool::new(false),
+    });
+    let clock = Arc::new(TestMonoClock(AtomicU64::new(1_000)));
+    let obs = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let cfg = valid_config(&dir.to_string_lossy(), &tenant, &device);
+    let handle = FfiLiveEngineHandle::new_android_live(cfg, secret, clock, obs).expect("open");
+
+    // Unenrolled device legitimately returns empty list.
+    assert!(handle
+        .list_actor_slots()
+        .expect("unenrolled slots")
+        .is_empty());
+
+    // Once enrollment_commit.marker exists, missing keyring MUST fail closed with EngineFailure.
+    fs::write(dir.join("enrollment_commit.marker"), b"COMMITTED_V2").expect("write marker");
+    let err = handle
+        .list_actor_slots()
+        .expect_err("enrolled/corrupt without keyring must error");
+    assert!(
+        matches!(err, FfiClientError::EngineFailure { ref message } if message.contains("daftar akun")),
+        "unexpected error: {err:?}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

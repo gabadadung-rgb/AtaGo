@@ -18,8 +18,8 @@ use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 
 use crate::constants::{
-    ALLOWED_TLS13_CIPHERS, MAX_SPKI_PIN_COUNT, MIN_SPKI_PIN_COUNT, OPPORTUNISTIC_TLS13_GROUPS,
-    STRICT_TLS13_CIPHERSUITES,
+    ALLOWED_TLS13_CIPHERS, FALLBACK_TLS13_GROUPS, MAX_SPKI_PIN_COUNT, MIN_SPKI_PIN_COUNT,
+    OPPORTUNISTIC_TLS13_GROUPS, STRICT_TLS13_CIPHERSUITES,
 };
 use crate::error::ClientEngineError;
 
@@ -198,6 +198,43 @@ pub fn compute_leaf_spki_sha256_from_cert_pem(pem: &[u8]) -> Result<[u8; 32], Cl
     Ok(sha256(&spki_der))
 }
 
+/// Validates that `pem` parses as a non-empty stack of X.509 certificates.
+/// Separated from [`build_strict_tls13_connector`] so callers can distinguish
+/// invalid CA PEM input from TLS 1.3 connector setup failures.
+pub fn validate_ca_pem_bundle(pem: &[u8]) -> Result<usize, ClientEngineError> {
+    if pem.is_empty() {
+        return Err(ClientEngineError::InvalidConfig(
+            "Bundle CA PEM tidak boleh kosong.".to_owned(),
+        ));
+    }
+    let certs = X509::stack_from_pem(pem).map_err(|_| {
+        ClientEngineError::InvalidConfig("Bundle CA PEM X.509 tidak valid.".to_owned())
+    })?;
+    if certs.is_empty() {
+        return Err(ClientEngineError::InvalidConfig(
+            "Bundle CA PEM X.509 tidak valid.".to_owned(),
+        ));
+    }
+    Ok(certs.len())
+}
+
+/// Configures opportunistic TLS 1.3 key-exchange groups, falling back cleanly
+/// to `fallback_groups` when the linked OpenSSL build rejects `preferred_groups`
+/// (e.g., OpenSSL 3.0.15 on Android without `X25519MLKEM768`).
+pub fn configure_opportunistic_tls13_groups(
+    builder: &mut openssl::ssl::SslConnectorBuilder,
+    preferred_groups: &str,
+    fallback_groups: &str,
+) -> Result<&'static str, ClientEngineError> {
+    if builder.set_groups_list(preferred_groups).is_ok() {
+        return Ok("preferred");
+    }
+    builder
+        .set_groups_list(fallback_groups)
+        .map_err(|_| ClientEngineError::TlsSetupFailed)?;
+    Ok("fallback")
+}
+
 /// Builds a strict TLS 1.3-only OpenSSL connector with peer verification enabled.
 pub fn build_strict_tls13_connector(
     ca_pem_path: Option<&Path>,
@@ -214,9 +251,11 @@ pub fn build_strict_tls13_connector(
     builder
         .set_ciphersuites(STRICT_TLS13_CIPHERSUITES)
         .map_err(|_| ClientEngineError::TlsSetupFailed)?;
-    builder
-        .set_groups_list(OPPORTUNISTIC_TLS13_GROUPS)
-        .map_err(|_| ClientEngineError::TlsSetupFailed)?;
+    configure_opportunistic_tls13_groups(
+        &mut builder,
+        OPPORTUNISTIC_TLS13_GROUPS,
+        FALLBACK_TLS13_GROUPS,
+    )?;
     builder.set_verify(SslVerifyMode::PEER);
 
     let mut loaded_custom_ca = false;

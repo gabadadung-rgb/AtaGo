@@ -32,6 +32,10 @@ pub const ACTION_APPROVE: &str = "approve";
 /// Canonical schema version for all onboarding wire messages.
 pub const WIRE_SCHEMA_V1: u64 = 1;
 
+/// Pre-tenant route for requesting a stateless PoW challenge (`ADR-0182`).
+pub const ROUTE_GENESIS_CHALLENGE: &str = "/v1/genesis/challenge";
+/// Pre-tenant route for self-service store registration with PoW + 3-key PoP (`ADR-0182`).
+pub const ROUTE_GENESIS_DIRECT: &str = "/v1/genesis/direct";
 /// Pre-tenant route for reading claim metadata without PII.
 pub const ROUTE_GENESIS_CLAIM_PREPARE: &str = "/v1/genesis/claim/prepare";
 /// Pre-tenant route for committing Owner claim with 3-key PoP.
@@ -43,6 +47,17 @@ pub const ROUTE_ENROLLMENT_CLAIM: &str = "/v1/enrollment/claim";
 /// Pre-tenant route for polling enrollment request approval status.
 pub const ROUTE_ENROLLMENT_CLAIM_STATUS: &str = "/v1/enrollment/claim-status";
 
+/// Length of random PoW challenge nonce in bytes.
+pub const POW_NONCE_LEN: usize = 32;
+/// Minimum configurable PoW difficulty target (leading zero bits).
+pub const POW_TARGET_BITS_MIN: u8 = 12;
+/// Maximum configurable PoW difficulty target (leading zero bits).
+pub const POW_TARGET_BITS_MAX: u8 = 26;
+/// Canonical default industry preset identifier mirrored from `atago-server`.
+pub const PRESET_ID_SEMBAKO_GROSIR: &str = "SEMBAKO_GROSIR";
+
+/// Domain separation prefix for PoW hash evaluation.
+pub const DOMAIN_GENESIS_POW: &[u8] = b"ATAGO_GENESIS_POW_V1:";
 /// Domain separation prefix for claim code secret hashing.
 pub const DOMAIN_GENESIS_CLAIM_SECRET: &[u8] = b"ATAGO_GENESIS_CLAIM_V1:";
 /// Domain separation prefix for join code secret hashing.
@@ -92,12 +107,15 @@ pub use staging::{
     PendingJoinEnvelope,
 };
 pub use wire::{
-    compute_enroll_mldsa_ctx, compute_join_secret_hash, decode_claim_commit_reply,
-    decode_claim_prepare_reply, decode_claim_status_reply, decode_enrollment_claim_reply,
-    decode_enrollment_prepare_reply, encode_claim_commit_request, encode_claim_prepare_request,
-    encode_claim_status_request, encode_enrollment_claim_request,
-    encode_enrollment_prepare_request, map_onboarding_server_error, sign_actor_pop,
-    sign_claim_status_pop, sign_device_mldsa_pop, sign_device_pop, sign_owner_pop,
-    ClaimCommitInput, ClaimCommitOutcome, ClaimPreparePreview, ClaimStatusKind, ClaimStatusOutcome,
-    EnrollmentClaimInput, EnrollmentClaimOutcome, JoinPreparePreview, OnboardingHttpClient,
+    compute_enroll_mldsa_ctx, compute_join_secret_hash, compute_pow_hash,
+    decode_claim_commit_reply, decode_claim_prepare_reply, decode_claim_status_reply,
+    decode_direct_genesis_reply, decode_enrollment_claim_reply, decode_enrollment_prepare_reply,
+    decode_genesis_challenge_reply, encode_claim_commit_request, encode_claim_prepare_request,
+    encode_claim_status_request, encode_direct_genesis_request, encode_enrollment_claim_request,
+    encode_enrollment_prepare_request, encode_genesis_challenge_request, leading_zero_bits,
+    map_onboarding_server_error, sign_actor_pop, sign_claim_status_pop, sign_device_mldsa_pop,
+    sign_device_pop, sign_owner_pop, solve_pow_challenge, ClaimCommitInput, ClaimCommitOutcome,
+    ClaimPreparePreview, ClaimStatusKind, ClaimStatusOutcome, DirectGenesisInput,
+    DirectGenesisOutcome, EnrollmentClaimInput, EnrollmentClaimOutcome, GenesisChallenge,
+    JoinPreparePreview, OnboardingHttpClient, PowProofInput,
 };

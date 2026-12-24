@@ -1,0 +1,14 @@
+[package]
+name = "atago-mobile-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Single-cdylib mobile composition crate linking atago-ffi and atago-owner-ffi (ADR-0183)"
+
+[lib]
+crate-type = ["cdylib"]
+name = "atago_mobile_ffi"
+
+[dependencies]
+atago-ffi = { path = "../atago-ffi", version = "0.1.0" }
+atago-owner-ffi = { path = "../atago-owner-ffi", version = "0.1.0" }

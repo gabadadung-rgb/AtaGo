@@ -17,9 +17,11 @@ use atago_client_engine::{
     StepUpWithPinV2Request, SystemTimeSource, TimeSource, UnlockVaultV2Request, VaultUiStatus,
     VaultV2SpawnOptions,
 };
+use atago_core::catalog_lww::{MAX_CATALOG_ITEM_NAME_BYTES, MAX_CATALOG_SKU_BYTES};
 use atago_core::clock_drift_check::CertValidityWindow;
+use atago_core::constants::MAX_AMOUNT_MINOR;
 use atago_core::ids::{ActorId, DeviceId, EventId, ItemId};
-use atago_core::ports::DeviceSecurityPort;
+use atago_core::ports::{DeviceSecurityPort, EntropyPort};
 use atago_core::sale_pricing::{RoundingDirection, TaxMode};
 use atago_core::sale_v2::PriceBookCode;
 use atago_core::vault_policy::{
@@ -37,14 +39,16 @@ use crate::fulfillment_sandbox_types::{FfiGamma5SnapshotView, FfiSandboxStatusVi
 use crate::ios::validate_pin_bytes;
 use crate::live_onboarding::StdEntropyPort;
 use crate::live_recovery::{
-    execute_real_recovery, to_ffi_outbox_drain, unlock_device_signer_from_keyring, RecoveryContext,
-    UnlockableDeviceSigner,
+    actor_role_for_slot, load_owner_pub_anchor, to_ffi_outbox_drain,
+    unlock_device_signer_from_keyring, UnlockableDeviceSigner,
 };
 use crate::onboarding_convert::{
     decode_hex_16, encode_hex_lower, from_parsed_qr, validate_android_vault_config,
+    validate_optional_ca_pem_bytes,
 };
 use crate::onboarding_types::{
-    FfiActorSlotSummary, FfiAndroidVaultConfig, FfiParsedOnboardingQr, FfiRecoveryOutcomeView,
+    FfiActiveShiftView, FfiActorSlotSummary, FfiAndroidVaultConfig, FfiParsedOnboardingQr,
+    FfiRecoveryOutcomeView,
 };
 use crate::types::{
     wrap_zeroizing_pin, FfiAppViewState, FfiCatalogItemView, FfiCheckoutRequest, FfiEngineEvent,
@@ -59,6 +63,42 @@ const ENROLLMENT_LABEL_UNENROLLED: &str = "UNENROLLED";
 const ENROLLMENT_LABEL_PENDING_JOIN: &str = "PENDING_JOIN";
 const ENROLLMENT_LABEL_ENROLLED: &str = "ENROLLED";
 const ENROLLMENT_LABEL_CORRUPT: &str = "CORRUPT";
+const ACTIVE_SHIFT_CACHE_FILE: &str = "active_shift_state.v1";
+
+fn load_persisted_active_shift(vault_dir: &std::path::Path) -> Option<FfiActiveShiftView> {
+    let text = std::fs::read_to_string(vault_dir.join(ACTIVE_SHIFT_CACHE_FILE)).ok()?;
+    let mut lines = text.lines();
+    let shift_id_hex = lines.next()?.trim().to_owned();
+    let location_id_hex = lines.next()?.trim().to_owned();
+    let opening_cash_minor = lines.next()?.trim().parse::<u64>().ok()?;
+    let opened_at_micros = lines.next()?.trim().parse::<i64>().ok()?;
+    if opening_cash_minor == 0 || shift_id_hex.is_empty() || location_id_hex.is_empty() {
+        return None;
+    }
+    let cash_i64 = i64::try_from(opening_cash_minor).unwrap_or(i64::MAX);
+    Some(FfiActiveShiftView {
+        shift_id_hex,
+        location_id_hex,
+        opening_cash_minor,
+        opening_cash_formatted: crate::formatting::format_idr_minor(cash_i64),
+        opened_at_micros,
+    })
+}
+
+fn persist_active_shift(
+    vault_dir: &std::path::Path,
+    shift: &FfiActiveShiftView,
+) -> Result<(), FfiClientError> {
+    let body = format!(
+        "{}\n{}\n{}\n{}\n",
+        shift.shift_id_hex, shift.location_id_hex, shift.opening_cash_minor, shift.opened_at_micros
+    );
+    std::fs::write(vault_dir.join(ACTIVE_SHIFT_CACHE_FILE), body).map_err(|_| {
+        FfiClientError::EngineFailure {
+            message: "Gagal menulis status shift aktif ke penyimpanan lokal.".to_owned(),
+        }
+    })
+}
 
 /// Hardware security descriptor used by `FfiLiveEngineHandle` after strict validation.
 struct AndroidHardwareSecurityPort;
@@ -106,11 +146,24 @@ struct LiveEngineInner {
     device_id: [u8; 16],
     server_base_url: String,
     spki_pins: SpkiPinSet,
+    ca_pem_bytes: Option<Vec<u8>>,
     tier: VaultTierPolicy,
     idle_timeout_ms: u64,
     last_activity_mono_ms: Option<u64>,
     recovery_drain_only: bool,
     last_drain_status: Option<OutboxDrainStatus>,
+    active_shift: Option<FfiActiveShiftView>,
+}
+
+/// Neutral runtime snapshot shared with sibling FFI boundary crates (`ADR-0183`).
+#[doc(hidden)]
+pub struct LiveEngineRuntimeContext {
+    pub vault_dir: PathBuf,
+    pub tenant_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub tier: VaultTierPolicy,
+    pub recovery_drain_only: bool,
+    pub now_mono_ms: u64,
 }
 
 /// Production UniFFI handle backed by real SQLCipher, `VaultKeyringV2`, and `HostMonotonicClock`.
@@ -161,6 +214,104 @@ impl FfiLiveEngineHandle {
                 message: "Rentang masa berlaku sertifikat tidak valid.".to_owned(),
             },
         )
+    }
+
+    #[doc(hidden)]
+    pub fn default_cert_window_for_bridge() -> Result<CertValidityWindow, FfiClientError> {
+        Self::default_cert_window()
+    }
+
+    #[doc(hidden)]
+    pub fn runtime_context_for_bridge(&self) -> Result<LiveEngineRuntimeContext, FfiClientError> {
+        let now_mono_ms = self.read_mono_ms()?;
+        let guard = self.lock_inner()?;
+        Ok(LiveEngineRuntimeContext {
+            vault_dir: guard.vault_dir.clone(),
+            tenant_id: guard.tenant_id,
+            device_id: guard.device_id,
+            tier: guard.tier,
+            recovery_drain_only: guard.recovery_drain_only,
+            now_mono_ms,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn secret_bridge_for_bridge(&self) -> Arc<dyn FfiDeviceSecretBridge> {
+        self.secret_bridge.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_unlock_intent_for_bridge(&self, intent: Intent) -> Result<(), FfiClientError> {
+        if let Err(err) = self.handle.dispatch_blocking(intent) {
+            self.device_signer.clear();
+            return Err(map_unlock_error(err));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn complete_verified_unlock_for_bridge(
+        &self,
+        actor_id: [u8; 16],
+        pin_for_signer: &[u8],
+        now_mono_ms: u64,
+    ) -> Result<FfiAppViewState, FfiClientError> {
+        let mut guard = self.lock_inner()?;
+        if guard.recovery_drain_only {
+            let _ = self.handle.dispatch_blocking(Intent::LockShiftChange);
+            self.device_signer.clear();
+            return Err(FfiClientError::SessionLocked {
+                message: "Vault sedang dalam mode drain pemulihan; transaksi baru dinonaktifkan."
+                    .to_owned(),
+            });
+        }
+        let secret_port = BridgeDeviceSecretPort::new(self.secret_bridge.clone());
+        if let Err(err) = unlock_device_signer_from_keyring(
+            &self.device_signer,
+            &guard.vault_dir,
+            guard.tenant_id,
+            guard.device_id,
+            actor_id,
+            pin_for_signer,
+            &secret_port,
+        ) {
+            let _ = self.handle.dispatch_blocking(Intent::LockShiftChange);
+            self.device_signer.clear();
+            return Err(err);
+        }
+        if guard.active_shift.is_none() {
+            guard.active_shift = load_persisted_active_shift(&guard.vault_dir);
+        }
+        guard.last_activity_mono_ms = Some(now_mono_ms);
+        let view = self.snapshot_state(&guard);
+        drop(guard);
+        self.emit_state(view.clone());
+        Ok(view)
+    }
+
+    #[doc(hidden)]
+    pub fn apply_recovery_outcome_for_bridge(
+        &self,
+        outcome: FfiRecoveryOutcomeView,
+        drain_status: Option<OutboxDrainStatus>,
+    ) -> Result<(), FfiClientError> {
+        let mut guard = self.lock_inner()?;
+        match outcome {
+            FfiRecoveryOutcomeView::RecoveryDrainOnly => {
+                guard.recovery_drain_only = true;
+                guard.last_drain_status = drain_status;
+                self.device_signer.clear();
+                let _ = self.handle.dispatch_blocking(Intent::LockShiftChange);
+                let view = self.snapshot_state(&guard);
+                drop(guard);
+                self.emit_state(view);
+            }
+            FfiRecoveryOutcomeView::ResetPinAndContinue => {
+                guard.recovery_drain_only = false;
+                guard.last_drain_status = None;
+            }
+        }
+        Ok(())
     }
 
     fn build_sale_v2_request(
@@ -223,6 +374,7 @@ impl FfiLiveEngineHandle {
         observer: Arc<dyn FfiEngineObserver>,
     ) -> Result<Arc<Self>, FfiClientError> {
         let (vault_dir, spki_pins) = validate_android_vault_config(&config)?;
+        let ca_pem_bytes = validate_optional_ca_pem_bytes(config.ca_pem_bytes.as_deref())?;
         let tenant_id = decode_hex_16(&config.tenant_id_hex)?;
         let device_id_bytes = decode_hex_16(&config.device_id_hex)?;
         let device_id = DeviceId::from_bytes(device_id_bytes);
@@ -241,7 +393,7 @@ impl FfiLiveEngineHandle {
             message: "Direktori penyimpanan vault tidak dapat dibuat.".to_owned(),
         })?;
 
-        let runtime_cfg = EngineRuntimeConfig::new(
+        let mut runtime_cfg = EngineRuntimeConfig::new(
             config.store_name,
             device_id,
             tenant_id,
@@ -249,6 +401,9 @@ impl FfiLiveEngineHandle {
             vault_dir.join(VAULT_KEYRING_V2_FILE),
             vault_dir.join(VAULT_DB_FILE),
         );
+        if let Some(owner_pub) = load_owner_pub_anchor(&vault_dir)? {
+            runtime_cfg = runtime_cfg.with_trusted_owner_pub(owner_pub);
+        }
         let host_clock = Arc::new(bridge_to_host_clock(mono_clock.clone()));
         let time_source = BridgeTimeSource {
             mono_clock: mono_clock.clone(),
@@ -269,6 +424,7 @@ impl FfiLiveEngineHandle {
         )
         .map_err(map_engine_error)?;
 
+        let persisted_shift = load_persisted_active_shift(&vault_dir);
         Ok(Arc::new(Self {
             handle,
             inner: Mutex::new(LiveEngineInner {
@@ -277,11 +433,13 @@ impl FfiLiveEngineHandle {
                 device_id: device_id_bytes,
                 server_base_url: config.server_base_url,
                 spki_pins,
+                ca_pem_bytes,
                 tier,
                 idle_timeout_ms,
                 last_activity_mono_ms: None,
                 recovery_drain_only: false,
                 last_drain_status: None,
+                active_shift: persisted_shift,
             }),
             device_signer,
             secret_bridge,
@@ -316,8 +474,19 @@ impl FfiLiveEngineHandle {
 
     pub fn list_actor_slots(&self) -> Result<Vec<FfiActorSlotSummary>, FfiClientError> {
         let guard = self.lock_inner()?;
+        let enrollment = is_enrolled_on_disk(&guard.vault_dir);
+        let requires_keyring = matches!(
+            enrollment,
+            OnboardingEnrollmentState::Enrolled | OnboardingEnrollmentState::CorruptOrIncomplete
+        );
         let secret_port = BridgeDeviceSecretPort::new(self.secret_bridge.clone());
         let Some(secret) = secret_port.load_existing_zeroized()? else {
+            if requires_keyring {
+                return Err(FfiClientError::EngineFailure {
+                    message: "Kunci perangkat tidak ditemukan untuk brankas yang sudah aktif."
+                        .to_owned(),
+                });
+            }
             return Ok(Vec::new());
         };
         let store = FileKeyringV2Store::new(&guard.vault_dir);
@@ -327,6 +496,13 @@ impl FfiLiveEngineHandle {
                 message: "Daftar akun perangkat gagal dibaca.".to_owned(),
             })?
         else {
+            if requires_keyring {
+                return Err(FfiClientError::EngineFailure {
+                    message:
+                        "Berkas daftar akun perangkat tidak ditemukan untuk brankas yang sudah aktif."
+                            .to_owned(),
+                });
+            }
             return Ok(Vec::new());
         };
         let keyring = decode_keyring(&raw, &secret).map_err(|_| FfiClientError::EngineFailure {
@@ -365,16 +541,22 @@ impl FfiLiveEngineHandle {
         }
         let secret_port = BridgeDeviceSecretPort::new(self.secret_bridge.clone());
         let pin_for_signer = Zeroizing::new(pin.as_slice().to_vec());
-        if let Err(err) =
-            self.handle
-                .dispatch_blocking(Intent::UnlockVaultV2(UnlockVaultV2Request {
-                    actor_id: V2ActorId(actor_id),
-                    pin,
-                    cert_validity: Self::default_cert_window()?,
-                }))
-        {
+        let role = actor_role_for_slot(&guard.vault_dir, actor_id, &secret_port)?;
+        let unlock_intent = match role {
+            RoleClass::Cashier => Intent::UnlockVaultV2(UnlockVaultV2Request {
+                actor_id: V2ActorId(actor_id),
+                pin,
+                cert_validity: Self::default_cert_window()?,
+            }),
+            RoleClass::Owner => {
+                return Err(FfiClientError::InvalidInput {
+                    message: "Slot pemilik harus dibuka melalui modul akses pemilik.".to_owned(),
+                });
+            }
+        };
+        if let Err(err) = self.handle.dispatch_blocking(unlock_intent) {
             self.device_signer.clear();
-            return Err(map_engine_error(err));
+            return Err(map_unlock_error(err));
         }
         if let Err(err) = unlock_device_signer_from_keyring(
             &self.device_signer,
@@ -389,6 +571,9 @@ impl FfiLiveEngineHandle {
             self.device_signer.clear();
             return Err(err);
         }
+        if guard.active_shift.is_none() {
+            guard.active_shift = load_persisted_active_shift(&guard.vault_dir);
+        }
         guard.last_activity_mono_ms = Some(now_mono_ms);
         let view = self.snapshot_state(&guard);
         drop(guard);
@@ -401,9 +586,15 @@ impl FfiLiveEngineHandle {
         reason: FfiSessionLockReason,
     ) -> Result<FfiAppViewState, FfiClientError> {
         let mut guard = self.lock_inner()?;
-        let _ = self.handle.dispatch_blocking(Intent::LockShiftChange);
+        let lock_intent = match reason {
+            FfiSessionLockReason::ShiftChange => Intent::LockShiftChange,
+            _ => Intent::LockIdle,
+        };
+        let _ = self.handle.dispatch_blocking(lock_intent);
         self.device_signer.clear();
         guard.last_activity_mono_ms = None;
+        // Preserve `guard.active_shift` across screen locks so unlocking with PIN
+        // returns directly to the active shift instead of forcing a duplicate `open_shift`.
         let view = self.snapshot_state(&guard);
         drop(guard);
         self.observer.on_event(FfiEngineEvent::SessionLocked {
@@ -455,24 +646,200 @@ impl FfiLiveEngineHandle {
         let now_mono_ms = self.read_mono_ms()?;
         let mut guard = self.lock_inner()?;
         guard.last_activity_mono_ms = Some(now_mono_ms);
-        let q = query.trim().to_ascii_lowercase();
+        let trimmed = query.trim();
         let state = from_engine_app_view_state(&self.handle.current_state());
-        if q.is_empty() {
+        if trimmed.is_empty() {
             return Ok(state.catalog);
         }
-        Ok(state
-            .catalog
-            .into_iter()
-            .filter(|item| {
-                item.item_name
-                    .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                    || item
-                        .sku
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+        let neuro_ids: Vec<String> = self
+            .handle
+            .suggest_duplicate_skus_blocking(trimmed.to_owned())
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| encode_hex_lower(r.item_id.as_bytes()))
+                    .collect()
             })
-            .collect())
+            .unwrap_or_default();
+        Ok(merge_catalog_search_results(
+            state.catalog,
+            trimmed,
+            &neuro_ids,
+        ))
+    }
+
+    pub fn upsert_catalog_item(
+        &self,
+        item_name: String,
+        selling_price_minor: i64,
+        sku: Option<String>,
+    ) -> Result<FfiCatalogItemView, FfiClientError> {
+        let trimmed_name = item_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(FfiClientError::InvalidInput {
+                message: "Nama produk wajib diisi.".to_owned(),
+            });
+        }
+        if trimmed_name.len() > MAX_CATALOG_ITEM_NAME_BYTES
+            || trimmed_name.chars().any(char::is_control)
+        {
+            return Err(FfiClientError::InvalidInput {
+                message: "Nama produk terlalu panjang atau mengandung karakter tidak valid."
+                    .to_owned(),
+            });
+        }
+        if selling_price_minor <= 0 {
+            return Err(FfiClientError::InvalidInput {
+                message: "Harga jual harus lebih dari Rp 0.".to_owned(),
+            });
+        }
+        let price_u64 =
+            u64::try_from(selling_price_minor).map_err(|_| FfiClientError::InvalidInput {
+                message: "Harga jual tidak valid.".to_owned(),
+            })?;
+        if price_u64 > MAX_AMOUNT_MINOR {
+            return Err(FfiClientError::InvalidInput {
+                message: "Harga jual melebihi batas maksimum.".to_owned(),
+            });
+        }
+        let normalized_sku = match sku.as_deref().map(str::trim) {
+            Some("") | None => None,
+            Some(s) => {
+                if s.len() > MAX_CATALOG_SKU_BYTES || s.chars().any(char::is_control) {
+                    return Err(FfiClientError::InvalidInput {
+                        message:
+                            "Kode / barcode terlalu panjang atau mengandung karakter tidak valid."
+                                .to_owned(),
+                    });
+                }
+                Some(s.to_owned())
+            }
+        };
+
+        let now_mono_ms = self.read_mono_ms()?;
+        let mut guard = self.lock_inner()?;
+        if guard.recovery_drain_only {
+            return Err(FfiClientError::SessionLocked {
+                message: "Vault sedang dalam mode pemulihan; tambah produk dinonaktifkan."
+                    .to_owned(),
+            });
+        }
+        if self.handle.current_state().vault_status != VaultUiStatus::Unlocked {
+            return Err(FfiClientError::SessionLocked {
+                message:
+                    "Sesi kasir sedang terkunci. Buka sesi terlebih dahulu untuk menambah produk."
+                        .to_owned(),
+            });
+        }
+        let mut raw_item_id = [0u8; 16];
+        StdEntropyPort
+            .fill(&mut raw_item_id)
+            .map_err(|_| FfiClientError::EngineFailure {
+                message: "Gagal membuat identitas produk baru.".to_owned(),
+            })?;
+        let item_id = ItemId::from_bytes(raw_item_id);
+        let item_id_hex = encode_hex_lower(&raw_item_id);
+
+        guard.last_activity_mono_ms = Some(now_mono_ms);
+        self.handle
+            .dispatch_blocking(Intent::UpsertCatalogItem {
+                item_id,
+                sku: normalized_sku,
+                item_name: Some(trimmed_name.to_owned()),
+                selling_price_minor: Some(selling_price_minor),
+                is_active: Some(true),
+            })
+            .map_err(map_engine_error)?;
+
+        let view = self.snapshot_state(&guard);
+        let created = view
+            .catalog
+            .iter()
+            .find(|item| item.item_id_hex == item_id_hex)
+            .cloned()
+            .ok_or_else(|| FfiClientError::EngineFailure {
+                message: "Produk berhasil disimpan tetapi gagal dimuat ulang.".to_owned(),
+            })?;
+        drop(guard);
+        self.emit_state(view);
+        Ok(created)
+    }
+
+    pub fn update_catalog_item(
+        &self,
+        item_id_hex: String,
+        item_name: String,
+        selling_price_minor: i64,
+        sku: Option<String>,
+    ) -> Result<FfiCatalogItemView, FfiClientError> {
+        let raw_item_id = decode_hex_16(&item_id_hex)?;
+        let normalized_hex = encode_hex_lower(&raw_item_id);
+        let trimmed_name = Self::validate_catalog_name(&item_name)?;
+        Self::validate_catalog_price(selling_price_minor)?;
+        let normalized_sku = Self::validate_catalog_sku(sku)?;
+
+        let now_mono_ms = self.read_mono_ms()?;
+        let mut guard = self.lock_inner()?;
+        self.ensure_catalog_writable(guard.recovery_drain_only, "mengubah produk")?;
+        if !self.is_active_catalog_item(&normalized_hex) {
+            return Err(FfiClientError::InvalidInput {
+                message: "Produk tidak ditemukan atau sudah dinonaktifkan.".to_owned(),
+            });
+        }
+        guard.last_activity_mono_ms = Some(now_mono_ms);
+        self.handle
+            .dispatch_blocking(Intent::UpsertCatalogItem {
+                item_id: ItemId::from_bytes(raw_item_id),
+                sku: normalized_sku,
+                item_name: Some(trimmed_name),
+                selling_price_minor: Some(selling_price_minor),
+                is_active: Some(true),
+            })
+            .map_err(map_engine_error)?;
+
+        let view = self.snapshot_state(&guard);
+        let updated = view
+            .catalog
+            .iter()
+            .find(|item| item.item_id_hex == normalized_hex)
+            .cloned()
+            .ok_or_else(|| FfiClientError::EngineFailure {
+                message: "Perubahan produk tersimpan tetapi gagal dimuat ulang.".to_owned(),
+            })?;
+        drop(guard);
+        self.emit_state(view);
+        Ok(updated)
+    }
+
+    pub fn set_catalog_item_active(
+        &self,
+        item_id_hex: String,
+        is_active: bool,
+    ) -> Result<(), FfiClientError> {
+        let raw_item_id = decode_hex_16(&item_id_hex)?;
+        let normalized_hex = encode_hex_lower(&raw_item_id);
+        let now_mono_ms = self.read_mono_ms()?;
+        let mut guard = self.lock_inner()?;
+        self.ensure_catalog_writable(guard.recovery_drain_only, "memperbarui status produk")?;
+        if !is_active && !self.is_active_catalog_item(&normalized_hex) {
+            return Err(FfiClientError::InvalidInput {
+                message: "Produk tidak ditemukan atau sudah dinonaktifkan.".to_owned(),
+            });
+        }
+        guard.last_activity_mono_ms = Some(now_mono_ms);
+        self.handle
+            .dispatch_blocking(Intent::UpsertCatalogItem {
+                item_id: ItemId::from_bytes(raw_item_id),
+                sku: None,
+                item_name: None,
+                selling_price_minor: None,
+                is_active: Some(is_active),
+            })
+            .map_err(map_engine_error)?;
+
+        let view = self.snapshot_state(&guard);
+        drop(guard);
+        self.emit_state(view);
+        Ok(())
     }
 
     pub fn add_to_cart_item(
@@ -716,6 +1083,11 @@ impl FfiLiveEngineHandle {
                 message: "Konfigurasi server sinkronisasi belum lengkap.".to_owned(),
             });
         }
+        if guard.ca_pem_bytes.as_deref().is_some_and(<[u8]>::is_empty) {
+            return Err(FfiClientError::InvalidInput {
+                message: "Bundle CA PEM tidak boleh kosong.".to_owned(),
+            });
+        }
         match self.handle.dispatch_blocking(Intent::SyncNow) {
             Ok(_) => Ok(self.snapshot_state(&guard)),
             Err(ClientEngineError::InvalidConfig(msg)) => {
@@ -725,52 +1097,68 @@ impl FfiLiveEngineHandle {
         }
     }
 
-    /// Executes real `ADR-0180` recovery using a 56-character Crockford Base32 recovery code.
-    pub fn recover_vault_with_code(
+    /// Opens a cashier shift and records a real signed `shift_open` event into SQLCipher.
+    pub fn open_shift(
         &self,
-        mut recovery_code: String,
-        mut new_pin_bytes: Vec<u8>,
-    ) -> Result<FfiRecoveryOutcomeView, FfiClientError> {
-        let code = Zeroizing::new(core::mem::take(&mut recovery_code));
-        recovery_code.zeroize();
-        let new_pin = wrap_zeroizing_pin(core::mem::take(&mut new_pin_bytes));
-        new_pin_bytes.zeroize();
-        if code.trim().is_empty() {
+        opening_cash_minor: u64,
+        location_id_hex: Option<String>,
+    ) -> Result<FfiActiveShiftView, FfiClientError> {
+        if opening_cash_minor == 0 {
             return Err(FfiClientError::InvalidInput {
-                message: "Kode pemulihan tidak boleh kosong.".to_owned(),
+                message: "Modal awal laci harus lebih dari Rp 0.".to_owned(),
             });
         }
+        let location_bytes = match location_id_hex.as_deref() {
+            Some(hex) if !hex.trim().is_empty() => Some(decode_hex_16(hex)?),
+            _ => None,
+        };
+        let now_mono_ms = self.read_mono_ms()?;
+        let opened_at_micros = SystemTimeSource::default().now_unix_micros();
         let mut guard = self.lock_inner()?;
-        let secret_port = BridgeDeviceSecretPort::new(self.secret_bridge.clone());
-        let mut entropy = StdEntropyPort;
-        let result = execute_real_recovery(
-            &RecoveryContext {
-                vault_dir: &guard.vault_dir,
-                tier: guard.tier,
-                tenant_id: guard.tenant_id,
-                device_id: guard.device_id,
-                recovery_code: code.as_str(),
-                new_pin: new_pin.as_slice(),
-            },
-            &secret_port,
-            &mut entropy,
-        )?;
-        match result.outcome {
-            FfiRecoveryOutcomeView::RecoveryDrainOnly => {
-                guard.recovery_drain_only = true;
-                guard.last_drain_status = result.drain_status;
-                self.device_signer.clear();
-                let _ = self.handle.dispatch_blocking(Intent::LockShiftChange);
-                let view = self.snapshot_state(&guard);
-                drop(guard);
-                self.emit_state(view);
-            }
-            FfiRecoveryOutcomeView::ResetPinAndContinue => {
-                guard.recovery_drain_only = false;
-                guard.last_drain_status = None;
-            }
+        if guard.recovery_drain_only {
+            return Err(FfiClientError::SessionLocked {
+                message: "Vault sedang dalam mode drain pemulihan; buka shift dinonaktifkan."
+                    .to_owned(),
+            });
         }
-        Ok(result.outcome)
+        if guard.active_shift.is_none() {
+            guard.active_shift = load_persisted_active_shift(&guard.vault_dir);
+        }
+        if guard.active_shift.is_some() {
+            return Err(FfiClientError::InvalidInput {
+                message: "Shift masih aktif. Lanjutkan transaksi atau tutup shift terlebih dahulu."
+                    .to_owned(),
+            });
+        }
+        let effective_location = location_bytes.unwrap_or(guard.tenant_id);
+        self.handle
+            .dispatch_blocking(Intent::OpenShift {
+                opening_cash_minor,
+                location_id: Some(effective_location),
+            })
+            .map_err(map_engine_error)?;
+        guard.last_activity_mono_ms = Some(now_mono_ms);
+        let cash_i64 = i64::try_from(opening_cash_minor).unwrap_or(i64::MAX);
+        let shift_view = FfiActiveShiftView {
+            shift_id_hex: encode_hex_lower(&guard.device_id),
+            location_id_hex: encode_hex_lower(&effective_location),
+            opening_cash_minor,
+            opening_cash_formatted: crate::formatting::format_idr_minor(cash_i64),
+            opened_at_micros,
+        };
+        let _ = persist_active_shift(&guard.vault_dir, &shift_view);
+        guard.active_shift = Some(shift_view.clone());
+        Ok(shift_view)
+    }
+
+    /// Returns the currently active shift view for the unlocked session (if opened).
+    /// Returns `None` while the vault is locked so shift details never leak to locked UI.
+    pub fn active_shift_status(&self) -> Result<Option<FfiActiveShiftView>, FfiClientError> {
+        let guard = self.lock_inner()?;
+        if self.handle.current_state().vault_status != VaultUiStatus::Unlocked {
+            return Ok(None);
+        }
+        Ok(guard.active_shift.clone())
     }
 
     pub fn outbox_drain_status(&self) -> Result<FfiOutboxDrainStatus, FfiClientError> {
@@ -785,6 +1173,101 @@ impl FfiLiveEngineHandle {
             unrecoverable_needs_recovery_count: outbox.needs_recovery_count,
         }))
     }
+}
+
+impl FfiLiveEngineHandle {
+    fn ensure_catalog_writable(
+        &self,
+        recovery_drain_only: bool,
+        action: &str,
+    ) -> Result<(), FfiClientError> {
+        if recovery_drain_only {
+            return Err(FfiClientError::SessionLocked {
+                message: format!("Vault sedang dalam mode pemulihan; {action} dinonaktifkan."),
+            });
+        }
+        if self.handle.current_state().vault_status != VaultUiStatus::Unlocked {
+            return Err(FfiClientError::SessionLocked {
+                message: format!(
+                    "Sesi kasir sedang terkunci. Buka sesi terlebih dahulu untuk {action}."
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_active_catalog_item(&self, item_id_hex: &str) -> bool {
+        from_engine_app_view_state(&self.handle.current_state())
+            .catalog
+            .iter()
+            .any(|item| item.item_id_hex == item_id_hex && item.is_active)
+    }
+
+    fn validate_catalog_name(item_name: &str) -> Result<String, FfiClientError> {
+        let trimmed = item_name.trim();
+        if trimmed.is_empty() {
+            return Err(FfiClientError::InvalidInput {
+                message: "Nama produk wajib diisi.".to_owned(),
+            });
+        }
+        if trimmed.len() > MAX_CATALOG_ITEM_NAME_BYTES || trimmed.chars().any(char::is_control) {
+            return Err(FfiClientError::InvalidInput {
+                message: "Nama produk terlalu panjang atau mengandung karakter tidak valid."
+                    .to_owned(),
+            });
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    fn validate_catalog_price(selling_price_minor: i64) -> Result<(), FfiClientError> {
+        if selling_price_minor <= 0 {
+            return Err(FfiClientError::InvalidInput {
+                message: "Harga jual harus lebih dari Rp 0.".to_owned(),
+            });
+        }
+        let price_u64 =
+            u64::try_from(selling_price_minor).map_err(|_| FfiClientError::InvalidInput {
+                message: "Harga jual tidak valid.".to_owned(),
+            })?;
+        if price_u64 > MAX_AMOUNT_MINOR {
+            return Err(FfiClientError::InvalidInput {
+                message: "Harga jual melebihi batas maksimum.".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_catalog_sku(sku: Option<String>) -> Result<Option<String>, FfiClientError> {
+        match sku.as_deref().map(str::trim) {
+            Some("") | None => Ok(None),
+            Some(s) => {
+                if s.len() > MAX_CATALOG_SKU_BYTES || s.chars().any(char::is_control) {
+                    return Err(FfiClientError::InvalidInput {
+                        message:
+                            "Kode / barcode terlalu panjang atau mengandung karakter tidak valid."
+                                .to_owned(),
+                    });
+                }
+                Ok(Some(s.to_owned()))
+            }
+        }
+    }
+}
+
+/// Maps unlock-stage engine errors, labelling bundle-format failures as `pembukaan sesi vault`.
+fn map_unlock_error(err: ClientEngineError) -> FfiClientError {
+    if matches!(
+        err,
+        ClientEngineError::VaultV2(
+            atago_core::vault_v2::error::VaultV2Error::InvalidBundle
+                | atago_core::vault_v2::error::VaultV2Error::InvalidKeyring
+        )
+    ) {
+        return FfiClientError::EngineFailure {
+            message: format!("Pembukaan sesi vault gagal: {err}"),
+        };
+    }
+    map_engine_error(err)
 }
 
 fn map_engine_error(err: ClientEngineError) -> FfiClientError {
@@ -810,4 +1293,44 @@ fn map_engine_error(err: ClientEngineError) -> FfiClientError {
             message: err.to_string(),
         },
     }
+}
+
+fn merge_catalog_search_results(
+    catalog: Vec<FfiCatalogItemView>,
+    trimmed_query: &str,
+    neuro_ids: &[String],
+) -> Vec<FfiCatalogItemView> {
+    let q_lower = trimmed_query.to_ascii_lowercase();
+    let mut slots: Vec<Option<FfiCatalogItemView>> = catalog.into_iter().map(Some).collect();
+    let mut merged = Vec::with_capacity(slots.len());
+
+    for target_id in neuro_ids {
+        if let Some(pos) = slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|item| item.is_active && item.item_id_hex == *target_id)
+        }) {
+            if let Some(item) = slots.get_mut(pos).and_then(Option::take) {
+                merged.push(item);
+            }
+        }
+    }
+    for slot in &mut slots {
+        let matches_text = slot.as_ref().is_some_and(|item| {
+            item.is_active
+                && (item
+                    .item_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+                    || item
+                        .sku
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q_lower)))
+        });
+        if matches_text {
+            if let Some(item) = slot.take() {
+                merged.push(item);
+            }
+        }
+    }
+    merged
 }

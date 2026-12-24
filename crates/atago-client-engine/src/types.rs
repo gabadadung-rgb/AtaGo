@@ -943,6 +943,10 @@ pub enum Intent {
     RecordPpobSale(Box<PpobSaleRequest>),
     RecordPpobRefund(Box<PpobRefundRequest>),
     RecordPpobDepositTopup(Box<PpobDepositTopupRequest>),
+    OpenShift {
+        opening_cash_minor: u64,
+        location_id: Option<[u8; 16]>,
+    },
 }
 
 impl fmt::Debug for Intent {
@@ -1135,6 +1139,14 @@ impl fmt::Debug for Intent {
             Self::RecordPpobDepositTopup(req) => {
                 f.debug_tuple("RecordPpobDepositTopup").field(req).finish()
             }
+            Self::OpenShift {
+                opening_cash_minor,
+                location_id,
+            } => f
+                .debug_struct("OpenShift")
+                .field("opening_cash_minor", opening_cash_minor)
+                .field("has_location_id", &location_id.is_some())
+                .finish(),
         }
     }
 }

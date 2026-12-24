@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,7 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.LockClock
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -76,6 +77,25 @@ import id.atago.pos.ffi.FfiCatalogItemView
 import id.atago.pos.ffi.FfiQtyInputRule
 import id.atago.pos.hal.PrinterHealth
 import id.atago.pos.ui.theme.NumericTabularStyle
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.KeyCharacterMap
+import android.view.KeyEvent as AndroidKeyEvent
+import android.view.Window
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import android.content.Intent
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.compose.material.icons.filled.Mic
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,18 +103,37 @@ fun CashierScreen(
   uiState: PosUiState,
   viewModel: PosViewModel,
   modifier: Modifier = Modifier,
+  actorLabel: String? = null,
+  storeNameFallback: String = "",
+  onLockSession: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
-  var showManualBarcodeDialog by rememberSaveable { mutableStateOf(false) }
+  var showStorePreview by rememberSaveable { mutableStateOf(false) }
+  val lockSession: () -> Unit = onLockSession ?: { viewModel.lockShiftChange() }
+  val resolvedStoreName =
+    uiState.engineState.storeName.takeIf { it.isNotBlank() && it != "AtaGO Kasir" }
+      ?: storeNameFallback.ifBlank { stringResource(R.string.app_name) }
+  var showBarcodeScannerDialog by rememberSaveable { mutableStateOf(false) }
+  var barcodeDialogStartManual by rememberSaveable { mutableStateOf(false) }
+  var hasCameraPermission by remember {
+    mutableStateOf(
+      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED,
+    )
+  }
   var permissionNotice by rememberSaveable { mutableStateOf<String?>(null) }
 
   val cameraPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      hasCameraPermission = granted
       if (granted) {
-        showManualBarcodeDialog = true
+        barcodeDialogStartManual = false
+        permissionNotice = null
+        showBarcodeScannerDialog = true
       } else {
+        barcodeDialogStartManual = true
         permissionNotice = context.getString(R.string.hal_permission_denied)
-        showManualBarcodeDialog = true
+        showBarcodeScannerDialog = true
       }
     }
 
@@ -111,8 +150,10 @@ fun CashierScreen(
     val granted =
       ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
         PackageManager.PERMISSION_GRANTED
+    hasCameraPermission = granted
     if (granted) {
-      showManualBarcodeDialog = true
+      barcodeDialogStartManual = false
+      showBarcodeScannerDialog = true
     } else {
       cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
@@ -133,6 +174,31 @@ fun CashierScreen(
     }
   }
 
+  var latestSearchText by remember { mutableStateOf(uiState.searchQuery) }
+  latestSearchText = uiState.searchQuery
+  val hardwareScanEnabled =
+    uiState.activeTab == PosTab.CASHIER &&
+      !showStorePreview &&
+      !showBarcodeScannerDialog &&
+      !uiState.stepUpDialogOpen &&
+      !uiState.addProductDialogOpen
+
+  HardwareBarcodeScannerListener(
+    enabled = hardwareScanEnabled,
+    onBarcodeScanned = { code ->
+      viewModel.onBarcodeScanned(code)
+      val q = latestSearchText
+      if (q.trim().equals(code, ignoreCase = true)) {
+        latestSearchText = ""
+        viewModel.updateSearchQuery("")
+      } else if (q.endsWith(code, ignoreCase = true)) {
+        val trimmed = q.dropLast(code.length)
+        latestSearchText = trimmed
+        viewModel.updateSearchQuery(trimmed)
+      }
+    },
+  )
+
   Box(modifier = modifier.fillMaxSize()) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
       val isExpanded = maxWidth >= 700.dp
@@ -149,39 +215,43 @@ fun CashierScreen(
             title = {
               Column {
                 Text(
-                  text = uiState.engineState.storeName,
+                  text = resolvedStoreName,
                   style = MaterialTheme.typography.titleMedium,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.testTag("cashier_store_name"),
                 )
                 Text(
-                  text =
-                    "${uiState.engineState.activeActorIdHex ?: "-"} • Epoch #${uiState.engineState.sessionEpoch}",
-                  style = MaterialTheme.typography.labelSmall,
+                  text = cashierHeaderSubtitle(uiState, actorLabel),
+                  style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.testTag("cashier_sync_badge"),
                 )
               }
             },
             actions = {
               IconButton(
-                onClick = { viewModel.triggerIdleLock() },
-                modifier = Modifier.minimumInteractiveComponentSize().testTag("idle_lock_button"),
+                onClick = { showStorePreview = true },
+                modifier =
+                  Modifier.minimumInteractiveComponentSize().testTag("store_receipt_preview_button"),
               ) {
                 Icon(
-                  imageVector = Icons.Filled.LockClock,
-                  contentDescription = "Simulasi Kunci Idle",
+                  imageVector = Icons.Filled.Print,
+                  contentDescription = stringResource(R.string.action_store_receipt_preview),
                 )
               }
               OutlinedButton(
-                onClick = { viewModel.lockShiftChange() },
+                onClick = lockSession,
                 modifier =
                   Modifier.padding(end = 8.dp)
                     .minimumInteractiveComponentSize()
                     .testTag("shift_lock_button"),
               ) {
                 Icon(
-                  imageVector = Icons.Filled.SwapHoriz,
-                  contentDescription = stringResource(R.string.action_lock_shift),
+                  imageVector = Icons.Filled.Lock,
+                  contentDescription = null,
                   modifier = Modifier.padding(end = 4.dp),
                 )
                 Text(stringResource(R.string.action_lock_shift))
@@ -230,11 +300,24 @@ fun CashierScreen(
                     .padding(horizontal = 16.dp, vertical = 6.dp)
                     .testTag("cashier_banner"),
               ) {
-                Text(
-                  text = banner,
-                  style = MaterialTheme.typography.bodyMedium,
-                  modifier = Modifier.padding(12.dp),
-                )
+                Row(
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = banner,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Tutup pesan",
+                    modifier = Modifier.padding(8.dp),
+                  )
+                }
               }
             }
 
@@ -258,14 +341,21 @@ fun CashierScreen(
                 HardwareHalContent(
                   uiState = uiState,
                   onConnectBluetooth = ::onConnectBluetoothClick,
-                  onTogglePaperOut = viewModel::simulatePrinterPaperOut,
                   onReprintLast = viewModel::reprintLastReceipt,
-                  onTestBarcode = { viewModel.onBarcodeScanned("8991001000011") },
                 )
             }
           }
         }
       }
+    }
+
+    if (showStorePreview) {
+      StoreReceiptPreviewDialog(
+        storeName = resolvedStoreName,
+        storeAddress = uiState.storeReceiptProfile.storeAddress,
+        storeLogoPath = uiState.storeReceiptProfile.logoPath,
+        onDismiss = { showStorePreview = false },
+      )
     }
 
     if (uiState.checkoutDialogOpen) {
@@ -288,6 +378,8 @@ fun CashierScreen(
         receipt = activeReceipt,
         printerHealth = uiState.printerHealth,
         printerMessage = uiState.printerMessage,
+        storeLogoPath = uiState.storeReceiptProfile.logoPath,
+        storeAddress = uiState.storeReceiptProfile.storeAddress,
         onPrint = viewModel::printCurrentReceipt,
         onReprint = viewModel::reprintLastReceipt,
         onRequestVoidStepUp = viewModel::openStepUpVoidModal,
@@ -304,10 +396,37 @@ fun CashierScreen(
       )
     }
 
-    if (showManualBarcodeDialog) {
-      ManualBarcodeDialog(
+    if (showBarcodeScannerDialog) {
+      BarcodeScannerDialog(
+        hasCameraPermission = hasCameraPermission,
+        startInManualMode = barcodeDialogStartManual || !hasCameraPermission,
+        onRequestCameraPermission = {
+          cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        },
         onSubmitBarcode = viewModel::onBarcodeScanned,
-        onDismiss = { showManualBarcodeDialog = false },
+        onDismiss = { showBarcodeScannerDialog = false },
+      )
+    }
+
+    if (uiState.addProductDialogOpen) {
+      AddProductDialog(
+        isBusy = uiState.isBusy,
+        errorMessage = uiState.addProductError,
+        onSubmit = viewModel::submitAddProduct,
+        onDismiss = viewModel::dismissAddProductDialog,
+      )
+    }
+
+    uiState.editingProduct?.let { target ->
+      EditProductDialog(
+        item = target,
+        isBusy = uiState.isBusy,
+        errorMessage = uiState.editProductError,
+        onSubmit = { name, priceDigits, sku ->
+          viewModel.submitEditProduct(target.itemIdHex, name, priceDigits, sku)
+        },
+        onDeactivate = { viewModel.deactivateProduct(target) },
+        onDismiss = viewModel::dismissEditProductDialog,
       )
     }
   }
@@ -323,7 +442,7 @@ private fun PosRailNavigationItems(
     listOf(
       Triple(PosTab.CASHIER, R.string.nav_cashier, Icons.Filled.PointOfSale),
       Triple(PosTab.OUTBOX, R.string.nav_outbox, Icons.Filled.Sync),
-      Triple(PosTab.HARDWARE, R.string.nav_hardware, Icons.Filled.Settings),
+      Triple(PosTab.HARDWARE, R.string.nav_hardware, Icons.Filled.Print),
     )
   tabs.forEach { (tab, labelRes, icon) ->
     val labelText = stringResource(labelRes)
@@ -347,7 +466,7 @@ private fun androidx.compose.foundation.layout.RowScope.PosBottomNavigationItems
     listOf(
       Triple(PosTab.CASHIER, R.string.nav_cashier, Icons.Filled.PointOfSale),
       Triple(PosTab.OUTBOX, R.string.nav_outbox, Icons.Filled.Sync),
-      Triple(PosTab.HARDWARE, R.string.nav_hardware, Icons.Filled.Settings),
+      Triple(PosTab.HARDWARE, R.string.nav_hardware, Icons.Filled.Print),
     )
   tabs.forEach { (tab, labelRes, icon) ->
     val labelText = stringResource(labelRes)
@@ -384,16 +503,34 @@ private fun CashierRegisterContent(
   viewModel: PosViewModel,
   onScanBarcodeClick: () -> Unit,
 ) {
+  val handleSearchCodeSubmit: (String) -> Unit = { raw ->
+    val code = raw.trim()
+    if (code.isNotEmpty()) {
+      val exactSkuMatch =
+        uiState.engineState.catalog.any { it.sku?.equals(code, ignoreCase = true) == true }
+      val looksLikeBarcode = code.length >= 4 && code.all(Char::isDigit)
+      if (exactSkuMatch || looksLikeBarcode) {
+        viewModel.onBarcodeScanned(code)
+        viewModel.updateSearchQuery("")
+      } else {
+        viewModel.submitCatalogSearch(code)
+      }
+    }
+  }
+
   val filteredCatalog =
-    remember(uiState.engineState.catalog, uiState.searchQuery) {
+    remember(uiState.engineState.catalog, uiState.searchQuery, uiState.searchResults) {
       val query = uiState.searchQuery.trim()
       if (query.isEmpty()) {
         uiState.engineState.catalog
       } else {
-        uiState.engineState.catalog.filter {
-          (it.itemName?.contains(query, ignoreCase = true) == true) ||
-            (it.sku?.contains(query, ignoreCase = true) == true)
-        }
+        val activeById = uiState.engineState.catalog.associateBy { it.itemIdHex }
+        uiState.searchResults
+          ?.mapNotNull { activeById[it.itemIdHex] }
+          ?: uiState.engineState.catalog.filter {
+            (it.itemName?.contains(query, ignoreCase = true) == true) ||
+              (it.sku?.contains(query, ignoreCase = true) == true)
+          }
       }
     }
 
@@ -406,12 +543,16 @@ private fun CashierRegisterContent(
         SearchAndScanBar(
           searchQuery = uiState.searchQuery,
           onSearchChanged = viewModel::updateSearchQuery,
+          onSubmitSearchCode = handleSearchCodeSubmit,
           onScanBarcode = onScanBarcodeClick,
+          onAddProduct = viewModel::openAddProductDialog,
         )
         Spacer(modifier = Modifier.height(12.dp))
         CatalogList(
           items = filteredCatalog,
           onAddItem = { viewModel.addToCart(it.itemIdHex) },
+          onEditProduct = viewModel::openEditProductDialog,
+          onAddProduct = viewModel::openAddProductDialog,
           modifier = Modifier.weight(1f),
         )
       }
@@ -433,12 +574,16 @@ private fun CashierRegisterContent(
       SearchAndScanBar(
         searchQuery = uiState.searchQuery,
         onSearchChanged = viewModel::updateSearchQuery,
+        onSubmitSearchCode = handleSearchCodeSubmit,
         onScanBarcode = onScanBarcodeClick,
+        onAddProduct = viewModel::openAddProductDialog,
       )
       Spacer(modifier = Modifier.height(10.dp))
       CatalogList(
         items = filteredCatalog,
         onAddItem = { viewModel.addToCart(it.itemIdHex) },
+        onEditProduct = viewModel::openEditProductDialog,
+        onAddProduct = viewModel::openAddProductDialog,
         modifier = Modifier.weight(1f),
       )
       Spacer(modifier = Modifier.height(10.dp))
@@ -458,29 +603,129 @@ private fun CashierRegisterContent(
 private fun SearchAndScanBar(
   searchQuery: String,
   onSearchChanged: (String) -> Unit,
+  onSubmitSearchCode: (String) -> Unit,
   onScanBarcode: () -> Unit,
+  onAddProduct: () -> Unit,
 ) {
-  Row(
+  val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val submitSearch: () -> Unit = {
+    onSubmitSearchCode(searchQuery.trim())
+    keyboardController?.hide()
+    focusManager.clearFocus()
+  }
+  val voiceLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+      if (result.resultCode == Activity.RESULT_OK) {
+        val spoken =
+          result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+            ?.trim()
+        if (!spoken.isNullOrEmpty()) {
+          onSearchChanged(spoken)
+          onSubmitSearchCode(spoken)
+        }
+      }
+    }
+  val launchVoiceSearch: () -> Unit = {
+    val intent =
+      Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+        putExtra(RecognizerIntent.EXTRA_PROMPT, "Sebutkan nama barang…")
+      }
+    runCatching { voiceLauncher.launch(intent) }
+      .onFailure {
+        Toast.makeText(
+            context,
+            "Layanan suara tidak tersedia di perangkat ini.",
+            Toast.LENGTH_SHORT,
+          )
+          .show()
+      }
+  }
+  Column(
     modifier = Modifier.fillMaxWidth(),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalAlignment = Alignment.CenterVertically,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    OutlinedTextField(
-      value = searchQuery,
-      onValueChange = onSearchChanged,
-      placeholder = { Text(stringResource(R.string.search_catalog_hint)) },
-      leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-      singleLine = true,
-      modifier = Modifier.weight(1f).testTag("catalog_search_input"),
-    )
-    OutlinedButton(
-      onClick = onScanBarcode,
-      modifier = Modifier.height(54.dp).minimumInteractiveComponentSize().testTag("scan_barcode_button"),
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
     ) {
-      Icon(
-        imageVector = Icons.Filled.QrCodeScanner,
-        contentDescription = stringResource(R.string.action_scan_barcode),
+      OutlinedTextField(
+        value = searchQuery,
+        onValueChange = { incoming ->
+          if (incoming.contains('\n') || incoming.contains('\r')) {
+            val cleaned = incoming.replace("\r", "").replace("\n", "").trim()
+            if (cleaned.isNotEmpty()) {
+              onSubmitSearchCode(cleaned)
+            }
+          } else {
+            onSearchChanged(incoming)
+          }
+        },
+        placeholder = { Text(stringResource(R.string.search_catalog_hint)) },
+        leadingIcon = {
+          IconButton(
+            onClick = submitSearch,
+            modifier = Modifier.testTag("catalog_search_submit_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Search,
+              contentDescription = "Cari barang",
+            )
+          }
+        },
+        trailingIcon = {
+          if (searchQuery.isNotEmpty()) {
+            IconButton(
+              onClick = { onSearchChanged("") },
+              modifier = Modifier.testTag("catalog_search_clear_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Hapus pencarian",
+              )
+            }
+          } else {
+            IconButton(
+              onClick = launchVoiceSearch,
+              modifier = Modifier.testTag("voice_search_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Mic,
+                contentDescription = "Cari dengan suara",
+              )
+            }
+          }
+        },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { submitSearch() }),
+        modifier = Modifier.weight(1f).testTag("catalog_search_input"),
       )
+      OutlinedButton(
+        onClick = onScanBarcode,
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
+        modifier = Modifier.size(52.dp).testTag("scan_barcode_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.QrCodeScanner,
+          contentDescription = stringResource(R.string.action_scan_barcode),
+        )
+      }
+      OutlinedButton(
+        onClick = onAddProduct,
+        modifier = Modifier.height(54.dp).minimumInteractiveComponentSize().testTag("add_product_bar_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Add,
+          contentDescription = stringResource(R.string.action_add_product),
+        )
+      }
     }
   }
 }
@@ -489,6 +734,8 @@ private fun SearchAndScanBar(
 private fun CatalogList(
   items: List<FfiCatalogItemView>,
   onAddItem: (FfiCatalogItemView) -> Unit,
+  onEditProduct: (FfiCatalogItemView) -> Unit,
+  onAddProduct: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   if (items.isEmpty()) {
@@ -498,7 +745,7 @@ private fun CatalogList(
     ) {
       Column(
         modifier = Modifier.padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(stringResource(R.string.catalog_empty_title), style = MaterialTheme.typography.titleMedium)
         Text(
@@ -506,6 +753,17 @@ private fun CatalogList(
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Button(
+          onClick = onAddProduct,
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("add_product_empty_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Add,
+            contentDescription = null,
+            modifier = Modifier.padding(end = 6.dp),
+          )
+          Text(stringResource(R.string.action_add_product))
+        }
       }
     }
     return
@@ -556,6 +814,16 @@ private fun CatalogList(
             style = NumericTabularStyle,
             color = MaterialTheme.colorScheme.primary,
           )
+          IconButton(
+            onClick = { onEditProduct(item) },
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("edit_product_${item.itemIdHex}"),
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Edit,
+              contentDescription = stringResource(R.string.edit_product_action_cd),
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
       }
     }
@@ -791,9 +1059,9 @@ private fun OutboxSyncContent(
         modifier = Modifier.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Text("Pending: ${outbox.pendingCount}", style = NumericTabularStyle)
-        Text("Terkonfirmasi Server: ${outbox.ackedCount}", style = NumericTabularStyle)
-        Text("Ditolak: ${outbox.rejectedCount}", style = NumericTabularStyle)
+        Text("Menunggu terkirim: ${outbox.pendingCount}", style = NumericTabularStyle)
+        Text("Sudah diterima server: ${outbox.ackedCount}", style = NumericTabularStyle)
+        Text("Ditolak server: ${outbox.rejectedCount}", style = NumericTabularStyle)
         if (outbox.chainBlocked) {
           Text(
             text = stringResource(R.string.outbox_chain_blocked),
@@ -820,7 +1088,7 @@ private fun OutboxSyncContent(
             .minimumInteractiveComponentSize()
             .testTag("outbox_last_receipt_button"),
       ) {
-        Text("Lihat / Batalkan Struk Terakhir (${uiState.lastPrintableReceipt.totalFormatted})")
+        Text("Lihat Struk Terakhir (${uiState.lastPrintableReceipt.totalFormatted})")
       }
     }
   }
@@ -830,9 +1098,7 @@ private fun OutboxSyncContent(
 private fun HardwareHalContent(
   uiState: PosUiState,
   onConnectBluetooth: () -> Unit,
-  onTogglePaperOut: (Boolean) -> Unit,
   onReprintLast: () -> Unit,
-  onTestBarcode: () -> Unit,
 ) {
   Column(
     modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -845,14 +1111,14 @@ private fun HardwareHalContent(
         modifier = Modifier.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
-        Text("Keystore: ${uiState.keystoreStatus.label}", style = MaterialTheme.typography.titleMedium)
+        Text("Keamanan perangkat: ${uiState.keystoreStatus.label}", style = MaterialTheme.typography.titleMedium)
         Text(
           text = uiState.keystoreStatus.diagnostic,
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-          text = "Status Printer: ${uiState.printerHealth.name}",
+          text = "Status printer: ${printerHealthLabel(uiState.printerHealth)}",
           style = MaterialTheme.typography.labelLarge,
         )
         uiState.printerMessage?.let {
@@ -872,21 +1138,6 @@ private fun HardwareHalContent(
       Text(stringResource(R.string.hal_printer_connect_bt))
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Text(stringResource(R.string.hal_printer_sim_paper_out))
-        Switch(
-          checked = uiState.printerHealth == PrinterHealth.PAPER_OUT,
-          onCheckedChange = onTogglePaperOut,
-          modifier = Modifier.testTag("sim_paper_out_switch"),
-        )
-      }
-    }
-
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -895,21 +1146,128 @@ private fun HardwareHalContent(
         onClick = onReprintLast,
         enabled = uiState.lastPrintableReceipt != null,
         modifier =
-          Modifier.weight(1f)
+          Modifier.fillMaxWidth()
             .minimumInteractiveComponentSize()
             .testTag("hal_reprint_button"),
       ) {
         Text(stringResource(R.string.receipt_reprint_button))
       }
-      OutlinedButton(
-        onClick = onTestBarcode,
-        modifier =
-          Modifier.weight(1f)
-            .minimumInteractiveComponentSize()
-            .testTag("hal_test_barcode_button"),
-      ) {
-        Text(stringResource(R.string.hal_scanner_test))
+    }
+  }
+}
+
+private fun cashierHeaderSubtitle(uiState: PosUiState, actorLabel: String?): String {
+  val engine = uiState.engineState
+  val parts = mutableListOf<String>()
+  actorLabel?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+  parts.add(if (engine.lastSyncError == null) "Online" else "Offline")
+  val queued = engine.outbox.pendingCount
+  if (queued > 0L) parts.add("$queued antrean")
+  return parts.joinToString(" • ")
+}
+
+private fun printerHealthLabel(health: PrinterHealth): String =
+  when (health) {
+    PrinterHealth.READY -> "Siap"
+    PrinterHealth.DISCONNECTED -> "Belum terhubung"
+    PrinterHealth.PAPER_OUT -> "Kertas habis"
+  }
+
+@Composable
+private fun HardwareBarcodeScannerListener(
+  enabled: Boolean,
+  onBarcodeScanned: (String) -> Unit,
+) {
+  val context = LocalContext.current
+  val currentEnabled by rememberUpdatedState(enabled)
+  val currentOnScan by rememberUpdatedState(onBarcodeScanned)
+  val window = remember(context) { context.findHostingActivity()?.window }
+
+  DisposableEffect(window) {
+    val targetWindow = window ?: return@DisposableEffect onDispose {}
+    val originalCallback = targetWindow.callback ?: return@DisposableEffect onDispose {}
+
+    val buffer = StringBuilder()
+    var lastCharEventTime = 0L
+    var consumeNextEnterUp = false
+
+    val wrapper =
+      HardwareBarcodeWindowCallback(originalCallback) { event ->
+        val key = event.keyCode
+        val isEnter =
+          key == AndroidKeyEvent.KEYCODE_ENTER || key == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
+
+        if (isEnter && event.action == AndroidKeyEvent.ACTION_UP && consumeNextEnterUp) {
+          consumeNextEnterUp = false
+          return@HardwareBarcodeWindowCallback true
+        }
+
+        if (event.repeatCount > 0) return@HardwareBarcodeWindowCallback false
+
+        val isVirtual =
+          event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD ||
+            (event.flags and AndroidKeyEvent.FLAG_SOFT_KEYBOARD) != 0 ||
+            runCatching { event.device?.isVirtual == true }.getOrDefault(false)
+        if (isVirtual) return@HardwareBarcodeWindowCallback false
+
+        if (!currentEnabled || HardwareScanBlocker.isBlocked()) {
+          buffer.setLength(0)
+          lastCharEventTime = 0L
+          return@HardwareBarcodeWindowCallback false
+        }
+
+        if (event.action != AndroidKeyEvent.ACTION_DOWN) {
+          return@HardwareBarcodeWindowCallback false
+        }
+
+        val now = event.eventTime
+        if (isEnter) {
+          val code = buffer.toString().trim()
+          val gap = now - lastCharEventTime
+          val looksValid = code.length >= 4 || (code.length >= 3 && code.all(Char::isDigit))
+          buffer.setLength(0)
+          lastCharEventTime = 0L
+          if (looksValid && gap in 0L..350L) {
+            consumeNextEnterUp = true
+            currentOnScan(code)
+            return@HardwareBarcodeWindowCallback true
+          }
+          return@HardwareBarcodeWindowCallback false
+        }
+
+        val unicode = event.unicodeChar
+        if (unicode in 0x20..0x7E) {
+          if (lastCharEventTime != 0L && now - lastCharEventTime > 180L) {
+            buffer.setLength(0)
+          }
+          buffer.append(unicode.toChar())
+          lastCharEventTime = now
+        }
+        false
+      }
+
+    targetWindow.callback = wrapper
+    onDispose {
+      if (targetWindow.callback === wrapper) {
+        targetWindow.callback = originalCallback
       }
     }
   }
 }
+
+private class HardwareBarcodeWindowCallback(
+  private val original: Window.Callback,
+  private val onKeyEvent: (AndroidKeyEvent) -> Boolean,
+) : Window.Callback by original {
+  override fun dispatchKeyEvent(event: AndroidKeyEvent): Boolean {
+    if (onKeyEvent(event)) return true
+    return original.dispatchKeyEvent(event)
+  }
+}
+
+private tailrec fun Context.findHostingActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostingActivity()
+    else -> null
+  }

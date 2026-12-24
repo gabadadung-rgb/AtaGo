@@ -152,6 +152,14 @@ name = "atago-memlock-sys"
 version = "0.1.0"
 
 [[package]]
+name = "atago-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "atago-ffi",
+ "atago-owner-ffi",
+]
+
+[[package]]
 name = "atago-neuro-core"
 version = "0.1.0"
 dependencies = [
@@ -188,6 +196,17 @@ version = "0.1.0"
 dependencies = [
  "atago-neuro-core",
  "blake3",
+ "zeroize",
+]
+
+[[package]]
+name = "atago-owner-ffi"
+version = "0.1.0"
+dependencies = [
+ "atago-client-engine",
+ "atago-core",
+ "atago-ffi",
+ "uniffi",
  "zeroize",
 ]
 

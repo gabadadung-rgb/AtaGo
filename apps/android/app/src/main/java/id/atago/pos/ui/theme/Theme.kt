@@ -9,7 +9,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
-private val LightColorScheme =
+internal val AtaGoLightColorScheme =
   lightColorScheme(
     primary = EmeraldPrimary,
     onPrimary = EmeraldOnPrimary,
@@ -29,14 +29,18 @@ private val LightColorScheme =
     onSurface = WarmInk,
     surfaceVariant = WarmPaperSurfaceVariant,
     onSurfaceVariant = WarmInkMuted,
+    surfaceContainerLow = WarmPaperSurfaceContainerLow,
+    surfaceContainer = WarmPaperSurfaceContainer,
+    surfaceContainerHigh = WarmPaperSurfaceContainerHigh,
     outline = WarmOutline,
+    outlineVariant = WarmOutlineVariant,
     error = CrimsonError,
     onError = CrimsonOnError,
     errorContainer = CrimsonContainer,
     onErrorContainer = CrimsonOnContainer,
   )
 
-private val DarkColorScheme =
+internal val AtaGoDarkColorScheme =
   darkColorScheme(
     primary = EmeraldDarkPrimary,
     onPrimary = EmeraldDarkOnPrimary,
@@ -56,11 +60,15 @@ private val DarkColorScheme =
     onSurface = DarkInk,
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkInkMuted,
+    surfaceContainerLow = DarkSurfaceContainerLow,
+    surfaceContainer = DarkSurfaceContainer,
+    surfaceContainerHigh = DarkSurfaceContainerHigh,
     outline = DarkOutline,
-    error = CrimsonError,
-    onError = CrimsonOnError,
-    errorContainer = CrimsonContainer,
-    onErrorContainer = CrimsonOnContainer,
+    outlineVariant = DarkOutlineVariant,
+    error = CrimsonDarkError,
+    onError = CrimsonDarkOnError,
+    errorContainer = CrimsonDarkContainer,
+    onErrorContainer = CrimsonDarkOnContainer,
   )
 
 val AtaGoShapes =
@@ -75,7 +83,7 @@ fun AtaGoTheme(
   darkTheme: Boolean = isSystemInDarkTheme(),
   content: @Composable () -> Unit,
 ) {
-  val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+  val colorScheme = if (darkTheme) AtaGoDarkColorScheme else AtaGoLightColorScheme
   MaterialTheme(
     colorScheme = colorScheme,
     typography = AtaGoTypography,

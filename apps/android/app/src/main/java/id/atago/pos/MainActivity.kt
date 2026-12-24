@@ -1,118 +1,124 @@
 package id.atago.pos
 
 import android.os.Bundle
-import android.view.WindowManager
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.res.stringResource
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Modifier
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import id.atago.pos.ffi.FfiVaultStatus
-import id.atago.pos.ffi.LocalContractEngine
-import id.atago.pos.ffi.NativeLibraryLoader
-import id.atago.pos.hal.AndroidThermalPrinterHal
-import id.atago.pos.hal.DefaultBarcodeScannerHal
-import id.atago.pos.security.AndroidBiometricVaultGate
+import id.atago.pos.navigation.AtaGoNavHost
+import id.atago.pos.runtime.AtagoLiveSessionController
+import id.atago.pos.runtime.VaultMetadataStore
 import id.atago.pos.security.AndroidDeviceSecretBridge
-import id.atago.pos.security.AndroidHardwareKeystoreManager
 import id.atago.pos.security.AndroidMonotonicClockBridge
-import id.atago.pos.ui.CashierScreen
-import id.atago.pos.ui.LockPinScreen
-import id.atago.pos.ui.PosUiState
-import id.atago.pos.ui.PosViewModel
 import id.atago.pos.ui.theme.AtaGoTheme
 
 /**
- * Main entry point extending [FragmentActivity] as required by `androidx.biometric.BiometricPrompt`.
- * Enforces `FLAG_SECURE` whenever the vault is locked/sensitive or the step-up PIN dialog is open.
+ * Production entry point for `id.atago.pos` (`AN-3a`).
+ * Strictly zero mock engine (`LocalContractEngine` removed from launch path).
  */
 class MainActivity : FragmentActivity() {
 
+  private var sessionController: AtagoLiveSessionController? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    enableEdgeToEdge()
+    enableEdgeToEdge(
+      statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+      navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+    )
 
-    val keystoreManager = AndroidHardwareKeystoreManager()
-    val biometricGate = AndroidBiometricVaultGate(this, keystoreManager)
+    val vaultDir = AndroidDeviceSecretBridge.defaultVaultDir(applicationContext)
     val secretBridge = AndroidDeviceSecretBridge(applicationContext)
     val clockBridge = AndroidMonotonicClockBridge()
-    val printerHal = AndroidThermalPrinterHal(applicationContext)
-    val nativeLoaded = NativeLibraryLoader.isLoaded()
-    // Simulation engine is used explicitly until `libatago_ffi.so` is packaged in jniLibs/.
-    val engine =
-      if (nativeLoaded) {
-        LocalContractEngine(initialProtectionLabel = "Native Ready (Menunggu Binding UniFFI)")
-      } else {
-        LocalContractEngine()
-      }
-    // Keep references reachable for AN-3 onboarding / native bridge wiring.
-    check(clockBridge.nowMonoMs() >= 0UL)
-    val _vaultDir = secretBridge.let { AndroidDeviceSecretBridge.defaultVaultDir(applicationContext) }
-    val viewModel =
-      PosViewModel(
-        engine = engine,
-        keystorePort = keystoreManager,
-        printerHal = printerHal,
-        scannerHal = DefaultBarcodeScannerHal(),
+    val metadataStore = VaultMetadataStore(vaultDir)
+
+    val controller =
+      AtagoLiveSessionController(
+        vaultDir = vaultDir,
+        metadataStore = metadataStore,
+        secretBridge = secretBridge,
+        clockBridge = clockBridge,
+        promoteDraftLogo = { draftPath ->
+          id.atago.pos.runtime.StoreLogoProcessor.commitDraftLogo(applicationContext, draftPath)
+        },
       )
+    sessionController = controller
 
     setContent {
-      val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-
-      LaunchedEffect(uiState.engineState.vaultStatus, uiState.stepUpDialogOpen) {
-        if (shouldEnableFlagSecure(uiState)) {
-          window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
-          window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+      val darkTheme = isSystemInDarkTheme()
+      SideEffect {
+        val controllerCompat = WindowCompat.getInsetsController(window, window.decorView)
+        controllerCompat.isAppearanceLightStatusBars = !darkTheme
+        controllerCompat.isAppearanceLightNavigationBars = !darkTheme
+      }
+      AtaGoTheme(darkTheme = darkTheme) {
+        Surface(
+          modifier = Modifier.fillMaxSize(),
+          color = MaterialTheme.colorScheme.background,
+          contentColor = MaterialTheme.colorScheme.onBackground,
+        ) {
+          AtaGoNavHost(controller = controller)
         }
       }
-
-      AtaGoRootApp(
-        uiState = uiState,
-        viewModel = viewModel,
-        biometricGate = biometricGate,
-      )
     }
   }
 
+  override fun onDestroy() {
+    sessionController?.dispose()
+    sessionController = null
+    super.onDestroy()
+  }
+
   companion object {
-    fun shouldEnableFlagSecure(uiState: PosUiState): Boolean =
-      uiState.engineState.vaultStatus != FfiVaultStatus.UNLOCKED || uiState.stepUpDialogOpen
+    fun shouldEnableFlagSecure(uiState: id.atago.pos.ui.PosUiState): Boolean =
+      uiState.engineState.vaultStatus != id.atago.pos.ffi.FfiVaultStatus.UNLOCKED ||
+        uiState.stepUpDialogOpen
   }
 }
 
-@Composable
+@androidx.compose.runtime.Composable
 fun AtaGoRootApp(
-  uiState: PosUiState,
-  viewModel: PosViewModel,
+  uiState: id.atago.pos.ui.PosUiState,
+  viewModel: id.atago.pos.ui.PosViewModel,
   biometricGate: id.atago.pos.security.BiometricGatePort?,
 ) {
   AtaGoTheme {
-    if (uiState.engineState.vaultStatus == FfiVaultStatus.UNLOCKED) {
-      CashierScreen(uiState = uiState, viewModel = viewModel)
-    } else {
-      val bioTitle = stringResource(R.string.vault_biometric_prompt_title)
-      val bioSubtitle = stringResource(R.string.vault_biometric_prompt_subtitle)
-      val bioCancel = stringResource(R.string.vault_biometric_prompt_cancel)
-      LockPinScreen(
-        uiState = uiState,
-        biometricGate = biometricGate,
-        onSubmitPin = viewModel::submitVaultPin,
-        onUnlockBiometricHardware = {
-          if (biometricGate != null) {
-            viewModel.unlockHardwareWithBiometrics(
-              biometricGate = biometricGate,
-              title = bioTitle,
-              subtitle = bioSubtitle,
-              cancelText = bioCancel,
-            )
-          }
-        },
-        onDismissBanner = viewModel::dismissBanner,
-      )
+    Surface(
+      modifier = Modifier.fillMaxSize(),
+      color = MaterialTheme.colorScheme.background,
+      contentColor = MaterialTheme.colorScheme.onBackground,
+    ) {
+      if (uiState.engineState.vaultStatus == id.atago.pos.ffi.FfiVaultStatus.UNLOCKED) {
+        id.atago.pos.ui.CashierScreen(uiState = uiState, viewModel = viewModel)
+      } else {
+        val bioTitle = androidx.compose.ui.res.stringResource(R.string.vault_biometric_prompt_title)
+        val bioSubtitle =
+          androidx.compose.ui.res.stringResource(R.string.vault_biometric_prompt_subtitle)
+        val bioCancel = androidx.compose.ui.res.stringResource(R.string.vault_biometric_prompt_cancel)
+        id.atago.pos.ui.LockPinScreen(
+          uiState = uiState,
+          biometricGate = biometricGate,
+          onSubmitPin = viewModel::submitVaultPin,
+          onUnlockBiometricHardware = {
+            if (biometricGate != null) {
+              viewModel.unlockHardwareWithBiometrics(
+                biometricGate = biometricGate,
+                title = bioTitle,
+                subtitle = bioSubtitle,
+                cancelText = bioCancel,
+              )
+            }
+          },
+          onDismissBanner = viewModel::dismissBanner,
+        )
+      }
     }
   }
 }

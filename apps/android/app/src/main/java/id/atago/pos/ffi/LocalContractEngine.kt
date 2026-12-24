@@ -63,7 +63,7 @@ class LocalContractEngine(
 ) : AtagoEnginePort {
 
   override val isNativeLibraryLoaded: Boolean = runCatching {
-    System.loadLibrary("atago_ffi")
+    System.loadLibrary("atago_mobile_ffi")
     true
   }.getOrDefault(false)
 

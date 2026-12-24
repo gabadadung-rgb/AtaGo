@@ -7,12 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use atago_client_engine::onboarding::{
-    build_claim_commit_crypto, build_enrollment_claim_crypto, finalize_approved_join_local_vault,
-    finalize_claim_local_vault, is_enrolled_on_disk, load_pending_join_sealed,
-    normalize_manual_onboarding_code, parse_onboarding_qr_uri, save_pending_join_sealed,
-    sign_claim_status_pop, ClaimCommitInput, ClaimFinalizeInput, ClaimStatusKind,
-    EnrollmentClaimInput, JoinFinalizeInput, OnboardingEnrollmentState, OnboardingHttpClient,
-    PendingJoinEnvelope,
+    build_enrollment_claim_crypto, finalize_approved_join_local_vault, is_enrolled_on_disk,
+    load_pending_join_sealed, normalize_manual_onboarding_code, parse_onboarding_qr_uri,
+    save_pending_join_sealed, sign_claim_status_pop, ClaimStatusKind, EnrollmentClaimInput,
+    JoinFinalizeInput, OnboardingEnrollmentState, OnboardingHttpClient, PendingJoinEnvelope,
 };
 use atago_client_engine::{ClientEngineError, SpkiPinSet, SystemTimeSource, TimeSource};
 use atago_core::argon2id::KdfParams;
@@ -24,12 +22,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::device_secret::{BridgeDeviceSecretPort, FfiDeviceSecretBridge};
 use crate::ios::validate_pin_bytes;
 use crate::onboarding_convert::{
-    from_claim_commit, from_claim_preview, from_claim_status, from_enrollment_submitted,
-    from_join_preview, from_parsed_qr, validate_pre_tenant_config,
+    from_claim_status, from_enrollment_submitted, from_join_preview, from_parsed_qr,
+    validate_optional_ca_pem_bytes, validate_pre_tenant_config,
 };
 use crate::onboarding_types::{
-    FfiClaimCommitView, FfiClaimPreviewView, FfiJoinPollView, FfiJoinPreviewView,
-    FfiJoinSubmittedView, FfiParsedOnboardingQr,
+    FfiJoinPollView, FfiJoinPreviewView, FfiJoinSubmittedView, FfiParsedOnboardingQr,
 };
 use crate::types::wrap_zeroizing_pin;
 use crate::FfiClientError;
@@ -40,7 +37,7 @@ const ENROLLMENT_LABEL_ENROLLED: &str = "ENROLLED";
 const ENROLLMENT_LABEL_CORRUPT: &str = "CORRUPT";
 
 /// Entropy adapter backed by OS CSPRNG (`/dev/urandom`).
-pub(crate) struct StdEntropyPort;
+pub struct StdEntropyPort;
 
 impl EntropyPort for StdEntropyPort {
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), atago_core::error::DomainError> {
@@ -58,13 +55,18 @@ pub struct FfiOnboardingHandle {
     vault_dir: PathBuf,
     server_base_url: String,
     spki_pins: SpkiPinSet,
+    ca_pem_bytes: Option<Vec<u8>>,
     secret_bridge: Arc<dyn FfiDeviceSecretBridge>,
 }
 
 impl FfiOnboardingHandle {
     fn http_client(&self) -> Result<OnboardingHttpClient, FfiClientError> {
-        OnboardingHttpClient::new(&self.server_base_url, self.spki_pins.clone(), None)
-            .map_err(map_onboarding_error)
+        OnboardingHttpClient::new(
+            &self.server_base_url,
+            self.spki_pins.clone(),
+            self.ca_pem_bytes.as_deref(),
+        )
+        .map_err(map_onboarding_error)
     }
 }
 
@@ -76,10 +78,12 @@ impl FfiOnboardingHandle {
         vault_dir: String,
         server_base_url: String,
         spki_pins_sha256: Vec<Vec<u8>>,
+        ca_pem_bytes: Option<Vec<u8>>,
         secret_bridge: Arc<dyn FfiDeviceSecretBridge>,
     ) -> Result<Arc<Self>, FfiClientError> {
         let (dir, spki_pins) =
             validate_pre_tenant_config(&vault_dir, &server_base_url, &spki_pins_sha256)?;
+        let validated_ca = validate_optional_ca_pem_bytes(ca_pem_bytes.as_deref())?;
         std::fs::create_dir_all(&dir).map_err(|_| FfiClientError::InvalidInput {
             message: "Direktori vault onboarding tidak dapat dibuat.".to_owned(),
         })?;
@@ -87,6 +91,7 @@ impl FfiOnboardingHandle {
             vault_dir: dir,
             server_base_url,
             spki_pins,
+            ca_pem_bytes: validated_ca,
             secret_bridge,
         }))
     }
@@ -115,88 +120,6 @@ impl FfiOnboardingHandle {
             OnboardingEnrollmentState::CorruptOrIncomplete => ENROLLMENT_LABEL_CORRUPT,
         }
         .to_owned()
-    }
-
-    /// Calls `POST /v1/genesis/claim/prepare` and returns non-PII store metadata.
-    pub fn prepare_claim_genesis(
-        &self,
-        mut claim_code: String,
-    ) -> Result<FfiClaimPreviewView, FfiClientError> {
-        let code = Zeroizing::new(core::mem::take(&mut claim_code));
-        claim_code.zeroize();
-        let norm = normalize_manual_onboarding_code(code.as_str()).map_err(map_onboarding_error)?;
-        let client = self.http_client()?;
-        let preview = client
-            .post_claim_prepare_blocking(norm.as_str())
-            .map_err(map_onboarding_error)?;
-        Ok(from_claim_preview(&preview))
-    }
-
-    /// Calls `POST /v1/genesis/claim/commit` and finalizes the local V2 vault atomically.
-    pub fn commit_claim_genesis(
-        &self,
-        mut claim_code: String,
-        mut owner_pin_bytes: Vec<u8>,
-        is_high_value_tier: bool,
-    ) -> Result<FfiClaimCommitView, FfiClientError> {
-        let code = Zeroizing::new(core::mem::take(&mut claim_code));
-        claim_code.zeroize();
-        let owner_pin = wrap_zeroizing_pin(core::mem::take(&mut owner_pin_bytes));
-        owner_pin_bytes.zeroize();
-        validate_pin_bytes(owner_pin.as_slice())?;
-        let norm = normalize_manual_onboarding_code(code.as_str()).map_err(map_onboarding_error)?;
-        let client = self.http_client()?;
-        let preview = client
-            .post_claim_prepare_blocking(norm.as_str())
-            .map_err(map_onboarding_error)?;
-
-        let now_us = SystemTimeSource::default().now_unix_micros();
-        let mut entropy = StdEntropyPort;
-        let crypto = build_claim_commit_crypto(preview.tenant_id, now_us, &mut entropy)
-            .map_err(map_onboarding_error)?;
-        let req = ClaimCommitInput {
-            claim_code: Zeroizing::new(norm.as_str().to_owned()),
-            owner_key_id: crypto.owner_key_id,
-            owner_ed25519_pub: crypto.owner_ed25519_pub,
-            owner_actor_id: crypto.owner_actor_id,
-            device_id: crypto.device_id,
-            device_ed25519_pub: crypto.device_ed25519_pub,
-            device_mldsa65_pub: crypto.device_mldsa65_pub.to_vec(),
-            cert_id: crypto.cert_id,
-            cert_cbor: crypto.cert_cbor.clone(),
-            owner_sig_ed25519: crypto.owner_sig_ed25519,
-            sig_owner_pop: crypto.sig_owner_pop,
-            sig_device_pop: crypto.sig_device_pop,
-            sig_device_mldsa65_pop: crypto.sig_device_mldsa65_pop.to_vec(),
-        };
-        let server_outcome = client
-            .post_claim_commit_blocking(&req)
-            .map_err(map_onboarding_error)?;
-        let tier = if is_high_value_tier {
-            VaultTierPolicy::HighValue
-        } else {
-            VaultTierPolicy::Standard
-        };
-        let secret_port = BridgeDeviceSecretPort::new(self.secret_bridge.clone());
-        let local = finalize_claim_local_vault(
-            ClaimFinalizeInput {
-                vault_dir: &self.vault_dir,
-                tenant_id: server_outcome.tenant_id,
-                owner_pin,
-                tier,
-                protection_level: ProtectionLevel::Hardware,
-                kdf_params: KdfParams::hardware_tier(),
-                crypto: &crypto,
-            },
-            &secret_port,
-            &mut entropy,
-        )
-        .map_err(map_onboarding_error)?;
-        Ok(from_claim_commit(
-            &server_outcome,
-            &crypto.device_id,
-            local.recovery_code_56.map(|c| c.as_str().to_owned()),
-        ))
     }
 
     /// Calls `POST /v1/enrollment/prepare` read-only without consuming the join code (0 PII).
@@ -348,7 +271,7 @@ impl FfiOnboardingHandle {
     }
 }
 
-pub(crate) fn map_onboarding_error(err: ClientEngineError) -> FfiClientError {
+pub fn map_onboarding_error(err: ClientEngineError) -> FfiClientError {
     match err {
         ClientEngineError::InvalidConfig(message) => FfiClientError::InvalidInput { message },
         ClientEngineError::ServerRejectedHttp { code, message, .. } => {

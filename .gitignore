@@ -15,3 +15,5 @@ apps/android/build/
 apps/android/**/build/
 apps/android/local.properties
 apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/java/uniffi/
+apps/android/.kotlin/

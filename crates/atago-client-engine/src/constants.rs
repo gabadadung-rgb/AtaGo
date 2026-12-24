@@ -11,6 +11,8 @@ pub const ALLOWED_TLS13_CIPHERS: [&str; 2] =
 pub const LAN_TLS13_GROUPS: &str = "X25519MLKEM768";
 /// Jalur A/B group offer: hybrid preferred, classical fallback allowed (`ADR-0145` §2.4).
 pub const OPPORTUNISTIC_TLS13_GROUPS: &str = "X25519MLKEM768:X25519";
+/// Classical TLS 1.3 fallback group for OpenSSL builds without ML-KEM support (e.g. Android OpenSSL 3.0.15).
+pub const FALLBACK_TLS13_GROUPS: &str = "X25519";
 
 /// Default vault idle timeout in seconds (300s = 5 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = IDLE_LOCK_TIMEOUT_SECS;

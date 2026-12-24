@@ -101,6 +101,29 @@ where
         Ok(suggestions)
     }
 
+    /// Runs interactive top-N `CatalogMatcher::search_ranked` over active catalog entries
+    /// and role-scoped neuro aliases (Zero-HPP, typo & voice-transcription friendly).
+    pub fn search_catalog_ranked(
+        &mut self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<DuplicateSuggestion>, ClientEngineError> {
+        let now = MonotonicMicros(self.time_source.now_monotonic_micros());
+        self.require_unlocked_guard(now)?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.touch_unlocked(now)?;
+            return Ok(Vec::new());
+        }
+        let entries = self.build_cashier_catalog_entries()?;
+        let aliases = self.load_duplicate_aliases_best_effort();
+        let matcher = CatalogMatcher::build(&entries, &aliases)?;
+        let candidates = matcher.search_ranked(trimmed, max_results);
+        let suggestions = enrich_suggestions(&entries, candidates);
+        self.touch_unlocked(now)?;
+        Ok(suggestions)
+    }
+
     fn effective_quick_sku_daily_quota(&self) -> u32 {
         self.active_preset_id()
             .map_or(QUICK_SKU_DAILY_QUOTA_PER_ACTOR, |id| {

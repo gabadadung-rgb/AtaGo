@@ -12,7 +12,7 @@ name = "atago_ffi"
 [dependencies]
 atago-client-engine = { path = "../atago-client-engine", version = "0.1.0" }
 atago-core = { path = "../atago-core", version = "0.1.0" }
-uniffi = { version = "0.33.0", default-features = false }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]

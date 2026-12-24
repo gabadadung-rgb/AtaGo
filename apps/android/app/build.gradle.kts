@@ -1,7 +1,26 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
 }
+
+val localProps =
+  Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) {
+      file.inputStream().use { load(it) }
+    }
+  }
+
+fun resolveProvisioningProp(key: String): String {
+  val gradleProp = (project.findProperty(key) as String?)?.trim().orEmpty()
+  if (gradleProp.isNotEmpty()) return gradleProp
+  return localProps.getProperty(key).orEmpty().trim()
+}
+
+fun escapeBuildConfigString(value: String): String =
+  value.replace("\\", "\\\\").replace("\"", "\\\"")
 
 android {
   namespace = "id.atago.pos"
@@ -14,6 +33,24 @@ android {
     versionCode = 1
     versionName = "1.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val abis =
+      (project.findProperty("atago.abis") as String?)
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+    ndk {
+      abiFilters.addAll(abis)
+    }
+
+    val serverBaseUrl = resolveProvisioningProp("atago.serverUrl")
+    val serverSpkiPins = resolveProvisioningProp("atago.spkiPins")
+    val serverCaPemBase64 = resolveProvisioningProp("atago.caPemBase64")
+    buildConfigField("String", "ATAGO_SERVER_BASE_URL", "\"${escapeBuildConfigString(serverBaseUrl)}\"")
+    buildConfigField("String", "ATAGO_SERVER_SPKI_PINS", "\"${escapeBuildConfigString(serverSpkiPins)}\"")
+    buildConfigField("String", "ATAGO_SERVER_CA_PEM_BASE64", "\"${escapeBuildConfigString(serverCaPemBase64)}\"")
   }
 
   buildTypes {
@@ -51,6 +88,16 @@ dependencies {
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.biometric)
   implementation(libs.androidx.fragment.ktx)
+  implementation(libs.androidx.navigation.compose)
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+  implementation(libs.mlkit.barcode.scanning)
+  implementation(libs.jna.android) {
+    artifact {
+      type = "aar"
+    }
+  }
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)

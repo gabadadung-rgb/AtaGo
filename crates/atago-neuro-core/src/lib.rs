@@ -14,12 +14,14 @@
     clippy::fallible_impl_from
 )]
 
+mod aho_corasick;
 pub mod cluster_priors;
 mod cluster_priors_data;
 pub mod constants;
 pub mod critic;
 pub mod draft_ticket;
 pub mod error;
+mod fuzzy_search;
 pub mod hdc;
 pub mod holes;
 pub mod layout_ast;

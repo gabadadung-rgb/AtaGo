@@ -6,7 +6,9 @@ use atago_core::vault_policy::{
     WindowsFallbackReason,
 };
 
-use crate::linux_tpm::{probe_tpm2_transport, DevTpmRm0Transport, Tpm2Transport};
+#[cfg(target_os = "linux")]
+use crate::linux_tpm::DevTpmRm0Transport;
+use crate::linux_tpm::{probe_tpm2_transport, Tpm2Transport};
 
 /// Deterministic security reporter for simulation, tests, and FFI bridges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

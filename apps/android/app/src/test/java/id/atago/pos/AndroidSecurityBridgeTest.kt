@@ -156,6 +156,12 @@ class AndroidSecurityBridgeTest {
     override fun triggerSyncOnce(): FfiAppViewState = state
 
     override fun outboxDrainStatus(): FfiOutboxDrainStatus = FfiOutboxDrainStatus()
+
+    override fun upsertCatalogItem(
+      itemName: String,
+      sellingPriceMinor: Long,
+      sku: String?,
+    ): id.atago.pos.ffi.FfiCatalogItemView = error("unused")
   }
 
   @Test
@@ -370,9 +376,9 @@ class AndroidSecurityBridgeTest {
         assertFalse(
           "Forbidden Float/Double field '${field.name}' in ${cls.simpleName}",
           type == Float::class.java ||
-            type == java.lang.Float::class.java ||
+            type == Float::class.javaObjectType ||
             type == Double::class.java ||
-            type == java.lang.Double::class.java,
+            type == Double::class.javaObjectType,
         )
       }
     }

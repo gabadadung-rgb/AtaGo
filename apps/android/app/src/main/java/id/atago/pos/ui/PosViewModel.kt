@@ -30,6 +30,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
+import id.atago.pos.ffi.FfiCatalogItemView
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 
 enum class PosTab {
   CASHIER,
@@ -53,6 +56,14 @@ data class PosUiState(
   val stepUpDialogOpen: Boolean = false,
   val stepUpTargetEventIdHex: String? = null,
   val stepUpReason: FfiStepUpReason = FfiStepUpReason.STOCK_ADJUSTMENT_OVER_THRESHOLD,
+  val addProductDialogOpen: Boolean = false,
+  val addProductError: String? = null,
+  val editingProduct: FfiCatalogItemView? = null,
+  val editProductError: String? = null,
+  val storeReceiptProfile: id.atago.pos.runtime.StoreReceiptProfile =
+    id.atago.pos.runtime.StoreReceiptProfile(),
+  val searchResults: List<FfiCatalogItemView>? = null,
+  val isSearchingCatalog: Boolean = false,
   val statusBanner: String? = null,
   val isBusy: Boolean = false,
 )
@@ -63,11 +74,13 @@ class PosViewModel(
   private val printerHal: ThermalPrinterHalPort,
   private val scannerHal: BarcodeScannerHalPort = DefaultBarcodeScannerHal(),
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val metadataStore: id.atago.pos.runtime.VaultMetadataStore? = null,
 ) : ViewModel() {
 
   private val secureRandom = SecureRandom()
   private var latestAcceptedEpoch: Long = 0L
   private var lockedEpochFloor: Long = 0L
+  private var catalogSearchJob: Job? = null
 
   private val _uiState =
     MutableStateFlow(
@@ -75,6 +88,8 @@ class PosViewModel(
         engineState = createInitialPlaceholderState(),
         keystoreStatus = keystorePort.inspectOrProvisionDeviceKey(),
         printerHealth = printerHal.health,
+        storeReceiptProfile = metadataStore?.loadReceiptProfile()
+          ?: id.atago.pos.runtime.StoreReceiptProfile(),
       )
     )
   val uiState: StateFlow<PosUiState> = _uiState.asStateFlow()
@@ -104,7 +119,7 @@ class PosViewModel(
       _uiState.update {
         it.copy(
           statusBanner =
-            "Perangkat tanpa StrongBox/TEE ditolak sesuai kebijakan keamanan."
+            "Perangkat ini tidak memiliki chip pengaman (StrongBox/TEE) sehingga ditolak demi keamanan."
         )
       }
       return
@@ -120,7 +135,7 @@ class PosViewModel(
           _uiState.update {
             it.copy(
               hardwareKeyUnlockedForSession = true,
-              statusBanner = "Kunci hardware dibuka. Masukkan PIN aktor untuk masuk sesi.",
+              statusBanner = "Kunci perangkat terbuka. Masukkan PIN untuk masuk.",
             )
           }
         is BiometricGateResult.Denied ->
@@ -135,7 +150,7 @@ class PosViewModel(
     if (!keystore.hardwareBacked) {
       pinBytes.fill(0)
       _uiState.update {
-        it.copy(statusBanner = "Ditolak: perangkat wajib mendukung StrongBox atau TEE.")
+        it.copy(statusBanner = "Ditolak: perangkat wajib memiliki chip pengaman (StrongBox/TEE).")
       }
       return
     }
@@ -177,7 +192,56 @@ class PosViewModel(
   }
 
   fun updateSearchQuery(query: String) {
+    val trimmed = query.trim()
+    catalogSearchJob?.cancel()
+    if (trimmed.isEmpty()) {
+      _uiState.update {
+        it.copy(searchQuery = query, searchResults = null, isSearchingCatalog = false)
+      }
+      return
+    }
     _uiState.update { it.copy(searchQuery = query) }
+    if (_uiState.value.engineState.vaultStatus == FfiVaultStatus.UNLOCKED) {
+      runCatalogSearch(trimmed, debounceMs = 120L)
+    }
+  }
+
+  fun submitCatalogSearch(rawQuery: String) {
+    if (!canSendUnlockedIntent()) return
+    val trimmed = rawQuery.trim()
+    catalogSearchJob?.cancel()
+    if (trimmed.isEmpty()) {
+      _uiState.update {
+        it.copy(searchQuery = "", searchResults = null, isSearchingCatalog = false)
+      }
+      return
+    }
+    _uiState.update { it.copy(searchQuery = rawQuery) }
+    runCatalogSearch(trimmed, debounceMs = 0L)
+  }
+
+  private fun runCatalogSearch(trimmedQuery: String, debounceMs: Long) {
+    catalogSearchJob =
+      viewModelScope.launch {
+        if (debounceMs > 0L) {
+          delay(debounceMs)
+        }
+        _uiState.update { it.copy(isSearchingCatalog = true) }
+        val results =
+          withContext(ioDispatcher) {
+            if (debounceMs == 0L) {
+              engine.recordActivity()
+            }
+            runCatching { engine.searchCatalog(trimmedQuery) }.getOrNull()
+          }
+        _uiState.update { current ->
+          if (current.searchQuery.trim() != trimmedQuery) {
+            current
+          } else {
+            current.copy(searchResults = results, isSearchingCatalog = false)
+          }
+        }
+      }
   }
 
   fun addToCart(itemIdHex: String, qtyScaled: Long = FfiQtyInputRule.QTY_SCALE) {
@@ -282,7 +346,7 @@ class PosViewModel(
           it.copy(
             printerHealth = printerHal.health,
             lastPrintableReceipt = snapshot ?: it.lastPrintableReceipt,
-            printerMessage = "Struk berhasil dicetak (${outcome.bytesSent} byte ESC/POS).",
+            printerMessage = "Struk berhasil dicetak.",
           )
         }
       is PrintOutcome.Failed ->
@@ -314,7 +378,7 @@ class PosViewModel(
       it.copy(
         printerHealth = health,
         printerMessage =
-          if (health == PrinterHealth.READY) "Printer Bluetooth ESC/POS terhubung."
+          if (health == PrinterHealth.READY) "Printer Bluetooth terhubung."
           else "Gagal menghubungkan printer Bluetooth.",
       )
     }
@@ -387,6 +451,213 @@ class PosViewModel(
     _uiState.update { it.copy(statusBanner = null, printerMessage = null) }
   }
 
+  fun openAddProductDialog() {
+    if (!canSendUnlockedIntent()) return
+    _uiState.update { it.copy(addProductDialogOpen = true, addProductError = null) }
+  }
+
+  fun dismissAddProductDialog() {
+    _uiState.update { it.copy(addProductDialogOpen = false, addProductError = null) }
+  }
+
+  /**
+   * Validates product name and integer Rupiah selling price (`Long > 0`, no float, Zero-HPP),
+   * persists via the live engine, refreshes the catalog immediately, and shows a confirmation banner.
+   */
+  fun openEditProductDialog(item: FfiCatalogItemView) {
+    if (!canSendUnlockedIntent()) return
+    _uiState.update { it.copy(editingProduct = item, editProductError = null) }
+  }
+
+  fun dismissEditProductDialog() {
+    _uiState.update { it.copy(editingProduct = null, editProductError = null) }
+  }
+
+  fun submitEditProduct(
+    itemIdHex: String,
+    rawName: String,
+    rawPriceDigits: String,
+    rawSku: String,
+  ) {
+    if (!canSendUnlockedIntent()) return
+    val name = rawName.trim()
+    if (name.isEmpty()) {
+      _uiState.update { it.copy(editProductError = "Nama produk wajib diisi.") }
+      return
+    }
+    val trimmedPrice = rawPriceDigits.trim()
+    if (trimmedPrice.isEmpty() || !trimmedPrice.all { it.isDigit() }) {
+      _uiState.update {
+        it.copy(editProductError = "Harga jual wajib berupa angka bulat Rupiah tanpa desimal atau tanda minus.")
+      }
+      return
+    }
+    val priceMinor = trimmedPrice.toLongOrNull()
+    if (priceMinor == null || priceMinor <= 0L) {
+      _uiState.update { it.copy(editProductError = "Harga jual harus lebih dari Rp 0.") }
+      return
+    }
+    val normalizedSku = rawSku.trim().takeIf { it.isNotEmpty() }
+
+    _uiState.update { it.copy(isBusy = true, editProductError = null) }
+    viewModelScope.launch {
+      val result =
+        withContext(ioDispatcher) {
+          engine.recordActivity()
+          engine.updateCatalogItem(
+            itemIdHex = itemIdHex,
+            itemName = name,
+            sellingPriceMinor = priceMinor,
+            sku = normalizedSku,
+          )
+        }
+      result.fold(
+        onSuccess = {
+          val refreshed =
+            withContext(ioDispatcher) {
+              runCatching { engine.searchCatalog("") }.getOrNull()
+            }
+          _uiState.update { current ->
+            val nextEngine =
+              if (refreshed != null) {
+                current.engineState.copy(catalog = refreshed)
+              } else {
+                current.engineState
+              }
+            current.copy(
+              engineState = nextEngine,
+              editingProduct = null,
+              editProductError = null,
+              isBusy = false,
+              statusBanner = "Produk diperbarui",
+            )
+          }
+        },
+        onFailure = { err ->
+          _uiState.update {
+            it.copy(
+              isBusy = false,
+              editProductError = err.message ?: "Perubahan produk belum dapat disimpan.",
+            )
+          }
+        },
+      )
+    }
+  }
+
+  fun deactivateProduct(item: FfiCatalogItemView) {
+    if (!canSendUnlockedIntent()) return
+    _uiState.update { it.copy(isBusy = true, editProductError = null) }
+    viewModelScope.launch {
+      val result =
+        withContext(ioDispatcher) {
+          engine.recordActivity()
+          engine.setCatalogItemActive(itemIdHex = item.itemIdHex, isActive = false)
+        }
+      result.fold(
+        onSuccess = {
+          val refreshed =
+            withContext(ioDispatcher) {
+              runCatching { engine.searchCatalog("") }.getOrNull()
+            }
+          _uiState.update { current ->
+            val nextEngine =
+              if (refreshed != null) {
+                current.engineState.copy(catalog = refreshed)
+              } else {
+                current.engineState
+              }
+            current.copy(
+              engineState = nextEngine,
+              editingProduct = null,
+              editProductError = null,
+              isBusy = false,
+              statusBanner = "Produk dinonaktifkan",
+            )
+          }
+        },
+        onFailure = { err ->
+          _uiState.update {
+            it.copy(
+              isBusy = false,
+              editProductError = err.message ?: "Produk belum dapat dinonaktifkan.",
+            )
+          }
+        },
+      )
+    }
+  }
+
+  fun submitAddProduct(
+    rawName: String,
+    rawPriceDigits: String,
+    rawSku: String,
+  ) {
+    if (!canSendUnlockedIntent()) return
+    val name = rawName.trim()
+    if (name.isEmpty()) {
+      _uiState.update { it.copy(addProductError = "Nama produk wajib diisi.") }
+      return
+    }
+    val trimmedPrice = rawPriceDigits.trim()
+    if (trimmedPrice.isEmpty() || !trimmedPrice.all { it.isDigit() }) {
+      _uiState.update {
+        it.copy(addProductError = "Harga jual wajib berupa angka bulat Rupiah tanpa desimal atau tanda minus.")
+      }
+      return
+    }
+    val priceMinor = trimmedPrice.toLongOrNull()
+    if (priceMinor == null || priceMinor <= 0L) {
+      _uiState.update { it.copy(addProductError = "Harga jual harus lebih dari Rp 0.") }
+      return
+    }
+    val normalizedSku = rawSku.trim().takeIf { it.isNotEmpty() }
+
+    _uiState.update { it.copy(isBusy = true, addProductError = null) }
+    viewModelScope.launch {
+      val result =
+        withContext(ioDispatcher) {
+          engine.recordActivity()
+          engine.upsertCatalogItem(
+            itemName = name,
+            sellingPriceMinor = priceMinor,
+            sku = normalizedSku,
+          )
+        }
+      result.fold(
+        onSuccess = {
+          val refreshed =
+            withContext(ioDispatcher) {
+              runCatching { engine.searchCatalog(_uiState.value.searchQuery) }.getOrNull()
+            }
+          _uiState.update { current ->
+            val nextEngine =
+              if (refreshed != null && current.searchQuery.isBlank()) {
+                current.engineState.copy(catalog = refreshed)
+              } else {
+                current.engineState
+              }
+            current.copy(
+              engineState = nextEngine,
+              addProductDialogOpen = false,
+              addProductError = null,
+              isBusy = false,
+              statusBanner = "Produk ditambahkan",
+            )
+          }
+        },
+        onFailure = { err ->
+          _uiState.update {
+            it.copy(
+              isBusy = false,
+              addProductError = err.message ?: "Produk belum dapat disimpan.",
+            )
+          }
+        },
+      )
+    }
+  }
+
   /**
    * Anti-Race Lifecycle & SessionLocked enforcement (`ADR-0138`).
    * Internal for deterministic unit/Robolectric testing of out-of-order engine events.
@@ -410,6 +681,8 @@ class PosViewModel(
             activeReceipt = null,
             stepUpDialogOpen = false,
             stepUpTargetEventIdHex = null,
+            addProductDialogOpen = false,
+            addProductError = null,
             isBusy = false,
             statusBanner = lockReasonMessage(event.reason),
           )
@@ -459,12 +732,12 @@ class PosViewModel(
 
   private fun lockReasonMessage(reason: FfiSessionLockReason): String =
     when (reason) {
-      FfiSessionLockReason.IDLE_TIMEOUT -> "Sesi dikunci otomatis (idle 5 menit)."
+      FfiSessionLockReason.IDLE_TIMEOUT -> "Sesi dikunci otomatis karena tidak aktif selama 5 menit."
       FfiSessionLockReason.SHIFT_CHANGE -> "Sesi dikunci untuk pergantian shift kasir."
       FfiSessionLockReason.CLOCK_ROLLBACK -> "Sesi dikunci karena jam perangkat mundur."
-      FfiSessionLockReason.PIN_WIPE -> "Brankas di-wipe setelah 5 kali gagal PIN."
+      FfiSessionLockReason.PIN_WIPE -> "Brankas dikunci permanen setelah 5 kali salah PIN."
       FfiSessionLockReason.RECOVERY_WIPE ->
-        "Brankas dalam mode pemulihan drain-only; transaksi baru dinonaktifkan."
+        "Brankas dalam mode pemulihan; transaksi baru dinonaktifkan sampai antrean terkirim."
     }
 
   private fun createInitialPlaceholderState(): FfiAppViewState =
@@ -474,7 +747,7 @@ class PosViewModel(
       vaultStatus = FfiVaultStatus.NOT_PROVISIONED,
       lockReason = null,
       protectionLevel = FfiProtectionLevel.HARDWARE,
-      protectionLabel = "Memeriksa Keystore…",
+      protectionLabel = "Memeriksa keamanan perangkat…",
       activeActorIdHex = null,
       storeName = "AtaGO Kasir",
       deviceIdHex = "",

@@ -15,6 +15,7 @@ pub struct FfiAndroidVaultConfig {
     pub device_id_hex: String,
     pub server_base_url: String,
     pub spki_pins_sha256: Vec<Vec<u8>>,
+    pub ca_pem_bytes: Option<Vec<u8>>,
     pub protection_level: FfiProtectionLevel,
     pub is_high_value_tier: bool,
     pub idle_timeout_secs: u64,
@@ -29,6 +30,7 @@ impl fmt::Debug for FfiAndroidVaultConfig {
             .field("device_id_hex", &self.device_id_hex)
             .field("server_base_url", &self.server_base_url)
             .field("spki_pin_count", &self.spki_pins_sha256.len())
+            .field("has_ca_pem_bytes", &self.ca_pem_bytes.is_some())
             .field("protection_level", &self.protection_level)
             .field("is_high_value_tier", &self.is_high_value_tier)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
@@ -138,4 +140,14 @@ pub struct FfiActorSlotSummary {
 pub enum FfiRecoveryOutcomeView {
     ResetPinAndContinue,
     RecoveryDrainOnly,
+}
+
+/// Cashier-safe summary of an active shift recorded via `shift_open` (Zero-HPP, integer-only).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActiveShiftView {
+    pub shift_id_hex: String,
+    pub location_id_hex: String,
+    pub opening_cash_minor: u64,
+    pub opening_cash_formatted: String,
+    pub opened_at_micros: i64,
 }

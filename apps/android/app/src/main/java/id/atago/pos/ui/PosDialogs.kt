@@ -49,6 +49,10 @@ import id.atago.pos.hal.EscPosReceiptEncoder
 import id.atago.pos.hal.PrinterHealth
 import id.atago.pos.ui.theme.NumericTabularStyle
 import id.atago.pos.ui.theme.ReceiptMonoStyle
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import id.atago.pos.ffi.FfiCatalogItemView
 
 /**
  * In-window M3 modal container so `MainActivity`'s `FLAG_SECURE` protects sensitive
@@ -60,6 +64,10 @@ private fun PosModalContainer(
   onDismiss: () -> Unit,
   content: @Composable ColumnScope.() -> Unit,
 ) {
+  DisposableEffect(Unit) {
+    HardwareScanBlocker.acquire()
+    onDispose { HardwareScanBlocker.release() }
+  }
   BackHandler(onBack = onDismiss)
   val backdropInteraction = remember { MutableInteractionSource() }
 
@@ -184,8 +192,13 @@ fun ReceiptPreviewDialog(
   onReprint: () -> Unit,
   onRequestVoidStepUp: (String) -> Unit,
   onDismiss: () -> Unit,
+  storeLogoPath: String? = null,
+  storeAddress: String = "",
 ) {
-  val receiptText = remember(receipt) { EscPosReceiptEncoder.renderPlainText(receipt) }
+  val receiptText =
+    remember(receipt, storeAddress) {
+      EscPosReceiptEncoder.renderPlainText(receipt, storeAddress = storeAddress)
+    }
 
   PosModalContainer(
     title = stringResource(R.string.receipt_sheet_title),
@@ -212,19 +225,28 @@ fun ReceiptPreviewDialog(
       )
     }
 
-    Text(
-      text = receiptText,
-      style = ReceiptMonoStyle,
-      color = MaterialTheme.colorScheme.onSurface,
-      modifier =
-        Modifier.fillMaxWidth()
-          .background(
-            MaterialTheme.colorScheme.surfaceVariant,
-            shape = MaterialTheme.shapes.small,
-          )
-          .padding(12.dp)
-          .testTag("receipt_verbatim_text"),
-    )
+    if (!storeLogoPath.isNullOrBlank()) {
+      id.atago.pos.ui.components.ThermalPaperPreview(
+        lines = receiptText.lines(),
+        storeLogoPath = storeLogoPath,
+        storeAddress = "",
+        modifier = Modifier.testTag("receipt_verbatim_text"),
+      )
+    } else {
+      Text(
+        text = receiptText,
+        style = ReceiptMonoStyle,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(
+              MaterialTheme.colorScheme.surfaceVariant,
+              shape = MaterialTheme.shapes.small,
+            )
+            .padding(12.dp)
+            .testTag("receipt_verbatim_text"),
+      )
+    }
 
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -374,6 +396,281 @@ fun ManualBarcodeDialog(
             .testTag("barcode_submit_button"),
       ) {
         Text("Tambah")
+      }
+    }
+  }
+}
+
+/**
+ * Form tambah produk ringkas (tanpa field harga modal / HPP) dengan kontras aman Light & Dark mode.
+ */
+@Composable
+fun AddProductDialog(
+  isBusy: Boolean,
+  errorMessage: String?,
+  onSubmit: (itemName: String, sellingPriceDigits: String, sku: String) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var nameInput by rememberSaveable { mutableStateOf("") }
+  var priceInput by rememberSaveable { mutableStateOf("") }
+  var skuInput by rememberSaveable { mutableStateOf("") }
+  val localValid = nameInput.trim().isNotEmpty() && (priceInput.toLongOrNull() ?: 0L) > 0L
+
+  PosModalContainer(
+    title = stringResource(R.string.add_product_title),
+    onDismiss = onDismiss,
+  ) {
+    id.atago.pos.ui.components.AtaGoOutlinedTextField(
+      value = nameInput,
+      onValueChange = { nameInput = it },
+      label = { Text(stringResource(R.string.add_product_name_label)) },
+      placeholder = { Text(stringResource(R.string.add_product_name_placeholder)) },
+      singleLine = true,
+      enabled = !isBusy,
+      modifier = Modifier.fillMaxWidth().testTag("add_product_name_input"),
+    )
+    id.atago.pos.ui.components.AtaGoOutlinedTextField(
+      value = priceInput,
+      onValueChange = { raw -> priceInput = raw.filter { it.isDigit() } },
+      label = { Text(stringResource(R.string.add_product_price_label)) },
+      placeholder = { Text(stringResource(R.string.add_product_price_placeholder)) },
+      singleLine = true,
+      enabled = !isBusy,
+      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+      textStyle = NumericTabularStyle,
+      modifier = Modifier.fillMaxWidth().testTag("add_product_price_input"),
+    )
+    id.atago.pos.ui.components.AtaGoOutlinedTextField(
+      value = skuInput,
+      onValueChange = { skuInput = it },
+      label = { Text(stringResource(R.string.add_product_sku_label)) },
+      placeholder = { Text(stringResource(R.string.add_product_sku_placeholder)) },
+      singleLine = true,
+      enabled = !isBusy,
+      modifier = Modifier.fillMaxWidth().testTag("add_product_sku_input"),
+    )
+    if (!errorMessage.isNullOrBlank()) {
+      Text(
+        text = errorMessage,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.testTag("add_product_error_text"),
+      )
+    }
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.End,
+    ) {
+      TextButton(
+        onClick = onDismiss,
+        enabled = !isBusy,
+        modifier = Modifier.minimumInteractiveComponentSize().testTag("add_product_cancel_button"),
+      ) {
+        Text(stringResource(R.string.stepup_cancel_button))
+      }
+      Button(
+        onClick = { onSubmit(nameInput, priceInput, skuInput) },
+        enabled = !isBusy && localValid,
+        modifier =
+          Modifier.padding(start = 8.dp)
+            .minimumInteractiveComponentSize()
+            .testTag("add_product_save_button"),
+      ) {
+        Text(stringResource(R.string.add_product_save_button))
+      }
+    }
+  }
+}
+
+@Composable
+fun EditProductDialog(
+  item: FfiCatalogItemView,
+  isBusy: Boolean,
+  errorMessage: String?,
+  onSubmit: (itemName: String, sellingPriceDigits: String, sku: String) -> Unit,
+  onDeactivate: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var nameInput by rememberSaveable(item.itemIdHex) { mutableStateOf(item.itemName.orEmpty()) }
+  var priceInput by rememberSaveable(item.itemIdHex) {
+    mutableStateOf(item.sellingPriceMinor.toString())
+  }
+  var skuInput by rememberSaveable(item.itemIdHex) { mutableStateOf(item.sku.orEmpty()) }
+  var confirmDeactivate by rememberSaveable(item.itemIdHex) { mutableStateOf(false) }
+  val localValid = nameInput.trim().isNotEmpty() && (priceInput.toLongOrNull() ?: 0L) > 0L
+
+  PosModalContainer(
+    title =
+      if (confirmDeactivate) {
+        stringResource(R.string.edit_product_deactivate_confirm_title)
+      } else {
+        stringResource(R.string.edit_product_title)
+      },
+    onDismiss = {
+      if (confirmDeactivate) {
+        confirmDeactivate = false
+      } else {
+        onDismiss()
+      }
+    },
+  ) {
+    if (confirmDeactivate) {
+      Text(
+        text = stringResource(R.string.edit_product_deactivate_confirm_desc),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      if (!errorMessage.isNullOrBlank()) {
+        Text(
+          text = errorMessage,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+          modifier = Modifier.testTag("edit_product_error_text"),
+        )
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+      ) {
+        TextButton(
+          onClick = { confirmDeactivate = false },
+          enabled = !isBusy,
+          modifier = Modifier.minimumInteractiveComponentSize(),
+        ) {
+          Text(stringResource(R.string.stepup_cancel_button))
+        }
+        Button(
+          onClick = onDeactivate,
+          enabled = !isBusy,
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = MaterialTheme.colorScheme.error,
+              contentColor = MaterialTheme.colorScheme.onError,
+            ),
+          modifier =
+            Modifier.padding(start = 8.dp)
+              .minimumInteractiveComponentSize()
+              .testTag("edit_product_confirm_deactivate_button"),
+        ) {
+          Text(stringResource(R.string.edit_product_deactivate_confirm_yes))
+        }
+      }
+    } else {
+      id.atago.pos.ui.components.AtaGoOutlinedTextField(
+        value = nameInput,
+        onValueChange = { nameInput = it },
+        label = { Text(stringResource(R.string.add_product_name_label)) },
+        placeholder = { Text(stringResource(R.string.add_product_name_placeholder)) },
+        singleLine = true,
+        enabled = !isBusy,
+        modifier = Modifier.fillMaxWidth().testTag("edit_product_name_input"),
+      )
+      id.atago.pos.ui.components.AtaGoOutlinedTextField(
+        value = priceInput,
+        onValueChange = { raw -> priceInput = raw.filter { it.isDigit() } },
+        label = { Text(stringResource(R.string.add_product_price_label)) },
+        placeholder = { Text(stringResource(R.string.add_product_price_placeholder)) },
+        singleLine = true,
+        enabled = !isBusy,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        textStyle = NumericTabularStyle,
+        modifier = Modifier.fillMaxWidth().testTag("edit_product_price_input"),
+      )
+      id.atago.pos.ui.components.AtaGoOutlinedTextField(
+        value = skuInput,
+        onValueChange = { skuInput = it },
+        label = { Text(stringResource(R.string.add_product_sku_label)) },
+        placeholder = { Text(stringResource(R.string.add_product_sku_placeholder)) },
+        singleLine = true,
+        enabled = !isBusy,
+        modifier = Modifier.fillMaxWidth().testTag("edit_product_sku_input"),
+      )
+      Text(
+        text = stringResource(R.string.edit_product_sku_keep_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      if (!errorMessage.isNullOrBlank()) {
+        Text(
+          text = errorMessage,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+          modifier = Modifier.testTag("edit_product_error_text"),
+        )
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+      ) {
+        TextButton(
+          onClick = onDismiss,
+          enabled = !isBusy,
+          modifier = Modifier.minimumInteractiveComponentSize(),
+        ) {
+          Text(stringResource(R.string.stepup_cancel_button))
+        }
+        Button(
+          onClick = { onSubmit(nameInput, priceInput, skuInput) },
+          enabled = !isBusy && localValid,
+          modifier =
+            Modifier.padding(start = 8.dp)
+              .minimumInteractiveComponentSize()
+              .testTag("edit_product_save_button"),
+        ) {
+          Text(stringResource(R.string.add_product_save_button))
+        }
+      }
+      HorizontalDivider()
+      TextButton(
+        onClick = { confirmDeactivate = true },
+        enabled = !isBusy,
+        modifier =
+          Modifier.fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("edit_product_deactivate_button"),
+      ) {
+        Text(
+          text = stringResource(R.string.edit_product_deactivate_button),
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Pratinjau kop struk toko (logo grayscale + alamat multi-baris dari pendaftaran) tanpa perlu
+ * transaksi. Hanya menampilkan data profil toko yang tersimpan; tidak ada data barang/harga palsu.
+ */
+@Composable
+fun StoreReceiptPreviewDialog(
+  storeName: String,
+  storeAddress: String,
+  storeLogoPath: String?,
+  onDismiss: () -> Unit,
+) {
+  PosModalContainer(
+    title = stringResource(R.string.store_receipt_preview_title),
+    onDismiss = onDismiss,
+  ) {
+    Text(
+      text = stringResource(R.string.store_receipt_preview_note),
+      style = MaterialTheme.typography.bodyMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    val rule = "-".repeat(32)
+    id.atago.pos.ui.components.ThermalPaperPreview(
+      lines = listOf(storeName, rule, "Rincian belanja tercetak di sini", rule, "Terima kasih"),
+      storeLogoPath = storeLogoPath,
+      storeAddress = storeAddress,
+      modifier = Modifier.testTag("store_receipt_preview"),
+    )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.minimumInteractiveComponentSize().testTag("store_receipt_close_button"),
+      ) {
+        Text(stringResource(R.string.receipt_close_button))
       }
     }
   }

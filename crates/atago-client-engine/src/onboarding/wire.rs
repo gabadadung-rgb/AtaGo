@@ -18,10 +18,11 @@ use zeroize::Zeroizing;
 
 use super::{
     DOMAIN_ENROLL_ACTOR_POP, DOMAIN_ENROLL_STATUS, DOMAIN_GENESIS_DEVICE_MLDSA_POP,
-    DOMAIN_GENESIS_DEVICE_POP, DOMAIN_GENESIS_OWNER_POP, DOMAIN_JOIN_CODE_SECRET,
-    GENESIS_MAX_BODY_BYTES, HASH32_LEN, ROUTE_ENROLLMENT_CLAIM, ROUTE_ENROLLMENT_CLAIM_STATUS,
-    ROUTE_ENROLLMENT_PREPARE, ROUTE_GENESIS_CLAIM_COMMIT, ROUTE_GENESIS_CLAIM_PREPARE,
-    WIRE_SCHEMA_V1,
+    DOMAIN_GENESIS_DEVICE_POP, DOMAIN_GENESIS_OWNER_POP, DOMAIN_GENESIS_POW,
+    DOMAIN_JOIN_CODE_SECRET, GENESIS_MAX_BODY_BYTES, HASH32_LEN, POW_NONCE_LEN,
+    POW_TARGET_BITS_MAX, POW_TARGET_BITS_MIN, ROUTE_ENROLLMENT_CLAIM,
+    ROUTE_ENROLLMENT_CLAIM_STATUS, ROUTE_ENROLLMENT_PREPARE, ROUTE_GENESIS_CHALLENGE,
+    ROUTE_GENESIS_CLAIM_COMMIT, ROUTE_GENESIS_CLAIM_PREPARE, ROUTE_GENESIS_DIRECT, WIRE_SCHEMA_V1,
 };
 use crate::constants::MEDIA_TYPE_CBOR;
 use crate::error::ClientEngineError;
@@ -34,6 +35,16 @@ use crate::wire_client::{parse_error_response, read_http_response, validate_head
 const HTTP_STATUS_OK: u16 = 200;
 
 const KEY_SCHEMA: &str = "schema";
+const KEY_REGISTRATION_ID: &str = "registration_id";
+const KEY_CHALLENGE_ID: &str = "challenge_id";
+const KEY_NONCE: &str = "nonce";
+const KEY_TARGET_BITS: &str = "target_bits";
+const KEY_RESERVED_TENANT_ID: &str = "reserved_tenant_id";
+const KEY_CHALLENGE_TOKEN: &str = "challenge_token";
+const KEY_SOLUTION_NONCE: &str = "solution_nonce";
+const KEY_WHATSAPP_E164: &str = "whatsapp_e164";
+const KEY_EMAIL: &str = "email";
+const KEY_REPLAYED: &str = "replayed";
 const KEY_CLAIM_ID: &str = "claim_id";
 const KEY_CLAIM_CODE: &str = "claim_code";
 const KEY_JOIN_CODE: &str = "join_code";
@@ -65,6 +76,58 @@ const KEY_ISSUED_CERT_ID: &str = "issued_cert_id";
 const KEY_REJECT_CODE: &str = "reject_code";
 
 type MapEntries<'a> = &'a [(&'a str, CborValue<'a>)];
+
+/// Stateless PoW challenge returned by `POST /v1/genesis/challenge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisChallenge {
+    pub challenge_id: [u8; UUID_LEN],
+    pub nonce: [u8; POW_NONCE_LEN],
+    pub target_bits: u8,
+    pub reserved_tenant_id: [u8; UUID_LEN],
+    pub expires_at_us: i64,
+    pub challenge_token: [u8; HASH32_LEN],
+}
+
+/// Solved PoW proof submitted inside `POST /v1/genesis/direct`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowProofInput {
+    pub challenge_id: [u8; UUID_LEN],
+    pub nonce: [u8; POW_NONCE_LEN],
+    pub target_bits: u8,
+    pub reserved_tenant_id: [u8; UUID_LEN],
+    pub expires_at_us: i64,
+    pub challenge_token: [u8; HASH32_LEN],
+    pub solution_nonce: u64,
+}
+
+/// Request payload for `POST /v1/genesis/direct`.
+pub struct DirectGenesisInput {
+    pub registration_id: [u8; UUID_LEN],
+    pub pow: PowProofInput,
+    pub store_name: String,
+    pub industry_preset_id: String,
+    pub whatsapp_e164: String,
+    pub email: Option<String>,
+    pub owner_key_id: [u8; UUID_LEN],
+    pub owner_ed25519_pub: [u8; ED25519_PUBKEY_LEN],
+    pub owner_actor_id: [u8; UUID_LEN],
+    pub device_id: [u8; UUID_LEN],
+    pub device_ed25519_pub: [u8; ED25519_PUBKEY_LEN],
+    pub device_mldsa65_pub: Vec<u8>,
+    pub cert_id: [u8; UUID_LEN],
+    pub cert_cbor: Vec<u8>,
+    pub owner_sig_ed25519: [u8; ED25519_SIG_LEN],
+    pub sig_owner_pop: [u8; ED25519_SIG_LEN],
+    pub sig_device_pop: [u8; ED25519_SIG_LEN],
+    pub sig_device_mldsa65_pop: Vec<u8>,
+}
+
+/// Outcome returned by `POST /v1/genesis/direct`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectGenesisOutcome {
+    pub tenant_id: [u8; UUID_LEN],
+    pub replayed: bool,
+}
 
 /// Non-PII preview returned by `POST /v1/genesis/claim/prepare`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +379,196 @@ pub fn sign_claim_status_pop(
     Ok(sign_ed25519_with_seed(device_seed, &msg))
 }
 
+/// Computes `BLAKE3("ATAGO_GENESIS_POW_V1:" || challenge_id || nonce || target_bits || reserved_tenant_id || solution_nonce_u64_be)`.
+/// Must match `atago_server::genesis_gate::compute_pow_hash` byte-for-byte.
+pub fn compute_pow_hash(
+    challenge_id: &[u8; UUID_LEN],
+    nonce: &[u8; POW_NONCE_LEN],
+    target_bits: u8,
+    reserved_tenant_id: &[u8; UUID_LEN],
+    solution_nonce: u64,
+) -> [u8; HASH32_LEN] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_GENESIS_POW);
+    hasher.update(challenge_id);
+    hasher.update(nonce);
+    hasher.update(&[target_bits]);
+    hasher.update(reserved_tenant_id);
+    hasher.update(&solution_nonce.to_be_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Counts leading zero bits across a 32-byte digest.
+pub fn leading_zero_bits(hash: &[u8; HASH32_LEN]) -> u32 {
+    let mut total = 0u32;
+    for &byte in hash {
+        if byte == 0 {
+            total = total.saturating_add(8);
+        } else {
+            return total.saturating_add(byte.leading_zeros());
+        }
+    }
+    total
+}
+
+/// Pure-Rust PoW solver matching `atago_server::genesis_gate::verify_pow_solution`.
+pub fn solve_pow_challenge(
+    challenge: &GenesisChallenge,
+    max_attempts: u64,
+) -> Result<PowProofInput, ClientEngineError> {
+    if !(POW_TARGET_BITS_MIN..=POW_TARGET_BITS_MAX).contains(&challenge.target_bits) {
+        return Err(ClientEngineError::InvalidServerResponse);
+    }
+    let required = u32::from(challenge.target_bits);
+    let mut base_hasher = blake3::Hasher::new();
+    base_hasher.update(DOMAIN_GENESIS_POW);
+    base_hasher.update(&challenge.challenge_id);
+    base_hasher.update(&challenge.nonce);
+    base_hasher.update(&[challenge.target_bits]);
+    base_hasher.update(&challenge.reserved_tenant_id);
+
+    for solution_nonce in 0..max_attempts {
+        let mut hasher = base_hasher.clone();
+        hasher.update(&solution_nonce.to_be_bytes());
+        let digest = *hasher.finalize().as_bytes();
+        if leading_zero_bits(&digest) >= required {
+            return Ok(PowProofInput {
+                challenge_id: challenge.challenge_id,
+                nonce: challenge.nonce,
+                target_bits: challenge.target_bits,
+                reserved_tenant_id: challenge.reserved_tenant_id,
+                expires_at_us: challenge.expires_at_us,
+                challenge_token: challenge.challenge_token,
+                solution_nonce,
+            });
+        }
+    }
+    Err(ClientEngineError::InvalidConfig(
+        "Verifikasi pendaftaran membutuhkan waktu terlalu lama. Coba ulangi sebentar lagi."
+            .to_owned(),
+    ))
+}
+
+pub fn encode_genesis_challenge_request() -> Result<Vec<u8>, ClientEngineError> {
+    encode_checked(&CborValue::Map(vec![(
+        KEY_SCHEMA,
+        CborValue::Uint(WIRE_SCHEMA_V1),
+    )]))
+}
+
+pub fn decode_genesis_challenge_reply(bytes: &[u8]) -> Result<GenesisChallenge, ClientEngineError> {
+    let root = decode_checked_map(bytes)?;
+    let entries = expect_map(&root)?;
+    let target_bits = req_u8(entries, KEY_TARGET_BITS)?;
+    if !(POW_TARGET_BITS_MIN..=POW_TARGET_BITS_MAX).contains(&target_bits) {
+        return Err(ClientEngineError::InvalidServerResponse);
+    }
+    Ok(GenesisChallenge {
+        challenge_id: req_fixed::<UUID_LEN>(entries, KEY_CHALLENGE_ID)?,
+        nonce: req_fixed::<POW_NONCE_LEN>(entries, KEY_NONCE)?,
+        target_bits,
+        reserved_tenant_id: req_fixed::<UUID_LEN>(entries, KEY_RESERVED_TENANT_ID)?,
+        expires_at_us: req_i64(entries, KEY_EXPIRES_AT_US)?,
+        challenge_token: req_fixed::<HASH32_LEN>(entries, KEY_CHALLENGE_TOKEN)?,
+    })
+}
+
+pub fn encode_direct_genesis_request(
+    input: &DirectGenesisInput,
+) -> Result<Vec<u8>, ClientEngineError> {
+    if input.cert_cbor.is_empty() || input.cert_cbor.len() > MAX_CAPABILITY_CERT_BYTES {
+        return Err(ClientEngineError::PayloadTooLarge);
+    }
+    let mut entries = vec![
+        (KEY_SCHEMA, CborValue::Uint(WIRE_SCHEMA_V1)),
+        (
+            KEY_REGISTRATION_ID,
+            CborValue::Bytes(&input.registration_id),
+        ),
+        (KEY_CHALLENGE_ID, CborValue::Bytes(&input.pow.challenge_id)),
+        (KEY_NONCE, CborValue::Bytes(&input.pow.nonce)),
+        (
+            KEY_TARGET_BITS,
+            CborValue::Uint(u64::from(input.pow.target_bits)),
+        ),
+        (
+            KEY_RESERVED_TENANT_ID,
+            CborValue::Bytes(&input.pow.reserved_tenant_id),
+        ),
+        (
+            KEY_EXPIRES_AT_US,
+            CborValue::Uint(
+                u64::try_from(input.pow.expires_at_us)
+                    .map_err(|_| ClientEngineError::InvalidServerResponse)?,
+            ),
+        ),
+        (
+            KEY_CHALLENGE_TOKEN,
+            CborValue::Bytes(&input.pow.challenge_token),
+        ),
+        (
+            KEY_SOLUTION_NONCE,
+            CborValue::Uint(input.pow.solution_nonce),
+        ),
+        (KEY_STORE_NAME, CborValue::Text(&input.store_name)),
+        (
+            KEY_INDUSTRY_PRESET_ID,
+            CborValue::Text(&input.industry_preset_id),
+        ),
+        (KEY_WHATSAPP_E164, CborValue::Text(&input.whatsapp_e164)),
+        (KEY_OWNER_KEY_ID, CborValue::Bytes(&input.owner_key_id)),
+        (
+            KEY_OWNER_ED25519_PUB,
+            CborValue::Bytes(&input.owner_ed25519_pub),
+        ),
+        (KEY_OWNER_ACTOR_ID, CborValue::Bytes(&input.owner_actor_id)),
+        (KEY_DEVICE_ID, CborValue::Bytes(&input.device_id)),
+        (
+            KEY_DEVICE_ED25519_PUB,
+            CborValue::Bytes(&input.device_ed25519_pub),
+        ),
+        (
+            KEY_DEVICE_MLDSA65_PUB,
+            CborValue::Bytes(&input.device_mldsa65_pub),
+        ),
+        (KEY_CERT_ID, CborValue::Bytes(&input.cert_id)),
+        (KEY_CERT_CBOR, CborValue::Bytes(&input.cert_cbor)),
+        (
+            KEY_OWNER_SIG_ED25519,
+            CborValue::Bytes(&input.owner_sig_ed25519),
+        ),
+        (KEY_SIG_OWNER_POP, CborValue::Bytes(&input.sig_owner_pop)),
+        (KEY_SIG_DEVICE_POP, CborValue::Bytes(&input.sig_device_pop)),
+        (
+            KEY_SIG_DEVICE_MLDSA65_POP,
+            CborValue::Bytes(&input.sig_device_mldsa65_pop),
+        ),
+    ];
+    if let Some(email) = input.email.as_deref() {
+        let trimmed = email.trim();
+        if !trimmed.is_empty() {
+            entries.push((KEY_EMAIL, CborValue::Text(trimmed)));
+        }
+    }
+    encode_checked(&CborValue::Map(entries))
+}
+
+pub fn decode_direct_genesis_reply(
+    bytes: &[u8],
+) -> Result<DirectGenesisOutcome, ClientEngineError> {
+    let root = decode_checked_map(bytes)?;
+    let entries = expect_map(&root)?;
+    let replayed = match lookup(entries, KEY_REPLAYED) {
+        Some(CborValue::Uint(0)) => false,
+        Some(CborValue::Uint(1)) => true,
+        _ => return Err(ClientEngineError::InvalidServerResponse),
+    };
+    Ok(DirectGenesisOutcome {
+        tenant_id: req_fixed::<UUID_LEN>(entries, KEY_TENANT_ID)?,
+        replayed,
+    })
+}
+
 /// Zero-PII preview returned by `POST /v1/enrollment/prepare`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinPreparePreview {
@@ -520,6 +773,21 @@ impl OnboardingHttpClient {
         })
     }
 
+    pub async fn post_genesis_challenge(&self) -> Result<GenesisChallenge, ClientEngineError> {
+        let body = encode_genesis_challenge_request()?;
+        let resp = self.post_plain_cbor(ROUTE_GENESIS_CHALLENGE, &body).await?;
+        decode_genesis_challenge_reply(&resp)
+    }
+
+    pub async fn post_direct_genesis(
+        &self,
+        input: &DirectGenesisInput,
+    ) -> Result<DirectGenesisOutcome, ClientEngineError> {
+        let body = encode_direct_genesis_request(input)?;
+        let resp = self.post_plain_cbor(ROUTE_GENESIS_DIRECT, &body).await?;
+        decode_direct_genesis_reply(&resp)
+    }
+
     pub async fn post_claim_prepare(
         &self,
         claim_code: &str,
@@ -573,6 +841,17 @@ impl OnboardingHttpClient {
             .post_plain_cbor(ROUTE_ENROLLMENT_CLAIM_STATUS, &body)
             .await?;
         decode_claim_status_reply(&resp)
+    }
+
+    pub fn post_genesis_challenge_blocking(&self) -> Result<GenesisChallenge, ClientEngineError> {
+        run_onboarding_rt(self.post_genesis_challenge())
+    }
+
+    pub fn post_direct_genesis_blocking(
+        &self,
+        input: &DirectGenesisInput,
+    ) -> Result<DirectGenesisOutcome, ClientEngineError> {
+        run_onboarding_rt(self.post_direct_genesis(input))
     }
 
     pub fn post_claim_prepare_blocking(
@@ -765,6 +1044,15 @@ fn req_i64(entries: MapEntries<'_>, key: &str) -> Result<i64, ClientEngineError>
     match lookup(entries, key) {
         Some(CborValue::Uint(v)) => {
             i64::try_from(*v).map_err(|_| ClientEngineError::InvalidServerResponse)
+        }
+        _ => Err(ClientEngineError::InvalidServerResponse),
+    }
+}
+
+fn req_u8(entries: MapEntries<'_>, key: &str) -> Result<u8, ClientEngineError> {
+    match lookup(entries, key) {
+        Some(CborValue::Uint(v)) => {
+            u8::try_from(*v).map_err(|_| ClientEngineError::InvalidServerResponse)
         }
         _ => Err(ClientEngineError::InvalidServerResponse),
     }

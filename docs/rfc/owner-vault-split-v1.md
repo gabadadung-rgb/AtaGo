@@ -336,3 +336,11 @@ Persyaratan wajib probe:
 3. **`H4` (*Phone Rescue* & `vault_recovery.bin`):** merujuk konstanta tunggal `OWNER_VAULT_DB_FILENAME` (`"owner_vault.db"`) dan pembungkusan `DEK_owner` di samping `DEK_main` serta `owner_actor_ed25519_seed`.
 4. **`H5` (PII & higiene SQLCipher):** menambahkan `PRAGMA secure_delete = ON` serta kebijakan `wal_checkpoint(TRUNCATE)` pada `vault.db` dan memisahkan `local_party_pii` (`P2`, `vault.db`) dari data sensitif Owner (`P3`, `owner_vault.db`) sesuai ADR-0178 `Q5-3`.
 5. **`G-FIELD-0`:** mengukur dampak latensi nyata `PRAGMA secure_delete = ON` dan `PRAGMA journal_mode = DELETE` pada `owner_vault.db` di perangkat Android fisik sebelum pilot lapangan penuh.
+
+---
+
+## 13. Adendum Pemisahan Crate FFI (`ADR-0183`)
+
+- Seluruh jalur berotoritas Pemilik pada batas FFI mobile (`UnlockOwnerVaultV2` + `OwnerSessionProof`, onboarding genesis/claim `register_store_direct`/`prepare_claim_genesis`/`commit_claim_genesis`, dan pemulihan kode Pemilik `reset_owner_pin_with_recovery`) dipisahkan ke crate khusus **`crates/atago-owner-ffi`**.
+- **`crates/atago-ffi`** tetap murni batas Kasir dengan 0 token `H3` dan menolak unlock slot `RoleClass::Owner` secara *fail-closed*.
+- Distribusi **1 APK** Android digabungkan melalui crate komposisi tipis `crates/atago-mobile-ffi` (`1 cdylib`) yang berbagi satu instance `ClientEngineHandle`.

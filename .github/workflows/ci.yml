@@ -178,6 +178,29 @@ jobs:
     needs: p1-core-and-fuzz
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.93.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache uniffi-bindgen 0.33.0
+        id: cache-uniffi-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/uniffi-bindgen
+          key: ${{ runner.os }}-uniffi-bindgen-0.33.0-rust-1.93.1
+      - name: Install uniffi-bindgen 0.33.0
+        if: steps.cache-uniffi-bindgen.outputs.cache-hit != 'true'
+        run: cargo install uniffi --version 0.33.0 --locked --features cli --bin uniffi-bindgen
+      - name: Generate Kotlin UniFFI bindings from host atago-mobile-ffi
+        run: |
+          cargo build --locked -p atago-mobile-ffi --lib
+          uniffi-bindgen generate \
+            --library target/debug/libatago_mobile_ffi.so \
+            --language kotlin \
+            --no-format \
+            --out-dir apps/android/app/src/main/java
+          grep -q "class FfiLiveEngineHandle" apps/android/app/src/main/java/uniffi/atago_ffi/atago_ffi.kt
+          grep -q "class FfiOwnerAccessHandle" apps/android/app/src/main/java/uniffi/atago_owner_ffi/atago_owner_ffi.kt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
